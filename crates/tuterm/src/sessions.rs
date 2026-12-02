@@ -98,7 +98,7 @@ impl Discovery {
                 s.title = cut(name);
             }
         }
-        out.sort_by(|a, b| b.last_activity.cmp(&a.last_activity));
+        out.sort_by_key(|s| std::cmp::Reverse(s.last_activity));
         out
     }
 }

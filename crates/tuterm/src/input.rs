@@ -115,6 +115,24 @@ pub fn dropped_path(path: &Path) -> String {
     format!("'{}' ", clean.replace('\'', r"'\''"))
 }
 
+/// Botones de la rueda en el protocolo de ratón de xterm.
+pub const WHEEL_UP: u8 = 64;
+pub const WHEEL_DOWN: u8 = 65;
+
+/// Evento de ratón en formato SGR (`ESC [ < b ; col ; fila M/m`), con columna y fila desde 0.
+pub fn sgr_mouse(button: u8, col: u16, row: u16, pressed: bool) -> Vec<u8> {
+    format!("\x1b[<{button};{};{}{}", col + 1, row + 1, if pressed { 'M' } else { 'm' }).into_bytes()
+}
+
+/// Tamaño máximo de un texto que un proceso puede copiar al portapapeles con OSC 52.
+pub const OSC52_MAX_BYTES: usize = 1 << 20;
+
+/// Un proceso solo puede escribir en el portapapeles (OSC 52) si es el panel con foco, la ventana está
+/// activa y el texto no pasa de `OSC52_MAX_BYTES`. Así un panel en segundo plano no cambia lo que vas a pegar.
+pub fn accept_osc52(from: u64, focused_pane: Option<u64>, window_focused: bool, len: usize) -> bool {
+    focused_pane == Some(from) && window_focused && len <= OSC52_MAX_BYTES
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -206,6 +224,22 @@ mod tests {
     fn ruta_soltada_sin_controles() {
         assert_eq!(dropped_path(Path::new("/tmp/a\nrm -rf ~\r.png")), "'/tmp/arm -rf ~.png' ");
         assert_eq!(dropped_path(Path::new("/tmp/b\x1b[0m\u{9b}.png")), "'/tmp/b[0m.png' ");
+    }
+
+    #[test]
+    fn raton_sgr() {
+        assert_eq!(sgr_mouse(0, 0, 0, true), b"\x1b[<0;1;1M");
+        assert_eq!(sgr_mouse(0, 9, 4, false), b"\x1b[<0;10;5m");
+        assert_eq!(sgr_mouse(WHEEL_UP, 2, 3, true), b"\x1b[<64;3;4M");
+        assert_eq!(sgr_mouse(WHEEL_DOWN, 2, 3, true), b"\x1b[<65;3;4M");
+    }
+
+    #[test]
+    fn osc52_solo_del_panel_con_foco() {
+        assert!(accept_osc52(3, Some(3), true, 10));
+        assert!(!accept_osc52(3, Some(4), true, 10), "otro panel no puede escribir en el portapapeles");
+        assert!(!accept_osc52(3, Some(3), false, 10), "con la ventana sin foco, tampoco");
+        assert!(!accept_osc52(3, Some(3), true, OSC52_MAX_BYTES + 1));
     }
 
     #[test]

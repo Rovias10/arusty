@@ -11,7 +11,7 @@ use alacritty_terminal::tty;
 use alacritty_terminal::vte::ansi;
 use std::collections::HashMap;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -23,7 +23,7 @@ pub enum PaneEvent {
     /// El proceso terminó.
     Exit(PaneId),
     /// El proceso pidió copiar texto al portapapeles (OSC 52).
-    ClipboardStore(String),
+    ClipboardStore(PaneId, String),
 }
 
 /// Recibe los eventos de `alacritty_terminal`. Responde al proceso cuando pregunta (colores, atributos)
@@ -54,7 +54,7 @@ impl EventListener for Listener {
             Event::Title(t) => (self.notify)(PaneEvent::Title(id, t)),
             Event::ResetTitle => (self.notify)(PaneEvent::Title(id, String::new())),
             Event::ChildExit(_) | Event::Exit => (self.notify)(PaneEvent::Exit(id)),
-            Event::ClipboardStore(_, text) => (self.notify)(PaneEvent::ClipboardStore(text)),
+            Event::ClipboardStore(_, text) => (self.notify)(PaneEvent::ClipboardStore(id, text)),
             Event::PtyWrite(text) => self.reply(text),
             Event::ColorRequest(index, format) => {
                 if let Some(&[r, g, b]) = self.colors.get(index) {
@@ -89,7 +89,12 @@ pub struct Pane {
     pub term: Arc<FairMutex<Term<Listener>>>,
     /// Sesión de agente que ejecuta este panel, para enlazarlo con la barra lateral.
     pub session_id: Option<String>,
+    /// Título que puso el proceso con OSC 0/2. Vacío si no puso ninguno.
     pub title: String,
+    /// Nombre del programa, para la pestaña cuando no hay título.
+    pub label: String,
+    /// Directorio donde se lanzó. Las pestañas y divisiones nuevas arrancan aquí.
+    pub cwd: PathBuf,
     pty: EventLoopSender,
 }
 
@@ -138,6 +143,14 @@ impl Pane {
             listener.clone(),
         )));
 
+        let label = argv
+            .first()
+            .cloned()
+            .unwrap_or_else(|| std::env::var("SHELL").unwrap_or_else(|_| "fish".into()))
+            .rsplit('/')
+            .next()
+            .unwrap_or("")
+            .to_string();
         let shell = match argv.split_first() {
             Some((program, args)) => tty::Shell::new(program.clone(), args.to_vec()),
             None => tty::Shell::new(std::env::var("SHELL").unwrap_or_else(|_| "fish".into()), vec![]),
@@ -153,7 +166,7 @@ impl Pane {
         let tx = event_loop.channel();
         let _ = listener.pty.set(tx.clone());
         event_loop.spawn();
-        Ok(Pane { id, term, session_id: None, title: String::new(), pty: tx })
+        Ok(Pane { id, term, session_id: None, title: String::new(), label, cwd: cwd.to_path_buf(), pty: tx })
     }
 
     pub fn write(&self, bytes: Vec<u8>) {

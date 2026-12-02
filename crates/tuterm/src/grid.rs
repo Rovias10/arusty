@@ -100,7 +100,7 @@ pub fn snapshot<T: EventListener>(term: &Term<T>, theme: &Theme) -> Snapshot {
     }
 
     let cursor = (content.cursor.shape != CursorShape::Hidden)
-        .then(|| content.cursor.point)
+        .then_some(content.cursor.point)
         .map(|p| (p.line.0 + offset, p.column.0))
         .filter(|&(row, _)| row >= 0 && (row as usize) < rows)
         .map(|(row, col)| (row as u16, col as u16, content.cursor.shape));
@@ -111,7 +111,7 @@ pub fn snapshot<T: EventListener>(term: &Term<T>, theme: &Theme) -> Snapshot {
             let line = Line(row as i32 - offset);
             let mut hit = (0..cols).filter(|&c| range.contains(Point::new(line, Column(c))));
             if let Some(first) = hit.next() {
-                let last = hit.last().unwrap_or(first);
+                let last = hit.next_back().unwrap_or(first);
                 selection.push((row as u16, first as u16, last as u16));
             }
         }

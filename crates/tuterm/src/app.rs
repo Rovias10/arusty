@@ -3,10 +3,12 @@
 use crate::config::{Config, Rgb};
 use crate::grid::{self, Snapshot};
 use crate::input::{self, Mods};
-use crate::layout::{self, PaneId, Tab};
+use crate::layout::{self, Dir, PaneId, Tab};
 use crate::pane::{Pane, PaneEvent};
 use crate::render::{TermCallback, TermResources};
 use alacritty_terminal::grid::Scroll;
+use alacritty_terminal::index::{Column, Line, Point, Side};
+use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::TermMode;
 use alacritty_terminal::vte::ansi::CursorShape;
 use egui::{Color32, Pos2, Rect, Stroke, StrokeKind, Vec2};
@@ -14,7 +16,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use winit::application::ApplicationHandler;
-use winit::event::{ElementState, KeyEvent, WindowEvent};
+use std::time::{Duration, Instant};
+use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, NamedKey};
 use winit::window::{Window, WindowId};
@@ -25,6 +28,9 @@ pub enum UserEvent {
 }
 
 struct Gfx {
+    /// Portapapeles de Wayland con selección primaria; `None` fuera de Wayland. Va antes que `window`
+    /// para soltarse antes: usa la conexión de Wayland de la ventana.
+    clipboard: Option<smithay_clipboard::Clipboard>,
     window: Arc<Window>,
     surface: wgpu::Surface<'static>,
     device: wgpu::Device,
@@ -57,6 +63,33 @@ pub struct App {
     /// milisegundos y cierra. Solo lee la propia ventana, nunca la pantalla.
     screenshot: Option<(PathBuf, std::time::Instant)>,
     exit_requested: bool,
+    /// Posición del ratón en puntos de egui.
+    cursor: Pos2,
+    /// Zona de los paneles y rectángulo de cada panel en el último frame, en puntos.
+    term_area: Rect,
+    pane_rects: Vec<(PaneId, Rect)>,
+    drag: Drag,
+    /// Último clic: cuándo, dónde y cuántos seguidos (1, 2 o 3).
+    last_click: (Instant, Pos2, u8),
+    /// Fracción de línea acumulada de la rueda (los touchpads envían píxeles).
+    wheel: f32,
+    pub sidebar_visible: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Drag {
+    None,
+    /// Arrastrando un separador; guarda la posición anterior del ratón.
+    Separator(Pos2),
+    Select(PaneId),
+}
+
+fn layout_rect(r: Rect) -> layout::Rect {
+    layout::Rect { x: r.min.x, y: r.min.y, w: r.width(), h: r.height() }
+}
+
+fn cut(s: &str, max: usize) -> String {
+    if s.chars().count() <= max { s.to_string() } else { s.chars().take(max - 1).chain(['…']).collect() }
 }
 
 /// `first_command`: comando de la primera pestaña (`tuterm -e …`). Vacío: la shell del usuario.
@@ -79,6 +112,13 @@ pub fn run(config: Config, first_command: Vec<String>) -> Result<(), String> {
         first_command,
         screenshot: None,
         exit_requested: false,
+        cursor: Pos2::ZERO,
+        term_area: Rect::NOTHING,
+        pane_rects: vec![],
+        drag: Drag::None,
+        last_click: (Instant::now(), Pos2::ZERO, 0),
+        wheel: 0.0,
+        sidebar_visible: true,
     };
     if let Some(spec) = std::env::var_os("TUTERM_SCREENSHOT") {
         let spec = spec.to_string_lossy().into_owned();
@@ -139,8 +179,7 @@ impl App {
         let notify = move |e: PaneEvent| {
             let _ = proxy.lock().map(|p| p.send_event(UserEvent::Pane(e)));
         };
-        let cell = self.cell_pt();
-        match Pane::spawn(id, cwd, argv, (80, 24), cell, self.config.scrollback, &self.config.theme, notify) {
+        match Pane::spawn(id, cwd, argv, (80, 24), self.cell_px, self.config.scrollback, &self.config.theme, notify) {
             Ok(p) => {
                 self.panes.insert(id, p);
                 Some(id)
@@ -191,17 +230,276 @@ impl App {
         self.redraw();
     }
 
+    fn focused_id(&self) -> Option<PaneId> {
+        Some(self.tabs.get(self.active)?.focus)
+    }
+
+    fn focused_cwd(&self) -> PathBuf {
+        self.focused_pane().map_or_else(home, |p| p.cwd.clone())
+    }
+
+    /// Divide el panel con foco y lanza la shell en el panel nuevo, en el mismo directorio.
+    fn split(&mut self, dir: Dir) {
+        let cwd = self.focused_cwd();
+        if let Some(id) = self.spawn_pane(&cwd, &[])
+            && let Some(tab) = self.tabs.get_mut(self.active)
+        {
+            tab.split(dir, id);
+        }
+    }
+
+    /// Cierra todos los paneles de una pestaña. Si era la última, cierra la ventana.
+    fn close_tab(&mut self, index: usize) {
+        if index >= self.tabs.len() {
+            return;
+        }
+        for id in self.tabs.remove(index).panes() {
+            self.panes.remove(&id);
+            self.sizes.remove(&id);
+        }
+        self.active = self.active.min(self.tabs.len().saturating_sub(1));
+        self.exit_requested |= self.tabs.is_empty();
+    }
+
+    fn copy(&self, text: String, primary: bool) {
+        let Some(g) = &self.gfx else { return };
+        match &g.clipboard {
+            Some(c) if primary => c.store_primary(text),
+            Some(c) => c.store(text),
+            None if !primary => g.egui.copy_text(text),
+            None => {}
+        }
+    }
+
+    fn clipboard_text(&self, primary: bool) -> Option<String> {
+        let c = self.gfx.as_ref()?.clipboard.as_ref()?;
+        if primary { c.load_primary() } else { c.load() }.ok().filter(|t| !t.is_empty())
+    }
+
+    fn paste_into(&self, id: PaneId, text: &str) {
+        let Some(pane) = self.panes.get(&id) else { return };
+        let bracketed = pane.mode().contains(TermMode::BRACKETED_PASTE);
+        pane.term.lock().scroll_display(Scroll::Bottom);
+        pane.write(input::paste_bytes(text, bracketed));
+    }
+
     /// Atajos de `tuterm`. Devuelve `true` si la tecla era un atajo y no debe llegar al panel.
     fn shortcut(&mut self, key: &Key) -> bool {
         let m = self.mods;
-        let Key::Character(c) = key else { return false };
-        match (m.ctrl, m.shift, c.as_str()) {
-            (true, _, "=" | "+") => self.set_font_pt(self.font_pt + 1.0),
-            (true, false, "-") => self.set_font_pt(self.font_pt - 1.0),
-            (true, false, "0") => self.set_font_pt(self.config.font_size),
+        let area = layout_rect(self.term_area);
+        match key {
+            Key::Named(NamedKey::Tab) if m.ctrl && !self.tabs.is_empty() => {
+                let n = self.tabs.len();
+                self.active = if m.shift { (self.active + n - 1) % n } else { (self.active + 1) % n };
+            }
+            Key::Named(arrow @ (NamedKey::ArrowLeft | NamedKey::ArrowRight | NamedKey::ArrowUp | NamedKey::ArrowDown))
+                if m.ctrl && m.shift =>
+            {
+                let (dx, dy) = match arrow {
+                    NamedKey::ArrowLeft => (-1, 0),
+                    NamedKey::ArrowRight => (1, 0),
+                    NamedKey::ArrowUp => (0, -1),
+                    _ => (0, 1),
+                };
+                if let Some(t) = self.tabs.get_mut(self.active) {
+                    t.focus_towards(area, dx, dy);
+                }
+            }
+            Key::Character(c) if m.ctrl && m.shift => match c.to_lowercase().as_str() {
+                "t" => {
+                    let cwd = self.focused_cwd();
+                    self.open_tab(&cwd, &[]);
+                }
+                "w" => {
+                    if let Some(id) = self.focused_id() {
+                        // Soltar el panel cierra su PTY; `close_pane` llega con su `PaneEvent::Exit`.
+                        self.panes.remove(&id);
+                        self.forget_pane(id);
+                    }
+                }
+                "d" => self.split(Dir::Vertical),
+                "e" => self.split(Dir::Horizontal),
+                "c" => {
+                    let text = self.focused_pane().and_then(|p| p.term.lock().selection_to_string());
+                    if let Some(text) = text {
+                        self.copy(text, false);
+                    }
+                }
+                "v" => {
+                    if let (Some(text), Some(id)) = (self.clipboard_text(false), self.focused_id()) {
+                        self.paste_into(id, &text);
+                    }
+                }
+                "b" => self.sidebar_visible = !self.sidebar_visible,
+                "+" => self.set_font_pt(self.font_pt + 1.0),
+                _ => return false,
+            },
+            Key::Character(c) if m.ctrl && !m.alt => match c.as_str() {
+                "=" | "+" => self.set_font_pt(self.font_pt + 1.0),
+                "-" => self.set_font_pt(self.font_pt - 1.0),
+                "0" => self.set_font_pt(self.config.font_size),
+                _ => return false,
+            },
             _ => return false,
         }
+        self.redraw();
         true
+    }
+
+    /// Quita un panel ya soltado de su pestaña, y la pestaña si queda vacía.
+    fn forget_pane(&mut self, id: PaneId) {
+        self.sizes.remove(&id);
+        if let Some(i) = self.tabs.iter().position(|t| t.panes().contains(&id))
+            && self.tabs[i].close(id)
+        {
+            self.tabs.remove(i);
+            self.active = self.active.min(self.tabs.len().saturating_sub(1));
+        }
+        self.exit_requested |= self.tabs.is_empty();
+        self.redraw();
+    }
+
+    fn pane_at(&self, pos: Pos2) -> Option<(PaneId, Rect)> {
+        self.pane_rects.iter().copied().find(|(_, r)| r.contains(pos))
+    }
+
+    /// Celda bajo `pos` en un panel: punto de alacritty (con el historial desplazado), lado, columna y fila.
+    fn cell_at(&self, id: PaneId, rect: Rect, pos: Pos2) -> Option<(Point, Side, u16, u16)> {
+        let pane = self.panes.get(&id)?;
+        let (cols, rows) = *self.sizes.get(&id)?;
+        let (cw, ch) = self.cell_pt();
+        let x = ((pos.x - rect.min.x) / cw).max(0.0);
+        let y = ((pos.y - rect.min.y) / ch).max(0.0);
+        let col = (x as u16).min(cols.saturating_sub(1));
+        let row = (y as u16).min(rows.saturating_sub(1));
+        let side = if x.fract() < 0.5 { Side::Left } else { Side::Right };
+        let offset = pane.term.lock().grid().display_offset() as i32;
+        Some((Point::new(Line(row as i32 - offset), Column(col as usize)), side, col, row))
+    }
+
+    fn mouse_button(&mut self, state: ElementState, button: MouseButton, over_term: bool) {
+        let pos = self.cursor;
+        match (button, state) {
+            (MouseButton::Left, ElementState::Pressed) if over_term => {
+                let area = layout_rect(self.term_area);
+                if let Some(tab) = self.tabs.get_mut(self.active)
+                    && tab.drag_separator(area, (pos.x, pos.y), (pos.x, pos.y))
+                {
+                    self.drag = Drag::Separator(pos);
+                    return;
+                }
+                let Some((id, rect)) = self.pane_at(pos) else { return };
+                if let Some(tab) = self.tabs.get_mut(self.active) {
+                    tab.focus = id;
+                }
+                let Some((point, side, col, row)) = self.cell_at(id, rect, pos) else { return };
+                let pane = &self.panes[&id];
+                let mode = pane.mode();
+                // Con el informe de ratón activo, el clic es del programa (Shift lo fuerza a seleccionar).
+                if mode.intersects(TermMode::MOUSE_MODE) && !self.mods.shift {
+                    if mode.contains(TermMode::SGR_MOUSE) {
+                        pane.write(input::sgr_mouse(0, col, row, true));
+                    }
+                    return;
+                }
+                let (t, p, n) = self.last_click;
+                let count = if t.elapsed() < Duration::from_millis(400) && p.distance(pos) < 4.0 { n % 3 + 1 } else { 1 };
+                self.last_click = (Instant::now(), pos, count);
+                let ty = match count {
+                    1 => SelectionType::Simple,
+                    2 => SelectionType::Semantic,
+                    _ => SelectionType::Lines,
+                };
+                pane.term.lock().selection = Some(Selection::new(ty, point, side));
+                self.drag = Drag::Select(id);
+            }
+            (MouseButton::Left, ElementState::Released) => {
+                if let Drag::Select(id) = self.drag
+                    && let Some(pane) = self.panes.get(&id)
+                {
+                    let text = pane.term.lock().selection_to_string().filter(|t| !t.is_empty());
+                    match text {
+                        // Al soltar, la selección pasa a la selección primaria; el botón central la pega.
+                        Some(t) => self.copy(t, true),
+                        None => pane.term.lock().selection = None,
+                    }
+                } else if over_term
+                    && let Some((id, rect)) = self.pane_at(pos)
+                    && let Some((_, _, col, row)) = self.cell_at(id, rect, pos)
+                {
+                    let pane = &self.panes[&id];
+                    let mode = pane.mode();
+                    if mode.intersects(TermMode::MOUSE_MODE) && mode.contains(TermMode::SGR_MOUSE) && !self.mods.shift {
+                        pane.write(input::sgr_mouse(0, col, row, false));
+                    }
+                }
+                self.drag = Drag::None;
+            }
+            (MouseButton::Middle, ElementState::Pressed) if over_term => {
+                if let (Some(text), Some((id, _))) = (self.clipboard_text(true), self.pane_at(pos)) {
+                    self.paste_into(id, &text);
+                }
+            }
+            _ => return,
+        }
+        self.redraw();
+    }
+
+    fn mouse_move(&mut self, pos: Pos2) {
+        self.cursor = pos;
+        match self.drag {
+            Drag::Separator(last) => {
+                let area = layout_rect(self.term_area);
+                if let Some(tab) = self.tabs.get_mut(self.active) {
+                    tab.drag_separator(area, (last.x, last.y), (pos.x, pos.y));
+                }
+                self.drag = Drag::Separator(pos);
+            }
+            Drag::Select(id) => {
+                let Some(rect) = self.pane_rects.iter().find(|(p, _)| *p == id).map(|(_, r)| *r) else { return };
+                let Some((point, side, _, _)) = self.cell_at(id, rect, pos) else { return };
+                if let Some(sel) = self.panes[&id].term.lock().selection.as_mut() {
+                    sel.update(point, side);
+                }
+            }
+            Drag::None => return,
+        }
+        self.redraw();
+    }
+
+    fn mouse_wheel(&mut self, delta: MouseScrollDelta) {
+        let lines = match delta {
+            MouseScrollDelta::LineDelta(_, y) => y * 3.0,
+            MouseScrollDelta::PixelDelta(p) => p.y as f32 / self.cell_px.1,
+        };
+        self.wheel += lines;
+        let steps = self.wheel.trunc() as i32;
+        self.wheel -= steps as f32;
+        let Some((id, rect)) = self.pane_at(self.cursor) else { return };
+        if steps == 0 {
+            return;
+        }
+        let (col, row) = self.cell_at(id, rect, self.cursor).map_or((0, 0), |c| (c.2, c.3));
+        let pane = &self.panes[&id];
+        let mode = pane.mode();
+        if mode.intersects(TermMode::MOUSE_MODE) && mode.contains(TermMode::SGR_MOUSE) {
+            let button = if steps > 0 { input::WHEEL_UP } else { input::WHEEL_DOWN };
+            for _ in 0..steps.abs() {
+                pane.write(input::sgr_mouse(button, col, row, true));
+            }
+        } else if mode.contains(TermMode::ALT_SCREEN) && mode.contains(TermMode::ALTERNATE_SCROLL) {
+            // Programas a pantalla completa sin ratón (less, man): la rueda se convierte en flechas.
+            let key = Key::Named(if steps > 0 { NamedKey::ArrowUp } else { NamedKey::ArrowDown });
+            let app_cursor = mode.contains(TermMode::APP_CURSOR);
+            for _ in 0..steps.abs() {
+                if let Some(b) = input::encode_key(&key, Mods::default(), app_cursor) {
+                    pane.write(b);
+                }
+            }
+        } else {
+            pane.scroll(steps);
+        }
+        self.redraw();
     }
 
     fn key_to_pane(&mut self, event: &KeyEvent) {
@@ -218,10 +516,55 @@ impl App {
         }
     }
 
+    fn tab_title(&self, tab: &Tab) -> String {
+        self.panes.get(&tab.focus).map_or_else(String::new, |p| if p.title.is_empty() { p.label.clone() } else { p.title.clone() })
+    }
+
+    fn tab_bar(&mut self, ui: &mut egui::Ui) {
+        let theme = self.config.theme.clone();
+        let mut select = None;
+        let mut close = None;
+        let mut new_tab = false;
+        ui.horizontal_centered(|ui| {
+            for (i, tab) in self.tabs.iter().enumerate() {
+                let (bg, fg) = if i == self.active {
+                    (theme.active_tab_bg, theme.active_tab_fg)
+                } else {
+                    (theme.inactive_tab_bg, theme.inactive_tab_fg)
+                };
+                let text = egui::RichText::new(cut(&self.tab_title(tab), 28)).color(color(fg));
+                let r = ui.add(egui::Button::new(text).fill(color(bg)).corner_radius(4.0));
+                if r.clicked() {
+                    select = Some(i);
+                }
+                if r.middle_clicked() {
+                    close = Some(i);
+                }
+                r.on_hover_text("Clic central: cerrar");
+            }
+            new_tab = ui.add(egui::Button::new("+").frame(false)).on_hover_text("Ctrl+Shift+T").clicked();
+        });
+        if let Some(i) = select {
+            self.active = i;
+        }
+        if let Some(i) = close {
+            self.close_tab(i);
+        }
+        if new_tab {
+            let cwd = self.focused_cwd();
+            self.open_tab(&cwd, &[]);
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui) {
         let bg = color(self.config.theme.background);
+        egui::Panel::top("pestanas")
+            .exact_size(30.0)
+            .frame(egui::Frame::NONE.fill(color(self.config.theme.inactive_tab_bg).gamma_multiply(0.6)).inner_margin(egui::Margin::symmetric(6, 2)))
+            .show(ui, |ui| self.tab_bar(ui));
         egui::CentralPanel::default().frame(egui::Frame::NONE.fill(bg)).show(ui, |ui| {
             let area = ui.max_rect();
+            self.term_area = area;
             self.paint_tab(ui, area);
         });
     }
@@ -232,7 +575,7 @@ impl App {
         let rects = tab.rects(layout::Rect { x: area.min.x, y: area.min.y, w: area.width(), h: area.height() });
         let (cw, ch) = self.cell_pt();
         let ppp = ui.ctx().pixels_per_point();
-        let mut clicked = None;
+        self.pane_rects = rects.iter().map(|(id, r)| (*id, Rect::from_min_size(Pos2::new(r.x, r.y), Vec2::new(r.w, r.h)))).collect();
         for (id, r) in &rects {
             let rect = Rect::from_min_size(Pos2::new(r.x, r.y), Vec2::new(r.w, r.h));
             let size = layout::cells(*r, cw, ch);
@@ -257,12 +600,6 @@ impl App {
             if rects.len() > 1 && *id == focus {
                 painter.rect_stroke(rect.shrink(0.5), 0.0, Stroke::new(1.0, color(self.config.theme.active_tab_bg)), StrokeKind::Inside);
             }
-            if ui.interact(rect, egui::Id::new(("pane", *id)), egui::Sense::click()).clicked() {
-                clicked = Some(*id);
-            }
-        }
-        if let (Some(id), Some(tab)) = (clicked, self.tabs.get_mut(self.active)) {
-            tab.focus = id;
         }
     }
 
@@ -404,6 +741,13 @@ impl App {
         self.gfx = Some(g);
     }
 
+    /// El ratón está sobre los paneles y no sobre una ventana o menú de egui.
+    fn over_term(&self) -> bool {
+        let Some(g) = &self.gfx else { return false };
+        self.term_area.contains(self.cursor)
+            && g.egui.layer_id_at(self.cursor).is_none_or(|l| l.order == egui::Order::Background)
+    }
+
     fn init_gfx(&mut self, el: &ActiveEventLoop) -> Result<(), String> {
         let attrs = Window::default_attributes()
             .with_title("tuterm")
@@ -465,7 +809,13 @@ impl App {
         self.cell_px = res.cell_px;
         self.scale = window.scale_factor() as f32;
         renderer.callback_resources.insert(res);
-        self.gfx = Some(Gfx { window, surface, device, queue, surface_config, egui, egui_state, renderer });
+        use winit::raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
+        let clipboard = match window.display_handle().map(|h| h.as_raw()) {
+            // SAFETY: el `wl_display` vive mientras viva la ventana, y `Gfx` suelta `clipboard` antes que `window`.
+            Ok(RawDisplayHandle::Wayland(h)) => Some(unsafe { smithay_clipboard::Clipboard::new(h.display.as_ptr()) }),
+            _ => None,
+        };
+        self.gfx = Some(Gfx { clipboard, window, surface, device, queue, surface_config, egui, egui_state, renderer });
         Ok(())
     }
 }
@@ -501,9 +851,9 @@ impl ApplicationHandler<UserEvent> for App {
                 self.redraw();
             }
             PaneEvent::Exit(id) => self.close_pane(id, el),
-            PaneEvent::ClipboardStore(text) => {
-                if let Some(g) = &self.gfx {
-                    g.egui.copy_text(text);
+            PaneEvent::ClipboardStore(id, text) => {
+                if input::accept_osc52(id, self.focused_id(), self.focused, text.len()) {
+                    self.copy(text, false);
                 }
             }
         }
@@ -535,11 +885,29 @@ impl ApplicationHandler<UserEvent> for App {
             }
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
                 if self.shortcut(&event.logical_key) {
+                    if self.exit_requested {
+                        el.exit();
+                    }
                     return;
                 }
                 let wants_keyboard = self.gfx.as_ref().is_some_and(|g| g.egui.egui_wants_keyboard_input());
                 if !wants_keyboard && !matches!(event.logical_key, Key::Named(NamedKey::Super)) {
                     self.key_to_pane(&event);
+                }
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                let s = self.scale;
+                self.mouse_move(Pos2::new(position.x as f32 / s, position.y as f32 / s));
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                let over = self.over_term();
+                self.mouse_button(state, button, over);
+            }
+            WindowEvent::MouseWheel { delta, .. } if self.over_term() => self.mouse_wheel(delta),
+            WindowEvent::DroppedFile(path) => {
+                let id = self.pane_at(self.cursor).map(|(id, _)| id).or(self.focused_id());
+                if let Some(pane) = id.and_then(|id| self.panes.get(&id)) {
+                    pane.write(input::dropped_path(&path).into_bytes());
                 }
             }
             WindowEvent::RedrawRequested => {
