@@ -1,0 +1,270 @@
+//! Pestañas como árbol binario de paneles. Solo geometría: no sabe nada de PTY ni de egui.
+
+pub type PaneId = u64;
+
+/// `Vertical`: separador vertical, paneles lado a lado. `Horizontal`: uno encima de otro.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Dir {
+    Horizontal,
+    Vertical,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Rect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+impl Rect {
+    fn center(&self) -> (f32, f32) {
+        (self.x + self.w / 2.0, self.y + self.h / 2.0)
+    }
+
+    /// Las dos mitades de una división con proporción `ratio` para el primer hijo.
+    fn split(&self, dir: Dir, ratio: f32) -> (Rect, Rect) {
+        match dir {
+            Dir::Vertical => {
+                let w = self.w * ratio;
+                (Rect { w, ..*self }, Rect { x: self.x + w, w: self.w - w, ..*self })
+            }
+            Dir::Horizontal => {
+                let h = self.h * ratio;
+                (Rect { h, ..*self }, Rect { y: self.y + h, h: self.h - h, ..*self })
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum Node {
+    Leaf(PaneId),
+    Split { dir: Dir, ratio: f32, a: Box<Node>, b: Box<Node> },
+}
+
+impl Node {
+    fn leaves(&self, out: &mut Vec<PaneId>) {
+        match self {
+            Node::Leaf(p) => out.push(*p),
+            Node::Split { a, b, .. } => {
+                a.leaves(out);
+                b.leaves(out);
+            }
+        }
+    }
+
+    fn first_leaf(&self) -> PaneId {
+        match self {
+            Node::Leaf(p) => *p,
+            Node::Split { a, .. } => a.first_leaf(),
+        }
+    }
+
+    fn rects(&self, area: Rect, out: &mut Vec<(PaneId, Rect)>) {
+        match self {
+            Node::Leaf(p) => out.push((*p, area)),
+            Node::Split { dir, ratio, a, b } => {
+                let (ra, rb) = area.split(*dir, *ratio);
+                a.rects(ra, out);
+                b.rects(rb, out);
+            }
+        }
+    }
+
+    /// Quita la hoja `pane` sustituyendo su división por el hermano. Devuelve el primer panel del hermano.
+    fn remove(&mut self, pane: PaneId) -> Option<PaneId> {
+        let Node::Split { a, b, .. } = self else { return None };
+        let sibling = match (&**a, &**b) {
+            (Node::Leaf(p), _) if *p == pane => std::mem::replace(&mut **b, Node::Leaf(0)),
+            (_, Node::Leaf(p)) if *p == pane => std::mem::replace(&mut **a, Node::Leaf(0)),
+            _ => return a.remove(pane).or_else(|| b.remove(pane)),
+        };
+        let first = sibling.first_leaf();
+        *self = sibling;
+        Some(first)
+    }
+
+    /// Ajusta la división cuyo separador pasa a menos de `GRAB_PX` de `from` para llevarlo a `to`.
+    fn drag(&mut self, area: Rect, from: (f32, f32), to: (f32, f32)) -> bool {
+        const GRAB_PX: f32 = 4.0;
+        let Node::Split { dir, ratio, a, b } = self else { return false };
+        let (ra, rb) = area.split(*dir, *ratio);
+        let inside = from.0 >= area.x && from.0 <= area.x + area.w && from.1 >= area.y && from.1 <= area.y + area.h;
+        let (edge, pos, start, len) = match dir {
+            Dir::Vertical => (ra.x + ra.w, from.0, area.x, area.w),
+            Dir::Horizontal => (ra.y + ra.h, from.1, area.y, area.h),
+        };
+        if inside && (pos - edge).abs() <= GRAB_PX {
+            let target = if *dir == Dir::Vertical { to.0 } else { to.1 };
+            *ratio = ((target - start) / len).clamp(0.1, 0.9);
+            return true;
+        }
+        a.drag(ra, from, to) || b.drag(rb, from, to)
+    }
+}
+
+pub struct Tab {
+    root: Node,
+    pub focus: PaneId,
+}
+
+impl Tab {
+    pub fn new(pane: PaneId) -> Tab {
+        Tab { root: Node::Leaf(pane), focus: pane }
+    }
+
+    pub fn panes(&self) -> Vec<PaneId> {
+        let mut v = vec![];
+        self.root.leaves(&mut v);
+        v
+    }
+
+    pub fn rects(&self, area: Rect) -> Vec<(PaneId, Rect)> {
+        let mut v = vec![];
+        self.root.rects(area, &mut v);
+        v
+    }
+
+    /// Divide el panel con foco al 50 %. El panel nuevo va a la derecha o debajo y recibe el foco.
+    pub fn split(&mut self, dir: Dir, new: PaneId) {
+        fn go(node: &mut Node, target: PaneId, dir: Dir, new: PaneId) -> bool {
+            match node {
+                Node::Leaf(p) if *p == target => {
+                    *node = Node::Split { dir, ratio: 0.5, a: Box::new(Node::Leaf(target)), b: Box::new(Node::Leaf(new)) };
+                    true
+                }
+                Node::Leaf(_) => false,
+                Node::Split { a, b, .. } => go(a, target, dir, new) || go(b, target, dir, new),
+            }
+        }
+        if go(&mut self.root, self.focus, dir, new) {
+            self.focus = new;
+        }
+    }
+
+    /// Quita el panel. Devuelve `true` si la pestaña se queda vacía.
+    pub fn close(&mut self, pane: PaneId) -> bool {
+        if matches!(self.root, Node::Leaf(p) if p == pane) {
+            return true;
+        }
+        if let Some(sibling) = self.root.remove(pane)
+            && self.focus == pane
+        {
+            self.focus = sibling;
+        }
+        false
+    }
+
+    /// Mueve el foco al panel más cercano en la dirección `(dx, dy)`. Si no hay ninguno, no cambia.
+    pub fn focus_towards(&mut self, area: Rect, dx: i32, dy: i32) {
+        let rects = self.rects(area);
+        let Some((cx, cy)) = rects.iter().find(|(p, _)| *p == self.focus).map(|(_, r)| r.center()) else { return };
+        let best = rects
+            .iter()
+            .filter(|(p, _)| *p != self.focus)
+            .filter_map(|(p, r)| {
+                let (x, y) = r.center();
+                let (along, across) = if dx != 0 { ((x - cx) * dx as f32, (y - cy).abs()) } else { ((y - cy) * dy as f32, (x - cx).abs()) };
+                (along > 0.5).then_some((*p, along + across * 2.0))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1));
+        if let Some((p, _)) = best {
+            self.focus = p;
+        }
+    }
+
+    /// Arrastra el separador que está bajo `from` hasta `to`. Devuelve `false` si no había separador.
+    pub fn drag_separator(&mut self, area: Rect, from: (f32, f32), to: (f32, f32)) -> bool {
+        self.root.drag(area, from, to)
+    }
+}
+
+/// Columnas y filas que caben en `rect`. Nunca menos de 2 × 1, para que el PTY no reciba un tamaño nulo.
+pub fn cells(rect: Rect, cell_w: f32, cell_h: f32) -> (u16, u16) {
+    let cols = (rect.w / cell_w).floor().clamp(2.0, u16::MAX as f32) as u16;
+    let rows = (rect.h / cell_h).floor().clamp(1.0, u16::MAX as f32) as u16;
+    (cols, rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const AREA: Rect = Rect { x: 0.0, y: 0.0, w: 1000.0, h: 600.0 };
+
+    #[test]
+    fn dividir_y_cerrar() {
+        let mut t = Tab::new(1);
+        t.split(Dir::Vertical, 2);
+        assert_eq!(t.focus, 2);
+        t.split(Dir::Horizontal, 3);
+        assert_eq!(t.panes(), [1, 2, 3]);
+        assert!(!t.close(2));
+        assert_eq!(t.panes(), [1, 3]);
+        assert_eq!(t.focus, 3, "el foco pasa al hermano del panel cerrado");
+    }
+
+    #[test]
+    fn cerrar_ultimo_vacia_pestana() {
+        let mut t = Tab::new(1);
+        t.split(Dir::Vertical, 2);
+        assert!(!t.close(1));
+        assert_eq!(t.focus, 2);
+        assert!(t.close(2));
+    }
+
+    #[test]
+    fn rects_cubren_area() {
+        let mut t = Tab::new(1);
+        t.split(Dir::Vertical, 2);
+        t.split(Dir::Horizontal, 3);
+        let r = t.rects(AREA);
+        assert_eq!(r.len(), 3);
+        let total: f32 = r.iter().map(|(_, r)| r.w * r.h).sum();
+        assert!((total - AREA.w * AREA.h).abs() < 1.0);
+        assert_eq!(r[0], (1, Rect { x: 0.0, y: 0.0, w: 500.0, h: 600.0 }));
+        assert_eq!(r[2], (3, Rect { x: 500.0, y: 300.0, w: 500.0, h: 300.0 }));
+    }
+
+    #[test]
+    fn foco_por_direccion() {
+        let mut t = Tab::new(1);
+        t.split(Dir::Vertical, 2); // 1 | 2
+        t.split(Dir::Horizontal, 3); // 2 encima de 3
+        t.focus_towards(AREA, -1, 0);
+        assert_eq!(t.focus, 1);
+        t.focus_towards(AREA, -1, 0);
+        assert_eq!(t.focus, 1, "sin panel a la izquierda, el foco no cambia");
+        t.focus_towards(AREA, 1, 0);
+        assert!(t.focus == 2 || t.focus == 3);
+        t.focus = 2;
+        t.focus_towards(AREA, 0, 1);
+        assert_eq!(t.focus, 3);
+    }
+
+    #[test]
+    fn arrastrar_separador() {
+        let mut t = Tab::new(1);
+        t.split(Dir::Vertical, 2);
+        assert!(t.drag_separator(AREA, (501.0, 300.0), (700.0, 300.0)));
+        assert_eq!(t.rects(AREA)[0].1.w, 700.0);
+        assert!(t.drag_separator(AREA, (700.0, 10.0), (990.0, 10.0)));
+        assert_eq!(t.rects(AREA)[0].1.w, 900.0, "la proporción se limita a 0.9");
+        assert!(!t.drag_separator(AREA, (100.0, 100.0), (200.0, 100.0)), "lejos de un separador no hace nada");
+    }
+
+    #[test]
+    fn panel_diminuto_minimo_2x1() {
+        let area = Rect { x: 0.0, y: 0.0, w: 100.0, h: 40.0 };
+        let mut t = Tab::new(0);
+        for i in 1..=8 {
+            t.split(if i % 2 == 0 { Dir::Vertical } else { Dir::Horizontal }, i);
+        }
+        for (_, r) in t.rects(area) {
+            let (c, l) = cells(r, 8.0, 16.0);
+            assert!(c >= 2 && l >= 1, "{c}x{l}");
+        }
+        assert_eq!(cells(Rect { x: 0.0, y: 0.0, w: 800.0, h: 320.0 }, 8.0, 16.0), (100, 20));
+    }
+}
