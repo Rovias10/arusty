@@ -937,6 +937,16 @@ impl ApplicationHandler<UserEvent> for App {
         let argv = std::mem::take(&mut self.first_command);
         if self.open_tab(&cwd, &argv).is_none() {
             el.exit();
+            return;
+        }
+        // Medición: `TUTERM_BENCH_PANES=n` abre `n` paneles en total, repartidos en dos pestañas.
+        let bench: usize = std::env::var("TUTERM_BENCH_PANES").ok().and_then(|n| n.parse().ok()).unwrap_or(0);
+        for i in 1..bench {
+            if i == bench / 2 {
+                self.open_tab(&cwd, &argv);
+            } else {
+                self.split(if i % 2 == 0 { Dir::Vertical } else { Dir::Horizontal });
+            }
         }
     }
 
