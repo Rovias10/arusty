@@ -1,0 +1,97 @@
+//! Estado local de `tuterm` en SQLite: sesiones archivadas y caché de títulos.
+
+use rusqlite::{Connection, OptionalExtension, params};
+use std::collections::HashSet;
+use std::path::Path;
+
+pub struct Store {
+    db: Connection,
+}
+
+impl Store {
+    pub fn open(path: &Path) -> rusqlite::Result<Store> {
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        Store::init(Connection::open(path)?)
+    }
+
+    pub fn open_in_memory() -> rusqlite::Result<Store> {
+        Store::init(Connection::open_in_memory()?)
+    }
+
+    fn init(db: Connection) -> rusqlite::Result<Store> {
+        db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS archived (session_id TEXT PRIMARY KEY);
+             CREATE TABLE IF NOT EXISTS titles (path TEXT PRIMARY KEY, size INTEGER NOT NULL, title TEXT NOT NULL);",
+        )?;
+        Ok(Store { db })
+    }
+
+    // Los fallos de escritura solo se avisan: perder un archivado o un título cacheado no rompe nada.
+    fn exec(&self, sql: &str, p: impl rusqlite::Params) {
+        if let Err(e) = self.db.execute(sql, p) {
+            eprintln!("aviso: SQLite: {e}");
+        }
+    }
+
+    pub fn archive(&self, id: &str) {
+        self.exec("INSERT OR IGNORE INTO archived VALUES (?1)", params![id]);
+    }
+
+    pub fn unarchive(&self, id: &str) {
+        self.exec("DELETE FROM archived WHERE session_id = ?1", params![id]);
+    }
+
+    pub fn archived(&self) -> HashSet<String> {
+        let Ok(mut q) = self.db.prepare("SELECT session_id FROM archived") else { return HashSet::new() };
+        q.query_map([], |r| r.get(0)).map(|rows| rows.flatten().collect()).unwrap_or_default()
+    }
+
+    /// Título guardado para `path`, solo si el fichero sigue teniendo `size` bytes.
+    pub fn cached_title(&self, path: &Path, size: u64) -> Option<String> {
+        self.db
+            .query_row(
+                "SELECT title FROM titles WHERE path = ?1 AND size = ?2",
+                params![path.to_string_lossy(), size as i64],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    pub fn put_title(&self, path: &Path, size: u64, title: &str) {
+        self.exec(
+            "INSERT OR REPLACE INTO titles VALUES (?1, ?2, ?3)",
+            params![path.to_string_lossy(), size as i64, title],
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn store_archiva_y_desarchiva() {
+        let s = Store::open_in_memory().unwrap();
+        s.archive("a");
+        s.archive("b");
+        s.archive("a");
+        s.unarchive("b");
+        assert_eq!(s.archived(), ["a".to_string()].into());
+    }
+
+    #[test]
+    fn store_cache_de_titulo_por_tamano() {
+        let s = Store::open_in_memory().unwrap();
+        let p = Path::new("/x/s.jsonl");
+        s.put_title(p, 10, "a");
+        assert_eq!(s.cached_title(p, 10).as_deref(), Some("a"));
+        assert_eq!(s.cached_title(p, 11), None);
+        s.put_title(p, 11, "b");
+        assert_eq!(s.cached_title(p, 11).as_deref(), Some("b"));
+    }
+}

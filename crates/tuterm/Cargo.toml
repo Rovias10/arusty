@@ -1,0 +1,10 @@
+[package]
+name = "tuterm"
+version = "0.1.0"
+edition = "2024"
+description = "Terminal para supervisar agentes IA"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+toml = { version = "0.9", default-features = false, features = ["parse", "serde", "std"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
