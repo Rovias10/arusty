@@ -1,4 +1,5 @@
 mod config;
+mod grid;
 mod input;
 mod layout;
 mod pane;
