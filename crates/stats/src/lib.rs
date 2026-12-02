@@ -247,7 +247,8 @@ pub fn dedup(records: Vec<Record>) -> Vec<Record> {
     out
 }
 
-fn walk(dir: &Path, f: &mut impl FnMut(&Path)) {
+/// Recorre `dir` de forma recursiva y llama a `f` con cada fichero.
+pub fn walk(dir: &Path, f: &mut impl FnMut(&Path)) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     for e in entries.flatten() {
         let Ok(ft) = e.file_type() else { continue };
