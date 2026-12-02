@@ -21,6 +21,8 @@ impl Store {
     }
 
     fn init(db: Connection) -> rusqlite::Result<Store> {
+        // La barra lateral escribe títulos desde su hilo mientras la interfaz archiva: esperar al otro.
+        db.busy_timeout(std::time::Duration::from_secs(2))?;
         db.execute_batch(
             "CREATE TABLE IF NOT EXISTS archived (session_id TEXT PRIMARY KEY);
              CREATE TABLE IF NOT EXISTS titles (path TEXT PRIMARY KEY, size INTEGER NOT NULL, title TEXT NOT NULL);",

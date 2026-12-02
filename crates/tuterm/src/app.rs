@@ -408,6 +408,14 @@ impl App {
                 if let Some(tab) = self.tabs.get_mut(self.active) {
                     tab.focus = id;
                 }
+                // Un clic en un panel le devuelve el teclado: el buscador de la barra pierde el foco.
+                if let Some(g) = &self.gfx {
+                    g.egui.memory_mut(|m| {
+                        if let Some(f) = m.focused() {
+                            m.surrender_focus(f);
+                        }
+                    });
+                }
                 let Some((point, side, col, row)) = self.cell_at(id, rect, pos) else { return };
                 let pane = &self.panes[&id];
                 let mode = pane.mode();
@@ -977,6 +985,23 @@ impl ApplicationHandler<UserEvent> for App {
 
     fn window_event(&mut self, el: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
         let Some(g) = self.gfx.as_mut() else { return };
+        // El teclado es del panel salvo que un widget de egui (el buscador) tenga el foco. Si egui recibiera
+        // `Tab` con el foco en el panel, lo usaría para mover el foco entre sus widgets.
+        let keyboard = matches!(event, WindowEvent::KeyboardInput { .. } | WindowEvent::Ime(_));
+        if keyboard && !g.egui.egui_wants_keyboard_input() {
+            if let WindowEvent::KeyboardInput { event, .. } = &event
+                && event.state == ElementState::Pressed
+            {
+                if self.shortcut(&event.logical_key) {
+                    if self.exit_requested {
+                        el.exit();
+                    }
+                } else if !matches!(event.logical_key, Key::Named(NamedKey::Super)) {
+                    self.key_to_pane(event);
+                }
+            }
+            return;
+        }
         let response = g.egui_state.on_window_event(&g.window, &event);
         // egui-winit pide repintar también al recibir `RedrawRequested`: hacerle caso redibuja sin parar.
         if response.repaint && !matches!(event, WindowEvent::RedrawRequested) {
@@ -999,16 +1024,11 @@ impl ApplicationHandler<UserEvent> for App {
                 let s = m.state();
                 self.mods = Mods { ctrl: s.control_key(), shift: s.shift_key(), alt: s.alt_key() };
             }
+            // Con un widget de egui enfocado, los atajos de `tuterm` siguen funcionando.
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
-                if self.shortcut(&event.logical_key) {
-                    if self.exit_requested {
-                        el.exit();
-                    }
-                    return;
-                }
-                let wants_keyboard = self.gfx.as_ref().is_some_and(|g| g.egui.egui_wants_keyboard_input());
-                if !wants_keyboard && !matches!(event.logical_key, Key::Named(NamedKey::Super)) {
-                    self.key_to_pane(&event);
+                let exit = self.shortcut(&event.logical_key) && self.exit_requested;
+                if exit {
+                    el.exit();
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
