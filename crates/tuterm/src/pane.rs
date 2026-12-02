@@ -53,7 +53,8 @@ impl EventListener for Listener {
             Event::Wakeup => (self.notify)(PaneEvent::Wakeup(id)),
             Event::Title(t) => (self.notify)(PaneEvent::Title(id, t)),
             Event::ResetTitle => (self.notify)(PaneEvent::Title(id, String::new())),
-            Event::ChildExit(_) | Event::Exit => (self.notify)(PaneEvent::Exit(id)),
+            // `ChildExit` llega antes de leer la salida pendiente; `Exit`, después. Solo vale el segundo.
+            Event::Exit => (self.notify)(PaneEvent::Exit(id)),
             Event::ClipboardStore(_, text) => (self.notify)(PaneEvent::ClipboardStore(id, text)),
             Event::PtyWrite(text) => self.reply(text),
             Event::ColorRequest(index, format) => {
