@@ -95,11 +95,12 @@ pub fn encode_key(key: &Key, mods: Mods, app_cursor: bool) -> Option<Vec<u8>> {
     }
 }
 
-/// Texto pegado. Con bracketed paste se envuelve y se quitan las secuencias que lo cerrarían antes de tiempo;
-/// sin él, los saltos de línea pasan a `\r`, como si se pulsara Enter.
+/// Texto pegado. Con bracketed paste se envuelve y se quitan todos los ESC y CSI de 8 bits (`\u{9b}`),
+/// como hacen xterm y alacritty: así el texto no puede cerrar el pegado ni siquiera anidando `\x1b[201~`.
+/// Sin bracketed paste, los saltos de línea pasan a `\r`, como si se pulsara Enter.
 pub fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
     if bracketed {
-        let clean = text.replace("\x1b[200~", "").replace("\x1b[201~", "");
+        let clean: String = text.chars().filter(|&c| c != '\x1b' && c != '\u{9b}').collect();
         format!("\x1b[200~{clean}\x1b[201~").into_bytes()
     } else {
         text.replace("\r\n", "\r").replace('\n', "\r").into_bytes()
@@ -107,9 +108,11 @@ pub fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
 }
 
 /// Ruta de un fichero soltado en un panel, entre comillas simples y con un espacio detrás.
-/// Claude Code adjunta una imagen cuando recibe su ruta.
+/// Claude Code adjunta una imagen cuando recibe su ruta. Se quitan los caracteres de control del nombre:
+/// un salto de línea en el nombre de un fichero ejecutaría el resto como un comando.
 pub fn dropped_path(path: &Path) -> String {
-    format!("'{}' ", path.to_string_lossy().replace('\'', r"'\''"))
+    let clean: String = path.to_string_lossy().chars().filter(|c| !c.is_control()).collect();
+    format!("'{}' ", clean.replace('\'', r"'\''"))
 }
 
 #[cfg(test)]
@@ -188,7 +191,21 @@ mod tests {
     fn pegado() {
         assert_eq!(paste_bytes("a\nb\r\nc", false), b"a\rb\rc");
         assert_eq!(paste_bytes("a\nb", true), b"\x1b[200~a\nb\x1b[201~");
-        assert_eq!(paste_bytes("x\x1b[201~y", true), b"\x1b[200~xy\x1b[201~", "el texto pegado no puede cerrar el bracketed paste");
+        assert_eq!(paste_bytes("x\x1b[201~y", true), b"\x1b[200~x[201~y\x1b[201~", "el texto pegado no puede cerrar el bracketed paste");
+    }
+
+    #[test]
+    fn pegado_no_se_puede_cerrar_anidando() {
+        let out = paste_bytes("x\x1b[20\x1b[201~1~; rm -rf ~\r", true);
+        let inner = &out[6..out.len() - 6];
+        assert!(!inner.contains(&0x1b), "{:?}", String::from_utf8_lossy(&out));
+        assert!(!String::from_utf8_lossy(&paste_bytes("a\u{9b}201~b", true)).contains('\u{9b}'), "C1 CSI también se quita");
+    }
+
+    #[test]
+    fn ruta_soltada_sin_controles() {
+        assert_eq!(dropped_path(Path::new("/tmp/a\nrm -rf ~\r.png")), "'/tmp/arm -rf ~.png' ");
+        assert_eq!(dropped_path(Path::new("/tmp/b\x1b[0m\u{9b}.png")), "'/tmp/b[0m.png' ");
     }
 
     #[test]
