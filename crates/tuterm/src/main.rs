@@ -1,8 +1,10 @@
+mod app;
 mod config;
 mod grid;
 mod input;
 mod layout;
 mod pane;
+mod render;
 mod sessions;
 mod store;
 
@@ -15,7 +17,23 @@ fn data_dir() -> PathBuf {
         .join("tuterm")
 }
 
+fn config_path() -> PathBuf {
+    std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config"))
+        .join("tuterm/config.toml")
+}
+
 fn main() {
+    if !std::env::args().any(|a| a == "--list-sessions") {
+        // `tuterm -e programa args…` abre la primera pestaña con ese comando.
+        let first: Vec<String> = std::env::args().skip_while(|a| a != "-e").skip(1).collect();
+        if let Err(e) = app::run(config::Config::load(&config_path()), first) {
+            eprintln!("tuterm: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let store = store::Store::open(&data_dir().join("tuterm.db")).expect("no se pudo abrir la base de datos de tuterm");
     if std::env::args().any(|a| a == "--list-sessions") {
         let t = std::time::Instant::now();
