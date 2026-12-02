@@ -1,0 +1,261 @@
+//! Un panel: un `Term` de `alacritty_terminal` con su proceso en un PTY y su hilo de E/S.
+
+use crate::config::{Rgb, Theme};
+use crate::layout::PaneId;
+use alacritty_terminal::event::{Event, EventListener, WindowSize};
+use alacritty_terminal::event_loop::{EventLoop, EventLoopSender, Msg};
+use alacritty_terminal::grid::{Dimensions, Scroll};
+use alacritty_terminal::sync::FairMutex;
+use alacritty_terminal::term::{Config, Term, TermMode};
+use alacritty_terminal::tty;
+use alacritty_terminal::vte::ansi;
+use std::collections::HashMap;
+use std::io;
+use std::path::Path;
+use std::sync::{Arc, OnceLock};
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum PaneEvent {
+    /// Hay salida nueva que pintar.
+    Wakeup(PaneId),
+    /// El proceso cambió el título con OSC 0/2. Cadena vacía: volver al título por defecto.
+    Title(PaneId, String),
+    /// El proceso terminó.
+    Exit(PaneId),
+    /// El proceso pidió copiar texto al portapapeles (OSC 52).
+    ClipboardStore(String),
+}
+
+/// Recibe los eventos de `alacritty_terminal`. Responde al proceso cuando pregunta (colores, atributos)
+/// y reenvía el resto a la aplicación.
+#[derive(Clone)]
+pub struct Listener {
+    id: PaneId,
+    notify: Arc<dyn Fn(PaneEvent) + Send + Sync>,
+    /// Canal al hilo de E/S. Se rellena después de crear el `Term`, que necesita el `Listener` antes.
+    pty: Arc<OnceLock<EventLoopSender>>,
+    /// Índices de alacritty: 0..=255 paleta, 256 texto, 257 fondo, 258 cursor.
+    colors: Arc<Vec<Rgb>>,
+}
+
+impl Listener {
+    fn reply(&self, text: String) {
+        if let Some(tx) = self.pty.get() {
+            let _ = tx.send(Msg::Input(text.into_bytes().into()));
+        }
+    }
+}
+
+impl EventListener for Listener {
+    fn send_event(&self, event: Event) {
+        let id = self.id;
+        match event {
+            Event::Wakeup => (self.notify)(PaneEvent::Wakeup(id)),
+            Event::Title(t) => (self.notify)(PaneEvent::Title(id, t)),
+            Event::ResetTitle => (self.notify)(PaneEvent::Title(id, String::new())),
+            Event::ChildExit(_) | Event::Exit => (self.notify)(PaneEvent::Exit(id)),
+            Event::ClipboardStore(_, text) => (self.notify)(PaneEvent::ClipboardStore(text)),
+            Event::PtyWrite(text) => self.reply(text),
+            Event::ColorRequest(index, format) => {
+                if let Some(&[r, g, b]) = self.colors.get(index) {
+                    self.reply(format(ansi::Rgb { r, g, b }));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Tamaño de la rejilla para `alacritty_terminal`.
+struct Size {
+    cols: usize,
+    rows: usize,
+}
+
+impl Dimensions for Size {
+    fn total_lines(&self) -> usize {
+        self.rows
+    }
+    fn screen_lines(&self) -> usize {
+        self.rows
+    }
+    fn columns(&self) -> usize {
+        self.cols
+    }
+}
+
+pub struct Pane {
+    pub id: PaneId,
+    pub term: Arc<FairMutex<Term<Listener>>>,
+    /// Sesión de agente que ejecuta este panel, para enlazarlo con la barra lateral.
+    pub session_id: Option<String>,
+    pub title: String,
+    pty: EventLoopSender,
+}
+
+/// 256 colores de la paleta (16 del tema + cubo 6×6×6 + grises) y luego texto, fondo y cursor.
+pub fn palette(theme: &Theme) -> Vec<Rgb> {
+    let mut c: Vec<Rgb> = theme.ansi.to_vec();
+    let level = |v: u8| if v == 0 { 0 } else { 55 + 40 * v };
+    for i in 0..216u8 {
+        c.push([level(i / 36), level(i / 6 % 6), level(i % 6)]);
+    }
+    for i in 0..24u8 {
+        let v = 8 + 10 * i;
+        c.push([v, v, v]);
+    }
+    c.extend([theme.foreground, theme.background, theme.cursor]);
+    c
+}
+
+fn window_size(cols: u16, rows: u16, cell_px: (f32, f32)) -> WindowSize {
+    WindowSize { num_cols: cols, num_lines: rows, cell_width: cell_px.0 as u16, cell_height: cell_px.1 as u16 }
+}
+
+impl Pane {
+    /// Lanza `argv` en `cwd` dentro de un PTY. Con `argv` vacío lanza `$SHELL` o, si no está, `fish`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn(
+        id: PaneId,
+        cwd: &Path,
+        argv: &[String],
+        (cols, rows): (u16, u16),
+        cell_px: (f32, f32),
+        scrollback: usize,
+        theme: &Theme,
+        notify: impl Fn(PaneEvent) + Send + Sync + 'static,
+    ) -> io::Result<Pane> {
+        let listener = Listener {
+            id,
+            notify: Arc::new(notify),
+            pty: Arc::new(OnceLock::new()),
+            colors: Arc::new(palette(theme)),
+        };
+        let config = Config { scrolling_history: scrollback, ..Default::default() };
+        let term = Arc::new(FairMutex::new(Term::new(
+            config,
+            &Size { cols: cols as usize, rows: rows as usize },
+            listener.clone(),
+        )));
+
+        let shell = match argv.split_first() {
+            Some((program, args)) => tty::Shell::new(program.clone(), args.to_vec()),
+            None => tty::Shell::new(std::env::var("SHELL").unwrap_or_else(|_| "fish".into()), vec![]),
+        };
+        let options = tty::Options {
+            shell: Some(shell),
+            working_directory: Some(cwd.to_path_buf()),
+            drain_on_exit: true,
+            env: HashMap::from([("TERM".into(), "xterm-256color".into()), ("COLORTERM".into(), "truecolor".into())]),
+        };
+        let pty = tty::new(&options, window_size(cols, rows, cell_px), id)?;
+        let event_loop = EventLoop::new(term.clone(), listener.clone(), pty, true, false)?;
+        let tx = event_loop.channel();
+        let _ = listener.pty.set(tx.clone());
+        event_loop.spawn();
+        Ok(Pane { id, term, session_id: None, title: String::new(), pty: tx })
+    }
+
+    pub fn write(&self, bytes: Vec<u8>) {
+        let _ = self.pty.send(Msg::Input(bytes.into()));
+    }
+
+    pub fn resize(&self, cols: u16, rows: u16, cell_px: (f32, f32)) {
+        self.term.lock().resize(Size { cols: cols as usize, rows: rows as usize });
+        let _ = self.pty.send(Msg::Resize(window_size(cols, rows, cell_px)));
+    }
+
+    /// Desplaza el historial: positivo hacia arriba.
+    pub fn scroll(&self, lines: i32) {
+        self.term.lock().scroll_display(Scroll::Delta(lines));
+    }
+
+    pub fn mode(&self) -> TermMode {
+        *self.term.lock().mode()
+    }
+
+    /// Texto de la pantalla visible, una línea por fila, sin espacios finales.
+    pub fn visible_text(&self) -> String {
+        let term = self.term.lock();
+        let grid = term.grid();
+        (0..grid.screen_lines() as i32)
+            .map(|l| {
+                let row = &grid[alacritty_terminal::index::Line(l)];
+                (0..grid.columns()).map(|c| row[alacritty_terminal::index::Column(c)].c).collect::<String>().trim_end().to_string()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
+
+impl Drop for Pane {
+    fn drop(&mut self) {
+        let _ = self.pty.send(Msg::Shutdown);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Theme;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    fn spawn(argv: &[&str]) -> (Pane, mpsc::Receiver<PaneEvent>) {
+        let (tx, rx) = mpsc::channel();
+        let tx = std::sync::Mutex::new(tx);
+        let argv: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
+        let p = Pane::spawn(7, &std::env::temp_dir(), &argv, (40, 5), (8.0, 16.0), 100, &Theme::default(), move |e| {
+            let _ = tx.lock().unwrap().send(e);
+        })
+        .unwrap();
+        (p, rx)
+    }
+
+    fn wait_exit(rx: &mpsc::Receiver<PaneEvent>) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if let Ok(PaneEvent::Exit(7)) = rx.recv_timeout(Duration::from_millis(100)) {
+                return;
+            }
+        }
+        panic!("no llegó PaneEvent::Exit");
+    }
+
+    #[test]
+    fn panel_ejecuta_y_muestra_salida() {
+        let (p, rx) = spawn(&["sh", "-c", "printf hola"]);
+        wait_exit(&rx);
+        assert!(p.visible_text().contains("hola"), "{:?}", p.visible_text());
+    }
+
+    #[test]
+    fn panel_avisa_al_terminar() {
+        let (_p, rx) = spawn(&["true"]);
+        wait_exit(&rx);
+    }
+
+    #[test]
+    fn panel_recibe_entrada() {
+        let (p, rx) = spawn(&["sh", "-c", "read x; printf \"<$x>\""]);
+        p.write(b"abc\r".to_vec());
+        wait_exit(&rx);
+        assert!(p.visible_text().contains("<abc>"), "{:?}", p.visible_text());
+    }
+
+    #[test]
+    fn panel_responde_color_de_fondo() {
+        // OSC 11 pregunta el color de fondo; la respuesta llega al proceso por el PTY.
+        let (p, rx) = spawn(&["sh", "-c", "stty raw -echo; printf '\\033]11;?\\007'; dd bs=1 count=24 2>/dev/null | od -c | head -2"]);
+        wait_exit(&rx);
+        assert!(p.visible_text().contains("2   8   2   8"), "{:?}", p.visible_text());
+    }
+
+    #[test]
+    fn panel_resize_no_falla() {
+        let (p, _rx) = spawn(&["sleep", "1"]);
+        p.resize(2, 1, (8.0, 16.0));
+        p.resize(300, 100, (8.0, 16.0));
+        assert_eq!(p.term.lock().columns(), 300);
+    }
+}
