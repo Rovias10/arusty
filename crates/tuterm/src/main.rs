@@ -1,4 +1,5 @@
 mod config;
+mod input;
 mod layout;
 mod sessions;
 mod store;

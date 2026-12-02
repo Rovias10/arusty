@@ -1,0 +1,199 @@
+//! Teclas, pegado y ficheros soltados → bytes para el PTY, con las secuencias de xterm.
+//! Los atajos propios de `tuterm` se filtran antes, en `app`.
+
+use std::path::Path;
+use winit::keyboard::{Key, NamedKey};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Mods {
+    pub ctrl: bool,
+    pub shift: bool,
+    pub alt: bool,
+}
+
+impl Mods {
+    /// Parámetro de modificadores de xterm: 1 + shift + 2·alt + 4·ctrl.
+    fn xterm(self) -> u8 {
+        1 + self.shift as u8 + 2 * self.alt as u8 + 4 * self.ctrl as u8
+    }
+}
+
+/// `None` si la tecla no produce bytes (modificadores sueltos, teclas multimedia…).
+/// `app_cursor`: el proceso activó el modo de cursor de aplicación (DECCKM).
+pub fn encode_key(key: &Key, mods: Mods, app_cursor: bool) -> Option<Vec<u8>> {
+    let m = mods.xterm();
+    // Flechas, Inicio y Fin: `ESC [ <c>`, `ESC O <c>` en modo aplicación, `ESC [ 1 ; <m> <c>` con modificadores.
+    let cursor = |c: char| {
+        Some(match (m, app_cursor) {
+            (1, false) => format!("\x1b[{c}"),
+            (1, true) => format!("\x1bO{c}"),
+            _ => format!("\x1b[1;{m}{c}"),
+        }
+        .into_bytes())
+    };
+    // Teclas con tilde: `ESC [ <n> ~` o `ESC [ <n> ; <m> ~`.
+    let tilde = |n: u8| Some(if m == 1 { format!("\x1b[{n}~") } else { format!("\x1b[{n};{m}~") }.into_bytes());
+    let ss3 = |c: char| Some(if m == 1 { format!("\x1bO{c}") } else { format!("\x1b[1;{m}{c}") }.into_bytes());
+    let alt_prefix = |bytes: &[u8]| if mods.alt { [&[0x1b], bytes].concat() } else { bytes.to_vec() };
+
+    match key {
+        Key::Named(named) => match named {
+            NamedKey::Enter if mods.shift || mods.alt => Some(b"\x1b\r".to_vec()),
+            NamedKey::Enter => Some(b"\r".to_vec()),
+            NamedKey::Backspace if mods.ctrl => Some(vec![0x08]),
+            NamedKey::Backspace => Some(alt_prefix(&[0x7f])),
+            NamedKey::Tab if mods.shift => Some(b"\x1b[Z".to_vec()),
+            NamedKey::Tab => Some(alt_prefix(b"\t")),
+            NamedKey::Escape => Some(vec![0x1b]),
+            NamedKey::Space if mods.ctrl => Some(vec![0]),
+            NamedKey::Space => Some(alt_prefix(b" ")),
+            NamedKey::ArrowUp => cursor('A'),
+            NamedKey::ArrowDown => cursor('B'),
+            NamedKey::ArrowRight => cursor('C'),
+            NamedKey::ArrowLeft => cursor('D'),
+            NamedKey::Home => cursor('H'),
+            NamedKey::End => cursor('F'),
+            NamedKey::Insert => tilde(2),
+            NamedKey::Delete => tilde(3),
+            NamedKey::PageUp => tilde(5),
+            NamedKey::PageDown => tilde(6),
+            NamedKey::F1 => ss3('P'),
+            NamedKey::F2 => ss3('Q'),
+            NamedKey::F3 => ss3('R'),
+            NamedKey::F4 => ss3('S'),
+            NamedKey::F5 => tilde(15),
+            NamedKey::F6 => tilde(17),
+            NamedKey::F7 => tilde(18),
+            NamedKey::F8 => tilde(19),
+            NamedKey::F9 => tilde(20),
+            NamedKey::F10 => tilde(21),
+            NamedKey::F11 => tilde(23),
+            NamedKey::F12 => tilde(24),
+            _ => None,
+        },
+        Key::Character(s) => {
+            let mut chars = s.chars();
+            if mods.ctrl
+                && let (Some(c), None) = (chars.next(), chars.next())
+            {
+                let code = match c.to_ascii_lowercase() {
+                    c @ 'a'..='z' => c as u8 & 0x1f,
+                    '@' | '2' | ' ' => 0,
+                    '[' | '3' => 0x1b,
+                    '\\' | '4' => 0x1c,
+                    ']' | '5' => 0x1d,
+                    '^' | '6' => 0x1e,
+                    '_' | '7' | '-' => 0x1f,
+                    '?' | '8' => 0x7f,
+                    _ => return Some(alt_prefix(s.as_bytes())),
+                };
+                return Some(alt_prefix(&[code]));
+            }
+            Some(alt_prefix(s.as_bytes()))
+        }
+        _ => None,
+    }
+}
+
+/// Texto pegado. Con bracketed paste se envuelve y se quitan las secuencias que lo cerrarían antes de tiempo;
+/// sin él, los saltos de línea pasan a `\r`, como si se pulsara Enter.
+pub fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
+    if bracketed {
+        let clean = text.replace("\x1b[200~", "").replace("\x1b[201~", "");
+        format!("\x1b[200~{clean}\x1b[201~").into_bytes()
+    } else {
+        text.replace("\r\n", "\r").replace('\n', "\r").into_bytes()
+    }
+}
+
+/// Ruta de un fichero soltado en un panel, entre comillas simples y con un espacio detrás.
+/// Claude Code adjunta una imagen cuando recibe su ruta.
+pub fn dropped_path(path: &Path) -> String {
+    format!("'{}' ", path.to_string_lossy().replace('\'', r"'\''"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+    use winit::keyboard::{Key, NamedKey};
+
+    const NONE: Mods = Mods { ctrl: false, shift: false, alt: false };
+    const CTRL: Mods = Mods { ctrl: true, ..NONE };
+    const SHIFT: Mods = Mods { shift: true, ..NONE };
+    const ALT: Mods = Mods { alt: true, ..NONE };
+
+    fn ch(s: &str) -> Key {
+        Key::Character(s.into())
+    }
+
+    fn enc(key: Key, mods: Mods) -> Vec<u8> {
+        encode_key(&key, mods, false).unwrap()
+    }
+
+    #[test]
+    fn teclas_de_control() {
+        assert_eq!(enc(ch("v"), CTRL), [0x16], "Ctrl+V llega a Claude Code para pegar imágenes");
+        assert_eq!(enc(ch("c"), CTRL), [0x03]);
+        assert_eq!(enc(ch("C"), CTRL), [0x03]);
+        assert_eq!(enc(Key::Named(NamedKey::Enter), SHIFT), b"\x1b\r");
+        assert_eq!(enc(Key::Named(NamedKey::Enter), NONE), b"\r");
+        assert_eq!(enc(Key::Named(NamedKey::Backspace), NONE), [0x7f]);
+        assert_eq!(enc(Key::Named(NamedKey::Tab), NONE), b"\t");
+        assert_eq!(enc(Key::Named(NamedKey::Tab), SHIFT), b"\x1b[Z");
+        assert_eq!(enc(Key::Named(NamedKey::Escape), NONE), [0x1b]);
+        assert_eq!(enc(Key::Named(NamedKey::Space), NONE), b" ");
+        assert_eq!(enc(Key::Named(NamedKey::Space), CTRL), [0]);
+    }
+
+    #[test]
+    fn flechas_normal_y_aplicacion() {
+        assert_eq!(enc(Key::Named(NamedKey::ArrowUp), NONE), b"\x1b[A");
+        assert_eq!(encode_key(&Key::Named(NamedKey::ArrowUp), NONE, true).unwrap(), b"\x1bOA");
+        assert_eq!(enc(Key::Named(NamedKey::ArrowLeft), NONE), b"\x1b[D");
+        assert_eq!(enc(Key::Named(NamedKey::Home), NONE), b"\x1b[H");
+        assert_eq!(enc(Key::Named(NamedKey::End), NONE), b"\x1b[F");
+    }
+
+    #[test]
+    fn modificadores_en_teclas_especiales() {
+        assert_eq!(enc(Key::Named(NamedKey::ArrowRight), CTRL), b"\x1b[1;5C");
+        assert_eq!(enc(Key::Named(NamedKey::ArrowUp), SHIFT), b"\x1b[1;2A");
+        assert_eq!(enc(Key::Named(NamedKey::Delete), NONE), b"\x1b[3~");
+        assert_eq!(enc(Key::Named(NamedKey::Delete), CTRL), b"\x1b[3;5~");
+        assert_eq!(enc(Key::Named(NamedKey::PageUp), NONE), b"\x1b[5~");
+        assert_eq!(enc(Key::Named(NamedKey::PageDown), NONE), b"\x1b[6~");
+        assert_eq!(enc(Key::Named(NamedKey::Insert), NONE), b"\x1b[2~");
+    }
+
+    #[test]
+    fn teclas_de_funcion() {
+        assert_eq!(enc(Key::Named(NamedKey::F1), NONE), b"\x1bOP");
+        assert_eq!(enc(Key::Named(NamedKey::F4), NONE), b"\x1bOS");
+        assert_eq!(enc(Key::Named(NamedKey::F5), NONE), b"\x1b[15~");
+        assert_eq!(enc(Key::Named(NamedKey::F12), NONE), b"\x1b[24~");
+        assert_eq!(enc(Key::Named(NamedKey::F1), SHIFT), b"\x1b[1;2P");
+        assert_eq!(enc(Key::Named(NamedKey::F5), CTRL), b"\x1b[15;5~");
+    }
+
+    #[test]
+    fn alt_y_texto() {
+        assert_eq!(enc(ch("b"), ALT), b"\x1bb");
+        assert_eq!(enc(ch("ñ"), NONE), "ñ".as_bytes());
+        assert_eq!(enc(ch("é"), NONE), "é".as_bytes());
+        assert_eq!(encode_key(&Key::Named(NamedKey::Shift), SHIFT, false), None);
+    }
+
+    #[test]
+    fn pegado() {
+        assert_eq!(paste_bytes("a\nb\r\nc", false), b"a\rb\rc");
+        assert_eq!(paste_bytes("a\nb", true), b"\x1b[200~a\nb\x1b[201~");
+        assert_eq!(paste_bytes("x\x1b[201~y", true), b"\x1b[200~xy\x1b[201~", "el texto pegado no puede cerrar el bracketed paste");
+    }
+
+    #[test]
+    fn ruta_soltada() {
+        assert_eq!(dropped_path(Path::new("/tmp/mi captura.png")), "'/tmp/mi captura.png' ");
+        assert_eq!(dropped_path(Path::new("/tmp/it's.png")), r"'/tmp/it'\''s.png' ");
+    }
+}
