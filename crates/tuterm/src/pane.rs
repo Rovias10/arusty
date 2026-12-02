@@ -86,7 +86,6 @@ impl Dimensions for Size {
 }
 
 pub struct Pane {
-    pub id: PaneId,
     pub term: Arc<FairMutex<Term<Listener>>>,
     /// Sesión de agente que ejecuta este panel, para enlazarlo con la barra lateral.
     pub session_id: Option<String>,
@@ -167,7 +166,7 @@ impl Pane {
         let tx = event_loop.channel();
         let _ = listener.pty.set(tx.clone());
         event_loop.spawn();
-        Ok(Pane { id, term, session_id: None, title: String::new(), label, cwd: cwd.to_path_buf(), pty: tx })
+        Ok(Pane { term, session_id: None, title: String::new(), label, cwd: cwd.to_path_buf(), pty: tx })
     }
 
     pub fn write(&self, bytes: Vec<u8>) {
@@ -189,6 +188,7 @@ impl Pane {
     }
 
     /// Texto de la pantalla visible, una línea por fila, sin espacios finales.
+    #[cfg(test)]
     pub fn visible_text(&self) -> String {
         let term = self.term.lock();
         let grid = term.grid();

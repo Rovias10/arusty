@@ -81,11 +81,6 @@ impl TermResources {
         }
     }
 
-    /// Libera lo que guardaba un panel cerrado.
-    pub fn forget(&mut self, pane: PaneId) {
-        self.panes.remove(&pane);
-    }
-
     /// Libera los panes que ya no existen y el espacio sin usar del atlas. Una vez por frame, tras pintar.
     pub fn end_frame(&mut self, alive: &HashSet<PaneId>) {
         self.panes.retain(|id, _| alive.contains(id));

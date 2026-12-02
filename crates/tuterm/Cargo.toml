@@ -20,3 +20,4 @@ glyphon = "0.12"
 wgpu = "30"
 pollster = "0.4"
 smithay-clipboard = "0.7"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }

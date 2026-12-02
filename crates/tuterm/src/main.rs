@@ -6,6 +6,7 @@ mod layout;
 mod pane;
 mod render;
 mod sessions;
+mod sidebar;
 mod store;
 
 use std::path::PathBuf;
@@ -28,7 +29,7 @@ fn main() {
     if !std::env::args().any(|a| a == "--list-sessions") {
         // `tuterm -e programa args…` abre la primera pestaña con ese comando.
         let first: Vec<String> = std::env::args().skip_while(|a| a != "-e").skip(1).collect();
-        if let Err(e) = app::run(config::Config::load(&config_path()), first) {
+        if let Err(e) = app::run(config::Config::load(&config_path()), first, data_dir().join("tuterm.db")) {
             eprintln!("tuterm: {e}");
             std::process::exit(1);
         }

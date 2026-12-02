@@ -24,7 +24,6 @@ pub struct Session {
     pub project: String,
     pub title: String,
     pub last_activity: SystemTime,
-    pub path: PathBuf,
 }
 
 pub struct Roots {
@@ -47,6 +46,7 @@ impl Roots {
 }
 
 /// Todas las sesiones, de la más reciente a la más antigua.
+#[cfg(test)]
 pub fn discover(roots: &Roots, store: &Store) -> Vec<Session> {
     Discovery::default().refresh(roots, store)
 }
@@ -191,7 +191,6 @@ fn claude_session(path: &Path, store: &Store) -> Option<Session> {
         cwd,
         title,
         last_activity: modified,
-        path: path.to_path_buf(),
     })
 }
 
@@ -279,7 +278,6 @@ fn codex_session(path: &Path, index: &HashMap<String, String>, store: &Store) ->
         cwd,
         title,
         last_activity: modified,
-        path: path.to_path_buf(),
     })
 }
 
@@ -456,7 +454,6 @@ mod tests {
             project: "p".into(),
             title: "t".into(),
             last_activity: SystemTime::now(),
-            path: PathBuf::new(),
         }
     }
 

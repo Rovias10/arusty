@@ -6,6 +6,9 @@ use crate::input::{self, Mods};
 use crate::layout::{self, Dir, PaneId, Tab};
 use crate::pane::{Pane, PaneEvent};
 use crate::render::{TermCallback, TermResources};
+use crate::sessions::{self, Session};
+use crate::sidebar::{self, Sidebar, SidebarAction};
+use stats::Agent;
 use alacritty_terminal::grid::Scroll;
 use alacritty_terminal::index::{Column, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
@@ -25,6 +28,8 @@ use winit::window::{Window, WindowId};
 #[derive(Debug)]
 pub enum UserEvent {
     Pane(PaneEvent),
+    /// La barra lateral tiene una lista de sesiones nueva.
+    Sessions,
 }
 
 struct Gfx {
@@ -74,6 +79,8 @@ pub struct App {
     /// Fracción de línea acumulada de la rueda (los touchpads envían píxeles).
     wheel: f32,
     pub sidebar_visible: bool,
+    sidebar: Option<Sidebar>,
+    db: PathBuf,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -93,7 +100,8 @@ fn cut(s: &str, max: usize) -> String {
 }
 
 /// `first_command`: comando de la primera pestaña (`tuterm -e …`). Vacío: la shell del usuario.
-pub fn run(config: Config, first_command: Vec<String>) -> Result<(), String> {
+/// `db`: base de datos de `tuterm` (sesiones archivadas y caché de títulos).
+pub fn run(config: Config, first_command: Vec<String>, db: PathBuf) -> Result<(), String> {
     let event_loop = EventLoop::<UserEvent>::with_user_event().build().map_err(|e| e.to_string())?;
     let mut app = App {
         font_pt: config.font_size,
@@ -119,6 +127,8 @@ pub fn run(config: Config, first_command: Vec<String>) -> Result<(), String> {
         last_click: (Instant::now(), Pos2::ZERO, 0),
         wheel: 0.0,
         sidebar_visible: true,
+        sidebar: None,
+        db,
     };
     if let Some(spec) = std::env::var_os("TUTERM_SCREENSHOT") {
         let spec = spec.to_string_lossy().into_owned();
@@ -334,6 +344,12 @@ impl App {
                 "+" => self.set_font_pt(self.font_pt + 1.0),
                 _ => return false,
             },
+            Key::Character(c) if m.ctrl && !m.alt && c.as_str() == "k" => {
+                self.sidebar_visible = true;
+                if let Some(sb) = self.sidebar.as_mut() {
+                    sb.focus_search = true;
+                }
+            }
             Key::Character(c) if m.ctrl && !m.alt => match c.as_str() {
                 "=" | "+" => self.set_font_pt(self.font_pt + 1.0),
                 "-" => self.set_font_pt(self.font_pt - 1.0),
@@ -516,8 +532,75 @@ impl App {
         }
     }
 
+    /// Título de la sesión del panel con foco; si no es una sesión, el que puso el proceso o su nombre.
     fn tab_title(&self, tab: &Tab) -> String {
-        self.panes.get(&tab.focus).map_or_else(String::new, |p| if p.title.is_empty() { p.label.clone() } else { p.title.clone() })
+        let Some(p) = self.panes.get(&tab.focus) else { return String::new() };
+        let session = p.session_id.as_deref().and_then(|id| self.sidebar.as_ref()?.title_of(id));
+        match session {
+            Some(t) => t.to_string(),
+            None if p.title.is_empty() => p.label.clone(),
+            None => p.title.clone(),
+        }
+    }
+
+    /// Da el foco al panel que ejecuta la sesión `id`. Devuelve `false` si no hay ninguno.
+    pub fn focus_session(&mut self, id: &str) -> bool {
+        for (ti, tab) in self.tabs.iter_mut().enumerate() {
+            if let Some(pid) = tab.panes().into_iter().find(|p| self.panes.get(p).and_then(|p| p.session_id.as_deref()) == Some(id)) {
+                tab.focus = pid;
+                self.active = ti;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Abre `argv` en `cwd`, en una pestaña nueva o dividiendo el panel con foco, y lo enlaza con `session`.
+    fn launch(&mut self, cwd: &Path, argv: &[String], split: bool, session: Option<String>) {
+        let id = if split {
+            let id = self.spawn_pane(cwd, argv);
+            if let (Some(id), Some(tab)) = (id, self.tabs.get_mut(self.active)) {
+                tab.split(Dir::Vertical, id);
+            }
+            id
+        } else {
+            self.open_tab(cwd, argv)
+        };
+        if let Some(p) = id.and_then(|id| self.panes.get_mut(&id)) {
+            p.session_id = session;
+        }
+        self.redraw();
+    }
+
+    fn open_session(&mut self, s: &Session, split: bool) {
+        if !split && self.focus_session(&s.id) {
+            return;
+        }
+        match sessions::resume_command(s) {
+            Ok((cwd, argv)) => self.launch(&cwd, &argv, split, Some(s.id.clone())),
+            Err(msg) => {
+                // El directorio ya no existe: shell en el antepasado más cercano que exista, con el error a la vista.
+                let cwd = s.cwd.ancestors().find(|p| p.is_dir()).map_or_else(home, Path::to_path_buf);
+                let script = r#"printf '%s\n\n' "$1"; exec "${SHELL:-fish}""#;
+                let argv: Vec<String> = ["sh", "-c", script, "tuterm", &msg].map(String::from).to_vec();
+                self.launch(&cwd, &argv, split, None);
+            }
+        }
+    }
+
+    fn sidebar_action(&mut self, action: SidebarAction) {
+        match action {
+            SidebarAction::Open(s) => self.open_session(&s, false),
+            SidebarAction::OpenSplit(s) => self.open_session(&s, true),
+            SidebarAction::New { cwd, agent: Agent::Claude } => {
+                // El id lo pone `tuterm`: la pestaña queda enlazada a su fila en cuanto aparezca el transcript.
+                let id = sidebar::new_session_id();
+                let argv: Vec<String> = ["claude", "--session-id", &id].map(String::from).to_vec();
+                self.launch(&cwd, &argv, false, (!id.is_empty()).then_some(id.clone()));
+            }
+            SidebarAction::New { cwd, agent: Agent::Codex } => self.launch(&cwd, &["codex".to_string()], false, None),
+            SidebarAction::Shell { cwd } => self.launch(&cwd, &[], false, None),
+        }
     }
 
     fn tab_bar(&mut self, ui: &mut egui::Ui) {
@@ -562,6 +645,20 @@ impl App {
             .exact_size(30.0)
             .frame(egui::Frame::NONE.fill(color(self.config.theme.inactive_tab_bg).gamma_multiply(0.6)).inner_margin(egui::Margin::symmetric(6, 2)))
             .show(ui, |ui| self.tab_bar(ui));
+        if self.sidebar_visible {
+            let open: HashSet<String> = self.panes.values().filter_map(|p| p.session_id.clone()).collect();
+            let fill = color(self.config.theme.background).gamma_multiply(0.75);
+            let mut action = None;
+            if let Some(sb) = self.sidebar.as_mut() {
+                egui::Panel::left("sesiones")
+                    .exact_size(270.0)
+                    .frame(egui::Frame::NONE.fill(fill).inner_margin(egui::Margin::symmetric(8, 4)))
+                    .show(ui, |ui| action = sb.ui(ui, &open));
+            }
+            if let Some(a) = action {
+                self.sidebar_action(a);
+            }
+        }
         egui::CentralPanel::default().frame(egui::Frame::NONE.fill(bg)).show(ui, |ui| {
             let area = ui.max_rect();
             self.term_area = area;
@@ -751,7 +848,9 @@ impl App {
     fn init_gfx(&mut self, el: &ActiveEventLoop) -> Result<(), String> {
         let attrs = Window::default_attributes()
             .with_title("tuterm")
-            .with_inner_size(winit::dpi::LogicalSize::new(1280.0, 800.0));
+            .with_inner_size(winit::dpi::LogicalSize::new(1280.0, 800.0))
+            // Una captura de depuración no debe quitar el foco (ni las teclas) a la ventana del usuario.
+            .with_active(self.screenshot.is_none());
         let window = Arc::new(el.create_window(attrs).map_err(|e| e.to_string())?);
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::VULKAN,
@@ -830,6 +929,10 @@ impl ApplicationHandler<UserEvent> for App {
             el.exit();
             return;
         }
+        let proxy = Mutex::new(self.proxy.clone());
+        self.sidebar = Some(Sidebar::new(self.db.clone(), move || {
+            let _ = proxy.lock().map(|p| p.send_event(UserEvent::Sessions));
+        }));
         let cwd = std::env::current_dir().unwrap_or_else(|_| home());
         let argv = std::mem::take(&mut self.first_command);
         if self.open_tab(&cwd, &argv).is_none() {
@@ -838,7 +941,10 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn user_event(&mut self, el: &ActiveEventLoop, event: UserEvent) {
-        let UserEvent::Pane(event) = event;
+        let event = match event {
+            UserEvent::Pane(e) => e,
+            UserEvent::Sessions => return self.redraw(),
+        };
         if std::env::var_os("TUTERM_DEBUG_FRAMES").is_some() {
             eprintln!("evento: {event:?}");
         }
