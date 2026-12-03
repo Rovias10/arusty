@@ -25,7 +25,8 @@ impl Store {
         db.busy_timeout(std::time::Duration::from_secs(2))?;
         db.execute_batch(
             "CREATE TABLE IF NOT EXISTS archived (session_id TEXT PRIMARY KEY);
-             CREATE TABLE IF NOT EXISTS titles (path TEXT PRIMARY KEY, size INTEGER NOT NULL, title TEXT NOT NULL);",
+             CREATE TABLE IF NOT EXISTS titles (path TEXT PRIMARY KEY, size INTEGER NOT NULL, title TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS shown_projects (project TEXT PRIMARY KEY);",
         )?;
         Ok(Store { db })
     }
@@ -48,6 +49,25 @@ impl Store {
     pub fn archived(&self) -> HashSet<String> {
         let Ok(mut q) = self.db.prepare("SELECT session_id FROM archived") else { return HashSet::new() };
         q.query_map([], |r| r.get(0)).map(|rows| rows.flatten().collect()).unwrap_or_default()
+    }
+
+    /// Proyectos que la barra lateral enseña. Vacío: todos.
+    pub fn shown_projects(&self) -> HashSet<String> {
+        let Ok(mut q) = self.db.prepare("SELECT project FROM shown_projects") else { return HashSet::new() };
+        q.query_map([], |r| r.get(0)).map(|rows| rows.flatten().collect()).unwrap_or_default()
+    }
+
+    pub fn set_project_shown(&self, project: &str, shown: bool) {
+        if shown {
+            self.exec("INSERT OR IGNORE INTO shown_projects VALUES (?1)", params![project]);
+        } else {
+            self.exec("DELETE FROM shown_projects WHERE project = ?1", params![project]);
+        }
+    }
+
+    /// Vuelve a enseñar todos los proyectos.
+    pub fn clear_shown_projects(&self) {
+        self.exec("DELETE FROM shown_projects", []);
     }
 
     /// Título guardado para `path`, solo si el fichero sigue teniendo `size` bytes.
@@ -84,6 +104,18 @@ mod tests {
         s.archive("a");
         s.unarchive("b");
         assert_eq!(s.archived(), ["a".to_string()].into());
+    }
+
+    #[test]
+    fn proyectos_visibles() {
+        let s = Store::open_in_memory().unwrap();
+        assert!(s.shown_projects().is_empty(), "sin elegir nada se ven todos");
+        s.set_project_shown("mi-proyecto", true);
+        s.set_project_shown("otro-proyecto", true);
+        s.set_project_shown("otro-proyecto", false);
+        assert_eq!(s.shown_projects(), ["mi-proyecto".to_string()].into());
+        s.clear_shown_projects();
+        assert!(s.shown_projects().is_empty());
     }
 
     #[test]

@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 const NO_TITLE: &str = "(sin título)";
 const TITLE_CHARS: usize = 60;
@@ -24,6 +24,26 @@ pub struct Session {
     pub project: String,
     pub title: String,
     pub last_activity: SystemTime,
+    /// Caché de prompts de la última petición al modelo. Solo Claude Code; `None` si no hay respuestas.
+    pub cache: Option<CacheInfo>,
+}
+
+/// Estado de la caché de prompts de Anthropic para una sesión.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CacheInfo {
+    /// Hora de la última petición. Leer de la caché renueva su TTL.
+    pub last_request: SystemTime,
+    /// 1 h o 5 min, según la última escritura en caché (`cache_creation.ephemeral_*`).
+    pub ttl: Duration,
+    /// Tokens de contexto de la última petición: los que se reescriben si se reanuda con la caché caducada.
+    pub context: u64,
+}
+
+impl CacheInfo {
+    /// Tiempo de caché que queda en `now`; `None` si ya caducó.
+    pub fn remaining(&self, now: SystemTime) -> Option<Duration> {
+        (self.last_request + self.ttl).duration_since(now).ok().filter(|d| !d.is_zero())
+    }
 }
 
 pub struct Roots {
@@ -184,7 +204,9 @@ fn claude_session(path: &Path, store: &Store) -> Option<Session> {
         t
     });
     let cwd = cwd.unwrap_or_default();
+    let cache = cache_info(path);
     Some(Session {
+        cache,
         agent: Agent::Claude,
         project: stats::resolve_project(&cwd.to_string_lossy()),
         id,
@@ -192,6 +214,42 @@ fn claude_session(path: &Path, store: &Store) -> Option<Session> {
         title,
         last_activity: modified,
     })
+}
+
+/// Caché de la última petición, leyendo las respuestas del modelo al final del transcript.
+fn cache_info(path: &Path) -> Option<CacheInfo> {
+    let tail = read_tail(path)?;
+    let mut last: Option<(SystemTime, u64)> = None;
+    let mut ttl = None;
+    for line in tail.lines().rev().filter(|l| l.contains("\"type\":\"assistant\"") && l.contains("\"usage\"")) {
+        let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+        let u = &v["message"]["usage"];
+        let n = |k: &str| u[k].as_u64().unwrap_or(0);
+        let context = n("input_tokens") + n("cache_read_input_tokens") + n("cache_creation_input_tokens");
+        if context == 0 {
+            continue; // mensajes `<synthetic>`
+        }
+        if last.is_none() {
+            let ts = chrono::DateTime::parse_from_rfc3339(v["timestamp"].as_str()?).ok()?;
+            last = Some((SystemTime::from(ts), context));
+        }
+        if n("cache_creation_input_tokens") > 0 {
+            let one_hour = u["cache_creation"]["ephemeral_1h_input_tokens"].as_u64().unwrap_or(0) > 0;
+            ttl = Some(Duration::from_secs(if one_hour { 3600 } else { 300 }));
+            break;
+        }
+    }
+    let (last_request, context) = last?;
+    Some(CacheInfo { last_request, ttl: ttl.unwrap_or(Duration::from_secs(300)), context })
+}
+
+fn read_tail(path: &Path) -> Option<String> {
+    let mut f = File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    let mut tail = vec![];
+    f.seek(SeekFrom::Start(len.saturating_sub(TAIL_BYTES))).ok()?;
+    f.read_to_end(&mut tail).ok()?;
+    Some(String::from_utf8_lossy(&tail).into_owned())
 }
 
 /// Última línea `ai-title`: primero en los últimos `TAIL_BYTES`; si no aparece, en el fichero entero.
@@ -202,12 +260,8 @@ fn last_ai_title(path: &Path) -> Option<String> {
             .filter(|l| l.contains("\"type\":\"ai-title\""))
             .find_map(|l| serde_json::from_str::<Value>(l).ok()?["aiTitle"].as_str().map(cut))
     };
-    let mut f = File::open(path).ok()?;
-    let len = f.metadata().ok()?.len();
-    let mut tail = vec![];
-    f.seek(SeekFrom::Start(len.saturating_sub(TAIL_BYTES))).ok()?;
-    f.read_to_end(&mut tail).ok()?;
-    if let Some(t) = find(&String::from_utf8_lossy(&tail)) {
+    let len = std::fs::metadata(path).ok()?.len();
+    if let Some(t) = find(&read_tail(path)?) {
         return Some(t);
     }
     if len <= TAIL_BYTES {
@@ -272,6 +326,7 @@ fn codex_session(path: &Path, index: &HashMap<String, String>, store: &Store) ->
     };
     let cwd = PathBuf::from(p["cwd"].as_str().unwrap_or(""));
     Some(Session {
+        cache: None,
         agent: Agent::Codex,
         project: stats::resolve_project(&cwd.to_string_lossy()),
         id,
@@ -446,6 +501,44 @@ mod tests {
         assert_eq!(disc.refresh(&roots(&d), &store).len(), 1, "un fichero borrado desaparece de la lista");
     }
 
+    fn assistant(ts: &str, read: u64, write_1h: u64, write_5m: u64) -> String {
+        format!(
+            r#"{{"type":"assistant","timestamp":"{ts}","cwd":"/nonexistent/repo","message":{{"id":"m","usage":{{"input_tokens":2,"cache_read_input_tokens":{read},"cache_creation_input_tokens":{},"cache_creation":{{"ephemeral_1h_input_tokens":{write_1h},"ephemeral_5m_input_tokens":{write_5m}}}}}}}}}"#,
+            write_1h + write_5m
+        )
+    }
+
+    #[test]
+    fn cache_de_la_ultima_peticion() {
+        let d = tmp("cache-info");
+        let p = d.join("claude/-x/s1.jsonl");
+        write(&p, &[
+            &user("hola"),
+            &assistant("2026-12-03T10:00:00Z", 0, 50_000, 0),
+            &assistant("2026-12-03T10:20:00Z", 170_000, 0, 0),
+            r#"{"type":"system","timestamp":"2026-12-03T10:21:00Z"}"#,
+        ]);
+        let s = &discover(&roots(&d), &Store::open_in_memory().unwrap())[0];
+        let c = s.cache.as_ref().expect("una sesión con respuestas tiene caché");
+        assert_eq!(c.ttl, Duration::from_secs(3600), "la última escritura en caché fue de 1 h");
+        assert_eq!(c.context, 170_002);
+        let at = |hms: &str| SystemTime::from(chrono::DateTime::parse_from_rfc3339(&format!("2026-12-03T{hms}Z")).unwrap());
+        assert_eq!(c.last_request, at("10:20:00"));
+        assert_eq!(c.remaining(at("10:50:00")), Some(Duration::from_secs(30 * 60)));
+        assert_eq!(c.remaining(at("11:20:01")), None, "caducada");
+    }
+
+    #[test]
+    fn cache_de_5_minutos_y_sin_respuestas() {
+        let d = tmp("cache-5m");
+        write(&d.join("claude/-x/s1.jsonl"), &[&assistant("2026-12-03T10:00:00Z", 0, 0, 900)]);
+        write(&d.join("claude/-x/s2.jsonl"), &[&user("sin respuesta")]);
+        let all = discover(&roots(&d), &Store::open_in_memory().unwrap());
+        let get = |id: &str| all.iter().find(|s| s.id == id).unwrap().cache.clone();
+        assert_eq!(get("s1").unwrap().ttl, Duration::from_secs(300));
+        assert_eq!(get("s2"), None);
+    }
+
     fn session(agent: Agent, cwd: &Path) -> Session {
         Session {
             agent,
@@ -454,6 +547,7 @@ mod tests {
             project: "p".into(),
             title: "t".into(),
             last_activity: SystemTime::now(),
+            cache: None,
         }
     }
 

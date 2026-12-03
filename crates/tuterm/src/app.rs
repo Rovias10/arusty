@@ -82,6 +82,8 @@ pub struct App {
     sidebar: Option<Sidebar>,
     db: PathBuf,
     profile: crate::profile::Profile,
+    /// Redibujo diferido que pidió egui (por ejemplo, la cuenta atrás de la caché en la barra lateral).
+    next_repaint: Option<Instant>,
     /// Tiempos de la barra lateral y de los paneles en el frame en curso, para el perfil.
     stage_ms: [f32; 2],
 }
@@ -135,6 +137,7 @@ pub fn run(config: Config, first_command: Vec<String>, db: PathBuf) -> Result<()
         sidebar: None,
         db,
         profile,
+        next_repaint: None,
         stage_ms: [0.0; 2],
     };
     if let Some(spec) = std::env::var_os("TUTERM_SCREENSHOT") {
@@ -868,8 +871,11 @@ impl App {
         if std::env::var_os("TUTERM_DEBUG_FRAMES").is_some() {
             eprintln!("frame: repaint_delay={:?}", out.viewport_output.get(&egui::ViewportId::ROOT).map(|v| v.repaint_delay));
         }
-        if out.viewport_output.get(&egui::ViewportId::ROOT).is_some_and(|v| v.repaint_delay.is_zero()) {
-            g.window.request_redraw();
+        match out.viewport_output.get(&egui::ViewportId::ROOT).map(|v| v.repaint_delay) {
+            Some(d) if d.is_zero() => g.window.request_redraw(),
+            // egui usa `Duration::MAX` para «no hace falta repintar».
+            Some(d) if d < Duration::from_secs(3600) => self.next_repaint = Some(Instant::now() + d),
+            _ => {}
         }
         self.gfx = Some(g);
     }
@@ -956,6 +962,19 @@ impl App {
 }
 
 impl ApplicationHandler<UserEvent> for App {
+    fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        use winit::event_loop::ControlFlow;
+        match self.next_repaint {
+            Some(t) if t <= Instant::now() => {
+                self.next_repaint = None;
+                self.redraw();
+                el.set_control_flow(ControlFlow::Wait);
+            }
+            Some(t) => el.set_control_flow(ControlFlow::WaitUntil(t)),
+            None => el.set_control_flow(ControlFlow::Wait),
+        }
+    }
+
     fn exiting(&mut self, _: &ActiveEventLoop) {
         self.profile.report();
     }

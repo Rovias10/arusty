@@ -48,8 +48,12 @@ fn main() {
         eprintln!("primera pasada {first:?}, refresco sin cambios {:?}", t2.elapsed());
         for (project, list) in sessions::group_by_project(&all).iter().take(6) {
             println!("{project}");
-            for s in list.iter().take(4) {
-                println!("  {:<6} {:<62} {}", s.agent.name(), s.title, s.id);
+            for s in list.iter().take(25) {
+                let cache = s.cache.as_ref().map_or("sin caché".to_string(), |c| {
+                    let left = c.remaining(std::time::SystemTime::now()).map_or("caducada".into(), |d| format!("{} min", d.as_secs() / 60));
+                    format!("{left}, {} tokens", c.context)
+                });
+                println!("  {:<6} {:<62} {} · {cache}", s.agent.name(), s.title, &s.id[..8.min(s.id.len())]);
             }
         }
         eprintln!("{} sesiones en {:?}", all.len(), t.elapsed());

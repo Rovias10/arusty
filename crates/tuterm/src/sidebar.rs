@@ -40,6 +40,10 @@ pub struct Sidebar {
     rx: mpsc::Receiver<Vec<Session>>,
     store: Option<Store>,
     archived: HashSet<String>,
+    /// Proyectos elegidos en «Proyectos»; vacío, todos.
+    shown: HashSet<String>,
+    /// La lista muestra las casillas de «Proyectos» en vez de las sesiones.
+    choosing_projects: bool,
     query: String,
     show_archived: bool,
     new_menu: bool,
@@ -86,11 +90,14 @@ impl Sidebar {
         });
         let store = Store::open(&db).map_err(|e| eprintln!("aviso: no se podrá archivar: {e}")).ok();
         let archived = store.as_ref().map(Store::archived).unwrap_or_default();
+        let shown = store.as_ref().map(Store::shown_projects).unwrap_or_default();
         Sidebar {
             sessions: vec![],
             rx,
             store,
             archived,
+            shown,
+            choosing_projects: false,
             query: String::new(),
             show_archived: false,
             new_menu: false,
@@ -168,10 +175,15 @@ impl Sidebar {
         let footer = egui::Panel::bottom("pie-barra").exact_size(64.0).show(ui, |ui| self.footer_ui(ui));
         action = action.or(footer.inner);
 
+        if self.choosing_projects {
+            self.projects_ui(ui);
+            return action.or_else(|| self.confirm_ui(ui));
+        }
         if self.dirty {
             let none = HashSet::new();
             let expanded = self.expanded.as_ref().unwrap_or(&none);
-            self.items = build_items(&self.sessions, &self.archived, &self.query, self.show_archived, expanded);
+            self.items =
+                build_items(&self.sessions, &self.archived, &self.query, self.show_archived, expanded, &self.shown);
             self.dirty = false;
         }
         let now = SystemTime::now();
@@ -184,13 +196,20 @@ impl Sidebar {
             for item in &items[range] {
                 match item {
                     Item::Header(project, n, open) => {
-                        if self.header_ui(ui, project, *n, *open) {
+                        let response = self.header_ui(ui, project, *n, *open);
+                        if response.clicked() {
                             let expanded = self.expanded.get_or_insert_with(HashSet::new);
                             if !expanded.remove(project) {
                                 expanded.insert(project.clone());
                             }
                             self.dirty = true;
                         }
+                        response.context_menu(|ui| {
+                            if ui.button("Ocultar este proyecto").clicked() {
+                                self.set_shown(project, false);
+                                ui.close();
+                            }
+                        });
                     }
                     Item::Row(i) => {
                         let Some(s) = self.sessions.get(*i).cloned() else { continue };
@@ -204,11 +223,62 @@ impl Sidebar {
         if !self.dirty {
             self.items = items;
         }
+        // La cuenta atrás de la caché avanza aunque no llegue nada nuevo.
+        if self.sessions.iter().any(|s| s.cache.as_ref().is_some_and(|c| c.remaining(now).is_some())) {
+            ui.ctx().request_repaint_after(std::time::Duration::from_secs(30));
+        }
         action.or_else(|| self.confirm_ui(ui))
     }
 
-    /// Cabecera de un proyecto. Devuelve `true` si se pulsó (plegar o desplegar).
-    fn header_ui(&self, ui: &mut egui::Ui, project: &str, n: usize, open: bool) -> bool {
+    /// Proyectos en el orden de su sesión más reciente.
+    fn projects(&self) -> Vec<String> {
+        let mut seen = HashSet::new();
+        self.sessions.iter().filter(|s| seen.insert(s.project.clone())).map(|s| s.project.clone()).collect()
+    }
+
+    /// Enseña u oculta un proyecto. Ocultar uno con todos visibles deja elegidos todos los demás.
+    fn set_shown(&mut self, project: &str, shown: bool) {
+        if !shown && self.shown.is_empty() {
+            self.shown = self.projects().into_iter().filter(|p| p != project).collect();
+            if let Some(store) = &self.store {
+                self.shown.iter().for_each(|p| store.set_project_shown(p, true));
+            }
+        } else if shown {
+            self.shown.insert(project.to_string());
+        } else {
+            self.shown.remove(project);
+        }
+        if let Some(store) = &self.store {
+            store.set_project_shown(project, shown);
+        }
+        self.dirty = true;
+    }
+
+    fn projects_ui(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.strong("Proyectos visibles");
+            if ui.small_button("Todos").on_hover_text("Enseñar todos los proyectos").clicked() {
+                self.shown.clear();
+                if let Some(store) = &self.store {
+                    store.clear_shown_projects();
+                }
+                self.dirty = true;
+            }
+        });
+        ui.weak("Sin ninguno marcado se ven todos.");
+        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            for project in self.projects() {
+                let mut on = self.shown.contains(&project);
+                let n = self.sessions.iter().filter(|s| s.project == project).count();
+                if ui.checkbox(&mut on, format!("{project}  ({n})")).changed() {
+                    self.set_shown(&project, on);
+                }
+            }
+        });
+    }
+
+    /// Cabecera de un proyecto. Clic: plegar o desplegar. Clic derecho: ocultar el proyecto.
+    fn header_ui(&self, ui: &mut egui::Ui, project: &str, n: usize, open: bool) -> egui::Response {
         let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW_H), egui::Sense::click());
         let color = ui.visuals().text_color();
         let c = egui::pos2(rect.min.x + 6.0, rect.center().y);
@@ -230,7 +300,7 @@ impl Sidebar {
             font,
             ui.visuals().weak_text_color(),
         );
-        response.clicked()
+        response
     }
 
     fn row_ui(&mut self, ui: &mut egui::Ui, s: &Session, open: bool, now: SystemTime) -> Option<SidebarAction> {
@@ -255,6 +325,16 @@ impl Sidebar {
         } else {
             row.weak(ago(now, s.last_activity));
         }
+        if let Some(cache) = &s.cache {
+            // Punto de caché: verde con más de 10 min, ámbar con menos, círculo gris si caducó.
+            let (r, _) = row.allocate_exact_size(egui::vec2(10.0, ROW_H - 4.0), egui::Sense::hover());
+            let c = r.center();
+            match cache.remaining(now) {
+                Some(left) if left.as_secs() > 600 => row.painter().circle_filled(c, 3.0, Color32::from_rgb(0x50, 0xfa, 0x7b)),
+                Some(_) => row.painter().circle_filled(c, 3.0, Color32::from_rgb(0xf1, 0xfa, 0x8c)),
+                None => row.painter().circle_stroke(c, 3.0, egui::Stroke::new(1.0, row.visuals().weak_text_color())),
+            };
+        }
         row.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
             let title = RichText::new(&s.title);
             let title = if open { title.strong() } else { title };
@@ -271,7 +351,15 @@ impl Sidebar {
                 self.confirm = Some(s.clone());
             }
         }
-        response.on_hover_text(format!("{}\n{}", s.title, s.cwd.display())).context_menu(|ui| {
+        let cache_line = s.cache.as_ref().map_or_else(String::new, |c| match c.remaining(now) {
+            Some(left) => format!("\nCaché activa: quedan {} min · contexto {} tokens", left.as_secs().div_ceil(60), tokens(c.context)),
+            None => format!(
+                "\nCaché caducada ({}): reanudarla reescribe ~{} tokens",
+                ago(now, c.last_request + c.ttl),
+                tokens(c.context)
+            ),
+        });
+        response.on_hover_text(format!("{}\n{}{cache_line}", s.title, s.cwd.display())).context_menu(|ui| {
             if ui.button(if self.show_archived { "Recuperar" } else { "Archivar" }).clicked() {
                 self.set_archived(&s.id, !self.show_archived);
                 ui.close();
@@ -333,12 +421,23 @@ impl Sidebar {
                 action = Some(SidebarAction::Shell { cwd: cwd.clone() });
             }
         });
-        let n = self.sessions.iter().filter(|s| self.archived.contains(&s.id)).count();
-        let label = if self.show_archived { "← Volver a las sesiones".to_string() } else { format!("Archivadas ({n})") };
-        if ui.selectable_label(self.show_archived, label).clicked() {
-            self.show_archived = !self.show_archived;
-            self.dirty = true;
-        }
+        ui.horizontal(|ui| {
+            let n = self.sessions.iter().filter(|s| self.archived.contains(&s.id)).count();
+            if ui.selectable_label(self.show_archived, format!("Archivadas ({n})")).clicked() {
+                self.show_archived = !self.show_archived;
+                self.choosing_projects = false;
+                self.dirty = true;
+            }
+            let total = self.projects().len();
+            let label = if self.shown.is_empty() {
+                format!("Proyectos (todos {total})")
+            } else {
+                format!("Proyectos ({}/{total})", self.shown.len())
+            };
+            if ui.selectable_label(self.choosing_projects, label).on_hover_text("Elegir qué proyectos se ven").clicked() {
+                self.choosing_projects = !self.choosing_projects;
+            }
+        });
         action
     }
 
@@ -373,6 +472,14 @@ impl Sidebar {
     }
 }
 
+fn tokens(n: u64) -> String {
+    match n {
+        1_000_000.. => format!("{:.1}M", n as f64 / 1e6),
+        1_000.. => format!("{}k", n / 1000),
+        _ => n.to_string(),
+    }
+}
+
 fn agent_color(agent: Agent) -> Color32 {
     match agent {
         Agent::Claude => Color32::from_rgb(0xd9, 0x77, 0x57),
@@ -404,16 +511,19 @@ pub fn ago(now: SystemTime, t: SystemTime) -> String {
 }
 
 /// Lista plana de cabeceras y filas. Con búsqueda, todos los grupos van abiertos.
+/// `shown`: proyectos elegidos; vacío, todos.
 pub fn build_items(
     sessions: &[Session],
     archived: &HashSet<String>,
     query: &str,
     show_archived: bool,
     expanded: &HashSet<String>,
+    shown: &HashSet<String>,
 ) -> Vec<Item> {
     let mut groups: Vec<(&str, Vec<usize>)> = vec![];
     for (i, s) in sessions.iter().enumerate() {
-        if archived.contains(&s.id) != show_archived || !matches_query(s, query) {
+        let hidden = !shown.is_empty() && !shown.contains(&s.project);
+        if hidden || archived.contains(&s.id) != show_archived || !matches_query(s, query) {
             continue;
         }
         match groups.iter_mut().find(|(p, _)| *p == s.project) {
@@ -462,6 +572,7 @@ mod tests {
             project: project.into(),
             title: title.into(),
             last_activity: SystemTime::now(),
+            cache: None,
         }
     }
 
@@ -474,7 +585,7 @@ mod tests {
         let all = vec![named("a1", "uno", "a"), named("b1", "dos", "b"), named("a2", "tres", "a")];
         let none = HashSet::new();
         let expanded: HashSet<String> = ["a".to_string()].into();
-        let items = build_items(&all, &none, "", false, &expanded);
+        let items = build_items(&all, &none, "", false, &expanded, &none);
         assert_eq!(items, [Item::Header("a".into(), 2, true), Item::Row(0), Item::Row(2), Item::Header("b".into(), 1, false)]);
     }
 
@@ -483,9 +594,20 @@ mod tests {
         let all = vec![named("a1", "uno", "a"), named("b1", "dos", "b"), named("a2", "tres", "a")];
         let archived: HashSet<String> = ["a1".to_string()].into();
         let none = HashSet::new();
-        assert_eq!(build_items(&all, &archived, "", false, &none), [Item::Header("b".into(), 1, false), Item::Header("a".into(), 1, false)], "el grupo con la sesión visible más reciente va primero");
-        assert_eq!(build_items(&all, &archived, "tres", false, &none), [Item::Header("a".into(), 1, true), Item::Row(2)]);
-        assert_eq!(build_items(&all, &archived, "", true, &none), [Item::Header("a".into(), 1, false)]);
+        assert_eq!(build_items(&all, &archived, "", false, &none, &none), [Item::Header("b".into(), 1, false), Item::Header("a".into(), 1, false)], "el grupo con la sesión visible más reciente va primero");
+        assert_eq!(build_items(&all, &archived, "tres", false, &none, &none), [Item::Header("a".into(), 1, true), Item::Row(2)]);
+        assert_eq!(build_items(&all, &archived, "", true, &none, &none), [Item::Header("a".into(), 1, false)]);
+    }
+
+    #[test]
+    fn solo_los_proyectos_elegidos() {
+        let all = vec![named("a1", "uno", "a"), named("b1", "dos", "b"), named("c1", "tres", "c")];
+        let none = HashSet::new();
+        let shown: HashSet<String> = ["a".to_string(), "c".to_string()].into();
+        let items = build_items(&all, &none, "", false, &none, &shown);
+        assert_eq!(items, [Item::Header("a".into(), 1, false), Item::Header("c".into(), 1, false)]);
+        let items = build_items(&all, &none, "dos", false, &none, &shown);
+        assert!(items.is_empty(), "la búsqueda tampoco enseña proyectos ocultos");
     }
 
     #[test]
