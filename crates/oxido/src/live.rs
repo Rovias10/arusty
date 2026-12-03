@@ -400,7 +400,13 @@ impl LiveStates {
             Kind::End => Status::Closed,
             Kind::Subagent => return, // inalcanzable: `Subagent` ya salió arriba; el `match` pide el brazo
         };
-        self.set(&e.session, status, e.pid, e.at, &format!("{:?}", e.kind));
+        // Un subagente que sigue trabajando no mueve `since`: `watched` lo compara con la fecha del transcript
+        // para detectar un Esc, y un Esc fuera de Óxido no se vería mientras el subagente emita eventos.
+        let since = match self.sessions.get(&e.session) {
+            Some(Entry { status: Status::Running { .. }, since, .. }) if e.subagent && matches!(status, Status::Running { .. }) => *since,
+            _ => e.at,
+        };
+        self.set(&e.session, status, e.pid, since, &format!("{:?}", e.kind));
         if !e.subagent
             && let Some(t) = &e.transcript
         {
@@ -944,13 +950,27 @@ mod tests {
         let t = tmp("vieja").join("t.jsonl");
         std::fs::write(&t, format!("{ASSISTANT}\n{ESC}\n")).unwrap();
         let mut l = LiveStates::default();
-        l.apply(&ev_t(Kind::Prompt, None, now_ms() + 60_000, &t));
+        let since = now_ms() + 60_000;
+        l.apply(&ev_t(Kind::Prompt, None, since, &t));
         assert!(interrupted_sessions(&l.watched()).is_empty(), "el transcript es anterior al evento");
         // Un evento posterior a la petición de lectura descarta el resultado.
         l.apply(&ev_t(Kind::Tool, Some("Bash ls"), now_ms() + 61_000, &t));
-        assert!(!l.mark_interrupted("s1", now_ms() + 60_000));
+        assert!(!l.mark_interrupted("s1", since));
         let now = SystemTime::now();
         assert_eq!(l.status("s1", now, now), Status::Running { action: Some("Bash ls".into()) });
+    }
+
+    #[test]
+    fn subagente_no_mueve_since_del_padre() {
+        let t = tmp("sub-since").join("t.jsonl");
+        std::fs::write(&t, format!("{ASSISTANT}\n")).unwrap();
+        let mut l = LiveStates::default();
+        l.apply(&ev_t(Kind::Prompt, None, 1_000, &t));
+        l.apply(&HookEvent { subagent: true, ..ev_t(Kind::Tool, Some("Bash ls"), 5_000, &t) });
+        assert_eq!(l.watched(), [("s1".to_string(), t.clone(), 1_000)], "el padre conserva su `since`");
+        // Un evento del agente principal sí lo mueve.
+        l.apply(&ev_t(Kind::Tool, Some("Edit a.rs"), 6_000, &t));
+        assert_eq!(l.watched(), [("s1".to_string(), t, 6_000)]);
     }
 
     #[test]

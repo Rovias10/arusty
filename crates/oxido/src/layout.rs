@@ -180,7 +180,6 @@ impl Tab {
     }
 }
 
-/// Columnas y filas que caben en `rect`. Nunca menos de 2 × 1, para que el PTY no reciba un tamaño nulo.
 /// Paneles de todas las pestañas sin repetir: primero el que tiene el foco en la pestaña `active`; después,
 /// pestaña por pestaña, en el orden de `Tab::panes`.
 pub fn pane_order(tabs: &[Tab], active: usize) -> Vec<PaneId> {
@@ -193,6 +192,7 @@ pub fn pane_order(tabs: &[Tab], active: usize) -> Vec<PaneId> {
     order
 }
 
+/// Columnas y filas que caben en `rect`. Nunca menos de 2 × 1, para que el PTY no reciba un tamaño nulo.
 pub fn cells(rect: Rect, cell_w: f32, cell_h: f32) -> (u16, u16) {
     let cols = (rect.w / cell_w).floor().clamp(2.0, u16::MAX as f32) as u16;
     let rows = (rect.h / cell_h).floor().clamp(1.0, u16::MAX as f32) as u16;
