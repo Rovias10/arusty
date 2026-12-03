@@ -194,7 +194,11 @@ pub fn run(mut config: Config, first_command: Vec<String>, db: PathBuf) -> Resul
         db,
         profile,
         next_repaint: None,
-        live: crate::live::LiveStates::default(),
+        live: {
+            let mut live = crate::live::LiveStates::default();
+            live.debug = std::env::var_os("OXIDO_DEBUG_LIVE").is_some();
+            live
+        },
         next_live_check: Instant::now(),
         notified: HashMap::new(),
         stage_ms: [0.0; 3],

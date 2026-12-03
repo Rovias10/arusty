@@ -238,7 +238,7 @@ pub fn run_hook(agent: Agent) -> ! {
     let _ = std::panic::catch_unwind(|| {
         let mut input = String::new();
         let _ = io::stdin().take(1 << 20).read_to_string(&mut input);
-        let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+        let now = now_ms();
         let pid = agent_pid(std::process::id(), Path::new("/proc"));
         if let Ok(v) = serde_json::from_str::<Value>(&input)
             && let Some(dir) = before_dir()
@@ -270,17 +270,48 @@ pub enum Status {
     NoData,
 }
 
+/// Texto corto del estado para el registro de `OXIDO_DEBUG_LIVE` y para las pruebas.
+pub fn label(s: &Status) -> String {
+    match s {
+        Status::Running { action: None } => "corriendo".into(),
+        Status::Running { action: Some(a) } => format!("corriendo:{a}"),
+        Status::Waiting(WaitReason::Permission(d)) => format!("permiso:{d}"),
+        Status::Waiting(WaitReason::YourTurn) => "tu-turno".into(),
+        Status::Closed => "cerrada".into(),
+        Status::NoData => "sin-datos".into(),
+    }
+}
+
+/// Línea de registro de un cambio de estado: `live: <sesión> <antes> -> <después> (<causa>)`.
+pub fn debug_line(session: &str, before: &Status, after: &Status, cause: &str) -> String {
+    format!("live: {session} {} -> {} ({cause})", label(before), label(after))
+}
+
+/// Estado de una sesión, el PID de su agente y los ms Unix del evento que fijó el estado.
+struct Entry {
+    status: Status,
+    pid: Option<u32>,
+    #[allow(dead_code)] // lo leerán los arreglos de estado de las tareas siguientes
+    since: u64,
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}
+
 /// Una sesión sin eventos y sin actividad desde hace más de esto se da por cerrada.
 const STALE: Duration = Duration::from_secs(3600);
 
 #[derive(Default)]
 pub struct LiveStates {
-    sessions: HashMap<String, (Status, Option<u32>)>,
+    sessions: HashMap<String, Entry>,
     transcripts: HashMap<String, String>,
     /// Sube con cada cambio de estado: la barra lateral solo recalcula cuando cambia.
     version: u64,
     /// Sesión actual de cada proceso de agente. `/clear` cambia la sesión sin cambiar el proceso.
     by_pid: HashMap<u32, String>,
+    /// Con `OXIDO_DEBUG_LIVE`, cada cambio de estado se escribe en stderr.
+    pub debug: bool,
 }
 
 impl LiveStates {
@@ -288,13 +319,22 @@ impl LiveStates {
         self.version
     }
 
-    pub fn apply(&mut self, e: &HookEvent) {
+    /// Único punto donde cambia el estado de una sesión: sube `version` y, con `debug`, registra el cambio.
+    fn set(&mut self, session: &str, status: Status, pid: Option<u32>, since: u64, cause: &str) {
         self.version += 1;
+        let before = self.sessions.get(session).map_or(Status::NoData, |e| e.status.clone());
+        if self.debug && before != status {
+            eprintln!("{}", debug_line(session, &before, &status, cause));
+        }
+        self.sessions.insert(session.to_string(), Entry { status, pid, since });
+    }
+
+    pub fn apply(&mut self, e: &HookEvent) {
         if let Some(pid) = e.pid
             && let Some(old) = self.by_pid.insert(pid, e.session.clone()).filter(|old| *old != e.session)
-            && let Some(entry) = self.sessions.get_mut(&old)
+            && let Some(old_pid) = self.sessions.get(&old).map(|entry| entry.pid)
         {
-            entry.0 = Status::Closed;
+            self.set(&old, Status::Closed, old_pid, e.at, "pid");
         }
         let status = match e.kind {
             Kind::Prompt | Kind::ToolDone => Status::Running { action: None },
@@ -303,7 +343,7 @@ impl LiveStates {
             Kind::Start | Kind::Idle | Kind::Stop => Status::Waiting(WaitReason::YourTurn),
             Kind::End => Status::Closed,
         };
-        self.sessions.insert(e.session.clone(), (status, e.pid));
+        self.set(&e.session, status, e.pid, e.at, &format!("{:?}", e.kind));
         if let Some(t) = &e.transcript {
             self.transcripts.insert(e.session.clone(), t.clone());
         }
@@ -315,7 +355,7 @@ impl LiveStates {
 
     pub fn status(&self, session: &str, last_activity: SystemTime, now: SystemTime) -> Status {
         match self.sessions.get(session) {
-            Some((s, _)) => s.clone(),
+            Some(entry) => entry.status.clone(),
             None if now.duration_since(last_activity).unwrap_or_default() > STALE => Status::Closed,
             None => Status::NoData,
         }
@@ -323,15 +363,17 @@ impl LiveStates {
 
     /// Cierra las sesiones cuyo proceso ya no existe. Devuelve `true` si cerró alguna.
     pub fn check_pids(&mut self, alive: impl Fn(u32) -> bool) -> bool {
-        let mut changed = false;
-        for (status, pid) in self.sessions.values_mut() {
-            if *status != Status::Closed && pid.is_some_and(|p| !alive(p)) {
-                *status = Status::Closed;
-                changed = true;
-            }
+        let dead: Vec<String> = self
+            .sessions
+            .iter()
+            .filter(|(_, e)| e.status != Status::Closed && e.pid.is_some_and(|p| !alive(p)))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for session in &dead {
+            let pid = self.sessions[session].pid;
+            self.set(session, Status::Closed, pid, now_ms(), "pid");
         }
-        self.version += changed as u64;
-        changed
+        !dead.is_empty()
     }
 
     /// Lee el último estado que dejaron los hooks mientras Óxido estaba cerrado.
@@ -350,14 +392,14 @@ impl LiveStates {
 
     /// Claude Code no lanza `Stop` al interrumpir con Esc: si el transcript lo dice, pasa a tu turno.
     pub fn mark_interrupted(&mut self, session: &str) {
-        if let Some((status @ Status::Running { .. }, _)) = self.sessions.get_mut(session) {
-            *status = Status::Waiting(WaitReason::YourTurn);
-            self.version += 1;
+        if let Some(Entry { status: Status::Running { .. }, pid, .. }) = self.sessions.get(session) {
+            let pid = *pid;
+            self.set(session, Status::Waiting(WaitReason::YourTurn), pid, now_ms(), "transcript");
         }
     }
 
     pub fn running_sessions(&self) -> Vec<String> {
-        self.sessions.iter().filter(|(_, (s, _))| matches!(s, Status::Running { .. })).map(|(k, _)| k.clone()).collect()
+        self.sessions.iter().filter(|(_, e)| matches!(e.status, Status::Running { .. })).map(|(k, _)| k.clone()).collect()
     }
 
     #[cfg(test)]
@@ -541,6 +583,20 @@ mod tests {
         assert_eq!(st(&l), Status::Waiting(WaitReason::YourTurn));
         l.apply(&ev_at("s1", Kind::End, 7, None));
         assert_eq!(st(&l), Status::Closed);
+    }
+
+    #[test]
+    fn etiqueta_de_estado() {
+        assert_eq!(label(&Status::Running { action: None }), "corriendo");
+        assert_eq!(label(&Status::Running { action: Some("Edit app.rs".into()) }), "corriendo:Edit app.rs");
+        assert_eq!(label(&Status::Waiting(WaitReason::Permission("Bash".into()))), "permiso:Bash");
+        assert_eq!(label(&Status::Waiting(WaitReason::YourTurn)), "tu-turno");
+        assert_eq!(label(&Status::Closed), "cerrada");
+        assert_eq!(label(&Status::NoData), "sin-datos");
+        assert_eq!(
+            debug_line("s1", &Status::NoData, &Status::Running { action: Some("Bash cargo".into()) }, "Tool"),
+            "live: s1 sin-datos -> corriendo:Bash cargo (Tool)"
+        );
     }
 
     #[test]
