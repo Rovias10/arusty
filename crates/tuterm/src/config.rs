@@ -10,8 +10,14 @@ pub type Rgb = [u8; 3];
 pub struct Config {
     pub font_family: String,
     pub font_size: f32,
+    /// Alto de línea como múltiplo del tamaño de letra (`font.line_height`).
+    pub line_height: f32,
     pub scrollback: usize,
+    /// Nombre del tema de `themes::NAMES` en uso, y sus colores con las claves `[theme]` ya aplicadas.
+    pub theme_name: String,
     pub theme: Theme,
+    /// Colores sueltos de `[theme]`. Mandan sobre cualquier tema elegido.
+    overrides: Vec<(String, Rgb)>,
 }
 
 #[derive(Clone, Debug)]
@@ -63,7 +69,15 @@ impl Default for Theme {
 
 impl Default for Config {
     fn default() -> Self {
-        Config { font_family: "monospace".into(), font_size: 12.0, scrollback: 10_000, theme: Theme::default() }
+        Config {
+            font_family: "monospace".into(),
+            font_size: 12.0,
+            line_height: 1.3,
+            scrollback: 10_000,
+            theme_name: crate::themes::NAMES[0].into(),
+            theme: Theme::default(),
+            overrides: vec![],
+        }
     }
 }
 
@@ -80,6 +94,7 @@ struct Raw {
 struct RawFont {
     family: Option<String>,
     size: Option<f32>,
+    line_height: Option<f32>,
 }
 
 impl Config {
@@ -100,30 +115,53 @@ impl Config {
         if let Some(s) = raw.font.size {
             c.font_size = s;
         }
+        if let Some(h) = raw.font.line_height {
+            c.line_height = h.clamp(1.0, 3.0);
+        }
         if let Some(s) = raw.scrollback {
             c.scrollback = s;
         }
-        let t = &mut c.theme;
-        for (key, value) in &raw.theme {
-            let Some(rgb) = parse_hex(value) else {
+        for (key, value) in raw.theme {
+            let Some(rgb) = parse_hex(&value) else {
                 eprintln!("aviso: color no válido en theme.{key}: {value:?} (usa \"#rrggbb\")");
                 continue;
             };
-            let slot = match key.as_str() {
-                "background" => &mut t.background,
-                "foreground" => &mut t.foreground,
-                "cursor" => &mut t.cursor,
-                k => match k.strip_prefix("color").and_then(|n| n.parse::<usize>().ok()).filter(|&n| n < 16) {
-                    Some(n) => &mut t.ansi[n],
-                    None => {
-                        eprintln!("aviso: clave desconocida theme.{key}");
-                        continue;
-                    }
-                },
-            };
-            *slot = rgb;
+            if color_slot(&mut c.theme, &key).is_none() {
+                eprintln!("aviso: clave desconocida theme.{key}");
+                continue;
+            }
+            c.overrides.push((key, rgb));
         }
+        c.apply_overrides();
         c
+    }
+
+    /// Cambia al tema `name` de `themes::NAMES` y vuelve a aplicar las claves `[theme]`.
+    /// Un nombre desconocido no cambia nada.
+    pub fn set_theme(&mut self, name: &str) {
+        let Some(n) = crate::themes::NAMES.iter().find(|n| n.eq_ignore_ascii_case(name)) else { return };
+        let Some(theme) = crate::themes::by_name(n) else { return };
+        self.theme = theme;
+        self.theme_name = n.to_string();
+        self.apply_overrides();
+    }
+
+    fn apply_overrides(&mut self) {
+        for (key, rgb) in &self.overrides {
+            if let Some(slot) = color_slot(&mut self.theme, key) {
+                *slot = *rgb;
+            }
+        }
+    }
+}
+
+/// Color del tema que corresponde a una clave de `[theme]`: `background`, `foreground`, `cursor` o `color0`…`color15`.
+fn color_slot<'a>(t: &'a mut Theme, key: &str) -> Option<&'a mut Rgb> {
+    match key {
+        "background" => Some(&mut t.background),
+        "foreground" => Some(&mut t.foreground),
+        "cursor" => Some(&mut t.cursor),
+        k => k.strip_prefix("color").and_then(|n| n.parse::<usize>().ok()).and_then(|n| t.ansi.get_mut(n)),
     }
 }
 
@@ -162,6 +200,25 @@ mod tests {
         assert_eq!(c.font_family, "monospace");
         assert_eq!(c.theme.ansi[1], [1, 2, 3]);
         assert_eq!(c.theme.ansi[2], [0x50, 0xfa, 0x7b]);
+    }
+
+    #[test]
+    fn interlineado_por_defecto_y_configurable() {
+        assert_eq!(Config::default().line_height, 1.3);
+        let c = Config::load(&temp_file("interlineado", "[font]\nline_height = 1.5\n"));
+        assert_eq!(c.line_height, 1.5);
+    }
+
+    #[test]
+    fn cambiar_de_tema_conserva_los_colores_de_config_toml() {
+        let mut c = Config::load(&temp_file("tema", "[theme]\ncolor1 = \"#010203\"\n"));
+        assert_eq!(c.theme_name, "Noctalia");
+        c.set_theme("nord");
+        assert_eq!(c.theme_name, "Nord");
+        assert_eq!(c.theme.background, [0x2e, 0x34, 0x40]);
+        assert_eq!(c.theme.ansi[1], [1, 2, 3]);
+        c.set_theme("no existe");
+        assert_eq!(c.theme_name, "Nord", "un nombre desconocido no cambia el tema");
     }
 
     #[test]

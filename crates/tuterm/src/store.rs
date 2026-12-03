@@ -1,4 +1,4 @@
-//! Estado local de `tuterm` en SQLite: sesiones archivadas y caché de títulos.
+//! Estado local de `tuterm` en SQLite: sesiones archivadas, caché de títulos y ajustes de apariencia.
 
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::HashSet;
@@ -26,7 +26,8 @@ impl Store {
         db.execute_batch(
             "CREATE TABLE IF NOT EXISTS archived (session_id TEXT PRIMARY KEY);
              CREATE TABLE IF NOT EXISTS titles (path TEXT PRIMARY KEY, size INTEGER NOT NULL, title TEXT NOT NULL);
-             CREATE TABLE IF NOT EXISTS shown_projects (project TEXT PRIMARY KEY);",
+             CREATE TABLE IF NOT EXISTS shown_projects (project TEXT PRIMARY KEY);
+             CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);",
         )?;
         Ok(Store { db })
     }
@@ -68,6 +69,15 @@ impl Store {
     /// Vuelve a enseñar todos los proyectos.
     pub fn clear_shown_projects(&self) {
         self.exec("DELETE FROM shown_projects", []);
+    }
+
+    /// Ajuste guardado con el menú «Apariencia»: `theme`, `font_family` o `font_size`.
+    pub fn get_setting(&self, key: &str) -> Option<String> {
+        self.db.query_row("SELECT value FROM settings WHERE key = ?1", params![key], |r| r.get(0)).optional().ok().flatten()
+    }
+
+    pub fn set_setting(&self, key: &str, value: &str) {
+        self.exec("INSERT OR REPLACE INTO settings VALUES (?1, ?2)", params![key, value]);
     }
 
     /// Título guardado para `path`, solo si el fichero sigue teniendo `size` bytes.
@@ -116,6 +126,15 @@ mod tests {
         assert_eq!(s.shown_projects(), ["mi-proyecto".to_string()].into());
         s.clear_shown_projects();
         assert!(s.shown_projects().is_empty());
+    }
+
+    #[test]
+    fn ajustes_se_guardan_y_se_reemplazan() {
+        let s = Store::open_in_memory().unwrap();
+        assert_eq!(s.get_setting("theme"), None);
+        s.set_setting("theme", "Nord");
+        s.set_setting("theme", "One Dark");
+        assert_eq!(s.get_setting("theme").as_deref(), Some("One Dark"));
     }
 
     #[test]

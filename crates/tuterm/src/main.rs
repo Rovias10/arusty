@@ -9,6 +9,7 @@ mod render;
 mod sessions;
 mod sidebar;
 mod store;
+mod themes;
 
 use std::path::PathBuf;
 

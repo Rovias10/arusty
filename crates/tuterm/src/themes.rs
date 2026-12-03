@@ -1,0 +1,215 @@
+//! Temas predefinidos y colores de egui derivados del tema.
+//! Los valores salen de la paleta oficial de cada tema para terminal (kitty o alacritty).
+//! Excepciones, para que el texto se lea: la selección usa un gris de la paleta en vez del color de
+//! acento (aquí la selección no cambia el color del texto), y alguna pestaña usa otro color de la paleta.
+
+use crate::config::{Rgb, Theme};
+
+/// Nombres de los temas, en el orden del menú. El primero es el de por defecto.
+pub const NAMES: [&str; 8] =
+    ["Noctalia", "Nord", "Tokyo Night", "Catppuccin Mocha", "Gruvbox Dark", "One Dark", "Catppuccin Latte", "Solarized Light"];
+
+const fn hex(v: u32) -> Rgb {
+    [(v >> 16) as u8, (v >> 8) as u8, v as u8]
+}
+
+/// `ansi`, fondo, texto, cursor, selección y pestañas (activa fondo/texto, inactiva fondo/texto).
+fn build(ansi: [u32; 16], bg: u32, fg: u32, cursor: u32, sel: u32, tabs: [u32; 4]) -> Theme {
+    Theme {
+        ansi: ansi.map(hex),
+        background: hex(bg),
+        foreground: hex(fg),
+        cursor: hex(cursor),
+        selection_bg: hex(sel),
+        active_tab_bg: hex(tabs[0]),
+        active_tab_fg: hex(tabs[1]),
+        inactive_tab_bg: hex(tabs[2]),
+        inactive_tab_fg: hex(tabs[3]),
+    }
+}
+
+/// Tema por nombre, sin distinguir mayúsculas. `None` si no existe.
+pub fn by_name(name: &str) -> Option<Theme> {
+    let name = NAMES.iter().find(|n| n.eq_ignore_ascii_case(name))?;
+    Some(match *name {
+        "Noctalia" => Theme::default(),
+        "Nord" => build(
+            [
+                0x3b4252, 0xbf616a, 0xa3be8c, 0xebcb8b, 0x81a1c1, 0xb48ead, 0x88c0d0, 0xe5e9f0, //
+                0x4c566a, 0xbf616a, 0xa3be8c, 0xebcb8b, 0x81a1c1, 0xb48ead, 0x8fbcbb, 0xeceff4,
+            ],
+            0x2e3440,
+            0xd8dee9,
+            0xd8dee9,
+            0x434c5e,
+            [0x88c0d0, 0x2e3440, 0x3b4252, 0xd8dee9],
+        ),
+        // Pestaña inactiva: el texto oficial (#545c7e) no llega a 4,5:1; se usa `color7`.
+        "Tokyo Night" => build(
+            [
+                0x15161e, 0xf7768e, 0x9ece6a, 0xe0af68, 0x7aa2f7, 0xbb9af7, 0x7dcfff, 0xa9b1d6, //
+                0x414868, 0xf7768e, 0x9ece6a, 0xe0af68, 0x7aa2f7, 0xbb9af7, 0x7dcfff, 0xc0caf5,
+            ],
+            0x1a1b26,
+            0xc0caf5,
+            0xc0caf5,
+            0x283457,
+            [0x7aa2f7, 0x16161e, 0x292e42, 0xa9b1d6],
+        ),
+        // Selección: `surface2` en vez de `rosewater`.
+        "Catppuccin Mocha" => build(
+            [
+                0x45475a, 0xf38ba8, 0xa6e3a1, 0xf9e2af, 0x89b4fa, 0xf5c2e7, 0x94e2d5, 0xbac2de, //
+                0x585b70, 0xf38ba8, 0xa6e3a1, 0xf9e2af, 0x89b4fa, 0xf5c2e7, 0x94e2d5, 0xa6adc8,
+            ],
+            0x1e1e2e,
+            0xcdd6f4,
+            0xf5e0dc,
+            0x585b70,
+            [0xcba6f7, 0x11111b, 0x181825, 0xcdd6f4],
+        ),
+        "Gruvbox Dark" => build(
+            [
+                0x282828, 0xcc241d, 0x98971a, 0xd79921, 0x458588, 0xb16286, 0x689d6a, 0xa89984, //
+                0x928374, 0xfb4934, 0xb8bb26, 0xfabd2f, 0x83a598, 0xd3869b, 0x8ec07c, 0xebdbb2,
+            ],
+            0x282828,
+            0xebdbb2,
+            0xebdbb2,
+            0x504945,
+            [0xfabd2f, 0x282828, 0x3c3836, 0xebdbb2],
+        ),
+        "One Dark" => build(
+            [
+                0x282c34, 0xe06c75, 0x98c379, 0xe5c07b, 0x61afef, 0xc678dd, 0x56b6c2, 0xabb2bf, //
+                0x5c6370, 0xe06c75, 0x98c379, 0xe5c07b, 0x61afef, 0xc678dd, 0x56b6c2, 0xffffff,
+            ],
+            0x282c34,
+            0xabb2bf,
+            0x528bff,
+            0x3e4451,
+            [0x61afef, 0x282c34, 0x3e4451, 0xabb2bf],
+        ),
+        // Selección: `surface2`. Pestaña inactiva: `crust`, porque `overlay0` no llega a 4,5:1.
+        "Catppuccin Latte" => build(
+            [
+                0x5c5f77, 0xd20f39, 0x40a02b, 0xdf8e1d, 0x1e66f5, 0xea76cb, 0x179299, 0xacb0be, //
+                0x6c6f85, 0xd20f39, 0x40a02b, 0xdf8e1d, 0x1e66f5, 0xea76cb, 0x179299, 0xbcc0cc,
+            ],
+            0xeff1f5,
+            0x4c4f69,
+            0xdc8a78,
+            0xacb0be,
+            [0x8839ef, 0xeff1f5, 0xdce0e8, 0x4c4f69],
+        ),
+        // Texto: `base01`. El oficial, `base00`, se queda en 4,1:1 sobre `base3`.
+        "Solarized Light" => build(
+            [
+                0x073642, 0xdc322f, 0x859900, 0xb58900, 0x268bd2, 0xd33682, 0x2aa198, 0xeee8d5, //
+                0x002b36, 0xcb4b16, 0x586e75, 0x657b83, 0x839496, 0x6c71c4, 0x93a1a1, 0xfdf6e3,
+            ],
+            0xfdf6e3,
+            0x586e75,
+            0x586e75,
+            0xeee8d5,
+            [0x586e75, 0xfdf6e3, 0xeee8d5, 0x073642],
+        ),
+        _ => return None,
+    })
+}
+
+/// Luminancia relativa de WCAG 2.
+fn luminance(c: Rgb) -> f64 {
+    let lin = |v: u8| {
+        let v = v as f64 / 255.0;
+        if v <= 0.03928 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+    };
+    0.2126 * lin(c[0]) + 0.7152 * lin(c[1]) + 0.0722 * lin(c[2])
+}
+
+/// Relación de contraste de WCAG 2, de 1 a 21.
+pub fn contrast(a: Rgb, b: Rgb) -> f64 {
+    let (la, lb) = (luminance(a), luminance(b));
+    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+}
+
+pub fn is_light(t: &Theme) -> bool {
+    luminance(t.background) > 0.5
+}
+
+/// `a` mezclado con `b` en proporción `k` (0: `a`, 1: `b`).
+pub fn mix(a: Rgb, b: Rgb, k: f32) -> Rgb {
+    std::array::from_fn(|i| (a[i] as f32 + (b[i] as f32 - a[i] as f32) * k).round() as u8)
+}
+
+fn c32(c: Rgb) -> egui::Color32 {
+    egui::Color32::from_rgb(c[0], c[1], c[2])
+}
+
+/// Colores de egui (menús, barra lateral, botones) derivados del tema: oscuros o claros según el fondo.
+pub fn visuals(t: &Theme) -> egui::Visuals {
+    let (bg, fg) = (t.background, t.foreground);
+    let mut v = if is_light(t) { egui::Visuals::light() } else { egui::Visuals::dark() };
+    v.panel_fill = c32(mix(bg, fg, 0.04));
+    v.window_fill = c32(mix(bg, fg, 0.06));
+    v.faint_bg_color = c32(mix(bg, fg, 0.03));
+    v.extreme_bg_color = c32(mix(bg, fg, 0.08));
+    v.window_stroke.color = c32(mix(bg, fg, 0.2));
+    v.selection.bg_fill = c32(t.selection_bg);
+    v.selection.stroke.color = c32(fg);
+    v.hyperlink_color = c32(t.ansi[4]);
+    let w = &mut v.widgets;
+    w.noninteractive.fg_stroke.color = c32(fg);
+    w.noninteractive.bg_stroke.color = c32(mix(bg, fg, 0.15));
+    for (state, k) in [(&mut w.inactive, 0.10), (&mut w.hovered, 0.18), (&mut w.active, 0.26), (&mut w.open, 0.14)] {
+        state.bg_fill = c32(mix(bg, fg, k));
+        state.weak_bg_fill = c32(mix(bg, fg, k));
+        state.fg_stroke.color = c32(fg);
+    }
+    v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn todos_los_nombres_tienen_tema_y_noctalia_es_el_de_por_defecto() {
+        for n in NAMES {
+            assert!(by_name(n).is_some(), "{n}");
+        }
+        assert_eq!(by_name("noctalia").unwrap().background, Theme::default().background);
+        assert!(by_name("no existe").is_none());
+    }
+
+    #[test]
+    fn texto_y_pestanas_tienen_contraste_wcag_aa() {
+        for n in NAMES {
+            let t = by_name(n).unwrap();
+            // La selección es un fondo de paso: basta con 3:1.
+            for (que, a, b, min) in [
+                ("texto", t.foreground, t.background, 4.5),
+                ("pestaña activa", t.active_tab_fg, t.active_tab_bg, 4.5),
+                ("pestaña inactiva", t.inactive_tab_fg, t.inactive_tab_bg, 4.5),
+                ("texto sobre selección", t.foreground, t.selection_bg, 3.0),
+            ] {
+                let r = contrast(a, b);
+                assert!(r >= min, "{n}: {que} {r:.2}:1");
+            }
+        }
+    }
+
+    #[test]
+    fn claros_y_oscuros() {
+        let claros: Vec<_> = NAMES.into_iter().filter(|n| is_light(&by_name(n).unwrap())).collect();
+        assert_eq!(claros, ["Catppuccin Latte", "Solarized Light"]);
+        assert!(visuals(&by_name("Nord").unwrap()).dark_mode);
+        assert!(!visuals(&by_name("Catppuccin Latte").unwrap()).dark_mode);
+    }
+
+    #[test]
+    fn contraste_de_referencia() {
+        assert!((contrast([0, 0, 0], [255, 255, 255]) - 21.0).abs() < 1e-9);
+        assert_eq!(mix([0, 0, 0], [200, 100, 50], 0.5), [100, 50, 25]);
+    }
+}

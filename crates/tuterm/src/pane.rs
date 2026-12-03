@@ -12,7 +12,7 @@ use alacritty_terminal::vte::ansi;
 use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum PaneEvent {
@@ -34,8 +34,8 @@ pub struct Listener {
     notify: Arc<dyn Fn(PaneEvent) + Send + Sync>,
     /// Canal al hilo de E/S. Se rellena después de crear el `Term`, que necesita el `Listener` antes.
     pty: Arc<OnceLock<EventLoopSender>>,
-    /// Índices de alacritty: 0..=255 paleta, 256 texto, 257 fondo, 258 cursor.
-    colors: Arc<Vec<Rgb>>,
+    /// Índices de alacritty: 0..=255 paleta, 256 texto, 257 fondo, 258 cursor. `Pane::set_theme` la cambia.
+    colors: Arc<RwLock<Vec<Rgb>>>,
 }
 
 impl Listener {
@@ -58,7 +58,8 @@ impl EventListener for Listener {
             Event::ClipboardStore(_, text) => (self.notify)(PaneEvent::ClipboardStore(id, text)),
             Event::PtyWrite(text) => self.reply(text),
             Event::ColorRequest(index, format) => {
-                if let Some(&[r, g, b]) = self.colors.get(index) {
+                let rgb = self.colors.read().ok().and_then(|c| c.get(index).copied());
+                if let Some([r, g, b]) = rgb {
                     self.reply(format(ansi::Rgb { r, g, b }));
                 }
             }
@@ -96,6 +97,8 @@ pub struct Pane {
     /// Directorio donde se lanzó. Las pestañas y divisiones nuevas arrancan aquí.
     pub cwd: PathBuf,
     pty: EventLoopSender,
+    /// La misma paleta que tiene el `Listener`.
+    colors: Arc<RwLock<Vec<Rgb>>>,
 }
 
 /// 256 colores de la paleta (16 del tema + cubo 6×6×6 + grises) y luego texto, fondo y cursor.
@@ -134,7 +137,7 @@ impl Pane {
             id,
             notify: Arc::new(notify),
             pty: Arc::new(OnceLock::new()),
-            colors: Arc::new(palette(theme)),
+            colors: Arc::new(RwLock::new(palette(theme))),
         };
         let config = Config { scrolling_history: scrollback, ..Default::default() };
         let term = Arc::new(FairMutex::new(Term::new(
@@ -166,7 +169,15 @@ impl Pane {
         let tx = event_loop.channel();
         let _ = listener.pty.set(tx.clone());
         event_loop.spawn();
-        Ok(Pane { term, session_id: None, title: String::new(), label, cwd: cwd.to_path_buf(), pty: tx })
+        let colors = listener.colors.clone();
+        Ok(Pane { term, session_id: None, title: String::new(), label, cwd: cwd.to_path_buf(), pty: tx, colors })
+    }
+
+    /// Cambia los colores con los que el panel responde a OSC 10/11/12 y a OSC 4.
+    pub fn set_theme(&self, theme: &Theme) {
+        if let Ok(mut c) = self.colors.write() {
+            *c = palette(theme);
+        }
     }
 
     pub fn write(&self, bytes: Vec<u8>) {
@@ -263,6 +274,15 @@ mod tests {
         let (p, rx) = spawn(&["sh", "-c", "stty raw -echo; printf '\\033]11;?\\007'; dd bs=1 count=24 2>/dev/null | od -c | head -2"]);
         wait_exit(&rx);
         assert!(p.visible_text().contains("2   8   2   8"), "{:?}", p.visible_text());
+    }
+
+    #[test]
+    fn panel_abierto_responde_con_el_tema_nuevo() {
+        // El tema cambia antes de que el proceso pregunte: la respuesta trae el fondo de Nord (#2e3440).
+        let (p, rx) = spawn(&["sh", "-c", "stty raw -echo; sleep 0.5; printf '\\033]11;?\\007'; dd bs=1 count=24 2>/dev/null | od -c | head -2"]);
+        p.set_theme(&crate::themes::by_name("Nord").unwrap());
+        wait_exit(&rx);
+        assert!(p.visible_text().contains("2   e   2   e"), "{:?}", p.visible_text());
     }
 
     #[test]
