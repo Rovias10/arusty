@@ -103,7 +103,7 @@ impl TermResources {
     }
 
     fn segments(&mut self, cells: &[Cell]) -> Vec<Segment> {
-        // Los caracteres de la fuente principal en columnas seguidas van juntos; cualquier otro va solo en su
+        // Los caracteres de la fuente principal van juntos (ver `split_runs`); cualquier otro va solo en su
         // columna, porque la fuente de respaldo que lo dibuja puede tener otro ancho que la principal.
         // Se saca de `self` mientras se maqueta: `shape` necesita `&mut self`.
         let coverage = std::mem::take(&mut self.coverage);
@@ -111,21 +111,11 @@ impl TermResources {
             c.extra.is_none() && !c.wide && (c.ch.is_ascii() || coverage.binary_search(&(c.ch as u32)).is_ok())
         };
         let mut out = vec![];
-        let mut i = 0;
-        while i < cells.len() {
-            let start = i;
-            if simple(&cells[i]) {
-                // Los espacios vacíos no vienen en el `Snapshot`: el tramo sigue por encima de los huecos
-                // y `shape` los rellena. Cortar en cada hueco partía cada fila en una maquetación por palabra.
-                while i + 1 < cells.len() && simple(&cells[i + 1]) {
-                    i += 1;
-                }
-            }
+        for (start, end) in split_runs(cells, simple) {
             // Lo que cubre la fuente principal va con `Shaping::Basic`: 20 µs por fila de ASCII frente a 545 µs
             // con `Advanced` (cosmic-text 0.19). Basic no busca fuentes de respaldo, y aquí no hace falta.
             let shaping = if simple(&cells[start]) { Shaping::Basic } else { Shaping::Advanced };
-            out.push(Segment { col: cells[start].col, buffer: self.shape(&cells[start..=i], shaping) });
-            i += 1;
+            out.push(Segment { col: cells[start].col, buffer: self.shape(&cells[start..=end], shaping) });
         }
         self.coverage = coverage;
         out
@@ -158,6 +148,25 @@ impl TermResources {
         b.shape_until_scroll(&mut self.font_system, false);
         b
     }
+}
+
+/// Tramos `(primera, última)` de índices de `cells` que se maquetan juntos. Las celdas `simple` seguidas van
+/// en un tramo aunque haya huecos de columnas entre ellas (los espacios vacíos no vienen en el `Snapshot`);
+/// cualquier otra celda va sola.
+fn split_runs(cells: &[Cell], simple: impl Fn(&Cell) -> bool) -> Vec<(usize, usize)> {
+    let mut runs = vec![];
+    let mut i = 0;
+    while i < cells.len() {
+        let start = i;
+        if simple(&cells[i]) {
+            while i + 1 < cells.len() && simple(&cells[i + 1]) {
+                i += 1;
+            }
+        }
+        runs.push((start, i));
+        i += 1;
+    }
+    runs
 }
 
 /// Pinta el texto de un panel. `origin_px` es la esquina superior izquierda del panel en píxeles físicos.
@@ -242,5 +251,30 @@ impl CallbackTrait for TermCallback {
         if let Err(e) = pane.renderer.render(&res.atlas, &res.viewport, pass) {
             eprintln!("aviso: glyphon no pudo pintar el texto: {e}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cell(col: u16, ch: char) -> Cell {
+        Cell { col, ch, extra: None, fg: [0; 3], bg: [0; 3], bold: false, italic: false, underline: false, wide: false }
+    }
+
+    #[test]
+    fn tramos_cruzan_huecos_y_cortan_en_caracteres_de_respaldo() {
+        // «ls  -la ⏺ ok»: los espacios no vienen en el Snapshot; `⏺` no está en la fuente principal.
+        let cells = [cell(0, 'l'), cell(1, 's'), cell(4, '-'), cell(5, 'l'), cell(6, 'a'), cell(8, '⏺'), cell(10, 'o'), cell(11, 'k')];
+        let covered = |c: &Cell| c.ch != '⏺';
+        assert_eq!(split_runs(&cells, covered), [(0, 4), (5, 5), (6, 7)]);
+    }
+
+    #[test]
+    fn ancho_doble_va_solo() {
+        let mut wide = cell(2, '漢');
+        wide.wide = true;
+        let cells = [cell(0, 'a'), wide, cell(4, 'b')];
+        assert_eq!(split_runs(&cells, |c| !c.wide), [(0, 0), (1, 1), (2, 2)]);
     }
 }
