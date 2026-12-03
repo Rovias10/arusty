@@ -39,6 +39,8 @@ pub enum UserEvent {
     Hook(crate::live::HookEvent),
     /// Se pulsó «Abrir» en la notificación de esa sesión.
     Focus(String),
+    /// El hilo de lectura de transcripts encontró sesiones interrumpidas con Esc: `(sesión, since)`.
+    Interrupted(Vec<(String, u64)>),
 }
 
 struct Gfx {
@@ -97,6 +99,8 @@ pub struct App {
     pub live: crate::live::LiveStates,
     /// Próxima comprobación de PID vivos y de interrupciones.
     next_live_check: Instant,
+    /// Lista de sesiones vigiladas hacia el hilo que lee sus transcripts (se crea en `resumed`).
+    tail_tx: Option<std::sync::mpsc::Sender<Vec<(String, PathBuf, u64)>>>,
     /// Última notificación de cada sesión, para no mandar más de una cada 30 s.
     notified: HashMap<String, Instant>,
     /// Tiempos de la barra lateral, de los paneles y del mapa de agentes en el frame en curso, para el perfil.
@@ -200,6 +204,7 @@ pub fn run(mut config: Config, first_command: Vec<String>, db: PathBuf) -> Resul
             live
         },
         next_live_check: Instant::now(),
+        tail_tx: None,
         notified: HashMap::new(),
         stage_ms: [0.0; 3],
         settings,
@@ -1374,6 +1379,12 @@ impl App {
                 }
             }
         }
+        // Una sesión que corre o espera un permiso puede interrumpirse sin aviso: se vigila pronto.
+        use crate::live::{Status, WaitReason};
+        let now = SystemTime::now();
+        if matches!(self.live.status(&e.session, now, now), Status::Running { .. } | Status::Waiting(WaitReason::Permission(_))) {
+            self.next_live_check = self.next_live_check.min(Instant::now() + Duration::from_secs(1));
+        }
         self.notify_if_waiting(&e.session);
         self.redraw();
     }
@@ -1406,7 +1417,7 @@ impl App {
         });
     }
 
-    /// Cierra las sesiones cuyo proceso murió y pasa a «tu turno» las interrumpidas con Esc.
+    /// Cierra las sesiones cuyo proceso murió y pide al hilo que lea los transcripts de las vigiladas.
     /// Devuelve `true` si cambió algún estado.
     fn check_live(&mut self) -> bool {
         if self.visor_visible
@@ -1414,15 +1425,32 @@ impl App {
         {
             v.check_file();
         }
-        let mut changed = self.live.check_pids(|p| Path::new(&format!("/proc/{p}")).exists());
-        for session in self.live.running_sessions() {
-            let tail = self.live.transcript_of(&session).and_then(|t| crate::live::read_tail(Path::new(t)));
-            if tail.as_deref().is_some_and(crate::live::interrupted) {
-                self.live.mark_interrupted(&session);
-                changed = true;
-            }
+        let changed = self.live.check_pids(|p| Path::new(&format!("/proc/{p}")).exists());
+        let watched = self.live.watched();
+        if !watched.is_empty()
+            && let Some(tx) = &self.tail_tx
+        {
+            let _ = tx.send(watched);
         }
         changed
+    }
+
+    /// Hilo que lee los transcripts de las sesiones vigiladas. Si se acumulan listas, lee solo la última.
+    fn spawn_tail_reader(&mut self) {
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<(String, PathBuf, u64)>>();
+        self.tail_tx = Some(tx);
+        let proxy = Mutex::new(self.proxy.clone());
+        std::thread::spawn(move || {
+            while let Ok(mut list) = rx.recv() {
+                while let Ok(newer) = rx.try_recv() {
+                    list = newer;
+                }
+                let done = crate::live::interrupted_sessions(&list);
+                if !done.is_empty() {
+                    let _ = proxy.lock().map(|p| p.send_event(UserEvent::Interrupted(done)));
+                }
+            }
+        });
     }
 
     /// El ratón está sobre los paneles y no sobre una ventana o menú de egui.
@@ -1514,7 +1542,7 @@ impl ApplicationHandler<UserEvent> for App {
         use winit::event_loop::ControlFlow;
         let now = Instant::now();
         if now >= self.next_live_check {
-            self.next_live_check = now + Duration::from_secs(2);
+            self.next_live_check = now + Duration::from_secs(if self.live.watched().is_empty() { 2 } else { 1 });
             if self.check_live() {
                 self.redraw();
             }
@@ -1551,6 +1579,7 @@ impl ApplicationHandler<UserEvent> for App {
             std::thread::spawn(move || crate::live::prune_before(&dir, Duration::from_secs(7 * 86400), SystemTime::now()));
         }
         self.hook_socket = self.listen_hooks();
+        self.spawn_tail_reader();
         let proxy = Mutex::new(self.proxy.clone());
         self.sidebar = Some(Sidebar::new(self.db.clone(), move || {
             let _ = proxy.lock().map(|p| p.send_event(UserEvent::Sessions));
@@ -1596,6 +1625,16 @@ impl ApplicationHandler<UserEvent> for App {
                 return self.redraw();
             }
             UserEvent::Hook(e) => return self.on_hook(e),
+            UserEvent::Interrupted(list) => {
+                let mut changed = false;
+                for (session, since) in list {
+                    changed |= self.live.mark_interrupted(&session, since);
+                }
+                if changed {
+                    self.redraw();
+                }
+                return;
+            }
             UserEvent::Focus(session) => {
                 if let Some(w) = self.window() {
                     w.focus_window();

@@ -317,7 +317,6 @@ pub enum LiveKey {
 struct Entry {
     status: Status,
     pid: Option<u32>,
-    #[allow(dead_code)] // lo leerán los arreglos de estado de las tareas siguientes
     since: u64,
 }
 
@@ -409,10 +408,6 @@ impl LiveStates {
         }
     }
 
-    pub fn transcript_of(&self, session: &str) -> Option<&str> {
-        self.transcripts.get(session).map(String::as_str)
-    }
-
     pub fn status(&self, session: &str, last_activity: SystemTime, now: SystemTime) -> Status {
         match self.sessions.get(session) {
             Some(entry) => entry.status.clone(),
@@ -464,16 +459,27 @@ impl LiveStates {
         true
     }
 
-    /// Claude Code no lanza `Stop` al interrumpir con Esc: si el transcript lo dice, pasa a tu turno.
-    pub fn mark_interrupted(&mut self, session: &str) {
-        if let Some(Entry { status: Status::Running { .. }, pid, .. }) = self.sessions.get(session) {
-            let pid = *pid;
-            self.set(session, Status::Waiting(WaitReason::YourTurn), pid, now_ms(), "transcript");
-        }
+    /// Sesiones en `Running` o `Waiting(Permission)` con transcript conocido: `(sesión, transcript, since)`.
+    pub fn watched(&self) -> Vec<(String, PathBuf, u64)> {
+        self.sessions
+            .iter()
+            .filter(|(_, e)| matches!(e.status, Status::Running { .. } | Status::Waiting(WaitReason::Permission(_))))
+            .filter_map(|(k, e)| Some((k.clone(), PathBuf::from(self.transcripts.get(k)?), e.since)))
+            .collect()
     }
 
-    pub fn running_sessions(&self) -> Vec<String> {
-        self.sessions.iter().filter(|(_, e)| matches!(e.status, Status::Running { .. })).map(|(k, _)| k.clone()).collect()
+    /// Claude Code no lanza `Stop` al interrumpir con Esc: pasa a tu turno si el transcript lo dice.
+    /// Solo actúa si el estado sigue siendo el de `since`: un evento posterior descarta la lectura.
+    pub fn mark_interrupted(&mut self, session: &str, since: u64) -> bool {
+        let Some(Entry { status: Status::Running { .. } | Status::Waiting(WaitReason::Permission(_)), pid, since: s }) = self.sessions.get(session) else {
+            return false;
+        };
+        if *s != since {
+            return false;
+        }
+        let pid = *pid;
+        self.set(session, Status::Waiting(WaitReason::YourTurn), pid, now_ms(), "transcript");
+        true
     }
 
     #[cfg(test)]
@@ -519,6 +525,18 @@ pub fn should_notify(reason: &WaitReason, has_pane: bool, window_focused: bool, 
 /// «Claude needs your permission to use Bash» → «Bash». El hook `PermissionRequest` ya trae la herramienta.
 pub fn permission_label(detail: &str) -> &str {
     detail.rsplit_once(" to use ").map_or(detail, |(_, tool)| tool)
+}
+
+/// De las sesiones vigiladas, las que el transcript marca como interrumpidas con Esc después de `since`.
+/// Hace E/S: la llama un hilo, no el bucle principal.
+pub fn interrupted_sessions(list: &[(String, PathBuf, u64)]) -> Vec<(String, u64)> {
+    list.iter()
+        .filter(|(_, path, since)| {
+            let modified = std::fs::metadata(path).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok());
+            modified.is_some_and(|d| d.as_millis() as u64 > *since) && read_tail(path).is_some_and(|t| interrupted(&t))
+        })
+        .map(|(s, _, since)| (s.clone(), *since))
+        .collect()
 }
 
 /// La última línea del usuario en este final de transcript es una interrupción con Esc.
@@ -893,10 +911,46 @@ mod tests {
         assert!(!interrupted(r#"{"type":"user","message":{"content":"hola"}}"#));
         let mut l = LiveStates::default();
         l.apply(&ev_at("s1", Kind::Tool, 7, Some("Bash ls")));
-        assert_eq!(l.running_sessions(), ["s1"]);
-        l.mark_interrupted("s1");
+        assert!(l.mark_interrupted("s1", 5));
         let now = SystemTime::now();
         assert_eq!(l.status("s1", now, now), Status::Waiting(WaitReason::YourTurn));
+    }
+
+    const ASSISTANT: &str = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash"}]}}"#;
+    const ESC: &str = r#"{"type":"user","message":{"role":"user","content":[{"type":"text","text":"[Request interrupted by user for tool use]"}]}}"#;
+
+    fn ev_t(kind: Kind, detail: Option<&str>, at: u64, transcript: &Path) -> HookEvent {
+        HookEvent { at, transcript: Some(transcript.display().to_string()), detail: detail.map(String::from), ..ev_at("s1", kind, 7, None) }
+    }
+
+    #[test]
+    fn fila3_interrupcion_en_transcript_desde_permiso() {
+        let t = tmp("fila3").join("t.jsonl");
+        std::fs::write(&t, format!("{ASSISTANT}\n")).unwrap();
+        let mut l = LiveStates::default();
+        l.apply(&ev_t(Kind::Permission, Some("Bash"), 1_000, &t));
+        assert_eq!(l.watched(), [("s1".to_string(), t.clone(), 1_000)]);
+        assert!(interrupted_sessions(&l.watched()).is_empty(), "sin línea de Esc no hay interrupción");
+        std::fs::write(&t, format!("{ASSISTANT}\n{ESC}\n")).unwrap();
+        assert_eq!(interrupted_sessions(&l.watched()), [("s1".to_string(), 1_000)]);
+        assert!(l.mark_interrupted("s1", 1_000));
+        let now = SystemTime::now();
+        assert_eq!(l.status("s1", now, now), Status::Waiting(WaitReason::YourTurn));
+        assert!(l.watched().is_empty());
+    }
+
+    #[test]
+    fn interrupcion_vieja_no_cuenta() {
+        let t = tmp("vieja").join("t.jsonl");
+        std::fs::write(&t, format!("{ASSISTANT}\n{ESC}\n")).unwrap();
+        let mut l = LiveStates::default();
+        l.apply(&ev_t(Kind::Prompt, None, now_ms() + 60_000, &t));
+        assert!(interrupted_sessions(&l.watched()).is_empty(), "el transcript es anterior al evento");
+        // Un evento posterior a la petición de lectura descarta el resultado.
+        l.apply(&ev_t(Kind::Tool, Some("Bash ls"), now_ms() + 61_000, &t));
+        assert!(!l.mark_interrupted("s1", now_ms() + 60_000));
+        let now = SystemTime::now();
+        assert_eq!(l.status("s1", now, now), Status::Running { action: Some("Bash ls".into()) });
     }
 
     #[test]

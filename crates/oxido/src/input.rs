@@ -23,7 +23,7 @@ pub fn live_key(key: &Key, mods: Mods) -> Option<crate::live::LiveKey> {
     use crate::live::LiveKey;
     match key {
         Key::Named(NamedKey::Escape) if !mods.ctrl && !mods.alt && !mods.shift => Some(LiveKey::Interrupt),
-        Key::Named(NamedKey::Enter) => Some(LiveKey::Answer),
+        Key::Named(NamedKey::Enter) if !mods.ctrl && !mods.alt && !mods.shift => Some(LiveKey::Answer),
         Key::Character(_) if !mods.ctrl && !mods.alt => Some(LiveKey::Answer),
         _ => None,
     }
@@ -185,6 +185,8 @@ mod tests {
         assert_eq!(live_key(&Key::Named(NamedKey::Escape), NONE), Some(LiveKey::Interrupt));
         assert_eq!(live_key(&Key::Named(NamedKey::Enter), NONE), Some(LiveKey::Answer));
         assert_eq!(live_key(&ch("1"), NONE), Some(LiveKey::Answer));
+        assert_eq!(live_key(&Key::Named(NamedKey::Enter), SHIFT), None, "Shift+Enter inserta un salto de línea");
+        assert_eq!(live_key(&Key::Named(NamedKey::Enter), ALT), None, "Alt+Enter inserta un salto de línea");
         for k in [NamedKey::ArrowUp, NamedKey::ArrowDown, NamedKey::Tab, NamedKey::Shift, NamedKey::Control, NamedKey::PageDown] {
             assert_eq!(live_key(&Key::Named(k), NONE), None, "{k:?} solo navega");
         }
