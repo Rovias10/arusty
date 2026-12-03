@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Kind {
@@ -199,18 +199,24 @@ const STALE: Duration = Duration::from_secs(3600);
 pub struct LiveStates {
     sessions: HashMap<String, (Status, Option<u32>)>,
     transcripts: HashMap<String, String>,
+    /// Sube con cada cambio de estado: la barra lateral solo recalcula cuando cambia.
+    version: u64,
     /// Sesión actual de cada proceso de agente. `/clear` cambia la sesión sin cambiar el proceso.
     by_pid: HashMap<u32, String>,
 }
 
 impl LiveStates {
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+
     pub fn apply(&mut self, e: &HookEvent) {
-        if let Some(pid) = e.pid {
-            if let Some(old) = self.by_pid.insert(pid, e.session.clone()).filter(|old| *old != e.session)
-                && let Some(entry) = self.sessions.get_mut(&old)
-            {
-                entry.0 = Status::Closed;
-            }
+        self.version += 1;
+        if let Some(pid) = e.pid
+            && let Some(old) = self.by_pid.insert(pid, e.session.clone()).filter(|old| *old != e.session)
+            && let Some(entry) = self.sessions.get_mut(&old)
+        {
+            entry.0 = Status::Closed;
         }
         let status = match e.kind {
             Kind::Prompt | Kind::ToolDone => Status::Running { action: None },
@@ -246,6 +252,7 @@ impl LiveStates {
                 changed = true;
             }
         }
+        self.version += changed as u64;
         changed
     }
 
@@ -267,6 +274,7 @@ impl LiveStates {
     pub fn mark_interrupted(&mut self, session: &str) {
         if let Some((status @ Status::Running { .. }, _)) = self.sessions.get_mut(session) {
             *status = Status::Waiting(WaitReason::YourTurn);
+            self.version += 1;
         }
     }
 
@@ -274,6 +282,7 @@ impl LiveStates {
         self.sessions.iter().filter(|(_, (s, _))| matches!(s, Status::Running { .. })).map(|(k, _)| k.clone()).collect()
     }
 
+    #[cfg(test)]
     pub fn pid_session(&self, pid: u32) -> Option<&str> {
         self.by_pid.get(&pid).map(String::as_str)
     }
@@ -304,6 +313,18 @@ pub fn read_tail(path: &Path) -> Option<String> {
     let mut buf = vec![];
     f.read_to_end(&mut buf).ok()?;
     Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+/// Notificar al pasar a «Esperando»: solo sesiones con panel en Óxido; un permiso siempre, el fin de turno
+/// solo con la ventana sin foco; como mucho una notificación por sesión cada 30 s.
+pub fn should_notify(reason: &WaitReason, has_pane: bool, window_focused: bool, last: Option<Instant>, now: Instant) -> bool {
+    let recent = last.is_some_and(|t| now.duration_since(t) < Duration::from_secs(30));
+    has_pane && !recent && (matches!(reason, WaitReason::Permission(_)) || !window_focused)
+}
+
+/// «Claude needs your permission to use Bash» → «Bash». El hook `PermissionRequest` ya trae la herramienta.
+pub fn permission_label(detail: &str) -> &str {
+    detail.rsplit_once(" to use ").map_or(detail, |(_, tool)| tool)
 }
 
 /// La última línea del usuario en este final de transcript es una interrupción con Esc.
@@ -508,6 +529,26 @@ mod tests {
         assert!(descends_from(100, 100, &root));
         assert!(!descends_from(400, 100, &root));
         assert!(!descends_from(999, 100, &root), "un PID que no existe no desciende de nada");
+    }
+
+
+    #[test]
+    fn cuando_notificar() {
+        let now = Instant::now();
+        let perm = WaitReason::Permission("Bash".into());
+        let turn = WaitReason::YourTurn;
+        assert!(should_notify(&perm, true, true, None, now), "permiso: siempre, aunque mires Óxido");
+        assert!(!should_notify(&turn, true, true, None, now), "tu turno con la ventana enfocada: no");
+        assert!(should_notify(&turn, true, false, None, now));
+        assert!(!should_notify(&perm, false, false, None, now), "sesión sin panel en Óxido: no");
+        assert!(!should_notify(&perm, true, false, Some(now - Duration::from_secs(10)), now), "como mucho una cada 30 s");
+        assert!(should_notify(&perm, true, false, Some(now - Duration::from_secs(31)), now));
+    }
+
+    #[test]
+    fn texto_del_permiso() {
+        assert_eq!(permission_label("Claude needs your permission to use Bash"), "Bash");
+        assert_eq!(permission_label("Edit"), "Edit");
     }
 
 }

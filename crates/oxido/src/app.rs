@@ -22,7 +22,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use winit::application::ApplicationHandler;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, NamedKey};
@@ -36,6 +36,8 @@ pub enum UserEvent {
     Sessions,
     /// Evento de un hook de Claude Code o de Codex, recibido por el socket.
     Hook(crate::live::HookEvent),
+    /// Se pulsó «Abrir» en la notificación de esa sesión.
+    Focus(String),
 }
 
 struct Gfx {
@@ -94,6 +96,8 @@ pub struct App {
     pub live: crate::live::LiveStates,
     /// Próxima comprobación de PID vivos y de interrupciones.
     next_live_check: Instant,
+    /// Última notificación de cada sesión, para no mandar más de una cada 30 s.
+    notified: HashMap<String, Instant>,
     /// Tiempos de la barra lateral, de los paneles y del mapa de agentes en el frame en curso, para el perfil.
     stage_ms: [f32; 3],
     /// Ajustes del menú «Apariencia» (tabla `settings`). `None` si la base de datos no se abrió.
@@ -180,6 +184,7 @@ pub fn run(mut config: Config, first_command: Vec<String>, db: PathBuf) -> Resul
         next_repaint: None,
         live: crate::live::LiveStates::default(),
         next_live_check: Instant::now(),
+        notified: HashMap::new(),
         stage_ms: [0.0; 3],
         settings,
         font_families: vec![],
@@ -770,6 +775,19 @@ impl App {
         }
     }
 
+    /// Color del punto de estado de una pestaña: corriendo (color del agente), esperando (ámbar) o nada.
+    fn tab_status_color(&self, tab: &Tab) -> Option<Color32> {
+        use crate::live::Status;
+        let p = self.panes.get(&tab.focus)?;
+        let session = p.session_id.as_deref()?;
+        let now = SystemTime::now();
+        match self.live.status(session, now, now) {
+            Status::Running { .. } => Some(crate::sidebar::agent_color(stats::Agent::Claude)),
+            Status::Waiting(_) => Some(crate::sidebar::WAIT),
+            _ => None,
+        }
+    }
+
     /// Da el foco al panel que ejecuta la sesión `id`. Devuelve `false` si no hay ninguno.
     pub fn focus_session(&mut self, id: &str) -> bool {
         for (ti, tab) in self.tabs.iter_mut().enumerate() {
@@ -882,6 +900,10 @@ impl App {
                 };
                 let text = egui::RichText::new(cut(&self.tab_title(tab), 28)).color(color(fg));
                 let r = ui.add(egui::Button::new(text).fill(color(bg)).corner_radius(4.0));
+                // Punto de estado de la sesión del panel con foco, dentro de la pestaña a la izquierda.
+                if let Some(dot) = self.tab_status_color(tab) {
+                    ui.painter().circle_filled(egui::pos2(r.rect.min.x + 1.0, r.rect.min.y + 1.0), 3.5, dot);
+                }
                 if r.clicked() {
                     select = Some(i);
                 }
@@ -916,7 +938,7 @@ impl App {
                 egui::Panel::left("sesiones")
                     .exact_size(270.0)
                     .frame(egui::Frame::NONE.fill(fill).inner_margin(egui::Margin::symmetric(8, 4)))
-                    .show(ui, |ui| action = sb.ui(ui, &open));
+                    .show(ui, |ui| action = sb.ui(ui, &open, &self.live));
             }
             self.stage_ms[0] = crate::profile::ms(t);
             if let Some(a) = action {
@@ -1208,7 +1230,36 @@ impl App {
                 }
             }
         }
+        self.notify_if_waiting(&e.session);
         self.redraw();
+    }
+
+    /// Notificación de KDE cuando una sesión con panel en Óxido pasa a esperar al usuario.
+    fn notify_if_waiting(&mut self, session: &str) {
+        use crate::live::{Status, WaitReason};
+        let now = SystemTime::now();
+        let Status::Waiting(reason) = self.live.status(session, now, now) else { return };
+        let has_pane = self.panes.values().any(|p| p.session_id.as_deref() == Some(session));
+        let at = Instant::now();
+        if !crate::live::should_notify(&reason, has_pane, self.focused, self.notified.get(session).copied(), at) {
+            return;
+        }
+        self.notified.insert(session.to_string(), at);
+        let title = self.sidebar.as_ref().and_then(|sb| sb.title_of(session)).unwrap_or("Sesión").to_string();
+        let body = match &reason {
+            WaitReason::Permission(d) => format!("Pide permiso: {}", crate::live::permission_label(d)),
+            WaitReason::YourTurn => "Ha terminado su turno".to_string(),
+        };
+        let (proxy, session) = (Mutex::new(self.proxy.clone()), session.to_string());
+        // `notify-send -A` espera a que se pulse o se cierre la notificación: va en su propio hilo.
+        std::thread::spawn(move || {
+            let out = std::process::Command::new("notify-send")
+                .args(["-a", "Óxido", "-i", "oxido", "-A", "abrir=Abrir", &title, &body])
+                .output();
+            if out.is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "abrir") {
+                let _ = proxy.lock().map(|p| p.send_event(UserEvent::Focus(session)));
+            }
+        });
     }
 
     /// Cierra las sesiones cuyo proceso murió y pasa a «tu turno» las interrumpidas con Esc.
@@ -1374,6 +1425,13 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Pane(e) => e,
             UserEvent::Sessions => return self.redraw(),
             UserEvent::Hook(e) => return self.on_hook(e),
+            UserEvent::Focus(session) => {
+                if let Some(w) = self.window() {
+                    w.focus_window();
+                }
+                self.focus_session(&session);
+                return self.redraw();
+            }
         };
         if std::env::var_os("OXIDO_DEBUG_FRAMES").is_some() {
             eprintln!("evento: {event:?}");

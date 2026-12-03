@@ -2,6 +2,7 @@
 //! Un hilo aparte relee los transcripts cada 2 s; la interfaz solo pinta la última lista recibida.
 
 use crate::sessions::{Discovery, Roots, Session};
+use crate::live::{LiveStates, Status, WaitReason};
 use crate::store::Store;
 use crate::usage::PlanUsage;
 use egui::{Color32, RichText};
@@ -70,6 +71,14 @@ pub struct Sidebar {
     query: String,
     /// Sección «Archivadas» al final de la lista desplegada. Empieza desplegada.
     archived_open: bool,
+    /// Sesiones que esperan al usuario: van primero en su grupo. Cambiar este conjunto reconstruye la lista.
+    waiting: HashSet<String>,
+    /// Estado en vivo de cada sesión en este frame (pieza 3).
+    status: HashMap<String, Status>,
+    /// Con qué se calculó `status`: versión de `LiveStates`, lista de sesiones y tramo de 30 s.
+    status_key: (u64, u64, u64),
+    /// Sube con cada lista de sesiones nueva.
+    sessions_version: u64,
     /// Uso del plan de Claude y de Codex; lo lee un hilo aparte.
     usage: UsageData,
     usage_rx: mpsc::Receiver<UsageData>,
@@ -169,6 +178,10 @@ impl Sidebar {
             choosing_projects: false,
             query: String::new(),
             archived_open: true,
+            waiting: HashSet::new(),
+            status: HashMap::new(),
+            status_key: (u64::MAX, 0, 0),
+            sessions_version: 0,
             usage: UsageData::default(),
             usage_rx,
             usage_ctl,
@@ -192,6 +205,7 @@ impl Sidebar {
         }
         while let Ok(list) = self.rx.try_recv() {
             self.sessions = list;
+            self.sessions_version += 1;
             self.dirty = true;
         }
         if self.expanded.is_none() && !self.sessions.is_empty() {
@@ -235,8 +249,23 @@ impl Sidebar {
     }
 
     /// Pinta la barra. `open_ids`: sesiones que ya tienen un panel en Óxido.
-    pub fn ui(&mut self, ui: &mut egui::Ui, open_ids: &HashSet<String>) -> Option<SidebarAction> {
+    pub fn ui(&mut self, ui: &mut egui::Ui, open_ids: &HashSet<String>, live: &LiveStates) -> Option<SidebarAction> {
         self.poll();
+        // El estado de ~1.000 sesiones solo se recalcula si llegó un evento, cambió la lista o pasaron 30 s
+        // (una sesión sin datos pasa a cerrada al cumplir 1 h sin actividad). Hacerlo en cada frame costaba 0,2 ms.
+        let now_live = SystemTime::now();
+        let bucket = now_live.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs() / 30);
+        let key = (live.version(), self.sessions_version, bucket);
+        if key != self.status_key {
+            self.status_key = key;
+            self.status = self.sessions.iter().map(|s| (s.id.clone(), live.status(&s.id, s.last_activity, now_live))).collect();
+            let waiting: HashSet<String> =
+                self.status.iter().filter(|(_, st)| matches!(st, Status::Waiting(_))).map(|(id, _)| id.clone()).collect();
+            if waiting != self.waiting {
+                self.waiting = waiting;
+                self.dirty = true;
+            }
+        }
         ui.add_space(6.0);
         let mut action = self.usage_ui(ui);
         ui.horizontal(|ui| {
@@ -272,7 +301,7 @@ impl Sidebar {
             let none = HashSet::new();
             let expanded = self.expanded.as_ref().unwrap_or(&none);
             self.items =
-                build_items(&self.sessions, &self.archived, &self.query, expanded, &self.shown, &self.aliases, self.archived_open);
+                build_items(&self.sessions, &self.archived, &self.query, expanded, &self.shown, &self.aliases, &self.waiting, self.archived_open);
             self.dirty = false;
         }
         let now = SystemTime::now();
@@ -530,8 +559,27 @@ impl Sidebar {
             let fill = if open { ui.visuals().selection.bg_fill.gamma_multiply(0.35) } else { ui.visuals().widgets.hovered.bg_fill };
             ui.painter().rect_filled(rect, 4.0, fill);
         }
-        // Icono del agente: un círculo con su color (las fuentes de egui no traen ✻ ni ◎).
-        ui.painter().circle_filled(egui::pos2(rect.min.x + 10.0, rect.center().y), 4.5, tint);
+        // Punto de estado (las fuentes de egui no traen ✻ ni ◎): corriendo, relleno del color del agente que late;
+        // esperando, ámbar; cerrada, círculo hueco; sin datos, relleno del color del agente como antes.
+        let status = self.status.get(&s.id).cloned().unwrap_or(Status::NoData);
+        let dot = egui::pos2(rect.min.x + 10.0, rect.center().y);
+        match &status {
+            Status::Running { .. } => {
+                let t = ui.input(|i| i.time);
+                let pulse = 0.55 + 0.45 * (t * std::f64::consts::TAU / 1.6).sin().abs() as f32;
+                ui.painter().circle_filled(dot, 4.5, tint.gamma_multiply(pulse));
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
+            }
+            Status::Waiting(_) => {
+                ui.painter().circle_filled(dot, 4.5, WAIT);
+            }
+            Status::Closed => {
+                ui.painter().circle_stroke(dot, 4.0, egui::Stroke::new(1.2, tint.gamma_multiply(0.6)));
+            }
+            Status::NoData => {
+                ui.painter().circle_filled(dot, 4.5, tint);
+            }
+        }
         let mut row = ui.new_child(
             egui::UiBuilder::new()
                 .max_rect(egui::Rect::from_min_max(egui::pos2(rect.min.x + 20.0, rect.min.y), rect.max).shrink2(egui::vec2(2.0, 2.0)))
@@ -556,7 +604,20 @@ impl Sidebar {
         if pointer_in {
             archive_clicked = row.small_button(if archived { "Recuperar" } else { "Archivar" }).clicked();
         } else {
-            row.weak(ago(now, s.last_activity));
+            match &status {
+                Status::Running { action } => {
+                    row.label(RichText::new(cut(action.as_deref().unwrap_or("corriendo"), 16)).small().color(tint));
+                }
+                Status::Waiting(WaitReason::Permission(d)) => {
+                    row.label(RichText::new(format!("permiso: {}", cut(crate::live::permission_label(d), 10))).small().color(WAIT));
+                }
+                Status::Waiting(WaitReason::YourTurn) => {
+                    row.label(RichText::new("tu turno").small().color(WAIT));
+                }
+                Status::Closed | Status::NoData => {
+                    row.weak(ago(now, s.last_activity));
+                }
+            }
         }
         if let Some(cache) = &s.cache {
             // Punto de caché: verde con más de 10 min, ámbar con menos, círculo gris si caducó.
@@ -836,7 +897,14 @@ pub fn tokens(n: u64) -> String {
     }
 }
 
-fn agent_color(agent: Agent) -> Color32 {
+/// Color de «Esperando»: ámbar, el mismo en la fila, la pestaña y la notificación.
+pub const WAIT: Color32 = Color32::from_rgb(0xe5, 0xb4, 0x3c);
+
+fn cut(text: &str, max: usize) -> String {
+    if text.chars().count() <= max { text.to_string() } else { text.chars().take(max - 1).chain(['…']).collect() }
+}
+
+pub fn agent_color(agent: Agent) -> Color32 {
     match agent {
         Agent::Claude => Color32::from_rgb(0xd9, 0x77, 0x57),
         Agent::Codex => Color32::from_rgb(0x50, 0xfa, 0x7b),
@@ -869,6 +937,7 @@ pub fn ago(now: SystemTime, t: SystemTime) -> String {
 /// Lista plana: los proyectos con sus sesiones activas y, al final, la sección «Archivadas» con las archivadas
 /// de los proyectos elegidos, de la más reciente a la más antigua. Con búsqueda, todos los grupos van abiertos.
 /// `shown`: proyectos elegidos; vacío, todos. `archived_open`: sección de archivadas desplegada.
+#[allow(clippy::too_many_arguments)]
 pub fn build_items(
     sessions: &[Session],
     archived: &HashSet<String>,
@@ -876,6 +945,7 @@ pub fn build_items(
     expanded: &HashSet<String>,
     shown: &HashSet<String>,
     aliases: &HashMap<String, String>,
+    waiting: &HashSet<String>,
     archived_open: bool,
 ) -> Vec<Item> {
     let mut groups: Vec<(&str, Vec<usize>)> = vec![];
@@ -896,7 +966,9 @@ pub fn build_items(
     }
     let searching = !query.trim().is_empty();
     let mut items = vec![];
-    for (project, rows) in groups {
+    for (project, mut rows) in groups {
+        // Las sesiones que esperan al usuario van primero dentro de su grupo; el resto mantiene su orden.
+        rows.sort_by_key(|i| !waiting.contains(&sessions[*i].id));
         let open = searching || expanded.contains(project);
         items.push(Item::Header(project.to_string(), rows.len(), open));
         if open {
@@ -972,7 +1044,7 @@ mod tests {
         let all = vec![named("a1", "uno", "a"), named("b1", "dos", "b"), named("a2", "tres", "a")];
         let none = HashSet::new();
         let expanded: HashSet<String> = ["a".to_string()].into();
-        let items = build_items(&all, &none, "", &expanded, &none, &HashMap::new(), true);
+        let items = build_items(&all, &none, "", &expanded, &none, &HashMap::new(), &HashSet::new(), true);
         assert_eq!(items, [Item::Header("a".into(), 2, true), Item::Row(0), Item::Row(2), Item::Header("b".into(), 1, false)]);
     }
 
@@ -982,13 +1054,13 @@ mod tests {
         let archived: HashSet<String> = ["a1".to_string()].into();
         let none = HashSet::new();
         assert_eq!(
-            build_items(&all, &archived, "", &none, &none, &HashMap::new(), true),
+            build_items(&all, &archived, "", &none, &none, &HashMap::new(), &HashSet::new(), true),
             [Item::Header("b".into(), 1, false), Item::Header("a".into(), 1, false), Item::Archived(1, true), Item::Row(0)],
             "el grupo con la sesión visible más reciente va primero; las archivadas, al final y desplegadas"
         );
-        assert_eq!(build_items(&all, &archived, "tres", &none, &none, &HashMap::new(), true), [Item::Header("a".into(), 1, true), Item::Row(2)]);
+        assert_eq!(build_items(&all, &archived, "tres", &none, &none, &HashMap::new(), &HashSet::new(), true), [Item::Header("a".into(), 1, true), Item::Row(2)]);
         assert_eq!(
-            build_items(&all, &archived, "", &none, &none, &HashMap::new(), false),
+            build_items(&all, &archived, "", &none, &none, &HashMap::new(), &HashSet::new(), false),
             [Item::Header("b".into(), 1, false), Item::Header("a".into(), 1, false), Item::Archived(1, false)],
             "la sección de archivadas se puede plegar"
         );
@@ -999,9 +1071,9 @@ mod tests {
         let all = vec![named("a1", "uno", "a"), named("b1", "dos", "b"), named("c1", "tres", "c")];
         let none = HashSet::new();
         let shown: HashSet<String> = ["a".to_string(), "c".to_string()].into();
-        let items = build_items(&all, &none, "", &none, &shown, &HashMap::new(), true);
+        let items = build_items(&all, &none, "", &none, &shown, &HashMap::new(), &HashSet::new(), true);
         assert_eq!(items, [Item::Header("a".into(), 1, false), Item::Header("c".into(), 1, false)]);
-        let items = build_items(&all, &none, "dos", &none, &shown, &HashMap::new(), true);
+        let items = build_items(&all, &none, "dos", &none, &shown, &HashMap::new(), &HashSet::new(), true);
         assert!(items.is_empty(), "la búsqueda tampoco enseña proyectos ocultos");
     }
 
@@ -1012,11 +1084,11 @@ mod tests {
         let shown: HashSet<String> = ["a".to_string()].into();
         let none = HashSet::new();
         assert_eq!(
-            build_items(&all, &archived, "", &none, &shown, &HashMap::new(), true),
+            build_items(&all, &archived, "", &none, &shown, &HashMap::new(), &HashSet::new(), true),
             [Item::Header("a".into(), 1, false), Item::Archived(1, true), Item::Row(0)],
             "una archivada de un proyecto oculto no sale"
         );
-        assert_eq!(build_items(&all, &archived, "dos", &none, &none, &HashMap::new(), true), [Item::Archived(1, true), Item::Row(1)]);
+        assert_eq!(build_items(&all, &archived, "dos", &none, &none, &HashMap::new(), &HashSet::new(), true), [Item::Archived(1, true), Item::Row(1)]);
     }
 
     #[test]
@@ -1030,6 +1102,16 @@ mod tests {
         assert_eq!(limit_percent(&l(36.4, 600), now), "37 %", "redondeo hacia arriba, como VS Code");
         assert_eq!(limit_percent(&l(100.0, -60), now), "—", "si la ventana ya se reinició, el porcentaje viejo no vale");
         assert!(limit_reset(&l(10.0, -60), now).contains("reinici"));
+    }
+
+    #[test]
+    fn orden_esperando_primero() {
+        let all = vec![named("a1", "uno", "a"), named("a2", "dos", "a"), named("a3", "tres", "a")];
+        let none = HashSet::new();
+        let expanded: HashSet<String> = ["a".to_string()].into();
+        let waiting: HashSet<String> = ["a3".to_string()].into();
+        let items = build_items(&all, &none, "", &expanded, &none, &HashMap::new(), &waiting, true);
+        assert_eq!(items, [Item::Header("a".into(), 3, true), Item::Row(2), Item::Row(0), Item::Row(1)]);
     }
 
     #[test]
@@ -1065,7 +1147,7 @@ mod tests {
         assert!(!matches_query(&s, None, "alias"));
         let all = vec![s, named("b1", "otra", "p")];
         let none = HashSet::new();
-        assert_eq!(build_items(&all, &none, "mi alias", &none, &none, &aliases, true), [Item::Header("p".into(), 1, true), Item::Row(0)]);
+        assert_eq!(build_items(&all, &none, "mi alias", &none, &none, &aliases, &HashSet::new(), true), [Item::Header("p".into(), 1, true), Item::Row(0)]);
     }
 
     #[test]
