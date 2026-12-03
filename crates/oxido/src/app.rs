@@ -1042,7 +1042,8 @@ impl App {
     fn ui(&mut self, ui: &mut egui::Ui) {
         let bg = color(self.config.theme.background);
         if self.sidebar_visible {
-            let open: HashSet<String> = self.panes.values().filter_map(|p| p.session_id.clone()).collect();
+            let open: Vec<String> =
+                layout::pane_order(&self.tabs, self.active).iter().filter_map(|id| self.panes.get(id)?.session_id.clone()).collect();
             let fill = ui.visuals().panel_fill;
             let mut action = None;
             let t = Instant::now();

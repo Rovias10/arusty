@@ -181,6 +181,18 @@ impl Tab {
 }
 
 /// Columnas y filas que caben en `rect`. Nunca menos de 2 × 1, para que el PTY no reciba un tamaño nulo.
+/// Paneles de todas las pestañas sin repetir: primero el que tiene el foco en la pestaña `active`; después,
+/// pestaña por pestaña, en el orden de `Tab::panes`.
+pub fn pane_order(tabs: &[Tab], active: usize) -> Vec<PaneId> {
+    let mut order: Vec<PaneId> = tabs.get(active).map(|t| t.focus).into_iter().collect();
+    for p in tabs.iter().flat_map(Tab::panes) {
+        if !order.contains(&p) {
+            order.push(p);
+        }
+    }
+    order
+}
+
 pub fn cells(rect: Rect, cell_w: f32, cell_h: f32) -> (u16, u16) {
     let cols = (rect.w / cell_w).floor().clamp(2.0, u16::MAX as f32) as u16;
     let rows = (rect.h / cell_h).floor().clamp(1.0, u16::MAX as f32) as u16;
@@ -203,6 +215,16 @@ mod tests {
         assert!(!t.close(2));
         assert_eq!(t.panes(), [1, 3]);
         assert_eq!(t.focus, 3, "el foco pasa al hermano del panel cerrado");
+    }
+
+    #[test]
+    fn orden_de_paneles_con_foco_primero() {
+        let mut t0 = Tab::new(1);
+        t0.split(Dir::Vertical, 2); // foco en 2
+        let t1 = Tab::new(3);
+        let tabs = [t0, t1];
+        assert_eq!(pane_order(&tabs, 1), [3, 1, 2]);
+        assert_eq!(pane_order(&tabs, 0), [2, 1, 3]);
     }
 
     #[test]
