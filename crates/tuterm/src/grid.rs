@@ -35,6 +35,9 @@ pub struct Snapshot {
     pub cursor: Option<(u16, u16, CursorShape)>,
     /// Tramos seleccionados: fila, primera columna y última columna (incluida).
     pub selection: Vec<(u16, u16, u16)>,
+    /// Hipervínculos OSC 8: fila, primera columna, última columna (incluida) y URI.
+    /// Van aparte de `Cell` para no tocar la clave de la caché de maquetación de `render.rs`.
+    pub hyperlinks: Vec<(u16, u16, u16, String)>,
 }
 
 pub fn snapshot<T: EventListener>(term: &Term<T>, theme: &Theme) -> Snapshot {
@@ -60,6 +63,7 @@ pub fn snapshot<T: EventListener>(term: &Term<T>, theme: &Theme) -> Snapshot {
     let rows = term.screen_lines();
     let offset = content.display_offset as i32;
     let mut lines = vec![Vec::new(); rows];
+    let mut hyperlinks: Vec<(u16, u16, u16, String)> = vec![];
 
     for item in content.display_iter {
         let row = item.point.line.0 + offset;
@@ -81,6 +85,15 @@ pub fn snapshot<T: EventListener>(term: &Term<T>, theme: &Theme) -> Snapshot {
         }
         if flags.contains(Flags::HIDDEN) {
             fg = bg;
+        }
+        // Celdas seguidas de la misma fila con el mismo URI forman un tramo.
+        if let Some(link) = cell.hyperlink() {
+            let (row, col) = (row as u16, item.point.column.0 as u16);
+            let last = col + flags.contains(Flags::WIDE_CHAR) as u16;
+            match hyperlinks.last_mut() {
+                Some((r, _, end, uri)) if *r == row && *end + 1 == col && uri.as_str() == link.uri() => *end = last,
+                _ => hyperlinks.push((row, col, last, link.uri().to_string())),
+            }
         }
         let underline = flags.intersects(Flags::ALL_UNDERLINES);
         if (cell.c == ' ' || cell.c == '\t') && bg == background && !underline {
@@ -117,7 +130,7 @@ pub fn snapshot<T: EventListener>(term: &Term<T>, theme: &Theme) -> Snapshot {
         }
     }
 
-    Snapshot { cols: cols as u16, rows: rows as u16, lines, cursor, selection }
+    Snapshot { cols: cols as u16, rows: rows as u16, lines, cursor, selection, hyperlinks }
 }
 
 fn dim([r, g, b]: Rgb) -> Rgb {
@@ -193,6 +206,14 @@ mod tests {
         let x = cell(&s, 0, 0);
         assert!(x.bold && x.italic && x.underline);
         assert_eq!(cell(&s, 0, 1).extra.as_deref(), Some("\u{301}"));
+    }
+
+    #[test]
+    fn hipervinculos_osc8() {
+        let osc = |uri: &str| format!("\x1b]8;;{uri}\x1b\\");
+        let t = term(20, 2, &format!("a {}ver 漢{} z\r\n{}y{}", osc("https://a.b"), osc(""), osc("file:///x"), osc("")));
+        let s = snapshot(&t, &Theme::default());
+        assert_eq!(s.hyperlinks, [(0, 2, 7, "https://a.b".to_string()), (1, 0, 0, "file:///x".to_string())]);
     }
 
     #[test]

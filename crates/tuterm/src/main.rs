@@ -5,6 +5,7 @@ mod config;
 mod grid;
 mod input;
 mod layout;
+mod links;
 mod pane;
 mod profile;
 mod render;

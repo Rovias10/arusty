@@ -1,0 +1,255 @@
+//! Enlaces de una fila: URLs y rutas de fichero que se abren con `Ctrl+clic`.
+
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Target {
+    Url(String),
+    File { path: PathBuf, line: Option<u32>, col: Option<u32> },
+}
+
+/// Tramo de columnas de un enlace: primera y última (incluida).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Link {
+    pub first: u16,
+    pub last: u16,
+    pub target: Target,
+}
+
+/// Busca enlaces en una fila. `cells` es columna, carácter y si ocupa dos columnas, en orden.
+/// Las columnas que faltan cuentan como espacios. Las rutas relativas se resuelven contra `cwd`
+/// y `~` contra `home`. Una ruta solo cuenta si existe en disco.
+pub fn find(cells: &[(u16, char, bool)], cwd: &Path, home: &Path) -> Vec<Link> {
+    // Texto de la fila con la columna de cada carácter y la última columna que ocupa.
+    let mut text: Vec<(char, u16, u16)> = Vec::with_capacity(cells.len());
+    let mut next = 0;
+    for &(col, ch, wide) in cells {
+        if col > next {
+            text.push((' ', next, next));
+        }
+        let last = col + wide as u16;
+        text.push((ch, col, last));
+        next = last + 1;
+    }
+    let chars: Vec<char> = text.iter().map(|t| t.0).collect();
+    let span = |a: usize, b: usize, target| Link { first: text[a].1, last: text[b - 1].2, target };
+
+    let mut links = vec![];
+    // URLs: desde el esquema hasta un espacio o un delimitador.
+    let mut i = 0;
+    while i < chars.len() {
+        let starts = |s: &str| chars[i..].iter().copied().take(s.len()).eq(s.chars());
+        if !["http://", "https://", "file://"].into_iter().any(starts) {
+            i += 1;
+            continue;
+        }
+        let mut end = i;
+        while end < chars.len() && !chars[end].is_whitespace() && !"<>\"'`«»".contains(chars[end]) {
+            end += 1;
+        }
+        let end = trim_end(&chars[i..end], true) + i;
+        links.push(span(i, end, Target::Url(chars[i..end].iter().collect())));
+        i = end.max(i + 1);
+    }
+
+    // Rutas: palabras separadas por espacios y delimitadores que no tocan una URL.
+    let sep = |c: char| c.is_whitespace() || "()[]{}<>\"'`«»,=|".contains(c);
+    let mut i = 0;
+    while i < chars.len() {
+        if sep(chars[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < chars.len() && !sep(chars[i]) {
+            i += 1;
+        }
+        let first = text[start].1;
+        if links.iter().any(|l| l.first <= text[i - 1].2 && first <= l.last) {
+            continue;
+        }
+        let end = trim_end(&chars[start..i], false) + start;
+        let word: String = chars[start..end].iter().collect();
+        if let Some(target) = file_target(&word, cwd, home) {
+            links.push(span(start, end, target));
+        }
+    }
+    links.sort_by_key(|l| l.first);
+    links
+}
+
+/// Longitud de `s` sin la puntuación final. Un `)` final se queda si cierra un `(` del enlace.
+fn trim_end(s: &[char], url: bool) -> usize {
+    let mut end = s.len();
+    while end > 0 {
+        let c = s[end - 1];
+        let open = s[..end].iter().filter(|&&x| x == '(').count();
+        let close = s[..end].iter().filter(|&&x| x == ')').count();
+        let strip = ".,;:!?'\"»".contains(c) || (url && c == ')' && close > open);
+        if !strip {
+            break;
+        }
+        end -= 1;
+    }
+    end
+}
+
+/// `ruta`, `ruta:línea` o `ruta:línea:columna`, si la ruta parece de fichero y existe.
+fn file_target(word: &str, cwd: &Path, home: &Path) -> Option<Target> {
+    let mut path = word;
+    let mut nums = vec![];
+    while nums.len() < 2
+        && let Some((p, n)) = path.rsplit_once(':')
+        && let Ok(n) = n.parse::<u32>()
+    {
+        nums.insert(0, n);
+        path = p;
+    }
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let has_ext = name.rsplit_once('.').is_some_and(|(stem, ext)| {
+        !stem.is_empty() && (1..=8).contains(&ext.len()) && ext.chars().all(|c| c.is_ascii_alphanumeric())
+    });
+    // `/` o `//` sueltos (comentarios, divisiones) no son rutas.
+    if path.trim_matches('/').is_empty() || !(path.contains('/') || has_ext) {
+        return None;
+    }
+    let full = match path.strip_prefix("~/") {
+        Some(rest) => home.join(rest),
+        None => cwd.join(path),
+    };
+    full.exists().then(|| Target::File { path: full, line: nums.first().copied(), col: nums.get(1).copied() })
+}
+
+/// Orden que abre `target`. `editor` es la plantilla de `config.toml` con `{path}`, `{line}` y `{col}`.
+/// Sin plantilla se usa `code -g` si `code` está en el PATH, y si no `xdg-open`.
+pub fn command(target: &Target, editor: Option<&str>, code_available: bool) -> Vec<String> {
+    let (path, line, col) = match target {
+        Target::Url(url) => return vec!["xdg-open".into(), url.clone()],
+        Target::File { path, line, col } => (path.to_string_lossy(), line.unwrap_or(1), col.unwrap_or(1)),
+    };
+    let template = match editor {
+        Some(t) => t,
+        None if code_available => "code -g {path}:{line}:{col}",
+        None => "xdg-open {path}",
+    };
+    // Se parte antes de sustituir: una ruta con espacios sigue siendo un solo argumento.
+    template
+        .split_whitespace()
+        .map(|a| a.replace("{path}", &path).replace("{line}", &line.to_string()).replace("{col}", &col.to_string()))
+        .collect()
+}
+
+/// Lanza la orden que abre `target` en un hilo aparte y espera a que acabe para no dejar zombis.
+pub fn open(target: Target, editor: Option<String>) {
+    std::thread::spawn(move || {
+        let code = std::env::var_os("PATH")
+            .is_some_and(|p| std::env::split_paths(&p).any(|d| d.join("code").is_file()));
+        let argv = command(&target, editor.as_deref(), code);
+        let Some((prog, args)) = argv.split_first() else { return };
+        use std::os::unix::process::CommandExt;
+        use std::process::{Command, Stdio};
+        let child = Command::new(prog)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn();
+        match child {
+            Ok(mut c) => {
+                let _ = c.wait();
+            }
+            Err(e) => eprintln!("aviso: no se pudo lanzar {prog}: {e}"),
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(s: &str) -> Vec<(u16, char, bool)> {
+        let mut col = 0;
+        s.chars()
+            .map(|c| {
+                let wide = matches!(c, '漢' | '字');
+                let cell = (col, c, wide);
+                col += if wide { 2 } else { 1 };
+                cell
+            })
+            .collect()
+    }
+
+    fn root() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap()
+    }
+
+    fn found(s: &str) -> Vec<(u16, u16, Target)> {
+        find(&row(s), &root(), Path::new("/nonexistent")).into_iter().map(|l| (l.first, l.last, l.target)).collect()
+    }
+
+    fn file(rel: &str, line: Option<u32>, col: Option<u32>) -> Target {
+        Target::File { path: root().join(rel), line, col }
+    }
+
+    #[test]
+    fn urls_sin_puntuacion_final() {
+        assert_eq!(found("ver https://example.com/a?b=1."), [(4, 28, Target::Url("https://example.com/a?b=1".into()))]);
+        assert_eq!(found("(http://x.org/y), file:///tmp/z»"), [
+            (1, 14, Target::Url("http://x.org/y".into())),
+            (18, 30, Target::Url("file:///tmp/z".into())),
+        ]);
+        let wiki = "https://es.wikipedia.org/wiki/Rust_(lenguaje)";
+        assert_eq!(found(&format!("«{wiki}»")), [(1, 45, Target::Url(wiki.into()))], "paréntesis equilibrados se quedan");
+        assert_eq!(found("\"https://a.b/c\""), [(1, 13, Target::Url("https://a.b/c".into()))]);
+    }
+
+    #[test]
+    fn rutas_de_claude_code() {
+        let app = "crates/tuterm/src/app.rs";
+        assert_eq!(found(&format!("  ⎿  Read {app} (120 lines)")), [(10, 33, file(app, None, None))]);
+        assert_eq!(found("● Update(crates/tuterm/src/app.rs)"), [(9, 32, file(app, None, None))]);
+        assert_eq!(found("crates/tuterm/src/app.rs:120:7."), [(0, 29, file(app, Some(120), Some(7)))]);
+        assert_eq!(found("en Cargo.toml:3, mira"), [(3, 14, file("Cargo.toml", Some(3), None))]);
+    }
+
+    #[test]
+    fn rutas_absolutas_y_home() {
+        let abs = root().join("Cargo.toml");
+        let s = format!("> {}", abs.display());
+        let last = s.chars().count() as u16 - 1;
+        assert_eq!(found(&s), [(2, last, Target::File { path: abs.clone(), line: None, col: None })]);
+        let home = root();
+        let links = find(&row("~/Cargo.toml:9"), Path::new("/"), &home);
+        assert_eq!(links, [Link { first: 0, last: 13, target: Target::File { path: abs, line: Some(9), col: None } }]);
+    }
+
+    #[test]
+    fn lo_que_no_existe_no_cuenta() {
+        assert!(found("crates/no/existe.rs y /no/existe y hola.mundo y a/b").is_empty());
+        assert!(found("texto normal: 3 + 4 = 7").is_empty());
+        assert!(found("// comentario, a / b").is_empty(), "las barras sueltas no son rutas");
+    }
+
+    #[test]
+    fn columnas_con_doble_ancho() {
+        // `漢字` ocupa las columnas 0 a 3; la ruta empieza en la 5.
+        assert_eq!(found("漢字 Cargo.toml"), [(5, 14, file("Cargo.toml", None, None))]);
+        // Huecos: las celdas vacías no llegan y cuentan como espacios.
+        let cells = [(0, 'x', false), (4, 'C', false)].into_iter().chain(row("argo.toml").into_iter().map(|(c, ch, w)| (c + 5, ch, w)));
+        let links = find(&cells.collect::<Vec<_>>(), &root(), Path::new("/"));
+        assert_eq!(links.iter().map(|l| (l.first, l.last)).collect::<Vec<_>>(), [(4, 13)]);
+    }
+
+    #[test]
+    fn ordenes_de_apertura() {
+        let url = Target::Url("https://a.b".into());
+        assert_eq!(command(&url, Some("vim {path}"), true), ["xdg-open", "https://a.b"]);
+        let f = Target::File { path: "/x/mi fichero.rs".into(), line: Some(12), col: None };
+        assert_eq!(command(&f, None, true), ["code", "-g", "/x/mi fichero.rs:12:1"]);
+        assert_eq!(command(&f, None, false), ["xdg-open", "/x/mi fichero.rs"]);
+        assert_eq!(command(&f, Some("nvim +{line} {path}"), false), ["nvim", "+12", "/x/mi fichero.rs"]);
+        let sin_linea = Target::File { path: "/x/a.rs".into(), line: None, col: None };
+        assert_eq!(command(&sin_linea, None, true), ["code", "-g", "/x/a.rs:1:1"]);
+    }
+}

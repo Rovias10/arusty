@@ -18,6 +18,8 @@ pub struct Config {
     pub theme: Theme,
     /// Colores sueltos de `[theme]`. Mandan sobre cualquier tema elegido.
     overrides: Vec<(String, Rgb)>,
+    /// Orden que abre un fichero con `Ctrl+clic`, con `{path}`, `{line}` y `{col}`. `None`: `code -g` o `xdg-open`.
+    pub editor: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -77,6 +79,7 @@ impl Default for Config {
             theme_name: crate::themes::NAMES[0].into(),
             theme: Theme::default(),
             overrides: vec![],
+            editor: None,
         }
     }
 }
@@ -86,6 +89,7 @@ struct Raw {
     #[serde(default)]
     font: RawFont,
     scrollback: Option<usize>,
+    editor: Option<String>,
     #[serde(default)]
     theme: HashMap<String, String>,
 }
@@ -121,6 +125,7 @@ impl Config {
         if let Some(s) = raw.scrollback {
             c.scrollback = s;
         }
+        c.editor = raw.editor;
         for (key, value) in raw.theme {
             let Some(rgb) = parse_hex(&value) else {
                 eprintln!("aviso: color no válido en theme.{key}: {value:?} (usa \"#rrggbb\")");
@@ -195,9 +200,10 @@ mod tests {
 
     #[test]
     fn config_parcial() {
-        let c = Config::load(&temp_file("parcial", "[font]\nsize = 14\n[theme]\ncolor1 = \"#010203\"\n"));
+        let c = Config::load(&temp_file("parcial", "editor = \"nvim +{line} {path}\"\n[font]\nsize = 14\n[theme]\ncolor1 = \"#010203\"\n"));
         assert_eq!(c.font_size, 14.0);
         assert_eq!(c.font_family, "monospace");
+        assert_eq!(c.editor.as_deref(), Some("nvim +{line} {path}"));
         assert_eq!(c.theme.ansi[1], [1, 2, 3]);
         assert_eq!(c.theme.ansi[2], [0x50, 0xfa, 0x7b]);
     }
