@@ -218,6 +218,9 @@ pub enum FileDiff {
 /// Líneas de contexto alrededor de cada grupo de cambios en un `FileDiff::Whole`.
 const CONTEXT: usize = 3;
 
+/// Tiempo máximo para calcular un `FileDiff::Whole`.
+const DIFF_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
+
 fn strip_eol(line: &str) -> &str {
     let l = line.strip_suffix('\n').unwrap_or(line);
     l.strip_suffix('\r').unwrap_or(l)
@@ -238,8 +241,9 @@ pub fn apply(base: &str, hunks: &[Hunk]) -> Option<String> {
     let mut out = String::with_capacity(base.len());
     let mut next = 0; // primera línea de `base` sin copiar
     for h in hunks {
-        // Con `old_lines == 0`, `old_start` es la línea tras la que se inserta.
-        let at = if h.old_lines == 0 { h.old_start } else { h.old_start.checked_sub(1)? } as usize;
+        // Índice desde 0 de la primera línea del trozo en `base`. Al insertar en un fichero vacío,
+        // jsdiff escribe `old_start: 1` y git `0`: los dos dan 0.
+        let at = h.old_start.saturating_sub(1) as usize;
         if at < next || at > lines.len() {
             return None;
         }
@@ -322,7 +326,8 @@ fn file_diff(path: &Path, edits: &[&Edit], before: Option<String>) -> FileDiff {
         let (added, removed) = count(edits.iter().flatten());
         return FileDiff::Separate { path: path.to_path_buf(), added, removed, edits };
     };
-    let diff = similar::TextDiff::from_lines(&before, &after);
+    // Con el tiempo agotado, `similar` da un diff válido pero más largo de lo necesario.
+    let diff = similar::TextDiff::configure().timeout(DIFF_TIMEOUT).diff_lines(&before, &after);
     let mut lines = vec![];
     for (i, group) in diff.grouped_ops(CONTEXT).iter().enumerate() {
         if i > 0 {
@@ -571,8 +576,29 @@ mod tests {
 
     #[test]
     fn aplica_varios_trozos() {
-        let hunks = [hunk(1, 1, &[" l1", "-l2", "+dos", " l3"]), hunk(7, 7, &[" l7", " l8", "+nueva", " l9"])];
-        assert_eq!(apply(DIEZ, &hunks).as_deref(), Some("l1\ndos\nl3\nl4\nl5\nl6\nl7\nl8\nnueva\nl9\nl10\n"));
+        // El primer trozo suma dos líneas: el segundo tiene que buscarse por `old_start` en `base`, no por `new_start`.
+        let hunks = [hunk(1, 1, &[" l1", "-l2", "+dos", "+dos.1", "+dos.2", " l3"]), hunk(7, 9, &[" l7", " l8", "+nueva", " l9"])];
+        assert_eq!(apply(DIEZ, &hunks).as_deref(), Some("l1\ndos\ndos.1\ndos.2\nl3\nl4\nl5\nl6\nl7\nl8\nnueva\nl9\nl10\n"));
+    }
+
+    #[test]
+    fn diff_enorme_acaba_pronto() {
+        // Sin `DIFF_TIMEOUT`, estos dos ficheros sin ninguna línea en común tardan ~38 s en debug.
+        let before: String = (0..20_000).map(|i| format!("a{i}\n")).collect();
+        let after: String = (0..20_000).map(|i| format!("b{i}\n")).collect();
+        let mut e = change("toolu_1", "x.rs", Some(&before), vec![]);
+        e.created = Some(after);
+        let start = std::time::Instant::now();
+        let diffs = file_diffs(&turn(vec![e]), |e| e.original.clone());
+        assert!(start.elapsed() < std::time::Duration::from_secs(5), "{:?}", start.elapsed());
+        assert!(matches!(&diffs[..], [FileDiff::Whole { added: 20_000, removed: 20_000, .. }]));
+    }
+
+    #[test]
+    fn inserta_en_fichero_vacio() {
+        // jsdiff escribe `oldStart: 1` y git `0`, los dos con `oldLines: 0`.
+        assert_eq!(apply("", &[hunk(1, 1, &["+x", "+y"])]).as_deref(), Some("x\ny\n"));
+        assert_eq!(apply("", &[hunk(0, 1, &["+x"])]).as_deref(), Some("x\n"));
     }
 
     #[test]
