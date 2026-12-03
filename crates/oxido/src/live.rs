@@ -341,6 +341,9 @@ impl LiveStates {
     /// Único punto donde cambia el estado de una sesión: sube `version` y, con `debug`, registra el cambio.
     fn set(&mut self, session: &str, status: Status, pid: Option<u32>, since: u64, cause: &str) {
         self.version += 1;
+        if status == Status::Closed {
+            self.manual_compact.remove(session);
+        }
         let before = self.sessions.get(session).map_or(Status::NoData, |e| e.status.clone());
         if self.debug && before != status {
             eprintln!("{}", debug_line(session, &before, &status, cause));
@@ -364,20 +367,30 @@ impl LiveStates {
         if e.subagent && !active && e.kind != Kind::Permission {
             return;
         }
+        // La marca de `/compact` vale hasta el `SessionStart(compact)` que le sigue. Un mensaje nuevo la borra:
+        // si el usuario canceló el `/compact`, ese `SessionStart` no llega nunca. Cerrar la sesión la borra en `set`.
+        let manual_done = match e.kind {
+            Kind::Start if e.detail.as_deref() == Some("compact") => self.manual_compact.remove(&e.session),
+            Kind::Prompt => self.manual_compact.remove(&e.session),
+            _ => false,
+        };
         let status = match e.kind {
             Kind::Prompt | Kind::ToolDone => Status::Running { action: None },
             Kind::Tool => Status::Running { action: e.detail.clone() },
             Kind::Permission => Status::Waiting(WaitReason::Permission(e.detail.clone().unwrap_or_default())),
             Kind::Compact => {
+                // Cada `PreCompact` fija la marca de su compactación: una automática borra la de una manual cancelada.
                 if e.detail.as_deref() == Some("manual") {
                     self.manual_compact.insert(e.session.clone());
+                } else {
+                    self.manual_compact.remove(&e.session);
                 }
                 Status::Running { action: Some("compactando".into()) }
             }
-            Kind::Start if e.detail.as_deref() == Some("compact") && !self.manual_compact.remove(&e.session) => Status::Running { action: None },
+            Kind::Start if e.detail.as_deref() == Some("compact") && !manual_done => Status::Running { action: None },
             Kind::Start | Kind::Idle | Kind::Stop => Status::Waiting(WaitReason::YourTurn),
             Kind::End => Status::Closed,
-            Kind::Subagent => return,
+            Kind::Subagent => return, // inalcanzable: `Subagent` ya salió arriba; el `match` pide el brazo
         };
         self.set(&e.session, status, e.pid, e.at, &format!("{:?}", e.kind));
         if !e.subagent
@@ -765,6 +778,37 @@ mod tests {
         assert_eq!(estado(&l, "s1"), corriendo(Some("compactando")));
         l.apply(&ev_at("s1", Kind::Start, 7, Some("compact")));
         assert_eq!(estado(&l, "s1"), Status::Waiting(WaitReason::YourTurn));
+    }
+
+    #[test]
+    fn compactacion_manual_cancelada_no_marca_la_siguiente() {
+        let mut l = LiveStates::default();
+        l.apply(&ev_at("s1", Kind::Compact, 7, Some("manual")));
+        l.apply(&ev_at("s1", Kind::Compact, 7, Some("auto"))); // la manual se canceló
+        l.apply(&ev_at("s1", Kind::Start, 7, Some("compact")));
+        assert_eq!(estado(&l, "s1"), corriendo(None));
+        // Cancelada y el usuario escribe otro mensaje: la marca no sobrevive.
+        l.apply(&ev_at("s1", Kind::Compact, 7, Some("manual")));
+        l.apply(&ev_at("s1", Kind::Prompt, 7, None));
+        l.apply(&ev_at("s1", Kind::Start, 7, Some("compact")));
+        assert_eq!(estado(&l, "s1"), corriendo(None));
+    }
+
+    #[test]
+    fn la_marca_de_compactacion_manual_es_de_su_sesion_y_se_borra_al_cerrar() {
+        let mut l = LiveStates::default();
+        l.apply(&ev_at("a", Kind::Compact, 7, Some("manual")));
+        l.apply(&ev_at("b", Kind::Compact, 8, Some("auto")));
+        l.apply(&ev_at("b", Kind::Start, 8, Some("compact")));
+        assert_eq!(estado(&l, "b"), corriendo(None), "la marca de a no afecta a b");
+        l.apply(&ev_at("a", Kind::End, 7, None));
+        l.apply(&ev_at("a", Kind::Start, 7, Some("compact")));
+        assert_eq!(estado(&l, "a"), corriendo(None), "End borró la marca");
+        l.apply(&ev_at("c", Kind::Compact, 9, Some("manual")));
+        assert!(l.check_pids(|p| p != 9));
+        l.apply(&ev_at("c", Kind::Start, 9, Some("compact")));
+        assert_eq!(estado(&l, "c"), corriendo(None), "cerrar por PID borró la marca");
+        assert!(l.manual_compact.is_empty());
     }
 
     #[test]
