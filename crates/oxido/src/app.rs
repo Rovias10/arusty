@@ -688,7 +688,11 @@ impl App {
         }
         let osc8 = snap.hyperlinks.iter().find(|h| h.0 == row && (h.1..=h.2).contains(&col));
         let link = match osc8 {
-            Some((_, first, last, uri)) => Some(links::Link { first: *first, last: *last, target: links::Target::Url(uri.clone()) }),
+            // Un enlace OSC 8 con un esquema no permitido no se subraya ni se abre.
+            Some((_, first, last, uri)) if links::allowed_url(uri) => {
+                Some(links::Link { first: *first, last: *last, target: links::Target::Url(uri.clone()) })
+            }
+            Some(_) => None,
             None => self.link_row.as_ref().and_then(|r| r.3.iter().find(|l| (l.first..=l.last).contains(&col)).cloned()),
         };
         self.link_hover = link.map(|l| (id, row, l));

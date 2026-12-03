@@ -120,11 +120,20 @@ fn file_target(word: &str, cwd: &Path, home: &Path) -> Option<Target> {
     full.exists().then(|| Target::File { path: full, line: nums.first().copied(), col: nums.get(1).copied() })
 }
 
-/// Orden que abre `target`. `editor` es la plantilla de `config.toml` con `{path}`, `{line}` y `{col}`.
+/// URLs que `Ctrl+clic` puede abrir: solo `http`, `https` y `file`, sin caracteres de control ni `-` inicial.
+/// Un programa del panel puede emitir un enlace OSC 8 con cualquier esquema (`steam://`, `smb://`…), y
+/// `xdg-open` se lo pasaría a la aplicación que lo maneje.
+pub fn allowed_url(uri: &str) -> bool {
+    let lower = uri.to_ascii_lowercase();
+    ["http://", "https://", "file://"].iter().any(|p| lower.starts_with(p)) && !uri.chars().any(char::is_control)
+}
+
+/// Orden que abre `target`. Vacía si es una URL no permitida (ver `allowed_url`). `editor` es la plantilla de `config.toml` con `{path}`, `{line}` y `{col}`.
 /// Sin plantilla se usa `code -g` si `code` está en el PATH, y si no `xdg-open`.
 pub fn command(target: &Target, editor: Option<&str>, code_available: bool) -> Vec<String> {
     let (path, line, col) = match target {
-        Target::Url(url) => return vec!["xdg-open".into(), url.clone()],
+        Target::Url(url) if allowed_url(url) => return vec!["xdg-open".into(), url.clone()],
+        Target::Url(_) => return vec![],
         Target::File { path, line, col } => (path.to_string_lossy(), line.unwrap_or(1), col.unwrap_or(1)),
     };
     let template = match editor {
@@ -252,4 +261,14 @@ mod tests {
         let sin_linea = Target::File { path: "/x/a.rs".into(), line: None, col: None };
         assert_eq!(command(&sin_linea, None, true), ["code", "-g", "/x/a.rs:1:1"]);
     }
+
+    #[test]
+    fn solo_se_abren_esquemas_web_y_file() {
+        assert!(allowed_url("https://a.b/c") && allowed_url("HTTP://a.b") && allowed_url("file:///tmp/x"));
+        for bad in ["steam://run/1", "smb://host/x", "javascript:alert(1)", "-h", "https://a.b/\x1b[0m", "", "ftp://x"] {
+            assert!(!allowed_url(bad), "{bad:?}");
+            assert!(command(&Target::Url(bad.into()), None, false).is_empty(), "{bad:?} no se lanza");
+        }
+    }
+
 }
