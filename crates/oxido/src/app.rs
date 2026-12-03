@@ -117,6 +117,8 @@ pub struct App {
     /// así no se vuelven a cargar las sintaxis.
     viewer: Option<Viewer>,
     visor_visible: bool,
+    /// Esta instancia creó `oxido.sock` (ver `listen_hooks`) y lo borra al cerrarse.
+    hook_socket: bool,
 }
 
 /// Margen interior de cada panel, en puntos: el texto no toca los bordes.
@@ -199,6 +201,7 @@ pub fn run(mut config: Config, first_command: Vec<String>, db: PathBuf) -> Resul
         debug_link: false,
         viewer: None,
         visor_visible: false,
+        hook_socket: false,
     };
     if let Some((x, y)) = std::env::var("OXIDO_DEBUG_LINK").ok().as_deref().and_then(|v| v.split_once(','))
         && let (Ok(x), Ok(y)) = (x.parse(), y.parse())
@@ -927,6 +930,7 @@ impl App {
                 }
             }
             ViewerAction::OpenEditor(target) => links::open(target, self.config.editor.clone()),
+            ViewerAction::OpenUrl(url) => links::open(links::Target::Url(url), None),
             ViewerAction::OpenFile(path, line) => self.open_viewer(path, line),
             ViewerAction::ShowInFolder(path) => links::show_in_folder(path),
         }
@@ -1257,7 +1261,8 @@ impl App {
     }
 
     /// Escucha el socket de los hooks en un hilo y manda cada evento al bucle principal.
-    fn listen_hooks(&self) {
+    /// Escucha el socket de los hooks. Devuelve `true` si esta instancia lo creó.
+    fn listen_hooks(&self) -> bool {
         use std::io::BufRead;
         use std::os::unix::net::{UnixListener, UnixStream};
         let path = crate::live::socket_path();
@@ -1269,7 +1274,7 @@ impl App {
             Ok(l) => l,
             Err(e) => {
                 eprintln!("aviso: sin estado en vivo ({}: {e}); ¿hay otro Óxido abierto?", path.display());
-                return;
+                return false;
             }
         };
         let proxy = Mutex::new(self.proxy.clone());
@@ -1283,6 +1288,7 @@ impl App {
                 }
             }
         });
+        true
     }
 
     /// Aplica un evento de hook y, si su agente corre dentro de un panel, enlaza ese panel con la sesión
@@ -1453,7 +1459,10 @@ impl ApplicationHandler<UserEvent> for App {
     fn exiting(&mut self, _: &ActiveEventLoop) {
         self.profile.report();
         // Sin este socket, los hooks no esperan a nadie; el próximo Óxido lo vuelve a crear.
-        let _ = std::fs::remove_file(crate::live::socket_path());
+        // Solo si lo creó esta instancia: el de otro Óxido abierto (o una instancia de prueba) se queda.
+        if self.hook_socket {
+            let _ = std::fs::remove_file(crate::live::socket_path());
+        }
     }
 
     fn resumed(&mut self, el: &ActiveEventLoop) {
@@ -1466,7 +1475,7 @@ impl ApplicationHandler<UserEvent> for App {
             return;
         }
         self.live.load_dir(&crate::live::state_dir());
-        self.listen_hooks();
+        self.hook_socket = self.listen_hooks();
         let proxy = Mutex::new(self.proxy.clone());
         self.sidebar = Some(Sidebar::new(self.db.clone(), move || {
             let _ = proxy.lock().map(|p| p.send_event(UserEvent::Sessions));

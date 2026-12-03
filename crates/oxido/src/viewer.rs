@@ -23,19 +23,25 @@ pub type Toks = Vec<(Range<usize>, Tok)>;
 /// Tamaño máximo que se lee de un fichero; lo que pasa de aquí no se enseña ni se resalta.
 pub const MAX_BYTES: u64 = 5 << 20;
 
+/// Caracteres que se enseñan de cada línea; el resto se cambia por `…`. Una línea minificada de
+/// varios MB costaría resaltarla y maquetarla en cada frame.
+pub const MAX_LINE: usize = 2000;
+
 pub enum Content {
     Loading,
     Error(String),
     Binary,
-    /// `toks` va vacío si el fichero se cortó (`cut`) o no hay resaltador.
+    /// Líneas listas para pintar (ver `prepare`). `toks` va vacío si el fichero se cortó (`cut`) o no hay resaltador.
     Code { lines: Vec<String>, toks: Vec<Toks>, cut: bool },
-    /// `code` tiene una entrada por bloque: las líneas resaltadas de los `Block::Code`, vacía en los demás.
-    Markdown { blocks: Vec<Block>, source: Vec<String>, code: Vec<Vec<Toks>> },
+    /// `code` tiene una entrada por bloque: las líneas preparadas de los `Block::Code`, vacías en los demás.
+    Markdown { blocks: Vec<Block>, source: Vec<String>, code: Vec<(Vec<String>, Vec<Toks>)> },
 }
 
 pub enum ViewerAction {
     Close,
     OpenEditor(Target),
+    /// URL `http` o `https` de un enlace del Markdown: va al navegador.
+    OpenUrl(String),
     OpenFile(PathBuf, Option<u32>),
     ShowInFolder(PathBuf),
 }
@@ -58,37 +64,116 @@ pub fn load(path: &Path, hl: Option<&Highlighter>) -> Content {
     }
     // El corte de los 5 MB puede partir un carácter: `from_utf8_lossy` lo cambia por `�`.
     let text = String::from_utf8_lossy(&bytes);
-    let lines = text.lines().map(str::to_owned).collect();
     if cut {
-        return Content::Code { lines, toks: vec![], cut };
+        return Content::Code { lines: prepare(&text, path, None).0, toks: vec![], cut };
     }
     if markdown::is_markdown(path) {
         let blocks = markdown::parse(&text);
         let code = blocks
             .iter()
-            .map(|b| match (b, hl) {
+            .map(|b| match b {
                 // La sintaxis sale del lenguaje del bloque como si fuera una extensión (`rust`, `rs`, `sh`…).
-                (Block::Code { lang, text }, Some(h)) => h.lines(text, &Path::new("x").with_extension(lang)),
-                _ => vec![],
+                Block::Code { lang, text } => prepare(text, &Path::new("x").with_extension(lang), hl),
+                _ => (vec![], vec![]),
             })
             .collect();
-        return Content::Markdown { blocks, source: lines, code };
+        return Content::Markdown { blocks, source: prepare(&text, path, None).0, code };
     }
-    let toks = hl.map(|h| h.lines(&text, path)).unwrap_or_default();
+    let (lines, toks) = prepare(&text, path, hl);
     Content::Code { lines, toks, cut }
 }
 
-/// Qué hace un clic en un enlace del Markdown de `doc`: una URL va al navegador (`links::open` filtra
-/// el esquema) y una ruta relativa se abre en el visor. Un ancla (`#título`) no hace nada.
-fn link_action(url: &str, doc: &Path) -> Option<ViewerAction> {
-    if url.split('/').next().is_some_and(|s| s.contains(':')) {
-        return Some(ViewerAction::OpenEditor(Target::Url(url.to_string())));
+/// Deja las líneas de `text` listas para pintarlas sin más trabajo en el frame: corta cada una a
+/// `MAX_LINE` caracteres (con `…`), la resalta si hay `hl` y cambia los tabuladores por 4 espacios.
+fn prepare(text: &str, path: &Path, hl: Option<&Highlighter>) -> (Vec<String>, Vec<Toks>) {
+    let mut cut_any = false;
+    let lines: Vec<(&str, bool)> = text
+        .lines()
+        .map(|l| match l.char_indices().nth(MAX_LINE) {
+            Some((i, _)) => {
+                cut_any = true;
+                (&l[..i], true)
+            }
+            None => (l, false),
+        })
+        .collect();
+    let toks = match hl {
+        // Con alguna línea cortada se resalta el texto cortado: syntect no ve la línea entera.
+        Some(h) if cut_any => h.lines(&lines.iter().map(|(l, _)| format!("{l}\n")).collect::<String>(), path),
+        Some(h) => h.lines(text, path),
+        None => vec![],
+    };
+    lines
+        .iter()
+        .enumerate()
+        .map(|(i, &(line, cut))| {
+            let (mut out, toks) = expand_tabs(line, toks.get(i));
+            if cut {
+                out.push('…');
+            }
+            (out, toks)
+        })
+        .unzip()
+}
+
+/// Cambia cada tabulador por 4 espacios y mueve los tramos para que sigan cubriendo el mismo texto.
+fn expand_tabs(line: &str, toks: Option<&Toks>) -> (String, Toks) {
+    let toks = toks.map_or(&[][..], |t| &t[..]);
+    if !line.contains('\t') {
+        return (line.to_string(), toks.to_vec());
     }
-    let path = url.split('#').next().unwrap_or_default();
-    if path.is_empty() {
+    let mut out = String::with_capacity(line.len() + 12);
+    let mut moved = Vec::with_capacity(toks.len());
+    let mut end = 0;
+    for (r, tok) in toks {
+        let start = out.len();
+        out.push_str(&line.get(r.clone()).unwrap_or_default().replace('\t', "    "));
+        moved.push((start..out.len(), *tok));
+        end = r.end;
+    }
+    out.push_str(&line.get(end..).unwrap_or_default().replace('\t', "    "));
+    (out, moved)
+}
+
+/// Qué hace un clic en un enlace del Markdown de `doc`. Solo `http` y `https` van al navegador; una URL
+/// `file://` o una ruta (relativa a `doc`) se abre en el visor. Cualquier otro esquema, o un ancla
+/// sola (`#título`), no hace nada: un enlace escrito por un agente no puede lanzar programas con `xdg-open`.
+fn link_action(url: &str, doc: &Path) -> Option<ViewerAction> {
+    let lower = url.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        return Some(ViewerAction::OpenUrl(url.to_string()));
+    }
+    let path = url.split(['?', '#']).next().unwrap_or_default();
+    if lower.starts_with("file://") {
+        let path = &path["file://".len()..];
+        return path.starts_with('/').then(|| ViewerAction::OpenFile(percent_decode(path), None));
+    }
+    if path.is_empty() || path.split('/').next().is_some_and(|s| s.contains(':')) {
         return None;
     }
-    Some(ViewerAction::OpenFile(doc.parent().unwrap_or(Path::new("/")).join(path), None))
+    Some(ViewerAction::OpenFile(doc.parent().unwrap_or(Path::new("/")).join(percent_decode(path)), None))
+}
+
+/// `%20` → espacio, y así con cada `%XX`; lo demás se queda igual.
+fn percent_decode(s: &str) -> PathBuf {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let hex = (b[i] == b'%').then(|| s.get(i + 1..i + 3).and_then(|h| u8::from_str_radix(h, 16).ok())).flatten();
+        match hex {
+            Some(byte) => {
+                out.push(byte);
+                i += 3;
+            }
+            None => {
+                out.push(b[i]);
+                i += 1;
+            }
+        }
+    }
+    use std::os::unix::ffi::OsStringExt;
+    PathBuf::from(std::ffi::OsString::from_vec(out))
 }
 
 /// Identificador del visor en la memoria de egui: con el foco en él, el teclado va al visor.
@@ -106,6 +191,10 @@ pub struct Viewer {
     rx: Receiver<Loaded>,
     /// Número de la última carga pedida: los resultados de cargas anteriores se tiran.
     generation: u64,
+    /// Número de la última carga recibida. Si no es `generation`, hay una carga en marcha.
+    loaded: u64,
+    /// Alto de cada bloque del Markdown formateado: estimado al llegar y medido al pintarlo.
+    md_heights: Vec<f32>,
     path: PathBuf,
     line: Option<u32>,
     content: Content,
@@ -128,6 +217,8 @@ impl Viewer {
             tx,
             rx,
             generation: 0,
+            loaded: 0,
+            md_heights: vec![],
             path: PathBuf::new(),
             line: None,
             content: Content::Loading,
@@ -167,13 +258,17 @@ impl Viewer {
             if generation == self.generation {
                 self.content = content;
                 self.mtime = mtime;
+                self.loaded = generation;
+                self.md_heights.clear();
             }
         }
     }
 
     /// Vuelve a leer el fichero si cambió su fecha de modificación. Lo llama `App::check_live` cada 2 s.
+    /// Con una carga en marcha no hace nada: una carga nueva tiraría la anterior, y un fichero que tarda
+    /// más de 2 s en cargarse no se actualizaría nunca.
     pub fn check_file(&mut self) {
-        if matches!(self.content, Content::Loading) || self.path.as_os_str().is_empty() {
+        if self.loaded != self.generation || self.path.as_os_str().is_empty() {
             return;
         }
         if std::fs::metadata(&self.path).and_then(|m| m.modified()).ok() != self.mtime {
@@ -208,7 +303,7 @@ impl Viewer {
             }
             Content::Markdown { source, .. } if self.source => code_rows(ui, source, &[], self.line, jump, keys, &font, theme),
             Content::Markdown { blocks, code, .. } => {
-                if let Some(a) = markdown_ui(ui, blocks, code, &self.path, jump.is_some(), keys, font_pt, theme) {
+                if let Some(a) = markdown_ui(ui, blocks, code, &mut self.md_heights, &self.path, jump.is_some(), keys, font_pt, theme) {
                     action = Some(a);
                 }
             }
@@ -247,9 +342,11 @@ fn take_focus(ui: &egui::Ui) -> bool {
     // Registrarlo cada frame hace que egui le conserve el foco.
     ui.interact(rect, id, Sense::focusable_noninteractive());
     let (pressed, pos) = ui.input(|i| (i.pointer.any_pressed(), i.pointer.interact_pos()));
+    // Un clic sobre otra ventana de egui encima del visor (el mapa de agentes) no es un clic en el visor.
+    let inside = pos.is_some_and(|p| rect.contains(p) && ui.ctx().layer_id_at(p).is_none_or(|l| l == ui.layer_id()));
     ui.memory_mut(|m| {
         if pressed {
-            if pos.is_some_and(|p| rect.contains(p)) {
+            if inside {
                 m.request_focus(id);
             } else {
                 m.surrender_focus(id);
@@ -287,16 +384,19 @@ fn rgb(c: Rgb) -> Color32 {
     Color32::from_rgb(c[0], c[1], c[2])
 }
 
-/// Añade una línea a `job` con el color de cada tramo; sin tramos, entera en el color del texto.
+/// Añade una línea ya preparada (`prepare`) a `job` con el color de cada tramo. Lo que no cubren los
+/// tramos (todo, si no hay) va en el color del texto.
 fn append_line(job: &mut LayoutJob, line: &str, toks: Option<&Toks>, font: &FontId, theme: &Theme) {
     let fmt = |tok| TextFormat::simple(font.clone(), highlight::color(tok, theme));
-    match toks {
-        Some(toks) if !toks.is_empty() => {
-            for (r, tok) in toks {
-                job.append(&line.get(r.clone()).unwrap_or_default().replace('\t', "    "), 0.0, fmt(*tok));
-            }
+    let mut end = 0;
+    for (r, tok) in toks.into_iter().flatten() {
+        if let Some(text) = line.get(r.clone()) {
+            job.append(text, 0.0, fmt(*tok));
+            end = r.end;
         }
-        _ => job.append(&line.replace('\t', "    "), 0.0, fmt(Tok::Plain)),
+    }
+    if end < line.len() || line.is_empty() {
+        job.append(line.get(end..).unwrap_or_default(), 0.0, fmt(Tok::Plain));
     }
 }
 
@@ -373,20 +473,49 @@ fn spans_ui(ui: &mut egui::Ui, spans: &[Span], size: f32, strong: bool, wrap: bo
     clicked
 }
 
-/// Markdown formateado. `doc` es la ruta del fichero, para resolver los enlaces relativos.
+/// Alto aproximado de un bloque antes de pintarlo por primera vez, en puntos, con su separación.
+fn estimate_height(block: &Block, size: f32, width: f32) -> f32 {
+    let row = size * 1.3;
+    let chars = |spans: &[Span]| spans.iter().map(|s| s.text.chars().count()).sum::<usize>() as f32;
+    // Un carácter de la fuente proporcional mide algo más de medio tamaño de letra.
+    let wrapped = |n: f32| (n * size * 0.55 / width.max(50.0)).ceil().max(1.0);
+    let h = match block {
+        Block::Heading(..) => row * 2.0,
+        Block::Para(s) | Block::Quote(s) | Block::Item { spans: s, .. } => row * wrapped(chars(s)),
+        Block::Code { text, .. } => row * text.lines().count() as f32 + 16.0,
+        Block::Table { rows, .. } => row * (rows.len() + 1) as f32,
+        Block::Rule => row,
+    };
+    h + size * 0.4
+}
+
+/// Markdown formateado. Solo pinta los bloques que se ven: los demás ocupan su alto de `heights`
+/// (estimado con `estimate_height` hasta que se pintan y se mide). `doc` es la ruta del fichero,
+/// para resolver los enlaces relativos.
 #[allow(clippy::too_many_arguments)]
-fn markdown_ui(ui: &mut egui::Ui, blocks: &[Block], code: &[Vec<Toks>], doc: &Path, top: bool, keys: Vec2, font_pt: f32, theme: &Theme) -> Option<ViewerAction> {
+fn markdown_ui(ui: &mut egui::Ui, blocks: &[Block], code: &[(Vec<String>, Vec<Toks>)], heights: &mut Vec<f32>, doc: &Path, top: bool, keys: Vec2, font_pt: f32, theme: &Theme) -> Option<ViewerAction> {
     let size = font_pt * 4.0 / 3.0;
     let mono = FontId::monospace(size);
     let (bg, fg) = (theme.background, theme.foreground);
+    if heights.len() != blocks.len() {
+        let width = ui.available_width();
+        *heights = blocks.iter().map(|b| estimate_height(b, size, width)).collect();
+    }
     let mut link = None;
     let mut area = ScrollArea::vertical().id_salt("visor-markdown").auto_shrink(false);
     if top {
         area = area.vertical_scroll_offset(0.0);
     }
-    area.show(ui, |ui| {
+    area.show_viewport(ui, |ui, viewport| {
         scroll_by(ui, keys);
+        let mut y = 0.0;
         for (i, block) in blocks.iter().enumerate() {
+            if y + heights[i] < viewport.min.y || y > viewport.max.y {
+                ui.add_space(heights[i]);
+                y += heights[i];
+                continue;
+            }
+            let top = ui.cursor().min.y;
             let clicked = match block {
                 Block::Heading(level, spans) => {
                     ui.add_space(size * 0.6);
@@ -420,15 +549,17 @@ fn markdown_ui(ui: &mut egui::Ui, blocks: &[Block], code: &[Vec<Toks>], doc: &Pa
                     ui.painter().vline(r.response.rect.left() + 2.0, r.response.rect.y_range(), Stroke::new(3.0, rgb(mix(bg, fg, 0.3))));
                     r.inner
                 }
-                Block::Code { text, .. } => {
+                Block::Code { .. } => {
                     egui::Frame::NONE.fill(rgb(mix(bg, fg, 0.06))).corner_radius(4.0).inner_margin(8).show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
                         let mut job = LayoutJob::default();
-                        for (n, line) in text.lines().enumerate() {
-                            if n > 0 {
-                                job.append("\n", 0.0, TextFormat::simple(mono.clone(), rgb(fg)));
+                        if let Some((lines, toks)) = code.get(i) {
+                            for (n, line) in lines.iter().enumerate() {
+                                if n > 0 {
+                                    job.append("\n", 0.0, TextFormat::simple(mono.clone(), rgb(fg)));
+                                }
+                                append_line(&mut job, line, toks.get(n), &mono, theme);
                             }
-                            append_line(&mut job, line, code.get(i).and_then(|c| c.get(n)), &mono, theme);
                         }
                         ui.label(job);
                     });
@@ -458,6 +589,8 @@ fn markdown_ui(ui: &mut egui::Ui, blocks: &[Block], code: &[Vec<Toks>], doc: &Pa
                 link = link_action(&url, doc);
             }
             ui.add_space(size * 0.4);
+            heights[i] = ui.cursor().min.y - top;
+            y += heights[i];
         }
     });
     link
@@ -504,12 +637,69 @@ mod tests {
     }
 
     #[test]
+    fn prepara_tabuladores_y_lineas_largas() {
+        let hl = Highlighter::load();
+        let (lines, toks) = prepare("\tlet x = 1; // a\n", Path::new("x.rs"), Some(&hl));
+        assert_eq!(lines, ["    let x = 1; // a"]);
+        let comentario = toks[0].iter().find(|(_, t)| *t == Tok::Comment).unwrap();
+        assert_eq!(&lines[0][comentario.0.clone()], "// a", "los tramos se mueven con los tabuladores");
+        // Una línea minificada: el corte no deja abierta ninguna cadena ni comentario.
+        let larga = format!("let s = ñ{};\nfn f() {{}}\n", " + ñ".repeat(2000));
+        let (lines, toks) = prepare(&larga, Path::new("x.rs"), Some(&hl));
+        assert_eq!(lines[0].chars().count(), MAX_LINE + 1);
+        assert!(lines[0].ends_with('…'));
+        assert!(toks[1].contains(&(0..2, Tok::Keyword)), "la línea siguiente se sigue resaltando: {:?}", toks[1]);
+    }
+
+    /// Espera a que llegue la carga en marcha.
+    fn esperar(v: &mut Viewer) {
+        for _ in 0..500 {
+            v.poll();
+            if v.loaded == v.generation {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("la carga no llegó");
+    }
+
+    #[test]
+    fn no_relee_con_una_carga_pendiente() {
+        let p = tmp("vigilado.txt");
+        std::fs::write(&p, "uno\n").unwrap();
+        let mut v = Viewer::new(|| {});
+        v.open_file(p.clone(), None);
+        v.check_file();
+        assert_eq!(v.generation, 1, "con la carga en marcha no se lanza otra");
+        esperar(&mut v);
+        v.check_file();
+        assert_eq!(v.generation, 1, "sin cambios no se relee");
+        let f = std::fs::File::options().write(true).open(&p).unwrap();
+        f.set_modified(SystemTime::now() + std::time::Duration::from_secs(60)).unwrap();
+        v.check_file();
+        assert_eq!(v.generation, 2, "una mtime nueva relee");
+        v.check_file();
+        assert_eq!(v.generation, 2);
+        esperar(&mut v);
+        std::fs::remove_file(p).unwrap();
+    }
+
+    #[test]
     fn enlaces_del_markdown() {
         let doc = Path::new("/r/docs/plan.md");
-        assert!(matches!(link_action("https://a.b/c", doc), Some(ViewerAction::OpenEditor(Target::Url(u))) if u == "https://a.b/c"));
-        assert!(matches!(link_action("mailto:a@b.c", doc), Some(ViewerAction::OpenEditor(Target::Url(_)))));
-        assert!(matches!(link_action("spec.md#uno", doc), Some(ViewerAction::OpenFile(p, None)) if p == Path::new("/r/docs/spec.md")));
-        assert!(link_action("#uno", doc).is_none());
+        let file = |url: &str| match link_action(url, doc) {
+            Some(ViewerAction::OpenFile(p, None)) => Some(p),
+            _ => None,
+        };
+        assert!(matches!(link_action("https://a.b/c", doc), Some(ViewerAction::OpenUrl(u)) if u == "https://a.b/c"));
+        assert!(matches!(link_action("HTTP://a.b", doc), Some(ViewerAction::OpenUrl(_))));
+        assert_eq!(file("spec.md#uno").as_deref(), Some(Path::new("/r/docs/spec.md")));
+        assert_eq!(file("mi%20plan.md?v=2").as_deref(), Some(Path::new("/r/docs/mi plan.md")));
+        assert_eq!(file("file:///tmp/a%20b/x.rs#L3").as_deref(), Some(Path::new("/tmp/a b/x.rs")));
+        // Ni otros esquemas ni `file://` con host: con `xdg-open` podrían lanzar un programa.
+        for nada in ["#uno", "mailto:a@b.c", "steam://run/1", "file://host/x", "javascript:alert(1)", ""] {
+            assert!(link_action(nada, doc).is_none(), "{nada}");
+        }
     }
 
     #[test]
@@ -521,8 +711,9 @@ mod tests {
             Content::Markdown { blocks, source, code } => {
                 assert_eq!(blocks.len(), 2);
                 assert_eq!(source.len(), 5);
-                assert!(code[0].is_empty());
-                assert!(code[1][0].contains(&(0..2, Tok::Keyword)), "{:?}", code[1]);
+                assert!(code[0].0.is_empty());
+                assert_eq!(code[1].0, ["fn main() {}"]);
+                assert!(code[1].1[0].contains(&(0..2, Tok::Keyword)), "{:?}", code[1]);
             }
             _ => panic!("se esperaba Markdown"),
         }
