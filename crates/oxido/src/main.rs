@@ -2,6 +2,7 @@ mod agent_map;
 mod accounts;
 mod agents;
 mod app;
+mod changes;
 mod config;
 mod grid;
 mod input;
