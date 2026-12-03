@@ -105,6 +105,7 @@ fn cut(s: &str, max: usize) -> String {
 /// `first_command`: comando de la primera pestaña (`tuterm -e …`). Vacío: la shell del usuario.
 /// `db`: base de datos de `tuterm` (sesiones archivadas y caché de títulos).
 pub fn run(config: Config, first_command: Vec<String>, db: PathBuf) -> Result<(), String> {
+    let profile = crate::profile::Profile::new();
     let event_loop = EventLoop::<UserEvent>::with_user_event().build().map_err(|e| e.to_string())?;
     let mut app = App {
         font_pt: config.font_size,
@@ -133,7 +134,7 @@ pub fn run(config: Config, first_command: Vec<String>, db: PathBuf) -> Result<()
         sidebar_visible: std::env::var("TUTERM_SIDEBAR").map_or(true, |v| v != "0"),
         sidebar: None,
         db,
-        profile: crate::profile::Profile::new(),
+        profile,
         stage_ms: [0.0; 2],
     };
     if let Some(spec) = std::env::var_os("TUTERM_SCREENSHOT") {

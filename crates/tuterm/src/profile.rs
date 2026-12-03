@@ -10,6 +10,8 @@ pub const STAGES: [&str; 10] = [
 #[derive(Default)]
 pub struct Profile {
     pub on: bool,
+    started: Option<Instant>,
+    first_frame_ms: Option<f32>,
     frames: Vec<[f32; 10]>,
     /// Primera salida del PTY desde el último frame presentado.
     pending: Option<Instant>,
@@ -18,7 +20,7 @@ pub struct Profile {
 
 impl Profile {
     pub fn new() -> Profile {
-        Profile { on: std::env::var_os("TUTERM_PROFILE").is_some(), ..Default::default() }
+        Profile { on: std::env::var_os("TUTERM_PROFILE").is_some(), started: Some(Instant::now()), ..Default::default() }
     }
 
     pub fn output_arrived(&mut self) {
@@ -30,6 +32,9 @@ impl Profile {
     pub fn frame(&mut self, stages: [f32; 10]) {
         if !self.on {
             return;
+        }
+        if self.first_frame_ms.is_none() {
+            self.first_frame_ms = self.started.map(ms);
         }
         self.frames.push(stages);
         if let Some(t) = self.pending.take() {
@@ -46,7 +51,7 @@ impl Profile {
             let at = |q: f32| v[((v.len() - 1) as f32 * q) as usize];
             format!("p50 {:>6.2}  p95 {:>6.2}  máx {:>6.2} ms", at(0.5), at(0.95), at(1.0))
         };
-        eprintln!("perfil: {} frames", self.frames.len());
+        eprintln!("perfil: {} frames; primer frame a los {:.0} ms del arranque", self.frames.len(), self.first_frame_ms.unwrap_or(0.0));
         for (i, name) in STAGES.iter().enumerate() {
             eprintln!("  {name:<12} {}", stats(self.frames.iter().map(|f| f[i]).collect()));
         }

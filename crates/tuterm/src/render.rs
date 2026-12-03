@@ -43,6 +43,8 @@ pub struct TermResources {
     metrics: Metrics,
     /// Ancho y alto de una celda en píxeles físicos.
     pub cell_px: (f32, f32),
+    /// Caracteres de la fuente principal, ordenados. Estos se maquetan juntos con `Shaping::Basic`.
+    coverage: Vec<u32>,
 }
 
 impl TermResources {
@@ -58,6 +60,7 @@ impl TermResources {
             family: family.to_string(),
             metrics: Metrics::new(font_px, font_px),
             cell_px: (1.0, 1.0),
+            coverage: vec![],
         };
         r.set_font_px(font_px);
         r
@@ -76,8 +79,18 @@ impl TermResources {
         let attrs = self.attrs();
         probe.set_text("M", &attrs, Shaping::Advanced, None);
         probe.shape_until_scroll(&mut self.font_system, false);
-        let width = probe.layout_runs().flat_map(|r| r.glyphs.iter()).map(|g| g.w).next().unwrap_or(font_px * 0.6);
-        self.cell_px = (width, line);
+        let glyph = probe.layout_runs().flat_map(|r| r.glyphs.iter()).next().map(|g| (g.w, g.font_id));
+        self.cell_px = (glyph.map_or(font_px * 0.6, |g| g.0), line);
+        self.coverage = glyph
+            .and_then(|(_, id)| self.font_system.get_font(id, glyphon::Weight::NORMAL))
+            .map(|f| {
+                // `Font::unicode_codepoints` solo se rellena con la feature `monospace_fallback`: se lee el `cmap`.
+                let mut cps = vec![];
+                f.as_swash().charmap().enumerate(|cp, _| cps.push(cp));
+                cps.sort_unstable();
+                cps
+            })
+            .unwrap_or_default();
         for p in self.panes.values_mut() {
             p.rows.clear();
         }
@@ -90,28 +103,45 @@ impl TermResources {
     }
 
     fn segments(&mut self, cells: &[Cell]) -> Vec<Segment> {
-        // Tramos de ASCII en columnas seguidas van juntos; cualquier otro carácter va solo en su columna,
-        // porque la fuente de respaldo que lo dibuja puede tener otro ancho que la principal.
-        let simple = |c: &Cell| c.ch.is_ascii() && c.extra.is_none();
+        // Los caracteres de la fuente principal en columnas seguidas van juntos; cualquier otro va solo en su
+        // columna, porque la fuente de respaldo que lo dibuja puede tener otro ancho que la principal.
+        // Se saca de `self` mientras se maqueta: `shape` necesita `&mut self`.
+        let coverage = std::mem::take(&mut self.coverage);
+        let simple = |c: &Cell| {
+            c.extra.is_none() && !c.wide && (c.ch.is_ascii() || coverage.binary_search(&(c.ch as u32)).is_ok())
+        };
         let mut out = vec![];
         let mut i = 0;
         while i < cells.len() {
             let start = i;
             if simple(&cells[i]) {
-                while i + 1 < cells.len() && simple(&cells[i + 1]) && cells[i + 1].col == cells[i].col + 1 {
+                // Los espacios vacíos no vienen en el `Snapshot`: el tramo sigue por encima de los huecos
+                // y `shape` los rellena. Cortar en cada hueco partía cada fila en una maquetación por palabra.
+                while i + 1 < cells.len() && simple(&cells[i + 1]) {
                     i += 1;
                 }
             }
-            out.push(Segment { col: cells[start].col, buffer: self.shape(&cells[start..=i]) });
+            // Lo que cubre la fuente principal va con `Shaping::Basic`: 20 µs por fila de ASCII frente a 545 µs
+            // con `Advanced` (cosmic-text 0.19). Basic no busca fuentes de respaldo, y aquí no hace falta.
+            let shaping = if simple(&cells[start]) { Shaping::Basic } else { Shaping::Advanced };
+            out.push(Segment { col: cells[start].col, buffer: self.shape(&cells[start..=i], shaping) });
             i += 1;
         }
+        self.coverage = coverage;
         out
     }
 
-    fn shape(&mut self, cells: &[Cell]) -> Buffer {
+    fn shape(&mut self, cells: &[Cell], shaping: Shaping) -> Buffer {
         let base = self.attrs();
-        let text: Vec<String> =
-            cells.iter().map(|c| c.extra.as_ref().map_or_else(|| c.ch.to_string(), |e| format!("{}{e}", c.ch))).collect();
+        let mut next_col = cells.first().map_or(0, |c| c.col);
+        let text: Vec<String> = cells
+            .iter()
+            .map(|c| {
+                let gap = " ".repeat(c.col.saturating_sub(next_col) as usize);
+                next_col = c.col + 1;
+                format!("{gap}{}{}", c.ch, c.extra.as_deref().unwrap_or(""))
+            })
+            .collect();
         let spans = cells.iter().zip(&text).map(|(c, t)| {
             let mut a = base.clone().color(Color::rgb(c.fg[0], c.fg[1], c.fg[2]));
             if c.bold {
@@ -124,7 +154,7 @@ impl TermResources {
         });
         let mut b = Buffer::new_empty(self.metrics);
         b.set_size(None, Some(self.metrics.line_height));
-        b.set_rich_text(spans, &base, Shaping::Advanced, None);
+        b.set_rich_text(spans, &base, shaping, None);
         b.shape_until_scroll(&mut self.font_system, false);
         b
     }
