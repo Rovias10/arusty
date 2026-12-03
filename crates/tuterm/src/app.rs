@@ -1018,7 +1018,7 @@ impl App {
         let Some(mut g) = self.gfx.take() else { return };
         let raw = g.egui_state.take_egui_input(&g.window);
         let t_frame = Instant::now();
-        let out = g.egui.clone().run_ui(raw, |ui| self.ui(ui));
+        let mut out = g.egui.clone().run_ui(raw, |ui| self.ui(ui));
         let t_ui = crate::profile::ms(t_frame);
         let t = Instant::now();
         g.egui_state.handle_platform_output(&g.window, out.platform_output);
@@ -1102,6 +1102,8 @@ impl App {
         for id in &out.textures_delta.free {
             g.renderer.free_texture(id);
         }
+        // egui 0.38 comprueba (en debug) que cada `TexturesDelta` se vacía antes de soltarse.
+        out.textures_delta.clear();
         let alive: HashSet<PaneId> = self.panes.keys().copied().collect();
         if let Some(res) = g.renderer.callback_resources.get_mut::<TermResources>() {
             res.end_frame(&alive);
