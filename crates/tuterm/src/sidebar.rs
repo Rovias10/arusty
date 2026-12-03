@@ -3,6 +3,7 @@
 
 use crate::sessions::{Discovery, Roots, Session};
 use crate::store::Store;
+use crate::usage::PlanUsage;
 use egui::{Color32, RichText};
 use stats::Agent;
 use std::collections::{HashMap, HashSet};
@@ -59,6 +60,10 @@ pub struct Sidebar {
     query: String,
     /// Sección «Archivadas» al final de la lista desplegada. Empieza desplegada.
     archived_open: bool,
+    /// Uso del plan de Claude y de Codex; lo lee un hilo aparte.
+    usage: (Option<PlanUsage>, Option<PlanUsage>),
+    usage_rx: mpsc::Receiver<(Option<PlanUsage>, Option<PlanUsage>)>,
+    usage_open: bool,
     new_menu: bool,
     folder: String,
     /// Proyecto de la última sesión pulsada: los botones del pie lanzan ahí.
@@ -74,7 +79,9 @@ pub struct Sidebar {
 
 impl Sidebar {
     /// `wake` se llama desde el hilo de descubrimiento cuando hay una lista nueva.
-    pub fn new(db: PathBuf, wake: impl Fn() + Send + 'static) -> Sidebar {
+    pub fn new(db: PathBuf, wake: impl Fn() + Send + Sync + 'static) -> Sidebar {
+        let wake = std::sync::Arc::new(wake);
+        let wake_usage = wake.clone();
         let (tx, rx) = mpsc::channel();
         let thread_db = db.clone();
         std::thread::spawn(move || {
@@ -101,6 +108,30 @@ impl Sidebar {
                 std::thread::sleep(REFRESH);
             }
         });
+        // Uso del plan: `~/.claude.json` cuando cambia y el último rollout de Codex cada minuto.
+        let (usage_tx, usage_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+            let claude_json = std::env::var_os("CLAUDE_CONFIG_DIR")
+                .map_or_else(|| home.join(".claude.json"), |d| PathBuf::from(d).join(".claude.json"));
+            let codex_roots = Roots::default_for_home().codex;
+            let mut seen: Option<SystemTime> = None;
+            let mut codex = None;
+            for tick in 0u64.. {
+                let modified = std::fs::metadata(&claude_json).and_then(|m| m.modified()).ok();
+                if tick % 4 == 0 || modified != seen {
+                    if tick % 4 == 0 {
+                        codex = crate::usage::read_codex(&codex_roots);
+                    }
+                    seen = modified;
+                    if usage_tx.send((crate::usage::read_claude(&claude_json), codex.clone())).is_err() {
+                        return;
+                    }
+                    wake_usage();
+                }
+                std::thread::sleep(std::time::Duration::from_secs(15));
+            }
+        });
         let store = Store::open(&db).map_err(|e| eprintln!("aviso: no se podrá archivar: {e}")).ok();
         let archived = store.as_ref().map(Store::archived).unwrap_or_default();
         let shown = store.as_ref().map(Store::shown_projects).unwrap_or_default();
@@ -117,6 +148,9 @@ impl Sidebar {
             choosing_projects: false,
             query: String::new(),
             archived_open: true,
+            usage: (None, None),
+            usage_rx,
+            usage_open: true,
             new_menu: false,
             folder: String::new(),
             selected_cwd: None,
@@ -130,6 +164,9 @@ impl Sidebar {
 
     /// Recoge la última lista del hilo de descubrimiento.
     pub fn poll(&mut self) {
+        while let Ok(u) = self.usage_rx.try_recv() {
+            self.usage = u;
+        }
         while let Ok(list) = self.rx.try_recv() {
             self.sessions = list;
             self.dirty = true;
@@ -179,6 +216,7 @@ impl Sidebar {
         self.poll();
         let mut action = None;
         ui.add_space(6.0);
+        self.usage_ui(ui);
         ui.horizontal(|ui| {
             if ui.button("+ Nueva sesión").clicked() {
                 self.new_menu = !self.new_menu;
@@ -318,6 +356,40 @@ impl Sidebar {
         });
     }
 
+    /// «Cuenta y uso»: los límites del plan de Claude y de Codex, con una barra por límite.
+    fn usage_ui(&mut self, ui: &mut egui::Ui) {
+        let (claude, codex) = self.usage.clone();
+        if claude.is_none() && codex.is_none() {
+            return;
+        }
+        if self.header_ui(ui, "Cuenta y uso", 0, self.usage_open).clicked() {
+            self.usage_open = !self.usage_open;
+        }
+        if !self.usage_open {
+            return;
+        }
+        let now = SystemTime::now();
+        for (agent, usage) in [(Agent::Claude, claude), (Agent::Codex, codex)] {
+            let Some(u) = usage else { continue };
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(if agent == Agent::Claude { "Claude" } else { "Codex" }).color(agent_color(agent)).strong());
+                if let Some(plan) = &u.plan {
+                    ui.weak(plan);
+                }
+                // Dato viejo: Claude Code y Codex solo lo actualizan mientras se usan.
+                let age = now.duration_since(u.fetched_at).unwrap_or_default();
+                if age > std::time::Duration::from_secs(30 * 60) {
+                    ui.weak(format!("· dato de {}", ago(now, u.fetched_at)));
+                }
+            });
+            for l in &u.limits {
+                limit_ui(ui, l, now);
+            }
+            ui.add_space(4.0);
+        }
+        ui.separator();
+    }
+
     /// Cabecera de un proyecto. Clic: plegar o desplegar. Clic derecho: ocultar el proyecto.
     fn header_ui(&self, ui: &mut egui::Ui, project: &str, n: usize, open: bool) -> egui::Response {
         let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW_H), egui::Sense::click());
@@ -337,7 +409,7 @@ impl Sidebar {
         ui.painter().text(
             egui::pos2(text_pos.x + width + 6.0, rect.center().y),
             egui::Align2::LEFT_CENTER,
-            n.to_string(),
+            if n == 0 { String::new() } else { n.to_string() },
             font,
             ui.visuals().weak_text_color(),
         );
@@ -545,6 +617,66 @@ impl Sidebar {
     }
 }
 
+fn expired(l: &crate::usage::Limit, now: SystemTime) -> bool {
+    l.resets_at.is_some_and(|t| t <= now)
+}
+
+/// Porcentaje redondeado hacia arriba, como en VS Code. «—» si la ventana ya se reinició: el dato es viejo.
+fn limit_percent(l: &crate::usage::Limit, now: SystemTime) -> String {
+    if expired(l, now) { "—".into() } else { format!("{:.0} %", l.percent.ceil()) }
+}
+
+fn limit_reset(l: &crate::usage::Limit, now: SystemTime) -> String {
+    match l.resets_at {
+        Some(_) if expired(l, now) => "Ya se ha reiniciado; sin datos nuevos".into(),
+        Some(at) => format!("Se reinicia {}", when(now, at)),
+        None => String::new(),
+    }
+}
+
+/// Un límite: nombre y porcentaje, barra coloreada por gravedad y cuándo se reinicia.
+fn limit_ui(ui: &mut egui::Ui, l: &crate::usage::Limit, now: SystemTime) {
+    ui.horizontal(|ui| {
+        ui.label(&l.label);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.label(limit_percent(l, now)));
+    });
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 5.0), egui::Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, 2.5, ui.visuals().widgets.inactive.bg_fill);
+    let fill = match l.percent {
+        x if x >= 85.0 => Color32::from_rgb(0xe0, 0x5a, 0x5a),
+        x if x >= 60.0 => Color32::from_rgb(0xe5, 0xb4, 0x3c),
+        _ => Color32::from_rgb(0x50, 0xc8, 0x78),
+    };
+    let w = rect.width() * (l.percent / 100.0).clamp(0.0, 1.0);
+    if w > 0.0 && !expired(l, now) {
+        p.rect_filled(egui::Rect::from_min_size(rect.min, egui::vec2(w.max(5.0), rect.height())), 2.5, fill);
+    }
+    let reset = limit_reset(l, now);
+    if !reset.is_empty() {
+        ui.label(RichText::new(reset).small().weak());
+    }
+}
+
+/// «hoy a las 13:49», «mañana a las 09:00» o «el sáb 5 dic a las 18:59», en hora local.
+fn when(now: SystemTime, at: SystemTime) -> String {
+    use chrono::{Datelike, Local};
+    const DAYS: [&str; 7] = ["lun", "mar", "mié", "jue", "vie", "sáb", "dom"];
+    const MONTHS: [&str; 12] = ["ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sep", "oct", "nov", "dic"];
+    let (now, at) = (chrono::DateTime::<Local>::from(now), chrono::DateTime::<Local>::from(at));
+    let hour = at.format("%H:%M");
+    match (at.date_naive() - now.date_naive()).num_days() {
+        0 => format!("hoy a las {hour}"),
+        1 => format!("mañana a las {hour}"),
+        _ => format!(
+            "el {} {} {} a las {hour}",
+            DAYS[at.weekday().num_days_from_monday() as usize],
+            at.day(),
+            MONTHS[at.month0() as usize]
+        ),
+    }
+}
+
 pub fn tokens(n: u64) -> String {
     match n {
         1_000_000.. => format!("{:.1}M", n as f64 / 1e6),
@@ -734,6 +866,19 @@ mod tests {
             "una archivada de un proyecto oculto no sale"
         );
         assert_eq!(build_items(&all, &archived, "dos", &none, &none, &HashMap::new(), true), [Item::Archived(1, true), Item::Row(1)]);
+    }
+
+    #[test]
+    fn texto_de_un_limite() {
+        let now = SystemTime::now();
+        let l = |pct: f32, secs: i64| crate::usage::Limit {
+            label: "x".into(),
+            percent: pct,
+            resets_at: Some(if secs >= 0 { now + Duration::from_secs(secs as u64) } else { now - Duration::from_secs((-secs) as u64) }),
+        };
+        assert_eq!(limit_percent(&l(36.4, 600), now), "37 %", "redondeo hacia arriba, como VS Code");
+        assert_eq!(limit_percent(&l(100.0, -60), now), "—", "si la ventana ya se reinició, el porcentaje viejo no vale");
+        assert!(limit_reset(&l(10.0, -60), now).contains("reinici"));
     }
 
     #[test]
