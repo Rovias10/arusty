@@ -189,6 +189,205 @@ fn edit_of(line: &Value) -> Option<Edit> {
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum LineKind {
+    Ctx,
+    Add,
+    Del,
+    /// Salto entre dos trozos: el visor pinta «⋯».
+    Gap,
+}
+
+/// Una línea de diff, sin su salto de línea. `old` y `new` cuentan desde 1.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DiffLine {
+    pub kind: LineKind,
+    pub old: Option<u32>,
+    pub new: Option<u32>,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum FileDiff {
+    /// Del contenido de antes del primer cambio del turno al de después del último.
+    Whole { path: PathBuf, added: usize, removed: usize, lines: Vec<DiffLine> },
+    /// Sin contenido de antes, o con un parche que no encaja: los trozos de cada cambio, en orden.
+    Separate { path: PathBuf, added: usize, removed: usize, edits: Vec<Vec<DiffLine>> },
+}
+
+/// Líneas de contexto alrededor de cada grupo de cambios en un `FileDiff::Whole`.
+const CONTEXT: usize = 3;
+
+fn strip_eol(line: &str) -> &str {
+    let l = line.strip_suffix('\n').unwrap_or(line);
+    l.strip_suffix('\r').unwrap_or(l)
+}
+
+/// Claude Code escribe cada tabulador como dos espacios en las líneas de `structuredPatch`.
+fn same(base: &str, patch: &str) -> bool {
+    base == patch || (base.contains('\t') && base.replace('\t', "  ") == patch)
+}
+
+/// Aplica en orden los trozos de un `structuredPatch` a `base`. `None` si una línea ` ` o `-` no coincide.
+/// Las líneas nuevas usan el salto de `base` (`\r\n` o `\n`) y llevan dos espacios donde el fichero tenía
+/// un tabulador, porque así llegan en el parche; `\ No newline at end of file` quita el
+/// salto de la línea nueva o de contexto que lo precede.
+pub fn apply(base: &str, hunks: &[Hunk]) -> Option<String> {
+    let lines: Vec<&str> = base.split_inclusive('\n').collect();
+    let eol = if base.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut out = String::with_capacity(base.len());
+    let mut next = 0; // primera línea de `base` sin copiar
+    for h in hunks {
+        // Con `old_lines == 0`, `old_start` es la línea tras la que se inserta.
+        let at = if h.old_lines == 0 { h.old_start } else { h.old_start.checked_sub(1)? } as usize;
+        if at < next || at > lines.len() {
+            return None;
+        }
+        lines[next..at].iter().for_each(|l| out.push_str(l));
+        next = at;
+        let mut prev = ' ';
+        for l in &h.lines {
+            let (kind, text) = l.split_at(l.chars().next().map_or(0, char::len_utf8));
+            match kind {
+                " " | "-" => {
+                    let old = lines.get(next)?;
+                    if !same(strip_eol(old), strip_eol(text)) {
+                        return None;
+                    }
+                    if kind == " " {
+                        out.push_str(old);
+                    }
+                    next += 1;
+                }
+                "+" => {
+                    out.push_str(strip_eol(text));
+                    out.push_str(eol);
+                }
+                "\\" if prev != '-' => out.truncate(strip_eol(&out).len()),
+                _ => {}
+            }
+            prev = kind.chars().next().unwrap_or(' ');
+        }
+    }
+    lines[next..].iter().for_each(|l| out.push_str(l));
+    Some(out)
+}
+
+/// Contenido del fichero de `edit` justo antes del cambio, en cascada: `originalFile`; vacío si `edit` lo
+/// crea; la copia del hook `<session_dir>/<tool_use_id>`; y la copia `<path_key>-<ms>` con el mayor
+/// `ms <= edit.at_ms`, para agentes que no mandan `tool_use_id`.
+pub fn before_of(edit: &Edit, session_dir: &Path) -> Option<String> {
+    if let Some(o) = &edit.original {
+        return Some(o.clone());
+    }
+    if edit.created.is_some() {
+        return Some(String::new());
+    }
+    let id = crate::live::sanitize(&edit.tool_use_id);
+    if let Some(s) = (!id.is_empty()).then(|| std::fs::read_to_string(session_dir.join(&id)).ok()).flatten() {
+        return Some(s);
+    }
+    let prefix = format!("{}-", crate::live::path_key(&edit.path.to_string_lossy()));
+    let best = std::fs::read_dir(session_dir)
+        .ok()?
+        .flatten()
+        .filter_map(|e| e.file_name().to_str()?.strip_prefix(&prefix)?.parse::<u64>().ok())
+        .filter(|ms| *ms <= edit.at_ms)
+        .max()?;
+    std::fs::read_to_string(session_dir.join(format!("{prefix}{best}"))).ok()
+}
+
+/// Un diff por fichero del turno, en el orden en que aparece cada fichero. `before` da el contenido
+/// de antes de un cambio (en el visor, `before_of`).
+pub fn file_diffs(turn: &Turn, before: impl Fn(&Edit) -> Option<String>) -> Vec<FileDiff> {
+    let mut groups: Vec<(&Path, Vec<&Edit>)> = vec![];
+    for e in &turn.edits {
+        match groups.iter_mut().find(|(p, _)| *p == e.path) {
+            Some((_, g)) => g.push(e),
+            None => groups.push((&e.path, vec![e])),
+        }
+    }
+    groups.into_iter().map(|(path, edits)| file_diff(path, &edits, before(edits[0]))).collect()
+}
+
+fn file_diff(path: &Path, edits: &[&Edit], before: Option<String>) -> FileDiff {
+    let after = before.as_ref().and_then(|b| {
+        edits.iter().try_fold(b.clone(), |content, e| match &e.created {
+            Some(c) => Some(c.clone()),
+            None => apply(&content, &e.hunks),
+        })
+    });
+    let (Some(before), Some(after)) = (before, after) else {
+        let edits: Vec<Vec<DiffLine>> = edits.iter().map(|e| edit_lines(e)).collect();
+        let (added, removed) = count(edits.iter().flatten());
+        return FileDiff::Separate { path: path.to_path_buf(), added, removed, edits };
+    };
+    let diff = similar::TextDiff::from_lines(&before, &after);
+    let mut lines = vec![];
+    for (i, group) in diff.grouped_ops(CONTEXT).iter().enumerate() {
+        if i > 0 {
+            lines.push(gap());
+        }
+        for c in group.iter().flat_map(|op| diff.iter_changes(op)) {
+            let n = |i: Option<usize>| i.map(|i| i as u32 + 1);
+            let kind = match c.tag() {
+                similar::ChangeTag::Equal => LineKind::Ctx,
+                similar::ChangeTag::Insert => LineKind::Add,
+                similar::ChangeTag::Delete => LineKind::Del,
+            };
+            lines.push(DiffLine { kind, old: n(c.old_index()), new: n(c.new_index()), text: strip_eol(c.value()).to_string() });
+        }
+    }
+    let (added, removed) = count(&lines);
+    FileDiff::Whole { path: path.to_path_buf(), added, removed, lines }
+}
+
+fn gap() -> DiffLine {
+    DiffLine { kind: LineKind::Gap, old: None, new: None, text: String::new() }
+}
+
+fn count<'a>(lines: impl IntoIterator<Item = &'a DiffLine>) -> (usize, usize) {
+    lines.into_iter().fold((0, 0), |(a, r), l| match l.kind {
+        LineKind::Add => (a + 1, r),
+        LineKind::Del => (a, r + 1),
+        _ => (a, r),
+    })
+}
+
+/// Las líneas de los trozos de un cambio; un fichero creado sin trozos sale entero como añadido.
+fn edit_lines(e: &Edit) -> Vec<DiffLine> {
+    if let (true, Some(c)) = (e.hunks.is_empty(), &e.created) {
+        return c.lines().zip(1..).map(|(t, n)| DiffLine { kind: LineKind::Add, old: None, new: Some(n), text: strip_eol(t).to_string() }).collect();
+    }
+    let mut out = vec![];
+    for (i, h) in e.hunks.iter().enumerate() {
+        if i > 0 {
+            out.push(gap());
+        }
+        let (mut old, mut new) = (h.old_start, h.new_start);
+        for l in &h.lines {
+            let (kind, text) = l.split_at(l.chars().next().map_or(0, char::len_utf8));
+            let line = |kind, o, n| DiffLine { kind, old: o, new: n, text: strip_eol(text).to_string() };
+            match kind {
+                " " => {
+                    out.push(line(LineKind::Ctx, Some(old), Some(new)));
+                    (old, new) = (old + 1, new + 1);
+                }
+                "-" => {
+                    out.push(line(LineKind::Del, Some(old), None));
+                    old += 1;
+                }
+                "+" => {
+                    out.push(line(LineKind::Add, None, Some(new)));
+                    new += 1;
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -353,5 +552,121 @@ mod tests {
         let p = write(&d, &[img, edit(T2, "toolu_1", "a.rs")]);
         let turns = read_turns(&p);
         assert_eq!((turns.len(), turns[0].prompt.as_str()), (1, "[imagen]"));
+    }
+
+    fn hunk(old_start: u32, new_start: u32, lines: &[&str]) -> Hunk {
+        let count = |c: char| lines.iter().filter(|l| l.starts_with(c) || l.starts_with(' ')).count() as u32;
+        Hunk { old_start, old_lines: count('-'), new_start, new_lines: count('+'), lines: lines.iter().map(|l| l.to_string()).collect() }
+    }
+
+    fn change(id: &str, path: &str, original: Option<&str>, hunks: Vec<Hunk>) -> Edit {
+        Edit { path: PathBuf::from(path), tool_use_id: id.into(), at_ms: 1000, hunks, original: original.map(String::from), created: None }
+    }
+
+    fn turn(edits: Vec<Edit>) -> Turn {
+        Turn { number: 1, at_ms: 0, prompt: "p".into(), edits }
+    }
+
+    const DIEZ: &str = "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\n";
+
+    #[test]
+    fn aplica_varios_trozos() {
+        let hunks = [hunk(1, 1, &[" l1", "-l2", "+dos", " l3"]), hunk(7, 7, &[" l7", " l8", "+nueva", " l9"])];
+        assert_eq!(apply(DIEZ, &hunks).as_deref(), Some("l1\ndos\nl3\nl4\nl5\nl6\nl7\nl8\nnueva\nl9\nl10\n"));
+    }
+
+    #[test]
+    fn parche_que_no_encaja() {
+        assert_eq!(apply(DIEZ, &[hunk(1, 1, &[" l1", "-otra", "+dos"])]), None);
+    }
+
+    #[test]
+    fn conserva_final_de_fichero() {
+        assert_eq!(apply("a\r\nb", &[hunk(1, 1, &["-a", "+z", " b", "\\ No newline at end of file"])]).as_deref(), Some("z\r\nb"));
+        // Así marca Claude Code que la última línea antigua no tenía salto y la nueva sí.
+        assert_eq!(apply("a\n}", &[hunk(1, 1, &[" a", "-}", "\\ No newline at end of file", "+}"])]).as_deref(), Some("a\n}\n"));
+    }
+
+    #[test]
+    fn tabulador_como_dos_espacios() {
+        assert_eq!(apply("\tx\n\ty\n", &[hunk(1, 1, &["   x", "-  y", "+  z"])]).as_deref(), Some("\tx\n  z\n"));
+    }
+
+    #[test]
+    fn dos_cambios_un_diff() {
+        let t = turn(vec![
+            change("toolu_1", "x.rs", Some(DIEZ), vec![hunk(1, 1, &[" l1", "-l2", "+dos", " l3"])]),
+            change("toolu_2", "x.rs", None, vec![hunk(8, 8, &[" l8", "-l9", "+nueve", "+más", " l10"])]),
+        ]);
+        let diffs = file_diffs(&t, |e| e.original.clone());
+        assert_eq!(diffs.len(), 1);
+        let FileDiff::Whole { path, added, removed, lines } = &diffs[0] else { panic!("{diffs:?}") };
+        assert_eq!((path, *added, *removed), (&PathBuf::from("x.rs"), 3, 2));
+        let dos = lines.iter().find(|l| l.text == "dos").unwrap();
+        assert_eq!((dos.kind, dos.old, dos.new), (LineKind::Add, None, Some(2)));
+        let nueve = lines.iter().find(|l| l.text == "l9").unwrap();
+        assert_eq!((nueve.kind, nueve.old, nueve.new), (LineKind::Del, Some(9), None));
+    }
+
+    #[test]
+    fn sin_original_usa_copia() {
+        let d = dir("copia");
+        std::fs::write(d.join("toolu_1"), DIEZ).unwrap();
+        let t = turn(vec![change("toolu_1", "x.rs", None, vec![hunk(1, 1, &[" l1", "-l2", "+dos", " l3"])])]);
+        let diffs = file_diffs(&t, |e| before_of(e, &d));
+        assert!(matches!(&diffs[..], [FileDiff::Whole { added: 1, removed: 1, .. }]), "{diffs:?}");
+    }
+
+    #[test]
+    fn copia_por_ruta_y_hora() {
+        let d = dir("copia-hora");
+        let key = crate::live::path_key("x.rs");
+        std::fs::write(d.join(format!("{key}-500")), "vieja").unwrap();
+        std::fs::write(d.join(format!("{key}-900")), "buena").unwrap();
+        std::fs::write(d.join(format!("{key}-1500")), "futura").unwrap();
+        let e = change("", "x.rs", None, vec![]);
+        assert_eq!(before_of(&e, &d).as_deref(), Some("buena"));
+    }
+
+    #[test]
+    fn sin_nada_por_separado() {
+        let d = dir("separado");
+        let t = turn(vec![
+            change("toolu_1", "x.rs", None, vec![hunk(1, 1, &[" l1", "-l2", "+dos", " l3"])]),
+            change("toolu_2", "x.rs", None, vec![hunk(8, 8, &[" l8", "-l9", "+nueve", " l10"])]),
+        ]);
+        let diffs = file_diffs(&t, |e| before_of(e, &d));
+        let [FileDiff::Separate { added: 2, removed: 2, edits, .. }] = &diffs[..] else { panic!("{diffs:?}") };
+        assert_eq!(edits.len(), 2);
+        let kinds: Vec<_> = edits[1].iter().map(|l| (l.kind, l.old, l.new)).collect();
+        assert_eq!(kinds, vec![
+            (LineKind::Ctx, Some(8), Some(8)),
+            (LineKind::Del, Some(9), None),
+            (LineKind::Add, None, Some(9)),
+            (LineKind::Ctx, Some(10), Some(10)),
+        ]);
+    }
+
+    #[test]
+    fn si_no_encaja_por_separado() {
+        let t = turn(vec![
+            change("toolu_1", "x.rs", Some(DIEZ), vec![hunk(1, 1, &[" l1", "-l2", "+dos", " l3"])]),
+            change("toolu_2", "x.rs", None, vec![hunk(1, 1, &[" l1", "-l2", "+otra", " l3"])]),
+        ]);
+        let diffs = file_diffs(&t, |e| e.original.clone());
+        assert!(matches!(&diffs[..], [FileDiff::Separate { edits, .. }] if edits.len() == 2), "{diffs:?}");
+    }
+
+    #[test]
+    fn fichero_nuevo() {
+        let mut e = change("toolu_1", "y.md", None, vec![]);
+        e.created = Some("# hola\n\nfin\n".into());
+        let t = turn(vec![change("toolu_0", "x.rs", Some("a\n"), vec![hunk(1, 1, &["-a", "+b"])]), e]);
+        let diffs = file_diffs(&t, |e| before_of(e, Path::new("/nada")));
+        assert_eq!(diffs.len(), 2);
+        let FileDiff::Whole { path, added: 3, removed: 0, lines } = &diffs[1] else { panic!("{diffs:?}") };
+        assert_eq!(path, &PathBuf::from("y.md"));
+        assert!(lines.iter().all(|l| l.kind == LineKind::Add));
+        assert_eq!(lines.iter().map(|l| l.new).collect::<Vec<_>>(), vec![Some(1), Some(2), Some(3)]);
     }
 }
