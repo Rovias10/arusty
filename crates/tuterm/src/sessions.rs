@@ -14,6 +14,8 @@ const NO_TITLE: &str = "(sin título)";
 const TITLE_CHARS: usize = 60;
 /// La última línea `ai-title` se busca primero en este final del transcript.
 const TAIL_BYTES: u64 = 256 * 1024;
+/// Largo máximo de la vista previa del último mensaje del modelo.
+pub const PREVIEW_CHARS: usize = 300;
 
 #[derive(Clone, Debug)]
 pub struct Session {
@@ -26,6 +28,8 @@ pub struct Session {
     pub last_activity: SystemTime,
     /// Caché de prompts de la última petición al modelo. Solo Claude Code; `None` si no hay respuestas.
     pub cache: Option<CacheInfo>,
+    /// Último texto del modelo, en una línea y recortado a `PREVIEW_CHARS`.
+    pub preview: Option<String>,
 }
 
 /// Estado de la caché de prompts de Anthropic para una sesión.
@@ -204,9 +208,10 @@ fn claude_session(path: &Path, store: &Store) -> Option<Session> {
         t
     });
     let cwd = cwd.unwrap_or_default();
-    let cache = cache_info(path);
+    let (cache, preview) = claude_tail(path);
     Some(Session {
         cache,
+        preview,
         agent: Agent::Claude,
         project: stats::resolve_project(&cwd.to_string_lossy()),
         id,
@@ -216,31 +221,78 @@ fn claude_session(path: &Path, store: &Store) -> Option<Session> {
     })
 }
 
-/// Caché de la última petición, leyendo las respuestas del modelo al final del transcript.
-fn cache_info(path: &Path) -> Option<CacheInfo> {
-    let tail = read_tail(path)?;
+/// Caché de la última petición y último texto del modelo, en un solo recorrido del final del transcript.
+fn claude_tail(path: &Path) -> (Option<CacheInfo>, Option<String>) {
+    let Some(tail) = read_tail(path) else { return (None, None) };
     let mut last: Option<(SystemTime, u64)> = None;
     let mut ttl = None;
-    for line in tail.lines().rev().filter(|l| l.contains("\"type\":\"assistant\"") && l.contains("\"usage\"")) {
+    let mut cache_done = false;
+    let mut preview = None;
+    for line in tail.lines().rev().filter(|l| l.contains("\"type\":\"assistant\"")) {
+        let wants_text = preview.is_none() && line.contains("\"type\":\"text\"");
+        let wants_cache = !cache_done && line.contains("\"usage\"");
+        if !wants_text && !wants_cache {
+            continue;
+        }
         let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+        if wants_text {
+            preview = model_text(&v["message"]["content"], "text");
+        }
         let u = &v["message"]["usage"];
         let n = |k: &str| u[k].as_u64().unwrap_or(0);
         let context = n("input_tokens") + n("cache_read_input_tokens") + n("cache_creation_input_tokens");
-        if context == 0 {
-            continue; // mensajes `<synthetic>`
+        // `context == 0`: mensajes `<synthetic>`.
+        if wants_cache && context > 0 {
+            if last.is_none() {
+                let ts = v["timestamp"].as_str().and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok());
+                last = ts.map(|ts| (SystemTime::from(ts), context));
+                cache_done = last.is_none(); // sin hora no hay caché
+            }
+            if n("cache_creation_input_tokens") > 0 {
+                let one_hour = u["cache_creation"]["ephemeral_1h_input_tokens"].as_u64().unwrap_or(0) > 0;
+                ttl = Some(Duration::from_secs(if one_hour { 3600 } else { 300 }));
+                cache_done = true;
+            }
         }
-        if last.is_none() {
-            let ts = chrono::DateTime::parse_from_rfc3339(v["timestamp"].as_str()?).ok()?;
-            last = Some((SystemTime::from(ts), context));
-        }
-        if n("cache_creation_input_tokens") > 0 {
-            let one_hour = u["cache_creation"]["ephemeral_1h_input_tokens"].as_u64().unwrap_or(0) > 0;
-            ttl = Some(Duration::from_secs(if one_hour { 3600 } else { 300 }));
+        if cache_done && preview.is_some() {
             break;
         }
     }
-    let (last_request, context) = last?;
-    Some(CacheInfo { last_request, ttl: ttl.unwrap_or(Duration::from_secs(300)), context })
+    let cache = last.map(|(last_request, context)| CacheInfo {
+        last_request,
+        ttl: ttl.unwrap_or(Duration::from_secs(300)),
+        context,
+    });
+    (cache, preview)
+}
+
+/// Último bloque `kind` (`text` u `output_text`) de un `content`, en una línea y recortado.
+fn model_text(content: &Value, kind: &str) -> Option<String> {
+    let text = content.as_array()?.iter().rev().filter(|i| i["type"] == kind).find_map(|i| i["text"].as_str())?;
+    let mut line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.is_empty() {
+        return None;
+    }
+    if let Some((cut, _)) = line.char_indices().nth(PREVIEW_CHARS) {
+        line.truncate(cut);
+        line.push('…');
+    }
+    Some(line)
+}
+
+/// Último mensaje del modelo en un rollout de Codex. Los `.zst` no se leen: habría que descomprimirlos enteros.
+fn codex_preview(path: &Path) -> Option<String> {
+    if path.extension().is_some_and(|e| e == "zst") {
+        return None;
+    }
+    read_tail(path)?
+        .lines()
+        .rev()
+        .filter(|l| l.contains("\"role\":\"assistant\"") && l.contains("\"output_text\""))
+        .find_map(|l| {
+            let v = serde_json::from_str::<Value>(l).ok()?;
+            model_text(&v["payload"]["content"], "output_text").filter(|_| v["type"] == "response_item")
+        })
 }
 
 fn read_tail(path: &Path) -> Option<String> {
@@ -327,6 +379,7 @@ fn codex_session(path: &Path, index: &HashMap<String, String>, store: &Store) ->
     let cwd = PathBuf::from(p["cwd"].as_str().unwrap_or(""));
     Some(Session {
         cache: None,
+        preview: codex_preview(path),
         agent: Agent::Codex,
         project: stats::resolve_project(&cwd.to_string_lossy()),
         id,
@@ -539,6 +592,37 @@ mod tests {
         assert_eq!(get("s2"), None);
     }
 
+    fn said(text: &str) -> String {
+        format!(r#"{{"type":"assistant","message":{{"role":"assistant","content":[{{"type":"text","text":{}}}]}}}}"#, serde_json::to_string(text).unwrap())
+    }
+
+    #[test]
+    fn vista_previa_claude_es_el_ultimo_texto_del_modelo() {
+        let d = tmp("preview");
+        let tool = r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","name":"Bash","input":{}}]}}"#;
+        let largo = format!("inicio {}", "x".repeat(400));
+        write(&d.join("claude/-x/s1.jsonl"), &[&user("hola"), &said("primero"), &said("Hecho.\n\n  Los  tests pasan."), tool, &user("gracias")]);
+        write(&d.join("claude/-x/s2.jsonl"), &[&user("hola"), &said(&largo)]);
+        write(&d.join("claude/-x/s3.jsonl"), &[&user("sin respuesta"), tool]);
+        let all = discover(&roots(&d), &Store::open_in_memory().unwrap());
+        let get = |id: &str| all.iter().find(|s| s.id == id).unwrap().preview.clone();
+        assert_eq!(get("s1").as_deref(), Some("Hecho. Los tests pasan."), "en una línea y sin el tool_use posterior");
+        let p2 = get("s2").unwrap();
+        assert!(p2.starts_with("inicio x") && p2.ends_with('…'));
+        assert_eq!(p2.chars().count(), PREVIEW_CHARS + 1);
+        assert_eq!(get("s3"), None);
+    }
+
+    #[test]
+    fn vista_previa_codex() {
+        let d = tmp("preview-codex");
+        let meta = r#"{"type":"session_meta","payload":{"id":"c1","cwd":"/nonexistent/p","source":"cli"}}"#;
+        let msg = |role: &str, kind: &str, t: &str| format!(r#"{{"type":"response_item","payload":{{"type":"message","role":"{role}","content":[{{"type":"{kind}","text":"{t}"}}]}}}}"#);
+        write(&d.join("codex/2026/11/01/rollout-1.jsonl"), &[meta, &msg("user", "input_text", "pide algo"), &msg("assistant", "output_text", "respuesta final"), &msg("user", "input_text", "otra")]);
+        let s = &discover(&roots(&d), &Store::open_in_memory().unwrap())[0];
+        assert_eq!(s.preview.as_deref(), Some("respuesta final"));
+    }
+
     fn session(agent: Agent, cwd: &Path) -> Session {
         Session {
             agent,
@@ -548,6 +632,7 @@ mod tests {
             title: "t".into(),
             last_activity: SystemTime::now(),
             cache: None,
+            preview: None,
         }
     }
 

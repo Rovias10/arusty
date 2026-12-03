@@ -1,7 +1,7 @@
-//! Estado local de `tuterm` en SQLite: sesiones archivadas y caché de títulos.
+//! Estado local de `tuterm` en SQLite: sesiones archivadas, alias y caché de títulos.
 
 use rusqlite::{Connection, OptionalExtension, params};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 pub struct Store {
@@ -26,7 +26,8 @@ impl Store {
         db.execute_batch(
             "CREATE TABLE IF NOT EXISTS archived (session_id TEXT PRIMARY KEY);
              CREATE TABLE IF NOT EXISTS titles (path TEXT PRIMARY KEY, size INTEGER NOT NULL, title TEXT NOT NULL);
-             CREATE TABLE IF NOT EXISTS shown_projects (project TEXT PRIMARY KEY);",
+             CREATE TABLE IF NOT EXISTS shown_projects (project TEXT PRIMARY KEY);
+             CREATE TABLE IF NOT EXISTS aliases (session_id TEXT PRIMARY KEY, alias TEXT NOT NULL);",
         )?;
         Ok(Store { db })
     }
@@ -49,6 +50,20 @@ impl Store {
     pub fn archived(&self) -> HashSet<String> {
         let Ok(mut q) = self.db.prepare("SELECT session_id FROM archived") else { return HashSet::new() };
         q.query_map([], |r| r.get(0)).map(|rows| rows.flatten().collect()).unwrap_or_default()
+    }
+
+    /// Nombre propio de una sesión. Un alias vacío lo borra.
+    pub fn set_alias(&self, id: &str, alias: &str) {
+        match alias.trim() {
+            "" => self.exec("DELETE FROM aliases WHERE session_id = ?1", params![id]),
+            a => self.exec("INSERT OR REPLACE INTO aliases VALUES (?1, ?2)", params![id, a]),
+        }
+    }
+
+    /// `session_id → alias`.
+    pub fn aliases(&self) -> HashMap<String, String> {
+        let Ok(mut q) = self.db.prepare("SELECT session_id, alias FROM aliases") else { return HashMap::new() };
+        q.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map(|rows| rows.flatten().collect()).unwrap_or_default()
     }
 
     /// Proyectos que la barra lateral enseña. Vacío: todos.
@@ -104,6 +119,17 @@ mod tests {
         s.archive("a");
         s.unarchive("b");
         assert_eq!(s.archived(), ["a".to_string()].into());
+    }
+
+    #[test]
+    fn alias_se_guarda_y_vacio_lo_borra() {
+        let s = Store::open_in_memory().unwrap();
+        s.set_alias("a", "  Login nuevo ");
+        s.set_alias("b", "otro");
+        s.set_alias("b", "cambiado");
+        assert_eq!(s.aliases(), [("a".to_string(), "Login nuevo".to_string()), ("b".to_string(), "cambiado".to_string())].into());
+        s.set_alias("a", "   ");
+        assert_eq!(s.aliases(), [("b".to_string(), "cambiado".to_string())].into());
     }
 
     #[test]
