@@ -133,21 +133,88 @@ fn runtime_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".cache"))
 }
 
-/// Guarda `e` como último estado de su sesión, con escritura atómica. El nombre del fichero solo lleva
-/// letras, números y guiones, para que un `session_id` raro no escriba fuera de la carpeta.
+/// Deja solo letras, números, `_` y `-`: un nombre que venga del agente no puede salir de su carpeta.
+pub fn sanitize(s: &str) -> String {
+    s.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect()
+}
+
+/// Guarda `e` como último estado de su sesión, con escritura atómica.
 pub fn store_event(dir: &Path, e: &HookEvent) -> io::Result<()> {
-    let name: String = e.session.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
+    let name = sanitize(&e.session);
     if name.is_empty() {
         return Ok(());
     }
+    write_atomic(dir, &format!("{name}.json"), &serde_json::to_vec(e).unwrap_or_default()).map(drop)
+}
+
+/// Crea `dir` (0700) y escribe `name` dentro con 0600: primero un fichero temporal y luego `rename`.
+fn write_atomic(dir: &Path, name: &str, data: &[u8]) -> io::Result<PathBuf> {
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
     let tmp = dir.join(format!(".{name}.{}", std::process::id()));
     let _ = std::fs::remove_file(&tmp);
     let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
-    f.write_all(&serde_json::to_vec(e).unwrap_or_default())?;
+    f.write_all(data)?;
     drop(f);
-    std::fs::rename(tmp, dir.join(format!("{name}.json")))
+    let dest = dir.join(name);
+    std::fs::rename(tmp, &dest)?;
+    Ok(dest)
+}
+
+/// Carpeta con las copias de los ficheros previas a cada edición: `$XDG_CACHE_HOME/oxido/antes`.
+pub fn before_dir() -> PathBuf {
+    std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".cache"))
+        .join("oxido/antes")
+}
+
+/// FNV-1a de 64 bits de `path`, en 16 dígitos hexadecimales. Es estable entre versiones de Rust,
+/// a diferencia de `DefaultHasher`.
+pub fn path_key(path: &str) -> String {
+    let h = path.bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3));
+    format!("{h:016x}")
+}
+
+/// Un fichero más grande que esto no se copia.
+const MAX_BEFORE: u64 = 5 << 20;
+
+/// En un `PreToolUse` de `Edit`, `MultiEdit` o `Write`, copia el fichero a `<dir>/<sesión>/<tool_use_id>`
+/// (o `<path_key>-<now_ms>` si el agente no manda `tool_use_id`). `None` si no toca copiar: otra
+/// herramienta, un fichero que no existe todavía o uno de más de 5 MB.
+pub fn save_before(dir: &Path, input: &Value, now_ms: u64) -> io::Result<Option<PathBuf>> {
+    if input["hook_event_name"] != "PreToolUse" || !matches!(input["tool_name"].as_str(), Some("Edit" | "MultiEdit" | "Write")) {
+        return Ok(None);
+    }
+    let Some(file) = input["tool_input"]["file_path"].as_str() else { return Ok(None) };
+    let session = sanitize(input["session_id"].as_str().unwrap_or(""));
+    if session.is_empty() {
+        return Ok(None);
+    }
+    match std::fs::metadata(file) {
+        Ok(m) if m.is_file() && m.len() <= MAX_BEFORE => {}
+        _ => return Ok(None),
+    }
+    let name = match sanitize(input["tool_use_id"].as_str().unwrap_or("")) {
+        id if id.is_empty() => format!("{}-{now_ms}", path_key(file)),
+        id => id,
+    };
+    let data = match std::fs::read(file) {
+        Ok(d) => d,
+        Err(_) => return Ok(None),
+    };
+    write_atomic(&dir.join(session), &name, &data).map(Some)
+}
+
+/// Borra las carpetas de sesión de `dir` cuya última modificación es de hace más de `max_age`.
+pub fn prune_before(dir: &Path, max_age: Duration, now: SystemTime) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for e in entries.flatten() {
+        let old = e.metadata().and_then(|m| m.modified()).is_ok_and(|t| now.duration_since(t).is_ok_and(|age| age > max_age));
+        if old {
+            let _ = std::fs::remove_dir_all(e.path());
+        }
+    }
 }
 
 /// Envía `e` a Óxido como una línea JSON. Si nadie escucha o tarda más de 50 ms, lo deja estar.
@@ -167,6 +234,12 @@ pub fn run_hook(agent: Agent) -> ! {
         let _ = io::stdin().take(1 << 20).read_to_string(&mut input);
         let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
         let pid = agent_pid(std::process::id(), Path::new("/proc"));
+        if let Ok(v) = serde_json::from_str::<Value>(&input) {
+            let _ = save_before(&before_dir(), &v, now);
+            if v["hook_event_name"] == "SessionStart" {
+                prune_before(&before_dir(), Duration::from_secs(7 * 86400), SystemTime::now());
+            }
+        }
         if let Some(e) = parse_hook(agent, &input, pid, now) {
             let _ = store_event(&state_dir(), &e);
             send_event(&socket_path(), &e);
@@ -551,4 +624,70 @@ mod tests {
         assert_eq!(permission_label("Edit"), "Edit");
     }
 
+    fn entrada(tool: &str, file: &Path, id: Option<&str>) -> Value {
+        let mut v = serde_json::json!({"hook_event_name":"PreToolUse","session_id":"s1","tool_name":tool,"tool_input":{"file_path":file}});
+        if let Some(id) = id {
+            v["tool_use_id"] = id.into();
+        }
+        v
+    }
+
+    #[test]
+    fn copia_antes_de_editar() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tmp("antes");
+        let a = d.join("a.rs");
+        std::fs::write(&a, "uno\n").unwrap();
+        let out = d.join("copias");
+        save_before(&out, &entrada("Edit", &a, Some("toolu_1")), 7).unwrap().unwrap();
+        assert_eq!(std::fs::read_to_string(out.join("s1/toolu_1")).unwrap(), "uno\n");
+        assert_eq!(std::fs::metadata(out.join("s1")).unwrap().permissions().mode() & 0o777, 0o700);
+    }
+
+    #[test]
+    fn sin_tool_use_id_usa_ruta_y_hora() {
+        let d = tmp("antes-sin-id");
+        let a = d.join("a.rs");
+        std::fs::write(&a, "uno\n").unwrap();
+        let out = d.join("copias");
+        save_before(&out, &entrada("Edit", &a, None), 42).unwrap().unwrap();
+        assert!(out.join("s1").join(format!("{}-42", path_key(a.to_str().unwrap()))).exists());
+    }
+
+    #[test]
+    fn no_copia_otras_herramientas_ni_ficheros_nuevos() {
+        let d = tmp("antes-no");
+        let a = d.join("a.rs");
+        std::fs::write(&a, "uno\n").unwrap();
+        let out = d.join("copias");
+        assert_eq!(save_before(&out, &entrada("Bash", &a, Some("t")), 1).unwrap(), None);
+        assert_eq!(save_before(&out, &entrada("Write", &d.join("nuevo.rs"), Some("t")), 1).unwrap(), None);
+        assert!(!out.exists());
+    }
+
+    #[test]
+    fn nombres_saneados() {
+        let d = tmp("antes-saneado");
+        let a = d.join("a.rs");
+        std::fs::write(&a, "uno\n").unwrap();
+        let out = d.join("copias");
+        let mut v = entrada("Edit", &a, Some("../../y"));
+        v["session_id"] = "../x".into();
+        let p = save_before(&out, &v, 1).unwrap().unwrap();
+        assert!(p.starts_with(&out), "{p:?}");
+        assert_eq!(p, out.join("x/y"));
+    }
+
+    #[test]
+    fn borra_copias_viejas() {
+        let d = tmp("antes-prune");
+        let now = SystemTime::now();
+        for (name, days) in [("vieja", 8), ("hoy", 0)] {
+            std::fs::create_dir(d.join(name)).unwrap();
+            std::fs::File::open(d.join(name)).unwrap().set_modified(now - Duration::from_secs(days * 86400)).unwrap();
+        }
+        prune_before(&d, Duration::from_secs(7 * 86400), now);
+        assert!(!d.join("vieja").exists());
+        assert!(d.join("hoy").exists());
+    }
 }
