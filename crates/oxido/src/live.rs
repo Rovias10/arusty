@@ -304,6 +304,15 @@ pub fn debug_line(session: &str, before: &Status, after: &Status, cause: &str) -
     format!("live: {session} {} -> {} ({cause})", label(before), label(after))
 }
 
+/// Tecla enviada al panel de una sesión que puede cambiar su estado.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LiveKey {
+    /// `Esc`: interrumpe al agente o rechaza el permiso.
+    Interrupt,
+    /// Texto o `Enter`: contesta una pregunta de permiso.
+    Answer,
+}
+
 /// Estado de una sesión, el PID de su agente y los ms Unix del evento que fijó el estado.
 struct Entry {
     status: Status,
@@ -312,7 +321,7 @@ struct Entry {
     since: u64,
 }
 
-fn now_ms() -> u64 {
+pub fn now_ms() -> u64 {
     SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
 
@@ -439,6 +448,20 @@ impl LiveStates {
         for e in &events {
             self.apply(e);
         }
+    }
+
+    /// Una tecla enviada al panel de `session`: `Esc` pasa a «tu turno» y una respuesta a un permiso, a «corriendo».
+    /// Devuelve `true` si cambió el estado.
+    pub fn on_key(&mut self, session: &str, key: LiveKey, now_ms: u64) -> bool {
+        let Some(Entry { status, pid, .. }) = self.sessions.get(session) else { return false };
+        let pid = *pid;
+        let next = match (key, status) {
+            (LiveKey::Interrupt, Status::Running { .. } | Status::Waiting(WaitReason::Permission(_))) => Status::Waiting(WaitReason::YourTurn),
+            (LiveKey::Answer, Status::Waiting(WaitReason::Permission(d))) => Status::Running { action: Some(permission_label(d).to_string()) },
+            _ => return false,
+        };
+        self.set(session, next, pid, now_ms, "tecla");
+        true
     }
 
     /// Claude Code no lanza `Stop` al interrumpir con Esc: si el transcript lo dice, pasa a tu turno.
@@ -727,6 +750,30 @@ mod tests {
         l.apply(&ev_at("s1", Kind::Permission, 7, Some("Bash")));
         l.apply(&ev_at("s1", Kind::Stop, 7, None));
         assert_eq!(estado(&l, "s1"), Status::Waiting(WaitReason::YourTurn));
+    }
+
+    #[test]
+    fn fila1_permiso_concedido_desde_oxido() {
+        let mut l = LiveStates::default();
+        l.apply(&ev_at("s1", Kind::Tool, 7, Some("Bash cargo")));
+        l.apply(&ev_at("s1", Kind::Permission, 7, Some("Claude needs your permission to use Bash")));
+        assert!(l.on_key("s1", LiveKey::Answer, 10));
+        assert_eq!(estado(&l, "s1"), corriendo(Some("Bash")));
+        assert!(!l.on_key("s1", LiveKey::Answer, 11), "ya corre: otra tecla no cambia nada");
+    }
+
+    #[test]
+    fn fila3_esc_desde_permiso_o_corriendo() {
+        let turno = Status::Waiting(WaitReason::YourTurn);
+        let mut l = LiveStates::default();
+        l.apply(&ev_at("s1", Kind::Permission, 7, Some("Bash")));
+        assert!(l.on_key("s1", LiveKey::Interrupt, 10));
+        assert_eq!(estado(&l, "s1"), turno);
+        l.apply(&ev_at("s1", Kind::Prompt, 7, None));
+        assert!(l.on_key("s1", LiveKey::Interrupt, 11));
+        assert_eq!(estado(&l, "s1"), turno);
+        assert!(!l.on_key("s1", LiveKey::Interrupt, 12), "en tu turno, Esc no cambia nada");
+        assert!(!l.on_key("otra", LiveKey::Answer, 12), "sesión sin estado: nada");
     }
 
     #[test]

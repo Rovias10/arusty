@@ -801,6 +801,14 @@ impl App {
         if let Some(bytes) = bytes {
             pane.term.lock().scroll_display(Scroll::Bottom);
             pane.write(bytes);
+            // Solo observa: los bytes ya salieron y no cambian.
+            if let Some(id) = pane.session_id.clone()
+                && let Some(k) = input::live_key(&event.logical_key, self.mods)
+                && self.live.on_key(&id, k, crate::live::now_ms())
+                && let Some(g) = &self.gfx
+            {
+                g.window.request_redraw();
+            }
         }
     }
 

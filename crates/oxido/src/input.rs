@@ -18,6 +18,17 @@ impl Mods {
     }
 }
 
+/// Cómo afecta una tecla al estado en vivo de la sesión del panel. Solo observa: los bytes los da `encode_key`.
+pub fn live_key(key: &Key, mods: Mods) -> Option<crate::live::LiveKey> {
+    use crate::live::LiveKey;
+    match key {
+        Key::Named(NamedKey::Escape) if !mods.ctrl && !mods.alt && !mods.shift => Some(LiveKey::Interrupt),
+        Key::Named(NamedKey::Enter) => Some(LiveKey::Answer),
+        Key::Character(_) if !mods.ctrl && !mods.alt => Some(LiveKey::Answer),
+        _ => None,
+    }
+}
+
 /// `None` si la tecla no produce bytes (modificadores sueltos, teclas multimedia…).
 /// `app_cursor`: el proceso activó el modo de cursor de aplicación (DECCKM).
 pub fn encode_key(key: &Key, mods: Mods, app_cursor: bool) -> Option<Vec<u8>> {
@@ -166,6 +177,18 @@ mod tests {
 
     fn enc(key: Key, mods: Mods) -> Vec<u8> {
         encode_key(&key, mods, false).unwrap()
+    }
+
+    #[test]
+    fn teclas_que_cambian_el_estado() {
+        use crate::live::LiveKey;
+        assert_eq!(live_key(&Key::Named(NamedKey::Escape), NONE), Some(LiveKey::Interrupt));
+        assert_eq!(live_key(&Key::Named(NamedKey::Enter), NONE), Some(LiveKey::Answer));
+        assert_eq!(live_key(&ch("1"), NONE), Some(LiveKey::Answer));
+        for k in [NamedKey::ArrowUp, NamedKey::ArrowDown, NamedKey::Tab, NamedKey::Shift, NamedKey::Control, NamedKey::PageDown] {
+            assert_eq!(live_key(&Key::Named(k), NONE), None, "{k:?} solo navega");
+        }
+        assert_eq!(live_key(&ch("c"), CTRL), None, "Ctrl+C: lo resuelve el transcript");
     }
 
     #[test]
