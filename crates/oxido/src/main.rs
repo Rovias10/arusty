@@ -5,6 +5,7 @@ mod app;
 mod changes;
 mod config;
 mod grid;
+mod highlight;
 mod input;
 mod layout;
 mod links;
