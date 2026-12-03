@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Simula los hooks de Claude Code y Codex contra una instancia aislada de Óxido y comprueba el estado
 # en vivo de cada fila de la tabla de estados. Uso: scripts/simular-hooks.sh [caso…]
-# Casos: permiso-oxido permiso-fuera esc subagentes stop-fondo clear compactar codex (sin argumentos: todos).
+# Casos: permiso-oxido permiso-fuera esc subagentes permiso-subagente stop-fondo clear compactar codex (sin argumentos: todos).
 # Imprime OK o FALLO por caso y sale con 1 si alguno falla. Solo mata el PID de la instancia que lanza.
 set -u
 cd "$(dirname "$0")/.."
@@ -28,12 +28,14 @@ done
 
 # Envía el JSON a `oxido hook <agente>` con el entorno de la instancia de prueba. El hook no puede
 # escribir nada ni salir con error. La pausa deja que Óxido procese el evento antes de leer el registro.
+# La salida va a un fichero y se cuenta con `wc -c`: `$(…)` quitaría un salto de línea final.
 hook() {
-  local out rc
-  out=$(printf '%s' "$2" | env XDG_RUNTIME_DIR=$RT XDG_CACHE_HOME=$BASE/cache "$OXIDO" hook "$1" 2>&1)
+  local rc bytes
+  printf '%s' "$2" | env XDG_RUNTIME_DIR=$RT XDG_CACHE_HOME=$BASE/cache "$OXIDO" hook "$1" >"$BASE/hook.out" 2>&1
   rc=$?
-  if [ -n "$out" ] || [ $rc -ne 0 ]; then
-    echo "  el hook escribió ${#out} bytes y salió con $rc: $out"
+  bytes=$(wc -c <"$BASE/hook.out")
+  if [ "$bytes" -ne 0 ] || [ $rc -ne 0 ]; then
+    echo "  el hook escribió $bytes bytes y salió con $rc: $(cat "$BASE/hook.out")"
     return 1
   fi
   sleep 0.15
@@ -116,14 +118,30 @@ caso_subagentes() {
   hook claude "$(ev Stop)" && transicion "$S" 'corriendo:Read a.rs' tu-turno 1000
 }
 
+caso_permiso_subagente() {
+  local a1='"agent_id":"a1","agent_type":"general-purpose"' a2='"agent_id":"a2","agent_type":"general-purpose"'
+  hook claude "$(herramienta Agent)" && espera "$S" corriendo:Agent 1000 || return 1
+  hook claude "$(ev Notification "\"notification_type\":\"permission_prompt\",\"message\":\"Claude needs your permission\",$a1")" || return 1
+  espera "$S" 'permiso:*' 1000 || return 1
+  # Las herramientas del otro subagente no cierran el diálogo: el centinela (PostToolUse del que pidió el
+  # permiso) tiene que partir de «permiso».
+  hook claude "$(herramienta Read "$a2")" && hook claude "$(ev PostToolUse "\"tool_name\":\"Read\",$a2")" || return 1
+  hook claude "$(ev PostToolUse "\"tool_name\":\"Bash\",$a1")" && transicion "$S" 'permiso:Claude needs your permission' corriendo 1000
+}
+
 caso_stop_fondo() {
   local sub='"agent_id":"a1","agent_type":"general-purpose"'
   hook claude "$(ev UserPromptSubmit)" || return 1
   hook claude "$(ev SubagentStart "$sub")" || return 1
   hook claude "$(ev Stop)" && espera "$S" tu-turno 1000 || return 1
   hook claude "$(herramienta Read "$sub")" || return 1
+  # El permiso del subagente se ve, y al concederlo fuera de Óxido la sesión vuelve a tu-turno.
+  hook claude "$(ev Notification "\"notification_type\":\"permission_prompt\",\"message\":\"Claude needs your permission\",$sub")" || return 1
+  espera "$S" 'permiso:*' 1000 || return 1
+  hook claude "$(ev PostToolUse "\"tool_name\":\"Bash\",$sub")" && espera "$S" tu-turno 1000 || return 1
+  hook claude "$(herramienta Read "$sub")" || return 1
   hook claude "$(ev SubagentStop "$sub")" || return 1
-  # Ni la herramienta del subagente ni su fin sacan la sesión de tu-turno: el centinela (un mensaje del usuario)
+  # Ni las herramientas del subagente ni su fin sacan la sesión de tu-turno: el centinela (un mensaje del usuario)
   # tiene que partir de tu-turno.
   hook claude "$(ev UserPromptSubmit)" && transicion "$S" tu-turno corriendo 1000
 }
@@ -155,7 +173,7 @@ caso_codex() {
 }
 
 CASOS=("$@")
-[ ${#CASOS[@]} -eq 0 ] && CASOS=(permiso-oxido permiso-fuera esc subagentes stop-fondo clear compactar codex)
+[ ${#CASOS[@]} -eq 0 ] && CASOS=(permiso-oxido permiso-fuera esc subagentes permiso-subagente stop-fondo clear compactar codex)
 fallos=0
 for c in "${CASOS[@]}"; do
   S=sim-$c-$$

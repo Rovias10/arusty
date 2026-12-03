@@ -48,9 +48,9 @@ pub struct HookEvent {
     /// Transcript de la sesión, para detectar la interrupción con Esc.
     #[serde(default)]
     pub transcript: Option<String>,
-    /// El evento lo lanza un subagente (el JSON trae `agent_id`), no el agente principal.
+    /// `agent_id` del subagente que lanza el evento; `None` si lo lanza el agente principal.
     #[serde(default)]
-    pub subagent: bool,
+    pub agent_id: Option<String>,
 }
 
 /// «Edit app.rs», «Bash cargo»: herramienta y, si se puede, a qué afecta.
@@ -90,13 +90,13 @@ pub fn parse_hook(agent: Agent, stdin: &str, pid: Option<u32>, now_ms: u64) -> O
     };
     let cwd = v["cwd"].as_str().unwrap_or("").to_string();
     let transcript = v["transcript_path"].as_str().map(String::from);
-    let subagent = v["agent_id"].as_str().is_some_and(|id| !id.is_empty());
-    Some(HookEvent { agent, session, kind, detail, cwd, pid, at: now_ms, transcript, subagent })
+    let agent_id = v["agent_id"].as_str().filter(|id| !id.is_empty()).map(String::from);
+    Some(HookEvent { agent, session, kind, detail, cwd, pid, at: now_ms, transcript, agent_id })
 }
 
 /// Los eventos de subagentes no se guardan como último estado de la sesión: el estado es del agente principal.
 pub fn persists(e: &HookEvent) -> bool {
-    !e.subagent && e.kind != Kind::Subagent
+    e.agent_id.is_none() && e.kind != Kind::Subagent
 }
 
 /// Padre de un proceso según `<proc_root>/<pid>/stat`. El nombre del proceso va entre paréntesis y puede
@@ -318,6 +318,11 @@ struct Entry {
     status: Status,
     pid: Option<u32>,
     since: u64,
+    /// Con un permiso pendiente, el subagente que lo pidió (`None`: el agente principal).
+    asker: Option<String>,
+    /// El agente principal paró (fin de turno, Esc o sesión recién empezada). Un subagente ya solo puede
+    /// pedir permiso, y al resolverse ese permiso la sesión vuelve a «tu turno».
+    stopped: bool,
 }
 
 pub fn now_ms() -> u64 {
@@ -331,7 +336,7 @@ const STALE: Duration = Duration::from_secs(3600);
 pub struct LiveStates {
     sessions: HashMap<String, Entry>,
     transcripts: HashMap<String, String>,
-    /// Sube con cada cambio de estado: la barra lateral solo recalcula cuando cambia.
+    /// Sube cuando cambia el estado de alguna sesión: la barra lateral solo recalcula entonces.
     version: u64,
     /// Sesión actual de cada proceso de agente. `/clear` cambia la sesión sin cambiar el proceso.
     by_pid: HashMap<u32, String>,
@@ -346,17 +351,28 @@ impl LiveStates {
         self.version
     }
 
-    /// Único punto donde cambia el estado de una sesión: sube `version` y, con `debug`, registra el cambio.
-    fn set(&mut self, session: &str, status: Status, pid: Option<u32>, since: u64, cause: &str) {
-        self.version += 1;
+    /// Único punto donde cambia el estado de una sesión. Si el estado cambia, sube `version` y, con `debug`,
+    /// registra el cambio. `by`: subagente que causa el cambio (`None`: el agente principal u Óxido).
+    fn set(&mut self, session: &str, status: Status, pid: Option<u32>, since: u64, cause: &str, by: Option<&str>) {
         if status == Status::Closed {
             self.manual_compact.remove(session);
         }
-        let before = self.sessions.get(session).map_or(Status::NoData, |e| e.status.clone());
-        if self.debug && before != status {
-            eprintln!("{}", debug_line(session, &before, &status, cause));
+        let old = self.sessions.get(session);
+        let before = old.map_or(Status::NoData, |e| e.status.clone());
+        // Un permiso de un subagente no dice nada del principal: se conserva la marca que hubiera.
+        let stopped = match &status {
+            Status::Running { .. } => false,
+            Status::Waiting(WaitReason::Permission(_)) => by.is_some() && old.is_some_and(|e| e.stopped),
+            _ => true,
+        };
+        let asker = matches!(status, Status::Waiting(WaitReason::Permission(_))).then(|| by.map(String::from)).flatten();
+        if before != status {
+            self.version += 1;
+            if self.debug {
+                eprintln!("{}", debug_line(session, &before, &status, cause));
+            }
         }
-        self.sessions.insert(session.to_string(), Entry { status, pid, since });
+        self.sessions.insert(session.to_string(), Entry { status, pid, since, asker, stopped });
     }
 
     pub fn apply(&mut self, e: &HookEvent) {
@@ -364,15 +380,23 @@ impl LiveStates {
             && let Some(old) = self.by_pid.insert(pid, e.session.clone()).filter(|old| *old != e.session)
             && let Some(old_pid) = self.sessions.get(&old).map(|entry| entry.pid)
         {
-            self.set(&old, Status::Closed, old_pid, e.at, "pid");
+            self.set(&old, Status::Closed, old_pid, e.at, "pid", None);
         }
         if e.kind == Kind::Subagent {
             return;
         }
-        // Un subagente solo cuenta mientras el agente principal trabaja o espera un permiso; con la sesión
-        // en tu turno (el agente principal ya paró) sus herramientas no la reactivan. Un permiso sí cuenta.
-        let active = self.sessions.get(&e.session).is_some_and(|s| matches!(s.status, Status::Running { .. } | Status::Waiting(WaitReason::Permission(_))));
-        if e.subagent && !active && e.kind != Kind::Permission {
+        let cur = self.sessions.get(&e.session);
+        let stopped = cur.is_none_or(|c| c.stopped);
+        // Con un permiso pendiente, una herramienta solo lo resuelve si es del agente que lo pidió: la de otro
+        // subagente, o la del principal si lo pidió un subagente (y al revés), deja el diálogo abierto.
+        let pending = cur.and_then(|c| matches!(c.status, Status::Waiting(WaitReason::Permission(_))).then_some(&c.asker));
+        let resolves = matches!(e.kind, Kind::Tool | Kind::ToolDone) && pending.is_some();
+        if resolves && pending != Some(&e.agent_id) {
+            return;
+        }
+        // Con el agente principal parado, un subagente solo pide permiso o resuelve el suyo: sus herramientas
+        // no reactivan la sesión.
+        if e.agent_id.is_some() && stopped && e.kind != Kind::Permission && !resolves {
             return;
         }
         // La marca de `/compact` vale hasta el `SessionStart(compact)` que le sigue. Un mensaje nuevo la borra:
@@ -383,6 +407,8 @@ impl LiveStates {
             _ => false,
         };
         let status = match e.kind {
+            // El permiso de un subagente con el principal parado se resolvió: la sesión vuelve a esperar al usuario.
+            Kind::Tool | Kind::ToolDone if e.agent_id.is_some() && stopped => Status::Waiting(WaitReason::YourTurn),
             Kind::Prompt | Kind::ToolDone => Status::Running { action: None },
             Kind::Tool => Status::Running { action: e.detail.clone() },
             Kind::Permission => Status::Waiting(WaitReason::Permission(e.detail.clone().unwrap_or_default())),
@@ -403,11 +429,13 @@ impl LiveStates {
         // Un subagente que sigue trabajando no mueve `since`: `watched` lo compara con la fecha del transcript
         // para detectar un Esc, y un Esc fuera de Óxido no se vería mientras el subagente emita eventos.
         let since = match self.sessions.get(&e.session) {
-            Some(Entry { status: Status::Running { .. }, since, .. }) if e.subagent && matches!(status, Status::Running { .. }) => *since,
+            Some(Entry { status: Status::Running { .. }, since, .. }) if e.agent_id.is_some() && matches!(status, Status::Running { .. }) => *since,
             _ => e.at,
         };
-        self.set(&e.session, status, e.pid, since, &format!("{:?}", e.kind));
-        if !e.subagent
+        self.set(&e.session, status, e.pid, since, &format!("{:?}", e.kind), e.agent_id.as_deref());
+        // Solo los transcripts de Claude: `interrupted` no reconoce el formato de los rollouts de Codex.
+        if e.agent_id.is_none()
+            && e.agent == Agent::Claude
             && let Some(t) = &e.transcript
         {
             self.transcripts.insert(e.session.clone(), t.clone());
@@ -432,7 +460,7 @@ impl LiveStates {
             .collect();
         for session in &dead {
             let pid = self.sessions[session].pid;
-            self.set(session, Status::Closed, pid, now_ms(), "pid");
+            self.set(session, Status::Closed, pid, now_ms(), "pid", None);
         }
         !dead.is_empty()
     }
@@ -451,17 +479,19 @@ impl LiveStates {
         }
     }
 
-    /// Una tecla enviada al panel de `session`: `Esc` pasa a «tu turno» y una respuesta a un permiso, a «corriendo».
+    /// Una tecla enviada al panel de `session`: `Esc` pasa a «tu turno» y una respuesta a un permiso, a «corriendo»
+    /// (a «tu turno» si el agente principal ya había parado). Resuelve el permiso de cualquier agente.
     /// Devuelve `true` si cambió el estado.
     pub fn on_key(&mut self, session: &str, key: LiveKey, now_ms: u64) -> bool {
-        let Some(Entry { status, pid, .. }) = self.sessions.get(session) else { return false };
+        let Some(Entry { status, pid, stopped, .. }) = self.sessions.get(session) else { return false };
         let pid = *pid;
         let next = match (key, status) {
             (LiveKey::Interrupt, Status::Running { .. } | Status::Waiting(WaitReason::Permission(_))) => Status::Waiting(WaitReason::YourTurn),
+            (LiveKey::Answer, Status::Waiting(WaitReason::Permission(_))) if *stopped => Status::Waiting(WaitReason::YourTurn),
             (LiveKey::Answer, Status::Waiting(WaitReason::Permission(d))) => Status::Running { action: Some(permission_label(d).to_string()) },
             _ => return false,
         };
-        self.set(session, next, pid, now_ms, "tecla");
+        self.set(session, next, pid, now_ms, "tecla", None);
         true
     }
 
@@ -477,14 +507,14 @@ impl LiveStates {
     /// Claude Code no lanza `Stop` al interrumpir con Esc: pasa a tu turno si el transcript lo dice.
     /// Solo actúa si el estado sigue siendo el de `since`: un evento posterior descarta la lectura.
     pub fn mark_interrupted(&mut self, session: &str, since: u64) -> bool {
-        let Some(Entry { status: Status::Running { .. } | Status::Waiting(WaitReason::Permission(_)), pid, since: s }) = self.sessions.get(session) else {
+        let Some(Entry { status: Status::Running { .. } | Status::Waiting(WaitReason::Permission(_)), pid, since: s, .. }) = self.sessions.get(session) else {
             return false;
         };
         if *s != since {
             return false;
         }
         let pid = *pid;
-        self.set(session, Status::Waiting(WaitReason::YourTurn), pid, now_ms(), "transcript");
+        self.set(session, Status::Waiting(WaitReason::YourTurn), pid, now_ms(), "transcript", None);
         true
     }
 
@@ -600,10 +630,10 @@ mod tests {
         );
         assert_eq!(kind("SessionStart", r#","source":"compact""#), Some((Kind::Start, Some("compact".into()))));
         assert_eq!(kind("SessionStart", r#","source":"clear""#), Some((Kind::Start, None)));
-        let sub = |extra: &str| ev(Agent::Claude, &base("PreToolUse", &format!(r#","tool_name":"Read"{extra}"#))).unwrap().subagent;
-        assert!(sub(r#","agent_id":"a1""#));
-        assert!(!sub(""));
-        assert!(!sub(r#","agent_id":"""#));
+        let sub = |extra: &str| ev(Agent::Claude, &base("PreToolUse", &format!(r#","tool_name":"Read"{extra}"#))).unwrap().agent_id;
+        assert_eq!(sub(r#","agent_id":"a1""#).as_deref(), Some("a1"));
+        assert_eq!(sub(""), None);
+        assert_eq!(sub(r#","agent_id":"""#), None);
     }
 
     #[test]
@@ -644,7 +674,7 @@ mod tests {
     }
 
     fn event(session: &str, kind: Kind) -> HookEvent {
-        HookEvent { agent: Agent::Claude, session: session.into(), kind, detail: None, cwd: "/r".into(), pid: Some(1), at: 5, transcript: None, subagent: false }
+        HookEvent { agent: Agent::Claude, session: session.into(), kind, detail: None, cwd: "/r".into(), pid: Some(1), at: 5, transcript: None, agent_id: None }
     }
 
     #[test]
@@ -678,11 +708,16 @@ mod tests {
 
 
     fn ev_at(session: &str, kind: Kind, pid: u32, detail: Option<&str>) -> HookEvent {
-        HookEvent { agent: Agent::Claude, session: session.into(), kind, detail: detail.map(String::from), cwd: "/r".into(), pid: Some(pid), at: 5, transcript: None, subagent: false }
+        HookEvent { agent: Agent::Claude, session: session.into(), kind, detail: detail.map(String::from), cwd: "/r".into(), pid: Some(pid), at: 5, transcript: None, agent_id: None }
     }
 
     fn ev_sub(session: &str, kind: Kind, pid: u32, detail: Option<&str>) -> HookEvent {
-        HookEvent { subagent: true, ..ev_at(session, kind, pid, detail) }
+        ev_de("a1", session, kind, pid, detail)
+    }
+
+    /// Evento del subagente `id`.
+    fn ev_de(id: &str, session: &str, kind: Kind, pid: u32, detail: Option<&str>) -> HookEvent {
+        HookEvent { agent_id: Some(id.into()), ..ev_at(session, kind, pid, detail) }
     }
 
     #[test]
@@ -832,6 +867,65 @@ mod tests {
         assert_eq!(estado(&l, "s1"), turno);
         l.apply(&ev_sub("s1", Kind::Permission, 7, Some("Bash")));
         assert_eq!(estado(&l, "s1"), Status::Waiting(WaitReason::Permission("Bash".into())));
+        // Contestar el permiso del subagente devuelve la sesión a tu turno: el principal sigue parado.
+        assert!(l.on_key("s1", LiveKey::Answer, 10));
+        assert_eq!(estado(&l, "s1"), turno);
+        l.apply(&ev_sub("s1", Kind::Tool, 7, Some("Bash ls")));
+        assert_eq!(estado(&l, "s1"), turno, "lo que siga haciendo el subagente no reactiva la sesión");
+        // Concedido fuera de Óxido: el `PostToolUse` del mismo subagente también vuelve a tu turno.
+        l.apply(&ev_sub("s1", Kind::Permission, 7, Some("Bash")));
+        l.apply(&ev_sub("s1", Kind::ToolDone, 7, Some("Bash")));
+        assert_eq!(estado(&l, "s1"), turno);
+        l.apply(&ev_sub("s1", Kind::Tool, 7, Some("Read b.rs")));
+        assert_eq!(estado(&l, "s1"), turno);
+        // Un mensaje del usuario reactiva al principal: el subagente vuelve a contar.
+        l.apply(&ev_at("s1", Kind::Prompt, 7, None));
+        l.apply(&ev_sub("s1", Kind::Tool, 7, Some("Read c.rs")));
+        assert_eq!(estado(&l, "s1"), corriendo(Some("Read c.rs")));
+    }
+
+    #[test]
+    fn el_permiso_de_un_subagente_solo_lo_resuelve_el() {
+        let permiso = Status::Waiting(WaitReason::Permission("Bash".into()));
+        let mut l = LiveStates::default();
+        l.apply(&ev_at("s1", Kind::Tool, 7, Some("Agent")));
+        l.apply(&ev_de("a1", "s1", Kind::Permission, 7, Some("Bash")));
+        l.apply(&ev_de("a2", "s1", Kind::Tool, 7, Some("Read a.rs")));
+        l.apply(&ev_de("a2", "s1", Kind::ToolDone, 7, Some("Read")));
+        assert_eq!(estado(&l, "s1"), permiso, "otro subagente no cierra el diálogo");
+        l.apply(&ev_at("s1", Kind::ToolDone, 7, Some("Agent")));
+        assert_eq!(estado(&l, "s1"), permiso, "el principal tampoco");
+        l.apply(&ev_de("a1", "s1", Kind::ToolDone, 7, Some("Bash")));
+        assert_eq!(estado(&l, "s1"), corriendo(None));
+        // Y al revés: el permiso del principal no lo cierra un subagente en segundo plano.
+        l.apply(&ev_at("s1", Kind::Permission, 7, Some("Bash")));
+        l.apply(&ev_de("a2", "s1", Kind::Tool, 7, Some("Read b.rs")));
+        assert_eq!(estado(&l, "s1"), permiso);
+        l.apply(&ev_at("s1", Kind::Tool, 7, Some("Bash ls")));
+        assert_eq!(estado(&l, "s1"), corriendo(Some("Bash ls")));
+        // Una tecla resuelve el permiso de cualquiera.
+        l.apply(&ev_de("a2", "s1", Kind::Permission, 7, Some("Bash")));
+        assert!(l.on_key("s1", LiveKey::Answer, 10));
+        assert_eq!(estado(&l, "s1"), corriendo(Some("Bash")));
+    }
+
+    #[test]
+    fn version_solo_sube_si_cambia_el_estado() {
+        let mut l = LiveStates::default();
+        l.apply(&ev_at("s1", Kind::Prompt, 7, None));
+        let v = l.version();
+        l.apply(&ev_at("s1", Kind::ToolDone, 7, None));
+        assert_eq!(l.version(), v, "sigue corriendo: la barra no recalcula");
+        l.apply(&ev_at("s1", Kind::Tool, 7, Some("Edit a.rs")));
+        assert_eq!(l.version(), v + 1);
+    }
+
+    #[test]
+    fn solo_vigila_transcripts_de_claude() {
+        let mut l = LiveStates::default();
+        let c = HookEvent { agent: Agent::Codex, transcript: Some("/r.jsonl".into()), ..ev_at("c1", Kind::Prompt, 9, None) };
+        l.apply(&c);
+        assert!(l.watched().is_empty(), "`interrupted` no entiende los rollouts de Codex");
     }
 
     #[test]
@@ -966,7 +1060,7 @@ mod tests {
         std::fs::write(&t, format!("{ASSISTANT}\n")).unwrap();
         let mut l = LiveStates::default();
         l.apply(&ev_t(Kind::Prompt, None, 1_000, &t));
-        l.apply(&HookEvent { subagent: true, ..ev_t(Kind::Tool, Some("Bash ls"), 5_000, &t) });
+        l.apply(&HookEvent { agent_id: Some("a1".into()), ..ev_t(Kind::Tool, Some("Bash ls"), 5_000, &t) });
         assert_eq!(l.watched(), [("s1".to_string(), t.clone(), 1_000)], "el padre conserva su `since`");
         // Un evento del agente principal sí lo mueve.
         l.apply(&ev_t(Kind::Tool, Some("Edit a.rs"), 6_000, &t));

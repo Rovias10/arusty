@@ -36,7 +36,7 @@ pub enum UserEvent {
     /// La barra lateral tiene una lista de sesiones nueva.
     Sessions,
     /// Evento de un hook de Claude Code o de Codex, recibido por el socket.
-    Hook(crate::live::HookEvent),
+    Hook(Box<crate::live::HookEvent>),
     /// Se pulsó «Abrir» en la notificación de esa sesión.
     Focus(String),
     /// El hilo de lectura de transcripts encontró sesiones interrumpidas con Esc: `(sesión, since)`.
@@ -1353,7 +1353,7 @@ impl App {
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
                 for line in std::io::BufReader::new(stream).lines().map_while(Result::ok) {
                     if let Ok(e) = serde_json::from_str::<crate::live::HookEvent>(&line) {
-                        let _ = proxy.lock().map(|p| p.send_event(UserEvent::Hook(e)));
+                        let _ = proxy.lock().map(|p| p.send_event(UserEvent::Hook(Box::new(e))));
                     }
                 }
             }
@@ -1630,7 +1630,7 @@ impl ApplicationHandler<UserEvent> for App {
                 self.sync_changes_session();
                 return self.redraw();
             }
-            UserEvent::Hook(e) => return self.on_hook(e),
+            UserEvent::Hook(e) => return self.on_hook(*e),
             UserEvent::Interrupted(list) => {
                 let mut changed = false;
                 for (session, since) in list {
