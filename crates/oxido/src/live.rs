@@ -41,6 +41,9 @@ pub struct HookEvent {
     pub pid: Option<u32>,
     /// Milisegundos Unix.
     pub at: u64,
+    /// Transcript de la sesión, para detectar la interrupción con Esc.
+    #[serde(default)]
+    pub transcript: Option<String>,
 }
 
 /// «Edit app.rs», «Bash cargo»: herramienta y, si se puede, a qué afecta.
@@ -76,7 +79,9 @@ pub fn parse_hook(agent: Agent, stdin: &str, pid: Option<u32>, now_ms: u64) -> O
         "SessionEnd" => (Kind::End, None),
         _ => return None,
     };
-    Some(HookEvent { agent, session, kind, detail, cwd: v["cwd"].as_str().unwrap_or("").to_string(), pid, at: now_ms })
+    let cwd = v["cwd"].as_str().unwrap_or("").to_string();
+    let transcript = v["transcript_path"].as_str().map(String::from);
+    Some(HookEvent { agent, session, kind, detail, cwd, pid, at: now_ms, transcript })
 }
 
 /// Padre de un proceso según `<proc_root>/<pid>/stat`. El nombre del proceso va entre paréntesis y puede
@@ -110,7 +115,7 @@ pub fn agent_pid(start: u32, proc_root: &Path) -> Option<u32> {
     None
 }
 
-/// Carpeta con el último estado de cada sesión: `$XDG_RUNTIME_DIR/oxido/estado` (sin la variable, en `/tmp`).
+/// Carpeta con el último estado de cada sesión: `$XDG_RUNTIME_DIR/oxido/estado`.
 pub fn state_dir() -> PathBuf {
     runtime_dir().join("oxido/estado")
 }
@@ -120,17 +125,12 @@ pub fn socket_path() -> PathBuf {
     runtime_dir().join("oxido.sock")
 }
 
+/// `$XDG_RUNTIME_DIR` (privado del usuario). Sin esa variable, `~/.cache`: nunca un `/tmp` compartido,
+/// donde otro usuario podría dejar un enlace o un socket con el mismo nombre.
 fn runtime_dir() -> PathBuf {
-    std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(|| {
-        // SAFETY: getuid no tiene precondiciones.
-        let uid = unsafe { libc_getuid() };
-        PathBuf::from(format!("/tmp/oxido-{uid}"))
-    })
-}
-
-unsafe extern "C" {
-    #[link_name = "getuid"]
-    fn libc_getuid() -> u32;
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".cache"))
 }
 
 /// Guarda `e` como último estado de su sesión, con escritura atómica. El nombre del fichero solo lleva
@@ -140,9 +140,13 @@ pub fn store_event(dir: &Path, e: &HookEvent) -> io::Result<()> {
     if name.is_empty() {
         return Ok(());
     }
-    std::fs::create_dir_all(dir)?;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
     let tmp = dir.join(format!(".{name}.{}", std::process::id()));
-    std::fs::write(&tmp, serde_json::to_vec(e).unwrap_or_default())?;
+    let _ = std::fs::remove_file(&tmp);
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+    f.write_all(&serde_json::to_vec(e).unwrap_or_default())?;
+    drop(f);
     std::fs::rename(tmp, dir.join(format!("{name}.json")))
 }
 
@@ -194,6 +198,7 @@ const STALE: Duration = Duration::from_secs(3600);
 #[derive(Default)]
 pub struct LiveStates {
     sessions: HashMap<String, (Status, Option<u32>)>,
+    transcripts: HashMap<String, String>,
     /// Sesión actual de cada proceso de agente. `/clear` cambia la sesión sin cambiar el proceso.
     by_pid: HashMap<u32, String>,
 }
@@ -215,6 +220,13 @@ impl LiveStates {
             Kind::End => Status::Closed,
         };
         self.sessions.insert(e.session.clone(), (status, e.pid));
+        if let Some(t) = &e.transcript {
+            self.transcripts.insert(e.session.clone(), t.clone());
+        }
+    }
+
+    pub fn transcript_of(&self, session: &str) -> Option<&str> {
+        self.transcripts.get(session).map(String::as_str)
     }
 
     pub fn status(&self, session: &str, last_activity: SystemTime, now: SystemTime) -> Status {
@@ -266,10 +278,32 @@ impl LiveStates {
         self.by_pid.get(&pid).map(String::as_str)
     }
 
-    /// PID del agente de una sesión.
-    pub fn pid_of(&self, session: &str) -> Option<u32> {
-        self.sessions.get(session).and_then(|(_, p)| *p)
+}
+
+/// `pid` es `ancestor` o desciende de él (sube por `<proc_root>/<pid>/stat`, como mucho 32 saltos).
+pub fn descends_from(pid: u32, ancestor: u32, proc_root: &Path) -> bool {
+    let mut p = pid;
+    for _ in 0..32 {
+        if p == ancestor {
+            return true;
+        }
+        match parent(p, proc_root) {
+            Some(next) if next > 1 => p = next,
+            _ => return false,
+        }
     }
+    false
+}
+
+/// Final de un fichero (64 KB), para mirar la última línea del usuario de un transcript.
+pub fn read_tail(path: &Path) -> Option<String> {
+    use std::io::{Seek, SeekFrom};
+    let mut f = std::fs::File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    f.seek(SeekFrom::Start(len.saturating_sub(64 * 1024))).ok()?;
+    let mut buf = vec![];
+    f.read_to_end(&mut buf).ok()?;
+    Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
 /// La última línea del usuario en este final de transcript es una interrupción con Esc.
@@ -353,7 +387,7 @@ mod tests {
     }
 
     fn event(session: &str, kind: Kind) -> HookEvent {
-        HookEvent { agent: Agent::Claude, session: session.into(), kind, detail: None, cwd: "/r".into(), pid: Some(1), at: 5 }
+        HookEvent { agent: Agent::Claude, session: session.into(), kind, detail: None, cwd: "/r".into(), pid: Some(1), at: 5, transcript: None }
     }
 
     #[test]
@@ -387,7 +421,7 @@ mod tests {
 
 
     fn ev_at(session: &str, kind: Kind, pid: u32, detail: Option<&str>) -> HookEvent {
-        HookEvent { agent: Agent::Claude, session: session.into(), kind, detail: detail.map(String::from), cwd: "/r".into(), pid: Some(pid), at: 5 }
+        HookEvent { agent: Agent::Claude, session: session.into(), kind, detail: detail.map(String::from), cwd: "/r".into(), pid: Some(pid), at: 5, transcript: None }
     }
 
     #[test]
@@ -464,6 +498,16 @@ mod tests {
         l.load_dir(&d);
         let now = SystemTime::now();
         assert_eq!(l.status("s1", now, now), Status::Waiting(WaitReason::Permission("Bash".into())));
+    }
+
+
+    #[test]
+    fn descendiente_de_panel() {
+        let root = fake_proc("panel", &[(100, 1, "fish"), (200, 100, "claude"), (300, 200, "sh"), (400, 1, "otro")]);
+        assert!(descends_from(200, 100, &root));
+        assert!(descends_from(100, 100, &root));
+        assert!(!descends_from(400, 100, &root));
+        assert!(!descends_from(999, 100, &root), "un PID que no existe no desciende de nada");
     }
 
 }
