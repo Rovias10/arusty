@@ -64,7 +64,8 @@ pub fn read_turns(main: &Path) -> Vec<Turn> {
     each_line(main, |v| {
         if is_prompt(&v) {
             let text = prompt_text(&v);
-            let first = text.lines().next().unwrap_or("");
+            // Primera línea con texto; un prompt que es solo una imagen se titula «[imagen]».
+            let first = text.lines().map(str::trim_start).find(|l| !l.is_empty()).unwrap_or("[imagen]");
             turns.push(Turn {
                 number: turns.len() + 1,
                 at_ms: at_ms(&v),
@@ -150,7 +151,11 @@ fn is_prompt(line: &Value) -> bool {
     }
     let Some(text) = message_text(line) else { return false };
     let t = text.trim_start();
-    !t.is_empty() && !["<task-notification>", "<command-", "[Request interrupted"].iter().any(|p| t.starts_with(p))
+    if t.is_empty() {
+        // Sin texto, solo cuenta si pegó una imagen.
+        return line["message"]["content"].as_array().is_some_and(|bs| bs.iter().any(|b| b["type"] == "image"));
+    }
+    !["<task-notification>", "<command-", "<local-command-", "[Request interrupted"].iter().any(|p| t.starts_with(p))
 }
 
 /// Un cambio de fichero sale de una línea con `toolUseResult.filePath` y `toolUseResult.structuredPatch`.
@@ -263,6 +268,7 @@ mod tests {
             prompt(T2, "<task-notification>fin</task-notification>"),
             prompt(T2, "[Request interrupted by user]"),
             prompt(T2, "<command-name>/clear</command-name>"),
+            prompt(T2, "<local-command-stdout>Set model to opus</local-command-stdout>"),
             compact,
             prompt(T3, "dos"),
             edit(T3, "toolu_2", "b.rs"),
@@ -330,5 +336,22 @@ mod tests {
         let d = dir("recorte");
         let p = write(&d, &[prompt(T1, &"é".repeat(200)), edit(T2, "toolu_1", "a.rs")]);
         assert_eq!(read_turns(&p)[0].prompt.chars().count(), 80);
+    }
+
+    #[test]
+    fn titulo_es_la_primera_linea_con_texto() {
+        let d = dir("titulo");
+        let p = write(&d, &[prompt(T1, "\n  \n  arregla x\nmás"), edit(T2, "toolu_1", "a.rs")]);
+        assert_eq!(read_turns(&p)[0].prompt, "arregla x");
+    }
+
+    #[test]
+    fn prompt_solo_con_imagen_es_turno() {
+        let d = dir("imagen");
+        let img = json!({"type":"user","timestamp":T1,"message":{"role":"user","content":[
+            {"type":"image","source":{"type":"base64","media_type":"image/png","data":"AAAA"}}]}}).to_string();
+        let p = write(&d, &[img, edit(T2, "toolu_1", "a.rs")]);
+        let turns = read_turns(&p);
+        assert_eq!((turns.len(), turns[0].prompt.as_str()), (1, "[imagen]"));
     }
 }
