@@ -84,8 +84,10 @@ pub struct App {
     profile: crate::profile::Profile,
     /// Redibujo diferido que pidió egui (por ejemplo, la cuenta atrás de la caché en la barra lateral).
     next_repaint: Option<Instant>,
-    /// Tiempos de la barra lateral y de los paneles en el frame en curso, para el perfil.
-    stage_ms: [f32; 2],
+    /// Tiempos de la barra lateral, de los paneles y del mapa de agentes en el frame en curso, para el perfil.
+    stage_ms: [f32; 3],
+    /// Ventana «Mapa de agentes»; `None` cerrada, y entonces no cuesta nada.
+    agent_map: Option<crate::agent_map::AgentMap>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -138,7 +140,8 @@ pub fn run(config: Config, first_command: Vec<String>, db: PathBuf) -> Result<()
         db,
         profile,
         next_repaint: None,
-        stage_ms: [0.0; 2],
+        stage_ms: [0.0; 3],
+        agent_map: None,
     };
     if let Some(spec) = std::env::var_os("TUTERM_SCREENSHOT") {
         let spec = spec.to_string_lossy().into_owned();
@@ -351,6 +354,14 @@ impl App {
                     }
                 }
                 "b" => self.sidebar_visible = !self.sidebar_visible,
+                "m" => match self.agent_map.take() {
+                    Some(_) => {}
+                    None => {
+                        if let Some(id) = self.focused_pane().and_then(|p| p.session_id.clone()) {
+                            self.open_agent_map(id);
+                        }
+                    }
+                },
                 "+" => self.set_font_pt(self.font_pt + 1.0),
                 _ => return false,
             },
@@ -618,7 +629,17 @@ impl App {
             }
             SidebarAction::New { cwd, agent: Agent::Codex } => self.launch(&cwd, &["codex".to_string()], false, None),
             SidebarAction::Shell { cwd } => self.launch(&cwd, &[], false, None),
+            SidebarAction::AgentMap(s) => self.open_agent_map(s.id),
         }
+    }
+
+    fn open_agent_map(&mut self, session: String) {
+        let title = self.sidebar.as_ref().and_then(|sb| sb.title_of(&session)).unwrap_or_default().to_string();
+        let proxy = Mutex::new(self.proxy.clone());
+        self.agent_map = Some(crate::agent_map::AgentMap::new(session, title, move || {
+            let _ = proxy.lock().map(|p| p.send_event(UserEvent::Sessions));
+        }));
+        self.redraw();
     }
 
     fn tab_bar(&mut self, ui: &mut egui::Ui) {
@@ -686,6 +707,19 @@ impl App {
             self.paint_tab(ui, area);
             self.stage_ms[1] = crate::profile::ms(t);
         });
+        let t = Instant::now();
+        if let Some(map) = self.agent_map.as_mut() {
+            // Con `TUTERM_AGENT_MAP` la ventana se abre antes de que la barra lateral conozca los títulos.
+            if map.title.is_empty()
+                && let Some(title) = self.sidebar.as_ref().and_then(|sb| sb.title_of(&map.session))
+            {
+                map.title = title.to_string();
+            }
+            if !map.show(ui.ctx(), &self.config.theme) {
+                self.agent_map = None;
+            }
+        }
+        self.stage_ms[2] = crate::profile::ms(t);
     }
 
     fn paint_tab(&mut self, ui: &mut egui::Ui, area: Rect) {
@@ -850,12 +884,12 @@ impl App {
             cmds.push(enc.finish());
             g.queue.submit(cmds);
             g.queue.present(frame);
-            let [sb, panes] = self.stage_ms;
+            let [sb, panes, map] = self.stage_ms;
             use std::sync::atomic::Ordering::Relaxed;
             let shape = crate::render::SHAPE_US.swap(0, Relaxed) as f32 / 1000.0;
             let glyphon = crate::render::PREPARE_US.swap(0, Relaxed) as f32 / 1000.0;
             let rows = crate::render::ROWS_SHAPED.swap(0, Relaxed) as f32;
-            self.profile.frame([sb, panes, t_ui, t_tess, t_prep, shape, glyphon, rows, t_wait, crate::profile::ms(t_frame)]);
+            self.profile.frame([sb, panes, map, t_ui, t_tess, t_prep, shape, glyphon, rows, t_wait, crate::profile::ms(t_frame)]);
             if let (Some(path), Some(tex)) = (capture, offscreen) {
                 save_ppm(&g.device, &g.queue, &tex, g.surface_config.format, &path);
                 self.exit_requested = true;
@@ -997,6 +1031,10 @@ impl ApplicationHandler<UserEvent> for App {
         if self.open_tab(&cwd, &argv).is_none() {
             el.exit();
             return;
+        }
+        // Depuración: `TUTERM_AGENT_MAP=<id de sesión>` abre el mapa de agentes al arrancar.
+        if let Ok(id) = std::env::var("TUTERM_AGENT_MAP") {
+            self.open_agent_map(id);
         }
         // Medición: `TUTERM_BENCH_PANES=n` abre `n` paneles en total, repartidos en dos pestañas.
         let bench: usize = std::env::var("TUTERM_BENCH_PANES").ok().and_then(|n| n.parse().ok()).unwrap_or(0);

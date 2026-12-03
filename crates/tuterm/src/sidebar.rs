@@ -33,6 +33,8 @@ pub enum SidebarAction {
     New { cwd: PathBuf, agent: Agent },
     /// Shell en `cwd`.
     Shell { cwd: PathBuf },
+    /// Ventana «Mapa de agentes» de la sesión.
+    AgentMap(Session),
 }
 
 pub struct Sidebar {
@@ -372,6 +374,10 @@ impl Sidebar {
                 action = Some(SidebarAction::OpenSplit(s.clone()));
                 ui.close();
             }
+            if ui.button("Mapa de agentes").clicked() {
+                action = Some(SidebarAction::AgentMap(s.clone()));
+                ui.close();
+            }
         });
         action
     }
@@ -472,7 +478,7 @@ impl Sidebar {
     }
 }
 
-fn tokens(n: u64) -> String {
+pub fn tokens(n: u64) -> String {
     match n {
         1_000_000.. => format!("{:.1}M", n as f64 / 1e6),
         1_000.. => format!("{}k", n / 1000),

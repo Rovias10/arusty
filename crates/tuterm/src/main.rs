@@ -1,3 +1,5 @@
+mod agent_map;
+mod agents;
 mod app;
 mod config;
 mod grid;

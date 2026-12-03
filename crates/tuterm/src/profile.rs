@@ -3,8 +3,8 @@
 
 use std::time::Instant;
 
-pub const STAGES: [&str; 10] = [
-    "barra", "paneles", "egui total", "teselar", "prep. GPU", "  maquetar", "  glyphon", "  filas maq.", "esperar img", "frame total",
+pub const STAGES: [&str; 11] = [
+    "barra", "paneles", "mapa", "egui total", "teselar", "prep. GPU", "  maquetar", "  glyphon", "  filas maq.", "esperar img", "frame total",
 ];
 
 #[derive(Default)]
@@ -12,7 +12,7 @@ pub struct Profile {
     pub on: bool,
     started: Option<Instant>,
     first_frame_ms: Option<f32>,
-    frames: Vec<[f32; 10]>,
+    frames: Vec<[f32; 11]>,
     /// Primera salida del PTY desde el último frame presentado.
     pending: Option<Instant>,
     latencies: Vec<f32>,
@@ -29,7 +29,7 @@ impl Profile {
         }
     }
 
-    pub fn frame(&mut self, stages: [f32; 10]) {
+    pub fn frame(&mut self, stages: [f32; 11]) {
         if !self.on {
             return;
         }
