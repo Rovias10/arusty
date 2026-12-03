@@ -20,10 +20,12 @@ const OLD_DAYS: u64 = 5;
 /// Alto de cada fila de la lista, sin el espacio entre filas. Todas miden igual para pintar solo las visibles.
 const ROW_H: f32 = 22.0;
 
-/// Una fila de la lista plana: la cabecera de un proyecto (nombre, sesiones, abierto) o una sesión.
+/// Una fila de la lista plana: la cabecera de un proyecto (nombre, sesiones, abierto), la cabecera de las
+/// archivadas (sesiones, abierta) o una sesión.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Item {
     Header(String, usize, bool),
+    Archived(usize, bool),
     /// Índice en `Sidebar::sessions`.
     Row(usize),
 }
@@ -55,7 +57,8 @@ pub struct Sidebar {
     /// La lista muestra las casillas de «Proyectos» en vez de las sesiones.
     choosing_projects: bool,
     query: String,
-    show_archived: bool,
+    /// Sección «Archivadas» al final de la lista desplegada. Empieza desplegada.
+    archived_open: bool,
     new_menu: bool,
     folder: String,
     /// Proyecto de la última sesión pulsada: los botones del pie lanzan ahí.
@@ -113,7 +116,7 @@ impl Sidebar {
             shown,
             choosing_projects: false,
             query: String::new(),
-            show_archived: false,
+            archived_open: true,
             new_menu: false,
             folder: String::new(),
             selected_cwd: None,
@@ -209,7 +212,7 @@ impl Sidebar {
             let none = HashSet::new();
             let expanded = self.expanded.as_ref().unwrap_or(&none);
             self.items =
-                build_items(&self.sessions, &self.archived, &self.query, self.show_archived, expanded, &self.shown, &self.aliases);
+                build_items(&self.sessions, &self.archived, &self.query, expanded, &self.shown, &self.aliases, self.archived_open);
             self.dirty = false;
         }
         let now = SystemTime::now();
@@ -242,6 +245,12 @@ impl Sidebar {
                                 ui.close();
                             }
                         });
+                    }
+                    Item::Archived(n, open) => {
+                        if self.header_ui(ui, "Archivadas", *n, *open).on_hover_text("Clic derecho en una fila: Recuperar").clicked() {
+                            self.archived_open = !self.archived_open;
+                            self.dirty = true;
+                        }
                     }
                     Item::Row(i) => {
                         let Some(s) = self.sessions.get(*i).cloned() else { continue };
@@ -339,7 +348,11 @@ impl Sidebar {
         let tint = agent_color(s.agent);
         let width = ui.available_width();
         let (rect, response) = ui.allocate_exact_size(egui::vec2(width, ROW_H), egui::Sense::click());
-        if response.hovered() || open {
+        // `response.hovered()` se apaga cuando el ratón pasa al botón de la propia fila, y el botón desaparecía
+        // antes de recibir el clic. El rectángulo sigue conteniendo el puntero.
+        let pointer_in = ui.rect_contains_pointer(rect);
+        let archived = self.archived.contains(&s.id);
+        if pointer_in || open {
             let fill = if open { ui.visuals().selection.bg_fill.gamma_multiply(0.35) } else { ui.visuals().widgets.hovered.bg_fill };
             ui.painter().rect_filled(rect, 4.0, fill);
         }
@@ -366,9 +379,8 @@ impl Sidebar {
             return None;
         }
         let mut archive_clicked = false;
-        if response.hovered() {
-            let label = if self.show_archived { "Recuperar" } else { "Archivar" };
-            archive_clicked = row.small_button(label).clicked();
+        if pointer_in {
+            archive_clicked = row.small_button(if archived { "Recuperar" } else { "Archivar" }).clicked();
         } else {
             row.weak(ago(now, s.last_activity));
         }
@@ -384,12 +396,12 @@ impl Sidebar {
         }
         row.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
             let title = RichText::new(shown_title(s, &self.aliases));
-            let title = if open { title.strong() } else { title };
+            let title = if open { title.strong() } else if archived { title.weak() } else { title };
             ui.add(egui::Label::new(title).truncate().selectable(false));
         });
         let mut action = None;
         if archive_clicked {
-            self.set_archived(&s.id, !self.show_archived);
+            self.set_archived(&s.id, !archived);
         } else if response.clicked() {
             self.selected_cwd = Some(s.cwd.clone());
             if open || !needs_confirm(now, s.last_activity) {
@@ -423,8 +435,8 @@ impl Sidebar {
                 self.rename_focus = true;
                 ui.close();
             }
-            if ui.button(if self.show_archived { "Recuperar" } else { "Archivar" }).clicked() {
-                self.set_archived(&s.id, !self.show_archived);
+            if ui.button(if archived { "Recuperar" } else { "Archivar" }).clicked() {
+                self.set_archived(&s.id, !archived);
                 ui.close();
             }
             if ui.button("Copiar id").clicked() {
@@ -489,12 +501,6 @@ impl Sidebar {
             }
         });
         ui.horizontal(|ui| {
-            let n = self.sessions.iter().filter(|s| self.archived.contains(&s.id)).count();
-            if ui.selectable_label(self.show_archived, format!("Archivadas ({n})")).clicked() {
-                self.show_archived = !self.show_archived;
-                self.choosing_projects = false;
-                self.dirty = true;
-            }
             let total = self.projects().len();
             let label = if self.shown.is_empty() {
                 format!("Proyectos (todos {total})")
@@ -577,21 +583,27 @@ pub fn ago(now: SystemTime, t: SystemTime) -> String {
     }
 }
 
-/// Lista plana de cabeceras y filas. Con búsqueda, todos los grupos van abiertos.
-/// `shown`: proyectos elegidos; vacío, todos.
+/// Lista plana: los proyectos con sus sesiones activas y, al final, la sección «Archivadas» con las archivadas
+/// de los proyectos elegidos, de la más reciente a la más antigua. Con búsqueda, todos los grupos van abiertos.
+/// `shown`: proyectos elegidos; vacío, todos. `archived_open`: sección de archivadas desplegada.
 pub fn build_items(
     sessions: &[Session],
     archived: &HashSet<String>,
     query: &str,
-    show_archived: bool,
     expanded: &HashSet<String>,
     shown: &HashSet<String>,
     aliases: &HashMap<String, String>,
+    archived_open: bool,
 ) -> Vec<Item> {
     let mut groups: Vec<(&str, Vec<usize>)> = vec![];
+    let mut old = vec![];
     for (i, s) in sessions.iter().enumerate() {
         let hidden = !shown.is_empty() && !shown.contains(&s.project);
-        if hidden || archived.contains(&s.id) != show_archived || !matches_query(s, aliases.get(&s.id).map(String::as_str), query) {
+        if hidden || !matches_query(s, aliases.get(&s.id).map(String::as_str), query) {
+            continue;
+        }
+        if archived.contains(&s.id) {
+            old.push(i);
             continue;
         }
         match groups.iter_mut().find(|(p, _)| *p == s.project) {
@@ -606,6 +618,13 @@ pub fn build_items(
         items.push(Item::Header(project.to_string(), rows.len(), open));
         if open {
             items.extend(rows.into_iter().map(Item::Row));
+        }
+    }
+    if !old.is_empty() {
+        let open = searching || archived_open;
+        items.push(Item::Archived(old.len(), open));
+        if open {
+            items.extend(old.into_iter().map(Item::Row));
         }
     }
     items
@@ -670,7 +689,7 @@ mod tests {
         let all = vec![named("a1", "uno", "a"), named("b1", "dos", "b"), named("a2", "tres", "a")];
         let none = HashSet::new();
         let expanded: HashSet<String> = ["a".to_string()].into();
-        let items = build_items(&all, &none, "", false, &expanded, &none, &HashMap::new());
+        let items = build_items(&all, &none, "", &expanded, &none, &HashMap::new(), true);
         assert_eq!(items, [Item::Header("a".into(), 2, true), Item::Row(0), Item::Row(2), Item::Header("b".into(), 1, false)]);
     }
 
@@ -679,9 +698,17 @@ mod tests {
         let all = vec![named("a1", "uno", "a"), named("b1", "dos", "b"), named("a2", "tres", "a")];
         let archived: HashSet<String> = ["a1".to_string()].into();
         let none = HashSet::new();
-        assert_eq!(build_items(&all, &archived, "", false, &none, &none, &HashMap::new()), [Item::Header("b".into(), 1, false), Item::Header("a".into(), 1, false)], "el grupo con la sesión visible más reciente va primero");
-        assert_eq!(build_items(&all, &archived, "tres", false, &none, &none, &HashMap::new()), [Item::Header("a".into(), 1, true), Item::Row(2)]);
-        assert_eq!(build_items(&all, &archived, "", true, &none, &none, &HashMap::new()), [Item::Header("a".into(), 1, false)]);
+        assert_eq!(
+            build_items(&all, &archived, "", &none, &none, &HashMap::new(), true),
+            [Item::Header("b".into(), 1, false), Item::Header("a".into(), 1, false), Item::Archived(1, true), Item::Row(0)],
+            "el grupo con la sesión visible más reciente va primero; las archivadas, al final y desplegadas"
+        );
+        assert_eq!(build_items(&all, &archived, "tres", &none, &none, &HashMap::new(), true), [Item::Header("a".into(), 1, true), Item::Row(2)]);
+        assert_eq!(
+            build_items(&all, &archived, "", &none, &none, &HashMap::new(), false),
+            [Item::Header("b".into(), 1, false), Item::Header("a".into(), 1, false), Item::Archived(1, false)],
+            "la sección de archivadas se puede plegar"
+        );
     }
 
     #[test]
@@ -689,10 +716,24 @@ mod tests {
         let all = vec![named("a1", "uno", "a"), named("b1", "dos", "b"), named("c1", "tres", "c")];
         let none = HashSet::new();
         let shown: HashSet<String> = ["a".to_string(), "c".to_string()].into();
-        let items = build_items(&all, &none, "", false, &none, &shown, &HashMap::new());
+        let items = build_items(&all, &none, "", &none, &shown, &HashMap::new(), true);
         assert_eq!(items, [Item::Header("a".into(), 1, false), Item::Header("c".into(), 1, false)]);
-        let items = build_items(&all, &none, "dos", false, &none, &shown, &HashMap::new());
+        let items = build_items(&all, &none, "dos", &none, &shown, &HashMap::new(), true);
         assert!(items.is_empty(), "la búsqueda tampoco enseña proyectos ocultos");
+    }
+
+    #[test]
+    fn archivadas_respetan_proyectos_y_busqueda() {
+        let all = vec![named("a1", "uno", "a"), named("b1", "dos", "b"), named("a2", "tres", "a")];
+        let archived: HashSet<String> = ["a1".to_string(), "b1".to_string()].into();
+        let shown: HashSet<String> = ["a".to_string()].into();
+        let none = HashSet::new();
+        assert_eq!(
+            build_items(&all, &archived, "", &none, &shown, &HashMap::new(), true),
+            [Item::Header("a".into(), 1, false), Item::Archived(1, true), Item::Row(0)],
+            "una archivada de un proyecto oculto no sale"
+        );
+        assert_eq!(build_items(&all, &archived, "dos", &none, &none, &HashMap::new(), true), [Item::Archived(1, true), Item::Row(1)]);
     }
 
     #[test]
@@ -728,7 +769,7 @@ mod tests {
         assert!(!matches_query(&s, None, "alias"));
         let all = vec![s, named("b1", "otra", "p")];
         let none = HashSet::new();
-        assert_eq!(build_items(&all, &none, "mi alias", false, &none, &none, &aliases), [Item::Header("p".into(), 1, true), Item::Row(0)]);
+        assert_eq!(build_items(&all, &none, "mi alias", &none, &none, &aliases, true), [Item::Header("p".into(), 1, true), Item::Row(0)]);
     }
 
     #[test]
