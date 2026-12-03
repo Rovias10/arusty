@@ -4,6 +4,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use stats::Agent;
+use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -170,6 +171,115 @@ pub fn run_hook(agent: Agent) -> ! {
     std::process::exit(0)
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub enum WaitReason {
+    /// Pide permiso; lleva la herramienta o el mensaje del agente.
+    Permission(String),
+    /// Terminó su turno, o acaba de arrancar, y espera un mensaje.
+    YourTurn,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Status {
+    Running { action: Option<String> },
+    Waiting(WaitReason),
+    Closed,
+    /// Sin ningún evento y con actividad reciente: no se sabe y no se inventa.
+    NoData,
+}
+
+/// Una sesión sin eventos y sin actividad desde hace más de esto se da por cerrada.
+const STALE: Duration = Duration::from_secs(3600);
+
+#[derive(Default)]
+pub struct LiveStates {
+    sessions: HashMap<String, (Status, Option<u32>)>,
+    /// Sesión actual de cada proceso de agente. `/clear` cambia la sesión sin cambiar el proceso.
+    by_pid: HashMap<u32, String>,
+}
+
+impl LiveStates {
+    pub fn apply(&mut self, e: &HookEvent) {
+        if let Some(pid) = e.pid {
+            if let Some(old) = self.by_pid.insert(pid, e.session.clone()).filter(|old| *old != e.session)
+                && let Some(entry) = self.sessions.get_mut(&old)
+            {
+                entry.0 = Status::Closed;
+            }
+        }
+        let status = match e.kind {
+            Kind::Prompt | Kind::ToolDone => Status::Running { action: None },
+            Kind::Tool => Status::Running { action: e.detail.clone() },
+            Kind::Permission => Status::Waiting(WaitReason::Permission(e.detail.clone().unwrap_or_default())),
+            Kind::Start | Kind::Idle | Kind::Stop => Status::Waiting(WaitReason::YourTurn),
+            Kind::End => Status::Closed,
+        };
+        self.sessions.insert(e.session.clone(), (status, e.pid));
+    }
+
+    pub fn status(&self, session: &str, last_activity: SystemTime, now: SystemTime) -> Status {
+        match self.sessions.get(session) {
+            Some((s, _)) => s.clone(),
+            None if now.duration_since(last_activity).unwrap_or_default() > STALE => Status::Closed,
+            None => Status::NoData,
+        }
+    }
+
+    /// Cierra las sesiones cuyo proceso ya no existe. Devuelve `true` si cerró alguna.
+    pub fn check_pids(&mut self, alive: impl Fn(u32) -> bool) -> bool {
+        let mut changed = false;
+        for (status, pid) in self.sessions.values_mut() {
+            if *status != Status::Closed && pid.is_some_and(|p| !alive(p)) {
+                *status = Status::Closed;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Lee el último estado que dejaron los hooks mientras Óxido estaba cerrado.
+    pub fn load_dir(&mut self, dir: &Path) {
+        let mut events: Vec<HookEvent> = std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|f| serde_json::from_slice(&std::fs::read(f.path()).ok()?).ok())
+            .collect();
+        events.sort_by_key(|e| e.at);
+        for e in &events {
+            self.apply(e);
+        }
+    }
+
+    /// Claude Code no lanza `Stop` al interrumpir con Esc: si el transcript lo dice, pasa a tu turno.
+    pub fn mark_interrupted(&mut self, session: &str) {
+        if let Some((status @ Status::Running { .. }, _)) = self.sessions.get_mut(session) {
+            *status = Status::Waiting(WaitReason::YourTurn);
+        }
+    }
+
+    pub fn running_sessions(&self) -> Vec<String> {
+        self.sessions.iter().filter(|(_, (s, _))| matches!(s, Status::Running { .. })).map(|(k, _)| k.clone()).collect()
+    }
+
+    pub fn pid_session(&self, pid: u32) -> Option<&str> {
+        self.by_pid.get(&pid).map(String::as_str)
+    }
+
+    /// PID del agente de una sesión.
+    pub fn pid_of(&self, session: &str) -> Option<u32> {
+        self.sessions.get(session).and_then(|(_, p)| *p)
+    }
+}
+
+/// La última línea del usuario en este final de transcript es una interrupción con Esc.
+pub fn interrupted(tail: &str) -> bool {
+    tail.lines()
+        .rev()
+        .find(|l| l.contains("\"type\":\"user\""))
+        .is_some_and(|l| l.contains("[Request interrupted by user"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -273,6 +383,87 @@ mod tests {
         send_event(&path, &event("s1", Kind::Stop));
         send_event(&d.join("no-existe.sock"), &event("s1", Kind::Stop));
         assert!(t.elapsed() < std::time::Duration::from_millis(200), "{:?}", t.elapsed());
+    }
+
+
+    fn ev_at(session: &str, kind: Kind, pid: u32, detail: Option<&str>) -> HookEvent {
+        HookEvent { agent: Agent::Claude, session: session.into(), kind, detail: detail.map(String::from), cwd: "/r".into(), pid: Some(pid), at: 5 }
+    }
+
+    #[test]
+    fn transiciones_basicas() {
+        let now = SystemTime::now();
+        let mut l = LiveStates::default();
+        let st = |l: &LiveStates| l.status("s1", now, now);
+        assert_eq!(st(&l), Status::NoData);
+        l.apply(&ev_at("s1", Kind::Prompt, 7, None));
+        assert_eq!(st(&l), Status::Running { action: None });
+        l.apply(&ev_at("s1", Kind::Tool, 7, Some("Edit app.rs")));
+        assert_eq!(st(&l), Status::Running { action: Some("Edit app.rs".into()) });
+        l.apply(&ev_at("s1", Kind::Permission, 7, Some("Bash")));
+        assert_eq!(st(&l), Status::Waiting(WaitReason::Permission("Bash".into())));
+        l.apply(&ev_at("s1", Kind::ToolDone, 7, None));
+        assert_eq!(st(&l), Status::Running { action: None });
+        l.apply(&ev_at("s1", Kind::Stop, 7, None));
+        assert_eq!(st(&l), Status::Waiting(WaitReason::YourTurn));
+        l.apply(&ev_at("s1", Kind::End, 7, None));
+        assert_eq!(st(&l), Status::Closed);
+    }
+
+    #[test]
+    fn pid_muerto_cierra() {
+        let now = SystemTime::now();
+        let mut l = LiveStates::default();
+        l.apply(&ev_at("s1", Kind::Prompt, 7, None));
+        assert!(!l.check_pids(|_| true));
+        assert!(l.check_pids(|p| p != 7));
+        assert_eq!(l.status("s1", now, now), Status::Closed);
+        assert!(!l.check_pids(|p| p != 7), "ya estaba cerrada: no cambia nada");
+    }
+
+    #[test]
+    fn sin_datos_viejo_es_cerrada() {
+        let now = SystemTime::now();
+        let l = LiveStates::default();
+        assert_eq!(l.status("x", now - Duration::from_secs(2 * 3600), now), Status::Closed);
+        assert_eq!(l.status("x", now - Duration::from_secs(600), now), Status::NoData);
+    }
+
+    #[test]
+    fn clear_cambia_de_sesion() {
+        let now = SystemTime::now();
+        let mut l = LiveStates::default();
+        l.apply(&ev_at("vieja", Kind::Stop, 7, None));
+        l.apply(&ev_at("nueva", Kind::Start, 7, None));
+        assert_eq!(l.status("vieja", now, now), Status::Closed);
+        assert_eq!(l.pid_session(7), Some("nueva"));
+        assert_eq!(l.status("nueva", now, now), Status::Waiting(WaitReason::YourTurn), "recién empezada, espera tu mensaje");
+    }
+
+    #[test]
+    fn interrupcion_con_esc() {
+        let tail = concat!(
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash"}]}}"#, "\n",
+            r#"{"type":"user","message":{"role":"user","content":[{"type":"text","text":"[Request interrupted by user for tool use]"}]}}"#, "\n",
+        );
+        assert!(interrupted(tail));
+        assert!(!interrupted(r#"{"type":"user","message":{"content":"hola"}}"#));
+        let mut l = LiveStates::default();
+        l.apply(&ev_at("s1", Kind::Tool, 7, Some("Bash ls")));
+        assert_eq!(l.running_sessions(), ["s1"]);
+        l.mark_interrupted("s1");
+        let now = SystemTime::now();
+        assert_eq!(l.status("s1", now, now), Status::Waiting(WaitReason::YourTurn));
+    }
+
+    #[test]
+    fn carga_ficheros_al_arrancar() {
+        let d = tmp("carga");
+        store_event(&d, &ev_at("s1", Kind::Permission, 7, Some("Bash"))).unwrap();
+        let mut l = LiveStates::default();
+        l.load_dir(&d);
+        let now = SystemTime::now();
+        assert_eq!(l.status("s1", now, now), Status::Waiting(WaitReason::Permission("Bash".into())));
     }
 
 }
