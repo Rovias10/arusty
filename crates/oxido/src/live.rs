@@ -68,7 +68,7 @@ pub fn parse_hook(agent: Agent, stdin: &str, pid: Option<u32>, now_ms: u64) -> O
         "SessionStart" => (Kind::Start, None),
         "UserPromptSubmit" => (Kind::Prompt, None),
         "PreToolUse" => (Kind::Tool, tool_detail(&v)),
-        "PostToolUse" => (Kind::ToolDone, None),
+        "PostToolUse" => (Kind::ToolDone, v["tool_name"].as_str().map(String::from)),
         "PermissionRequest" => (Kind::Permission, v["tool_name"].as_str().map(String::from)),
         "Notification" => match v["notification_type"].as_str()? {
             "permission_prompt" => (Kind::Permission, v["message"].as_str().map(String::from)),
@@ -422,7 +422,7 @@ mod tests {
         assert_eq!(kind("UserPromptSubmit", r#","prompt":"hola""#), Some((Kind::Prompt, None)));
         assert_eq!(kind("PreToolUse", r#","tool_name":"Edit","tool_input":{"file_path":"/r/crates/x/app.rs"}"#), Some((Kind::Tool, Some("Edit app.rs".into()))));
         assert_eq!(kind("PreToolUse", r#","tool_name":"Bash","tool_input":{"command":"cargo test -p oxido"}"#), Some((Kind::Tool, Some("Bash cargo".into()))));
-        assert_eq!(kind("PostToolUse", r#","tool_name":"Bash""#), Some((Kind::ToolDone, None)));
+        assert_eq!(kind("PostToolUse", r#","tool_name":"Bash""#), Some((Kind::ToolDone, Some("Bash".into()))));
         assert_eq!(kind("PermissionRequest", r#","tool_name":"Bash""#), Some((Kind::Permission, Some("Bash".into()))));
         assert_eq!(kind("Notification", r#","notification_type":"permission_prompt","message":"Claude needs your permission to use Bash""#), Some((Kind::Permission, Some("Claude needs your permission to use Bash".into()))));
         assert_eq!(kind("Notification", r#","notification_type":"idle_prompt","message":"waiting""#), Some((Kind::Idle, None)));

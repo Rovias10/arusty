@@ -37,6 +37,8 @@ const RELOAD_DELAY: Duration = Duration::from_millis(500);
 pub enum Content {
     Loading,
     Error(String),
+    /// Aviso que no es un error: se pinta en el color del texto.
+    Notice(String),
     Binary,
     /// Líneas listas para pintar (ver `prepare`). `toks` va vacío si el fichero se cortó (`cut`) o no hay resaltador.
     Code { lines: Vec<String>, toks: Vec<Toks>, cut: bool },
@@ -149,8 +151,10 @@ fn expand_tabs(line: &str, toks: Option<&Toks>) -> (String, Toks) {
 /// Lee los turnos de `session` y calcula sus diffs. Se ejecuta en un hilo: un diff puede tardar 500 ms.
 /// `roots`: carpetas de proyectos de Claude; `before_root`: carpeta de las copias del hook (`live::before_dir`).
 pub fn load_changes(session: &str, roots: &[PathBuf], before_root: &Path, hl: Option<&Highlighter>) -> Content {
+    // Una sesión de Claude recién lanzada no tiene transcript hasta su primer mensaje. Las de Codex no llegan
+    // aquí: `App::open_changes` las para antes.
     let Some(main) = crate::changes::transcript_path(roots, session) else {
-        return Content::Error("Solo hay cambios para sesiones de Claude".into());
+        return Content::Notice("Aún no hay transcript de esta sesión".into());
     };
     // El mismo saneado que usa `live::save_before` al guardar las copias.
     let dir = before_root.join(crate::live::sanitize(session));
@@ -181,6 +185,17 @@ fn prepare_diff(d: &mut FileDiff, hl: Option<&Highlighter>) -> Vec<Toks> {
         line.text = p;
     }
     toks
+}
+
+/// El evento del hook puede haber cambiado los cambios de su sesión: el fin de una herramienta que escribe
+/// ficheros, o el fin del turno (`Stop`), por si el último resultado tardó en escribirse.
+pub fn rereads_changes(e: &crate::live::HookEvent) -> bool {
+    use crate::live::Kind;
+    match e.kind {
+        Kind::ToolDone => matches!(e.detail.as_deref(), Some("Edit" | "MultiEdit" | "Write")),
+        Kind::Stop => true,
+        _ => false,
+    }
 }
 
 /// Fondo de una línea de diff: verde (`ansi[2]`) o rojo (`ansi[1]`) al 18 % sobre el fondo del tema.
@@ -292,6 +307,8 @@ pub struct Viewer {
     /// Modo Cambios: sesión cuyos cambios se enseñan, y su título (lo completa `App` si llega vacío).
     session: Option<String>,
     pub title: String,
+    /// `cwd` con el que arrancó la sesión: la lista de ficheros enseña las rutas relativas a él. Lo pone `App`.
+    pub session_cwd: PathBuf,
     /// El visor está en modo Cambios (si no, en modo Fichero).
     changes: bool,
     /// Los cambios que se enseñaban antes de abrir un fichero desde ellos: la flecha «←» vuelve ahí.
@@ -320,6 +337,7 @@ impl Viewer {
             cwd: PathBuf::new(),
             session: None,
             title: String::new(),
+            session_cwd: PathBuf::new(),
             changes: false,
             back: None,
             reload_pending: false,
@@ -330,6 +348,7 @@ impl Viewer {
     pub fn open_changes(&mut self, session: String, title: String) {
         self.session = Some(session);
         self.title = title;
+        self.session_cwd = PathBuf::new();
         self.changes = true;
         self.back = None;
         self.reload_pending = false;
@@ -337,10 +356,34 @@ impl Viewer {
         self.spawn_load(Duration::ZERO);
     }
 
+    /// Modo Cambios sin sesión, con un aviso en el cuerpo (un panel sin sesión, una sesión de Codex).
+    pub fn show_notice(&mut self, msg: &str) {
+        self.close();
+        self.session = None;
+        self.title.clear();
+        self.changes = true;
+        self.content = Content::Notice(msg.to_string());
+    }
+
+    /// Al cerrar el visor: olvida los cambios (y la flecha «←» hacia ellos) y tira la carga en marcha.
+    pub fn close(&mut self) {
+        self.changes = false;
+        self.back = None;
+        self.reload_pending = false;
+        self.generation += 1;
+        self.loaded = self.generation;
+        self.content = Content::Loading;
+    }
+
+    /// El visor está en modo Cambios, con sesión o con un aviso.
+    pub fn is_changes(&self) -> bool {
+        self.changes
+    }
+
     /// Relee los cambios en un hilo, tras `RELOAD_DELAY`, conservando el turno y el fichero elegidos (ver `keep_selection`).
     /// Con una carga en marcha, espera a que termine: así una ráfaga de eventos no lanza un hilo por evento.
     pub fn reload_changes(&mut self) {
-        if !self.changes {
+        if self.changes_session().is_none() {
             return;
         }
         if self.loaded != self.generation {
@@ -435,7 +478,10 @@ impl Viewer {
                 ui.weak("Cargando…");
             }
             Content::Error(e) => {
-                ui.colored_label(rgb(theme.ansi[1]), e);
+                ui.colored_label(rgb(theme.ansi[1]), e.as_str());
+            }
+            Content::Notice(msg) => {
+                ui.label(msg.as_str());
             }
             Content::Binary => {
                 ui.label("Fichero binario");
@@ -448,7 +494,7 @@ impl Viewer {
             }
             Content::Markdown { source, .. } if self.source => code_rows(ui, source, &[], self.line, jump, keys, &font, theme),
             Content::Changes { turns, toks, turn, file } => {
-                if let Some(a) = changes_ui(ui, turns, toks, turn, file, &self.cwd, keys, &font, theme) {
+                if let Some(a) = changes_ui(ui, turns, toks, turn, file, &self.session_cwd, keys, &font, theme) {
                     action = Some(a);
                 }
             }
@@ -471,9 +517,17 @@ impl Viewer {
                     }
                     if let Content::Changes { turns, turn, file, .. } = &self.content
                         && let Some(d) = turns.get(*turn).and_then(|(_, d)| d.get(*file))
-                        && ui.button("Abrir").on_hover_text("Abrir el fichero en el visor").clicked()
                     {
-                        action = Some(ViewerAction::OpenFile(d.path().to_path_buf(), None));
+                        let path = d.path().to_path_buf();
+                        if ui.button("Abrir en editor").on_hover_text("En la primera línea añadida").clicked() {
+                            action = Some(ViewerAction::OpenEditor(Target::File { path: path.clone(), line: first_added(d), col: None }));
+                        }
+                        if ui.button("Abrir carpeta").clicked() {
+                            action = Some(ViewerAction::ShowInFolder(path.clone()));
+                        }
+                        if ui.button("Abrir").on_hover_text("Abrir el fichero en el visor").clicked() {
+                            action = Some(ViewerAction::OpenFile(path, None));
+                        }
                     }
                     let title = if self.title.is_empty() { "Cambios".to_string() } else { format!("Cambios · «{}»", self.title) };
                     ui.add(Label::new(RichText::new(title).strong()).truncate());
@@ -552,12 +606,15 @@ fn changes_ui(ui: &mut egui::Ui, turns: &[(Turn, Vec<FileDiff>)], toks: &[Vec<Ve
         for (i, d) in diffs.iter().enumerate() {
             let (a, r) = d.counts();
             let shown = d.path().strip_prefix(cwd).unwrap_or(d.path());
+            // De derecha a izquierda: los contadores se ven siempre y la ruta se corta con «…».
             let resp = ui
                 .horizontal(|ui| {
-                    let resp = ui.selectable_label(i == *file, shown.to_string_lossy());
-                    ui.colored_label(add, format!("+{a}"));
-                    ui.colored_label(del, format!("−{r}"));
-                    resp
+                    ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.colored_label(del, format!("−{r}"));
+                        ui.colored_label(add, format!("+{a}"));
+                        ui.with_layout(Layout::left_to_right(egui::Align::Center), |ui| ui.add(egui::Button::selectable(i == *file, shown.to_string_lossy()).truncate())).inner
+                    })
+                    .inner
                 })
                 .inner
                 .on_hover_text(format!("{}\nDoble clic: abrir", d.path().display()));
@@ -585,6 +642,15 @@ fn changes_ui(ui: &mut egui::Ui, turns: &[(Turn, Vec<FileDiff>)], toks: &[Vec<Ve
         }
     }
     action
+}
+
+/// Número (en el fichero de después) de la primera línea añadida del diff.
+fn first_added(d: &FileDiff) -> Option<u32> {
+    let lines: Box<dyn Iterator<Item = &DiffLine>> = match d {
+        FileDiff::Whole { lines, .. } => Box::new(lines.iter()),
+        FileDiff::Separate { edits, .. } => Box::new(edits.iter().flatten()),
+    };
+    lines.filter(|l| l.kind == LineKind::Add).find_map(|l| l.new)
 }
 
 /// Filas de un diff: dos columnas de números (antigua y nueva), la marca `+`/`-` y el texto resaltado.
@@ -1028,6 +1094,41 @@ mod tests {
     }
 
     #[test]
+    fn solo_releen_los_cambios_de_ficheros_y_el_fin_del_turno() {
+        let e = |kind, tool: Option<&str>| crate::live::HookEvent {
+            agent: stats::Agent::Claude,
+            session: "s".into(),
+            kind,
+            detail: tool.map(String::from),
+            cwd: "/r".into(),
+            pid: None,
+            at: 0,
+            transcript: None,
+        };
+        use crate::live::Kind::*;
+        for tool in ["Edit", "MultiEdit", "Write"] {
+            assert!(rereads_changes(&e(ToolDone, Some(tool))), "{tool}");
+        }
+        assert!(rereads_changes(&e(Stop, None)));
+        for (kind, tool) in [(ToolDone, Some("Read")), (ToolDone, Some("Bash")), (ToolDone, None), (Tool, Some("Edit")), (Prompt, None)] {
+            assert!(!rereads_changes(&e(kind, tool)), "{kind:?} {tool:?}");
+        }
+    }
+
+    #[test]
+    fn cerrar_olvida_los_cambios() {
+        let mut v = Viewer::new(|| {});
+        v.show_notice("Este panel no tiene una sesión de Claude");
+        assert!(v.is_changes());
+        v.close();
+        assert!(!v.is_changes());
+        v.back = Some(Content::Loading);
+        v.changes = true;
+        v.close();
+        assert!(v.back.is_none() && !v.is_changes(), "un Ctrl+clic posterior no enseña «←»");
+    }
+
+    #[test]
     fn rotulo_del_turno() {
         let now = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
         let mut t = turno(14, &["a"]).0;
@@ -1084,7 +1185,7 @@ mod tests {
         assert!(toks[0][0][0].iter().any(|(_, t)| *t == Tok::Keyword), "resaltado por la extensión: {:?}", toks[0][0]);
         // b.rs: sin contenido de antes → por separado.
         assert!(matches!(&diffs[1], FileDiff::Separate { edits, .. } if edits.len() == 1));
-        assert!(matches!(load_changes("otra", std::slice::from_ref(&root), &root, None), Content::Error(e) if e == "Solo hay cambios para sesiones de Claude"));
+        assert!(matches!(load_changes("otra", std::slice::from_ref(&root), &root, None), Content::Notice(e) if e == "Aún no hay transcript de esta sesión"));
         std::fs::remove_dir_all(root).unwrap();
     }
 

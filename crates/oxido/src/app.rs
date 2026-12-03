@@ -521,10 +521,13 @@ impl App {
                 "b" => self.sidebar_visible = !self.sidebar_visible,
                 // Pulsarlo con los cambios a la vista cierra el visor.
                 "g" => {
-                    if self.visor_visible && self.viewer.as_ref().is_some_and(|v| v.changes_session().is_some()) {
+                    if self.visor_visible && self.viewer.as_ref().is_some_and(Viewer::is_changes) {
                         self.viewer_action(ViewerAction::Close);
-                    } else if let Some(id) = self.focused_pane().and_then(|p| p.session_id.clone()) {
-                        self.open_changes(id);
+                    } else {
+                        match self.focused_pane().and_then(|p| p.session_id.clone()) {
+                            Some(id) => self.open_changes(id),
+                            None => self.show_viewer().show_notice("Este panel no tiene una sesión de Claude"),
+                        }
                     }
                 }
                 "m" => match self.agent_map.take() {
@@ -933,16 +936,32 @@ impl App {
         self.show_viewer().open_file(path, line);
     }
 
-    /// Modo Cambios del visor para `session`.
+    /// Modo Cambios del visor para `session`. Las sesiones de Codex no tienen cambios que leer.
     fn open_changes(&mut self, session: String) {
-        let title = self.sidebar.as_ref().and_then(|sb| sb.title_of(&session)).unwrap_or_default().to_string();
-        self.show_viewer().open_changes(session, title);
+        if self.sidebar.as_ref().and_then(|sb| sb.session(&session)).is_some_and(|s| s.agent == Agent::Codex) {
+            self.show_viewer().show_notice("Solo hay cambios para sesiones de Claude");
+            return;
+        }
+        self.show_viewer().open_changes(session, String::new());
+        self.sync_changes_session();
+    }
+
+    /// Título y `cwd` de la sesión del modo Cambios, sacados de la barra lateral. Se llama al abrirlo y con
+    /// cada lista nueva de sesiones: con `OXIDO_VISOR_CAMBIOS` el visor se abre antes de que la barra los conozca.
+    fn sync_changes_session(&mut self) {
+        let (Some(v), Some(sb)) = (self.viewer.as_mut(), self.sidebar.as_ref()) else { return };
+        let Some(s) = v.changes_session().and_then(|id| sb.session(id)) else { return };
+        v.title = sb.title_of(&s.id).unwrap_or_default().to_string();
+        v.session_cwd = s.cwd.clone();
     }
 
     fn viewer_action(&mut self, action: ViewerAction) {
         match action {
             ViewerAction::Close => {
                 self.visor_visible = false;
+                if let Some(v) = self.viewer.as_mut() {
+                    v.close();
+                }
                 // El clic en «×» le dio el foco al visor: sin soltarlo, el teclado no volvería al terminal.
                 if let Some(g) = &self.gfx {
                     g.egui.memory_mut(|m| m.surrender_focus(crate::viewer::focus_id()));
@@ -1022,12 +1041,6 @@ impl App {
             if let Some(v) = self.viewer.as_mut() {
                 v.poll();
                 v.cwd = cwd;
-                // Con `OXIDO_VISOR_CAMBIOS` el visor se abre antes de que la barra lateral conozca los títulos.
-                if v.title.is_empty()
-                    && let Some(title) = v.changes_session().and_then(|s| self.sidebar.as_ref()?.title_of(s))
-                {
-                    v.title = title.to_string();
-                }
                 egui::Panel::right("visor")
                     .resizable(true)
                     .default_size(0.45 * width)
@@ -1320,14 +1333,17 @@ impl App {
     /// (también tras `/clear`, que cambia de sesión en el mismo proceso).
     fn on_hook(&mut self, e: crate::live::HookEvent) {
         self.live.apply(&e);
-        // Un cambio de fichero acaba en `ToolDone`: el modo Cambios relee el transcript. `Stop` (fin del
-        // turno) lo relee una vez más por si el último resultado tardó en escribirse.
-        if matches!(e.kind, crate::live::Kind::ToolDone | crate::live::Kind::Stop)
-            && self.visor_visible
+        if self.visor_visible
             && let Some(v) = self.viewer.as_mut()
             && v.changes_session() == Some(e.session.as_str())
         {
-            v.reload_changes();
+            // Una sesión que la barra lateral aún no conoce toma el `cwd` del hook.
+            if v.session_cwd.as_os_str().is_empty() {
+                v.session_cwd = PathBuf::from(&e.cwd);
+            }
+            if crate::viewer::rereads_changes(&e) {
+                v.reload_changes();
+            }
         }
         if let Some(pid) = e.pid {
             let proc_root = Path::new("/proc");
@@ -1552,7 +1568,10 @@ impl ApplicationHandler<UserEvent> for App {
     fn user_event(&mut self, el: &ActiveEventLoop, event: UserEvent) {
         let event = match event {
             UserEvent::Pane(e) => e,
-            UserEvent::Sessions => return self.redraw(),
+            UserEvent::Sessions => {
+                self.sync_changes_session();
+                return self.redraw();
+            }
             UserEvent::Hook(e) => return self.on_hook(e),
             UserEvent::Focus(session) => {
                 if let Some(w) = self.window() {

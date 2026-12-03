@@ -223,6 +223,10 @@ impl Sidebar {
     }
 
     /// Alias de la sesión o, si no tiene, su título.
+    pub fn session(&self, id: &str) -> Option<&Session> {
+        self.sessions.iter().find(|s| s.id == id)
+    }
+
     pub fn title_of(&self, id: &str) -> Option<&str> {
         self.sessions.iter().find(|s| s.id == id).map(|s| shown_title(s, &self.aliases))
     }
