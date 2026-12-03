@@ -9,6 +9,7 @@ mod highlight;
 mod input;
 mod layout;
 mod links;
+mod markdown;
 mod live;
 mod pane;
 mod profile;
