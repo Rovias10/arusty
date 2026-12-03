@@ -18,6 +18,7 @@ mod sessions;
 mod sidebar;
 mod store;
 mod usage;
+mod viewer;
 mod themes;
 
 use std::path::{Path, PathBuf};

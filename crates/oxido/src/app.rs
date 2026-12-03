@@ -11,6 +11,7 @@ use crate::sessions::{self, Session};
 use crate::sidebar::{self, Sidebar, SidebarAction};
 use crate::store::Store;
 use crate::themes;
+use crate::viewer::{Viewer, ViewerAction};
 use stats::Agent;
 use alacritty_terminal::grid::Scroll;
 use alacritty_terminal::index::{Column, Line, Point, Side};
@@ -112,6 +113,10 @@ pub struct App {
     link_row: Option<(PaneId, u16, Vec<grid::Cell>, Vec<links::Link>)>,
     /// Depuración: `OXIDO_DEBUG_LINK=x,y` simula `Ctrl` pulsado con el ratón en ese punto (en puntos).
     debug_link: bool,
+    /// Visor de ficheros (pieza 4). Se crea al abrirlo por primera vez y no se suelta al cerrarlo:
+    /// así no se vuelven a cargar las sintaxis.
+    viewer: Option<Viewer>,
+    visor_visible: bool,
 }
 
 /// Margen interior de cada panel, en puntos: el texto no toca los bordes.
@@ -192,6 +197,8 @@ pub fn run(mut config: Config, first_command: Vec<String>, db: PathBuf) -> Resul
         link_hover: None,
         link_row: None,
         debug_link: false,
+        viewer: None,
+        visor_visible: false,
     };
     if let Some((x, y)) = std::env::var("OXIDO_DEBUG_LINK").ok().as_deref().and_then(|v| v.split_once(','))
         && let (Ok(x), Ok(y)) = (x.parse(), y.parse())
@@ -491,9 +498,16 @@ impl App {
                 "d" => self.split(Dir::Vertical),
                 "e" => self.split(Dir::Horizontal),
                 "c" => {
-                    let text = self.focused_pane().and_then(|p| p.term.lock().selection_to_string());
-                    if let Some(text) = text {
-                        self.copy(text, false);
+                    // Con el foco en el visor, copia lo seleccionado en él: egui lo hace al recibir `Copy`.
+                    if let Some(g) = self.gfx.as_mut()
+                        && g.egui.memory(|m| m.has_focus(crate::viewer::focus_id()))
+                    {
+                        g.egui_state.egui_input_mut().events.push(egui::Event::Copy);
+                    } else {
+                        let text = self.focused_pane().and_then(|p| p.term.lock().selection_to_string());
+                        if let Some(text) = text {
+                            self.copy(text, false);
+                        }
                     }
                 }
                 "v" => {
@@ -575,11 +589,16 @@ impl App {
                     return;
                 }
                 let Some((id, rect)) = self.pane_at(pos) else { return };
-                // `Ctrl+clic` en un enlace lo abre, también con el informe de ratón del programa activo.
+                // `Ctrl+clic` en un enlace lo abre, también con el informe de ratón del programa activo:
+                // un fichero en el visor (con `Shift`, su carpeta) y una URL en el navegador.
                 if self.mods.ctrl
                     && let Some(target) = self.link_at(pos)
                 {
-                    links::open(target, self.config.editor.clone());
+                    match target {
+                        links::Target::File { path, .. } if self.mods.shift => links::show_in_folder(path),
+                        links::Target::File { path, line, .. } => self.open_viewer(path, line),
+                        url => links::open(url, self.config.editor.clone()),
+                    }
                     self.drag = Drag::Link;
                     return;
                 }
@@ -886,6 +905,33 @@ impl App {
         self.redraw();
     }
 
+    fn open_viewer(&mut self, path: PathBuf, line: Option<u32>) {
+        let proxy = Mutex::new(self.proxy.clone());
+        let viewer = self.viewer.get_or_insert_with(|| {
+            Viewer::new(move || {
+                let _ = proxy.lock().map(|p| p.send_event(UserEvent::Sessions));
+            })
+        });
+        viewer.open_file(path, line);
+        self.visor_visible = true;
+        self.redraw();
+    }
+
+    fn viewer_action(&mut self, action: ViewerAction) {
+        match action {
+            ViewerAction::Close => {
+                self.visor_visible = false;
+                // El clic en «×» le dio el foco al visor: sin soltarlo, el teclado no volvería al terminal.
+                if let Some(g) = &self.gfx {
+                    g.egui.memory_mut(|m| m.surrender_focus(crate::viewer::focus_id()));
+                }
+            }
+            ViewerAction::OpenEditor(target) => links::open(target, self.config.editor.clone()),
+            ViewerAction::OpenFile(path, line) => self.open_viewer(path, line),
+            ViewerAction::ShowInFolder(path) => links::show_in_folder(path),
+        }
+    }
+
     fn tab_bar(&mut self, ui: &mut egui::Ui) {
         let theme = self.config.theme.clone();
         let mut select = None;
@@ -945,8 +991,27 @@ impl App {
                 self.sidebar_action(a);
             }
         }
-        // Después de la barra lateral: así las pestañas solo ocupan el ancho de los paneles y la barra
-        // lateral llega hasta arriba.
+        if self.visor_visible {
+            let cwd = self.focused_cwd();
+            let width = ui.ctx().content_rect().width();
+            let fill = color(self.config.theme.background);
+            let mut action = None;
+            if let Some(v) = self.viewer.as_mut() {
+                v.poll();
+                v.cwd = cwd;
+                egui::Panel::right("visor")
+                    .resizable(true)
+                    .default_size(0.45 * width)
+                    .min_size(240.0)
+                    .frame(egui::Frame::NONE.fill(fill).inner_margin(egui::Margin::symmetric(8, 4)))
+                    .show(ui, |ui| action = v.ui(ui, &self.config.theme, self.font_pt));
+            }
+            if let Some(a) = action {
+                self.viewer_action(a);
+            }
+        }
+        // Después de la barra lateral y del visor: así las pestañas solo ocupan el ancho de los paneles y
+        // la barra lateral y el visor llegan hasta arriba.
         egui::Panel::top("pestanas")
             .exact_size(30.0)
             .frame(egui::Frame::NONE.fill(color(self.config.theme.inactive_tab_bg).gamma_multiply(0.6)).inner_margin(egui::Margin::symmetric(6, 2)))
@@ -1178,7 +1243,9 @@ impl App {
             res.end_frame(&alive);
         }
         if std::env::var_os("OXIDO_DEBUG_FRAMES").is_some() {
-            eprintln!("frame: repaint_delay={:?}", out.viewport_output.get(&egui::ViewportId::ROOT).map(|v| v.repaint_delay));
+            let delay = out.viewport_output.get(&egui::ViewportId::ROOT).map(|v| v.repaint_delay);
+            // `teclado_egui=true` quiere decir que las teclas no llegan al panel (lo tiene un widget de egui).
+            eprintln!("frame: repaint_delay={delay:?} teclado_egui={}", g.egui.egui_wants_keyboard_input());
         }
         match out.viewport_output.get(&egui::ViewportId::ROOT).map(|v| v.repaint_delay) {
             Some(d) if d.is_zero() => g.window.request_redraw(),
@@ -1265,6 +1332,11 @@ impl App {
     /// Cierra las sesiones cuyo proceso murió y pasa a «tu turno» las interrumpidas con Esc.
     /// Devuelve `true` si cambió algún estado.
     fn check_live(&mut self) -> bool {
+        if self.visor_visible
+            && let Some(v) = self.viewer.as_mut()
+        {
+            v.check_file();
+        }
         let mut changed = self.live.check_pids(|p| Path::new(&format!("/proc/{p}")).exists());
         for session in self.live.running_sessions() {
             let tail = self.live.transcript_of(&session).and_then(|t| crate::live::read_tail(Path::new(t)));
@@ -1408,6 +1480,14 @@ impl ApplicationHandler<UserEvent> for App {
         // Depuración: `OXIDO_AGENT_MAP=<id de sesión>` abre el mapa de agentes al arrancar.
         if let Ok(id) = std::env::var("OXIDO_AGENT_MAP") {
             self.open_agent_map(id);
+        }
+        // Depuración: `OXIDO_VISOR=<ruta>[:línea]` abre el visor al arrancar.
+        if let Ok(spec) = std::env::var("OXIDO_VISOR") {
+            let (path, line) = match spec.rsplit_once(':') {
+                Some((p, l)) if l.parse::<u32>().is_ok() => (p, l.parse().ok()),
+                _ => (spec.as_str(), None),
+            };
+            self.open_viewer(cwd.join(path), line);
         }
         // Medición: `OXIDO_BENCH_PANES=n` abre `n` paneles en total, repartidos en dos pestañas.
         let bench: usize = std::env::var("OXIDO_BENCH_PANES").ok().and_then(|n| n.parse().ok()).unwrap_or(0);

@@ -148,28 +148,66 @@ pub fn command(target: &Target, editor: Option<&str>, code_available: bool) -> V
         .collect()
 }
 
-/// Lanza la orden que abre `target` en un hilo aparte y espera a que acabe para no dejar zombis.
+/// Órdenes que enseñan `path` en el gestor de ficheros: primero `ShowItems` de FileManager1 por D-Bus,
+/// que lo deja seleccionado; si esa falla, `xdg-open` sobre su carpeta.
+pub fn folder_command(path: &Path) -> [Vec<String>; 2] {
+    // `ShowItems` espera URIs: todo byte fuera de los no reservados va con `%`. La coma también,
+    // porque `dbus-send` separa con ella los elementos de `array:string:`.
+    let mut uri = String::from("file://");
+    for &b in path.as_os_str().as_encoded_bytes() {
+        if b.is_ascii_alphanumeric() || b"/-._~".contains(&b) {
+            uri.push(b as char);
+        } else {
+            uri.push_str(&format!("%{b:02X}"));
+        }
+    }
+    let dbus = ["dbus-send", "--session", "--print-reply", "--dest=org.freedesktop.FileManager1", "/org/freedesktop/FileManager1", "org.freedesktop.FileManager1.ShowItems"];
+    let mut first: Vec<String> = dbus.iter().map(|s| s.to_string()).collect();
+    first.push(format!("array:string:{uri}"));
+    first.push("string:".into());
+    let folder = path.parent().unwrap_or(Path::new("/"));
+    [first, vec!["xdg-open".into(), folder.to_string_lossy().into_owned()]]
+}
+
+/// Enseña `path` en el gestor de ficheros (ver `folder_command`), en un hilo aparte.
+/// `path` llega ya resuelto: `find` une las rutas relativas al `cwd` del panel.
+pub fn show_in_folder(path: PathBuf) {
+    std::thread::spawn(move || {
+        let [dbus, xdg] = folder_command(&path);
+        if !run(&dbus) {
+            run(&xdg);
+        }
+    });
+}
+
+/// Ejecuta `argv` sin entrada ni salida, en su propio grupo de procesos, y espera a que acabe para
+/// no dejar zombis. Devuelve `true` si salió con 0.
+fn run(argv: &[String]) -> bool {
+    let Some((prog, args)) = argv.split_first() else { return false };
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+    let child = Command::new(prog)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn();
+    match child {
+        Ok(mut c) => c.wait().is_ok_and(|s| s.success()),
+        Err(e) => {
+            eprintln!("aviso: no se pudo lanzar {prog}: {e}");
+            false
+        }
+    }
+}
+
+/// Lanza la orden que abre `target` en un hilo aparte.
 pub fn open(target: Target, editor: Option<String>) {
     std::thread::spawn(move || {
         let code = std::env::var_os("PATH")
             .is_some_and(|p| std::env::split_paths(&p).any(|d| d.join("code").is_file()));
-        let argv = command(&target, editor.as_deref(), code);
-        let Some((prog, args)) = argv.split_first() else { return };
-        use std::os::unix::process::CommandExt;
-        use std::process::{Command, Stdio};
-        let child = Command::new(prog)
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .process_group(0)
-            .spawn();
-        match child {
-            Ok(mut c) => {
-                let _ = c.wait();
-            }
-            Err(e) => eprintln!("aviso: no se pudo lanzar {prog}: {e}"),
-        }
+        run(&command(&target, editor.as_deref(), code));
     });
 }
 
@@ -260,6 +298,14 @@ mod tests {
         assert_eq!(command(&f, Some("nvim +{line} {path}"), false), ["nvim", "+12", "/x/mi fichero.rs"]);
         let sin_linea = Target::File { path: "/x/a.rs".into(), line: None, col: None };
         assert_eq!(command(&sin_linea, None, true), ["code", "-g", "/x/a.rs:1:1"]);
+    }
+
+    #[test]
+    fn orden_de_carpeta() {
+        let [dbus, xdg] = folder_command(Path::new("/tmp/a b/x.rs"));
+        assert_eq!(dbus[0], "dbus-send");
+        assert!(dbus.contains(&"array:string:file:///tmp/a%20b/x.rs".to_string()), "{dbus:?}");
+        assert_eq!(xdg, ["xdg-open", "/tmp/a b"]);
     }
 
     #[test]

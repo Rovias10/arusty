@@ -1,7 +1,5 @@
 //! Markdown a bloques para el visor: `parse` convierte el texto en `Vec<Block>` sin tocar la GPU
 //! (se ejecuta en un hilo). El HTML en línea o en bloque se descarta.
-// El panel del visor (tarea 6) todavía no usa este módulo.
-#![allow(dead_code)]
 
 use std::path::Path;
 

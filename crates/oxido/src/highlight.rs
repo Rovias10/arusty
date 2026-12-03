@@ -1,8 +1,6 @@
 //! Resaltado de sintaxis del visor con syntect (solo el analizador, sin sus temas) y las
 //! sintaxis de `two-face` (las de bat: incluyen TypeScript, TSX, TOML y Dockerfile):
 //! cada tramo de una línea recibe un `Tok` y `color` lo traduce a un color ANSI del tema.
-// El panel del visor (tarea 6) todavía no usa este módulo.
-#![allow(dead_code)]
 
 use std::ops::Range;
 use std::path::Path;
@@ -36,7 +34,8 @@ impl Highlighter {
     }
 
     /// Tramos (rango de bytes dentro de la línea, sin el salto de línea) de cada línea de `text`.
-    /// La sintaxis sale de la extensión de `path` o, si no, de la primera línea (`#!`).
+    /// La sintaxis sale de la extensión de `path` (o del nombre del lenguaje: `x.rust`, para los bloques
+    /// de Markdown) o, si no, de la primera línea (`#!`).
     /// Sin sintaxis, cada línea no vacía es un solo tramo `Plain`.
     pub fn lines(&self, text: &str, path: &Path) -> Vec<Vec<(Range<usize>, Tok)>> {
         let Some(syntax) = self.syntax(text, path) else {
@@ -75,7 +74,7 @@ impl Highlighter {
     fn syntax(&self, text: &str, path: &Path) -> Option<&SyntaxReference> {
         // Sin extensión (`Makefile`, `Dockerfile`) se busca por el nombre completo.
         let by_name = path.extension().or_else(|| path.file_name()).and_then(|e| e.to_str());
-        by_name.and_then(|e| self.set.find_syntax_by_extension(e)).or_else(|| self.set.find_syntax_by_first_line(text.lines().next().unwrap_or("")))
+        by_name.and_then(|e| self.set.find_syntax_by_token(e)).or_else(|| self.set.find_syntax_by_first_line(text.lines().next().unwrap_or("")))
     }
 }
 
