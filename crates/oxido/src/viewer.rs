@@ -1,16 +1,18 @@
-//! Visor: panel de egui a la derecha que enseña un fichero (código resaltado o Markdown formateado).
-//! La lectura y el resaltado van en un hilo (`load`); el frame solo pinta lo que ya está cargado.
+//! Visor: panel de egui a la derecha con dos modos. Fichero: código resaltado o Markdown formateado.
+//! Cambios: los ficheros que cambió cada turno de una sesión de Claude, con su diff.
+//! La lectura y el resaltado van en un hilo (`load`, `load_changes`); el frame solo pinta lo que ya está cargado.
 
 use std::io::Read;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, OnceLock};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use egui::text::LayoutJob;
 use egui::{Color32, FontId, Label, Layout, RichText, ScrollArea, Sense, Stroke, TextFormat, Vec2, vec2};
 
+use crate::changes::{DiffLine, FileDiff, LineKind, Turn};
 use crate::config::{Rgb, Theme};
 use crate::highlight::{self, Highlighter, Tok};
 use crate::links::Target;
@@ -27,6 +29,11 @@ pub const MAX_BYTES: u64 = 5 << 20;
 /// varios MB costaría resaltarla y maquetarla en cada frame.
 pub const MAX_LINE: usize = 2000;
 
+/// Espera antes de releer los cambios tras un evento del hook. Claude Code escribe la línea del resultado
+/// de la herramienta en el transcript después de ejecutar el hook `PostToolUse`: sin esperar, se lee sin el
+/// último cambio. En una sesión real, esa línea llegó 170 ms después de la copia del `PreToolUse`.
+const RELOAD_DELAY: Duration = Duration::from_millis(500);
+
 pub enum Content {
     Loading,
     Error(String),
@@ -35,6 +42,10 @@ pub enum Content {
     Code { lines: Vec<String>, toks: Vec<Toks>, cut: bool },
     /// `code` tiene una entrada por bloque: las líneas preparadas de los `Block::Code`, vacías en los demás.
     Markdown { blocks: Vec<Block>, source: Vec<String>, code: Vec<(Vec<String>, Vec<Toks>)> },
+    /// Modo Cambios: turnos con cambios en el orden del transcript. Las líneas de los diffs ya van
+    /// preparadas (`prepare_diff`) y `toks[t][f]` tiene los tramos de cada una en el fichero `f` del turno `t`
+    /// (en `Separate`, las líneas de todos sus cambios seguidas). `turn` y `file`: lo elegido.
+    Changes { turns: Vec<(Turn, Vec<FileDiff>)>, toks: Vec<Vec<Vec<Toks>>>, turn: usize, file: usize },
 }
 
 pub enum ViewerAction {
@@ -135,6 +146,78 @@ fn expand_tabs(line: &str, toks: Option<&Toks>) -> (String, Toks) {
     (out, moved)
 }
 
+/// Lee los turnos de `session` y calcula sus diffs. Se ejecuta en un hilo: un diff puede tardar 500 ms.
+/// `roots`: carpetas de proyectos de Claude; `before_root`: carpeta de las copias del hook (`live::before_dir`).
+pub fn load_changes(session: &str, roots: &[PathBuf], before_root: &Path, hl: Option<&Highlighter>) -> Content {
+    let Some(main) = crate::changes::transcript_path(roots, session) else {
+        return Content::Error("Solo hay cambios para sesiones de Claude".into());
+    };
+    // El mismo saneado que usa `live::save_before` al guardar las copias.
+    let dir = before_root.join(crate::live::sanitize(session));
+    let mut toks = vec![];
+    let turns: Vec<_> = crate::changes::read_turns(&main)
+        .into_iter()
+        .map(|t| {
+            let mut diffs = crate::changes::file_diffs(&t, |e| crate::changes::before_of(e, &dir));
+            toks.push(diffs.iter_mut().map(|d| prepare_diff(d, hl)).collect());
+            (t, diffs)
+        })
+        .collect();
+    Content::Changes { turn: turns.len().saturating_sub(1), file: 0, turns, toks }
+}
+
+/// Prepara las líneas de `d` como `prepare` (corte, tabuladores) y devuelve sus tramos, resaltados por la
+/// extensión del fichero. El Markdown va sin resaltar, como su fuente en el modo Fichero: la sintaxis de
+/// Markdown de syntect tarda más de 1 ms por línea (233 líneas de un plan: 324 ms).
+fn prepare_diff(d: &mut FileDiff, hl: Option<&Highlighter>) -> Vec<Toks> {
+    let (path, lines): (&Path, Vec<&mut DiffLine>) = match d {
+        FileDiff::Whole { path, lines, .. } => (path, lines.iter_mut().collect()),
+        FileDiff::Separate { path, edits, .. } => (path, edits.iter_mut().flatten().collect()),
+    };
+    let hl = hl.filter(|_| !markdown::is_markdown(path));
+    let text: String = lines.iter().map(|l| format!("{}\n", l.text)).collect();
+    let (prepared, toks) = prepare(&text, path, hl);
+    for (line, p) in lines.into_iter().zip(prepared) {
+        line.text = p;
+    }
+    toks
+}
+
+/// Fondo de una línea de diff: verde (`ansi[2]`) o rojo (`ansi[1]`) al 18 % sobre el fondo del tema.
+fn diff_bg(kind: LineKind, theme: &Theme) -> Option<Color32> {
+    let c = match kind {
+        LineKind::Add => theme.ansi[2],
+        LineKind::Del => theme.ansi[1],
+        LineKind::Ctx | LineKind::Gap => return None,
+    };
+    Some(rgb(mix(theme.background, c, 0.18)))
+}
+
+/// «Turno N · hace X · K ficheros».
+fn turn_label(t: &Turn, files: usize, now: SystemTime) -> String {
+    let when = match crate::sidebar::ago(now, SystemTime::UNIX_EPOCH + Duration::from_millis(t.at_ms)) {
+        s if s == "ahora" || s == "ayer" => s,
+        s if s.contains('/') => format!("el {s}"),
+        s => format!("hace {s}"),
+    };
+    let s = if files == 1 { "" } else { "s" };
+    format!("Turno {} · {when} · {files} fichero{s}", t.number)
+}
+
+/// Turno y fichero elegidos tras releer los cambios: el mismo turno (por número) y el mismo fichero (por
+/// ruta) si siguen. Si se miraba el último turno, el nuevo último. Si no, el último turno y su primer fichero.
+fn keep_selection(old: &[(Turn, Vec<FileDiff>)], turn: usize, file: usize, new: &[(Turn, Vec<FileDiff>)]) -> (usize, usize) {
+    let last = new.len().saturating_sub(1);
+    let Some((t, diffs)) = old.get(turn) else { return (last, 0) };
+    let turn = match new.iter().position(|(n, _)| n.number == t.number) {
+        Some(i) if turn + 1 < old.len() => i,
+        _ => last,
+    };
+    let path = diffs.get(file).map(FileDiff::path);
+    let file = new.get(turn).and_then(|(_, d)| d.iter().position(|f| Some(f.path()) == path)).unwrap_or(0);
+    (turn, file)
+}
+
 /// Qué hace un clic en un enlace del Markdown de `doc`. Solo `http` y `https` van al navegador; una URL
 /// `file://` o una ruta (relativa a `doc`) se abre en el visor. Cualquier otro esquema, o un ancla
 /// sola (`#título`), no hace nada: un enlace escrito por un agente no puede lanzar programas con `xdg-open`.
@@ -206,6 +289,15 @@ pub struct Viewer {
     source: bool,
     /// `cwd` del panel con foco: la cabecera enseña la ruta relativa a él. Lo pone `App` en cada frame.
     pub cwd: PathBuf,
+    /// Modo Cambios: sesión cuyos cambios se enseñan, y su título (lo completa `App` si llega vacío).
+    session: Option<String>,
+    pub title: String,
+    /// El visor está en modo Cambios (si no, en modo Fichero).
+    changes: bool,
+    /// Los cambios que se enseñaban antes de abrir un fichero desde ellos: la flecha «←» vuelve ahí.
+    back: Option<Content>,
+    /// Llegó un `reload_changes` con una carga en marcha: se relee al terminar esa carga.
+    reload_pending: bool,
 }
 
 impl Viewer {
@@ -226,27 +318,71 @@ impl Viewer {
             jump: None,
             source: false,
             cwd: PathBuf::new(),
+            session: None,
+            title: String::new(),
+            changes: false,
+            back: None,
+            reload_pending: false,
         }
     }
 
+    /// Enseña los cambios de `session`, con el último turno y su primer fichero elegidos.
+    pub fn open_changes(&mut self, session: String, title: String) {
+        self.session = Some(session);
+        self.title = title;
+        self.changes = true;
+        self.back = None;
+        self.reload_pending = false;
+        self.content = Content::Loading;
+        self.spawn_load(Duration::ZERO);
+    }
+
+    /// Relee los cambios en un hilo, tras `RELOAD_DELAY`, conservando el turno y el fichero elegidos (ver `keep_selection`).
+    /// Con una carga en marcha, espera a que termine: así una ráfaga de eventos no lanza un hilo por evento.
+    pub fn reload_changes(&mut self) {
+        if !self.changes {
+            return;
+        }
+        if self.loaded != self.generation {
+            self.reload_pending = true;
+        } else {
+            self.spawn_load(RELOAD_DELAY);
+        }
+    }
+
+    /// Sesión cuyos cambios se enseñan, si el visor está en modo Cambios.
+    pub fn changes_session(&self) -> Option<&str> {
+        self.session.as_deref().filter(|_| self.changes)
+    }
+
     /// Enseña `path` y, con `line`, marca esa línea. Un Markdown con línea se abre como fuente.
+    /// Si se abre desde el modo Cambios, la flecha «←» vuelve a ellos.
     pub fn open_file(&mut self, path: PathBuf, line: Option<u32>) {
+        let prev = std::mem::replace(&mut self.content, Content::Loading);
+        if std::mem::take(&mut self.changes) {
+            self.back = Some(prev);
+        }
         self.path = path;
         self.line = line;
         self.source = line.is_some();
-        self.content = Content::Loading;
         self.mtime = None;
         self.jump = Some(line.unwrap_or(0));
-        self.spawn_load();
+        self.spawn_load(Duration::ZERO);
     }
 
-    /// Lee el fichero en un hilo. El contenido anterior se queda a la vista hasta que llega el nuevo.
-    fn spawn_load(&mut self) {
+    /// Lee el fichero, o los cambios en modo Cambios, en un hilo. El contenido anterior se queda a la vista
+    /// hasta que llega el nuevo. El hilo espera `delay` antes de leer.
+    fn spawn_load(&mut self, delay: Duration) {
         self.generation += 1;
         let (generation, path, hl, tx, wake) = (self.generation, self.path.clone(), self.hl.clone(), self.tx.clone(), self.wake.clone());
+        let session = self.changes_session().map(String::from);
         std::thread::spawn(move || {
-            let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
-            let content = load(&path, Some(hl.get_or_init(Highlighter::load)));
+            std::thread::sleep(delay);
+            let hl = hl.get_or_init(Highlighter::load);
+            let (content, mtime) = match session {
+                Some(s) => (load_changes(&s, &crate::sessions::Roots::default_for_home().claude, &crate::live::before_dir(), Some(hl)), None),
+                None => (load(&path, Some(hl)), std::fs::metadata(&path).and_then(|m| m.modified()).ok()),
+            };
             if tx.send((generation, content, mtime)).is_ok() {
                 wake();
             }
@@ -256,10 +392,19 @@ impl Viewer {
     pub fn poll(&mut self) {
         while let Ok((generation, content, mtime)) = self.rx.try_recv() {
             if generation == self.generation {
-                self.content = content;
+                self.content = match (content, &self.content) {
+                    (Content::Changes { turns, toks, .. }, Content::Changes { turns: old, turn, file, .. }) => {
+                        let (turn, file) = keep_selection(old, *turn, *file, &turns);
+                        Content::Changes { turns, toks, turn, file }
+                    }
+                    (content, _) => content,
+                };
                 self.mtime = mtime;
                 self.loaded = generation;
                 self.md_heights.clear();
+                if std::mem::take(&mut self.reload_pending) {
+                    self.reload_changes();
+                }
             }
         }
     }
@@ -268,11 +413,11 @@ impl Viewer {
     /// Con una carga en marcha no hace nada: una carga nueva tiraría la anterior, y un fichero que tarda
     /// más de 2 s en cargarse no se actualizaría nunca.
     pub fn check_file(&mut self) {
-        if self.loaded != self.generation || self.path.as_os_str().is_empty() {
+        if self.changes || self.loaded != self.generation || self.path.as_os_str().is_empty() {
             return;
         }
         if std::fs::metadata(&self.path).and_then(|m| m.modified()).ok() != self.mtime {
-            self.spawn_load();
+            self.spawn_load(Duration::ZERO);
         }
     }
 
@@ -285,7 +430,7 @@ impl Viewer {
         let page = (ui.available_height() - 2.0 * row_h).max(row_h);
         let keys = if focused { key_scroll(ui, row_h, page) } else { Vec2::ZERO };
         let jump = if matches!(self.content, Content::Loading) { None } else { self.jump.take() };
-        match &self.content {
+        match &mut self.content {
             Content::Loading => {
                 ui.weak("Cargando…");
             }
@@ -302,6 +447,11 @@ impl Viewer {
                 code_rows(ui, lines, toks, self.line, jump, keys, &font, theme);
             }
             Content::Markdown { source, .. } if self.source => code_rows(ui, source, &[], self.line, jump, keys, &font, theme),
+            Content::Changes { turns, toks, turn, file } => {
+                if let Some(a) = changes_ui(ui, turns, toks, turn, file, &self.cwd, keys, &font, theme) {
+                    action = Some(a);
+                }
+            }
             Content::Markdown { blocks, code, .. } => {
                 if let Some(a) = markdown_ui(ui, blocks, code, &mut self.md_heights, &self.path, jump.is_some(), keys, font_pt, theme) {
                     action = Some(a);
@@ -313,7 +463,29 @@ impl Viewer {
 
     fn header(&mut self, ui: &mut egui::Ui) -> Option<ViewerAction> {
         let mut action = None;
+        if self.changes {
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("×").on_hover_text("Cerrar el visor").clicked() {
+                        action = Some(ViewerAction::Close);
+                    }
+                    if let Content::Changes { turns, turn, file, .. } = &self.content
+                        && let Some(d) = turns.get(*turn).and_then(|(_, d)| d.get(*file))
+                        && ui.button("Abrir").on_hover_text("Abrir el fichero en el visor").clicked()
+                    {
+                        action = Some(ViewerAction::OpenFile(d.path().to_path_buf(), None));
+                    }
+                    let title = if self.title.is_empty() { "Cambios".to_string() } else { format!("Cambios · «{}»", self.title) };
+                    ui.add(Label::new(RichText::new(title).strong()).truncate());
+                });
+            });
+            return action;
+        }
+        let mut back = false;
         ui.horizontal(|ui| {
+            if self.back.is_some() {
+                back = back_button(ui).on_hover_text("Volver a los cambios").clicked();
+            }
             ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button("×").on_hover_text("Cerrar el visor").clicked() {
                     action = Some(ViewerAction::Close);
@@ -331,8 +503,146 @@ impl Viewer {
                 ui.add(Label::new(RichText::new(shown.to_string_lossy()).strong()).truncate()).on_hover_text(self.path.to_string_lossy());
             });
         });
+        if back && let Some(content) = self.back.take() {
+            // Vuelve con los cambios que había y los relee: pudieron llegar turnos nuevos mientras tanto.
+            self.content = content;
+            self.changes = true;
+            self.spawn_load(Duration::ZERO);
+        }
         action
     }
+}
+
+/// Botón con una flecha a la izquierda dibujada con formas: las fuentes de egui no tienen `←`.
+fn back_button(ui: &mut egui::Ui) -> egui::Response {
+    let h = ui.spacing().interact_size.y;
+    let r = ui.add(egui::Button::new("").min_size(vec2(h * 1.4, h)));
+    let (c, w) = (r.rect.center(), h * 0.3);
+    let stroke = Stroke::new(1.5, ui.visuals().text_color());
+    ui.painter().line_segment([c + vec2(w, 0.0), c - vec2(w, 0.0)], stroke);
+    ui.painter().line_segment([c - vec2(w, 0.0), c + vec2(0.0, -w)], stroke);
+    ui.painter().line_segment([c - vec2(w, 0.0), c + vec2(0.0, w)], stroke);
+    r
+}
+
+/// Modo Cambios: desplegable de turnos, lista de ficheros del turno y diff del fichero elegido.
+#[allow(clippy::too_many_arguments)]
+fn changes_ui(ui: &mut egui::Ui, turns: &[(Turn, Vec<FileDiff>)], toks: &[Vec<Vec<Toks>>], turn: &mut usize, file: &mut usize, cwd: &Path, keys: Vec2, font: &FontId, theme: &Theme) -> Option<ViewerAction> {
+    let Some((t, diffs)) = turns.get(*turn) else {
+        ui.weak("Esta sesión no ha cambiado ficheros con Edit, MultiEdit ni Write.");
+        ui.weak("No incluye cambios hechos con Bash");
+        return None;
+    };
+    let mut action = None;
+    let now = SystemTime::now();
+    let before = *turn;
+    egui::ComboBox::from_id_salt("visor-turno").width(ui.available_width()).selected_text(turn_label(t, diffs.len(), now)).show_ui(ui, |ui| {
+        // El más reciente arriba.
+        for (i, (t, d)) in turns.iter().enumerate().rev() {
+            ui.selectable_value(turn, i, turn_label(t, d.len(), now)).on_hover_text(&t.prompt);
+        }
+    });
+    if *turn != before {
+        *file = 0;
+    }
+    let (_, diffs) = &turns[*turn];
+    ui.add(Label::new(RichText::new(&turns[*turn].0.prompt).weak()).truncate());
+    let (add, del) = (rgb(theme.ansi[2]), rgb(theme.ansi[1]));
+    ScrollArea::vertical().id_salt("visor-ficheros").max_height(ui.available_height() * 0.3).show(ui, |ui| {
+        for (i, d) in diffs.iter().enumerate() {
+            let (a, r) = d.counts();
+            let shown = d.path().strip_prefix(cwd).unwrap_or(d.path());
+            let resp = ui
+                .horizontal(|ui| {
+                    let resp = ui.selectable_label(i == *file, shown.to_string_lossy());
+                    ui.colored_label(add, format!("+{a}"));
+                    ui.colored_label(del, format!("−{r}"));
+                    resp
+                })
+                .inner
+                .on_hover_text(format!("{}\nDoble clic: abrir", d.path().display()));
+            if resp.clicked() {
+                *file = i;
+            }
+            if resp.double_clicked() {
+                action = Some(ViewerAction::OpenFile(d.path().to_path_buf(), None));
+            }
+        }
+    });
+    ui.weak("No incluye cambios hechos con Bash");
+    ui.separator();
+    let Some(d) = diffs.get(*file) else { return action };
+    let toks = toks.get(*turn).and_then(|t| t.get(*file)).map_or(&[][..], |t| &t[..]);
+    match d {
+        FileDiff::Whole { lines, .. } if lines.is_empty() => {
+            ui.weak("Sin diferencias");
+        }
+        FileDiff::Whole { lines, .. } => diff_rows(ui, &[&lines[..]], toks, (*turn, *file), keys, font, theme),
+        FileDiff::Separate { edits, .. } => {
+            ui.colored_label(rgb(theme.ansi[3]), "Sin copia de antes del turno: cambios por separado");
+            let blocks: Vec<&[DiffLine]> = edits.iter().map(|e| &e[..]).collect();
+            diff_rows(ui, &blocks, toks, (*turn, *file), keys, font, theme);
+        }
+    }
+    action
+}
+
+/// Filas de un diff: dos columnas de números (antigua y nueva), la marca `+`/`-` y el texto resaltado.
+/// Con más de un bloque (`Separate`), cada uno lleva antes la fila «cambio i de n». `toks` va por línea,
+/// con los bloques seguidos. Solo se maquetan las filas visibles.
+fn diff_rows(ui: &mut egui::Ui, blocks: &[&[DiffLine]], toks: &[Toks], salt: (usize, usize), keys: Vec2, font: &FontId, theme: &Theme) {
+    let row_h = ui.fonts_mut(|f| f.row_height(font));
+    let titled = blocks.len() > 1;
+    let rows = blocks.iter().map(|b| b.len() + titled as usize).sum();
+    let number = rgb(mix(theme.background, theme.foreground, 0.4));
+    let num = |n: Option<u32>| n.map_or_else(|| " ".repeat(5), |n| format!("{n:>5}"));
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        ui.spacing_mut().interact_size.y = row_h;
+        ScrollArea::both().id_salt(("visor-diff", salt)).auto_shrink(false).show_rows(ui, row_h, rows, |ui, range| {
+            scroll_by(ui, keys);
+            for row in range {
+                // Fila → (bloque, línea dentro del bloque; `None` en la fila del título) e índice en `toks`.
+                let (mut rest, mut first) = (row, 0);
+                let mut at = None;
+                for (b, lines) in blocks.iter().enumerate() {
+                    let n = lines.len() + titled as usize;
+                    if rest < n {
+                        at = Some((b, rest.checked_sub(titled as usize)));
+                        break;
+                    }
+                    rest -= n;
+                    first += lines.len();
+                }
+                let Some((b, i)) = at else { continue };
+                let Some(i) = i else {
+                    ui.add(Label::new(RichText::new(format!("cambio {} de {}", b + 1, blocks.len())).font(font.clone()).color(rgb(theme.ansi[4]))).selectable(false));
+                    continue;
+                };
+                let line = &blocks[b][i];
+                if let Some(bg) = diff_bg(line.kind, theme) {
+                    let clip = ui.clip_rect();
+                    ui.painter().rect_filled(egui::Rect::from_min_size(egui::pos2(clip.left(), ui.cursor().min.y), vec2(clip.width(), row_h)), 0.0, bg);
+                }
+                ui.horizontal(|ui| {
+                    if line.kind == LineKind::Gap {
+                        ui.add(Label::new(RichText::new(format!("{:>11}", "…")).font(font.clone()).color(number)).selectable(false));
+                        return;
+                    }
+                    let mark = match line.kind {
+                        LineKind::Add => '+',
+                        LineKind::Del => '-',
+                        _ => ' ',
+                    };
+                    let n = RichText::new(format!("{} {} {mark} ", num(line.old), num(line.new))).font(font.clone()).color(number);
+                    ui.add(Label::new(n).selectable(false));
+                    let mut job = LayoutJob::default();
+                    append_line(&mut job, &line.text, toks.get(first + i), font, theme);
+                    ui.add(Label::new(job).extend());
+                });
+            }
+        });
+    });
 }
 
 /// El visor toma el teclado con un clic dentro de él y lo suelta con un clic fuera (o con `Esc`, que
@@ -700,6 +1010,82 @@ mod tests {
         for nada in ["#uno", "mailto:a@b.c", "steam://run/1", "file://host/x", "javascript:alert(1)", ""] {
             assert!(link_action(nada, doc).is_none(), "{nada}");
         }
+    }
+
+    #[test]
+    fn color_de_fondo_del_diff() {
+        let t = Theme::default();
+        assert_eq!(diff_bg(LineKind::Ctx, &t), None);
+        assert_eq!(diff_bg(LineKind::Gap, &t), None);
+        // Noctalia: fondo (40, 42, 54), verde (80, 250, 123) y rojo (255, 85, 85), al 18 %.
+        assert_eq!(diff_bg(LineKind::Add, &t), Some(Color32::from_rgb(47, 79, 66)));
+        assert_eq!(diff_bg(LineKind::Del, &t), Some(Color32::from_rgb(79, 50, 60)));
+    }
+
+    fn turno(number: usize, paths: &[&str]) -> (Turn, Vec<FileDiff>) {
+        let t = Turn { number, at_ms: 0, prompt: String::new(), edits: vec![] };
+        (t, paths.iter().map(|p| FileDiff::Whole { path: PathBuf::from(p), added: 0, removed: 0, lines: vec![] }).collect())
+    }
+
+    #[test]
+    fn rotulo_del_turno() {
+        let now = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+        let mut t = turno(14, &["a"]).0;
+        t.at_ms = (1_000_000 - 120) * 1000;
+        assert_eq!(turn_label(&t, 1, now), "Turno 14 · hace 2 min · 1 fichero");
+        t.at_ms = 1_000_000 * 1000;
+        assert_eq!(turn_label(&t, 3, now), "Turno 14 · ahora · 3 ficheros");
+    }
+
+    #[test]
+    fn releer_conserva_turno_y_fichero() {
+        let old = vec![turno(2, &["a", "b"]), turno(5, &["c"]), turno(7, &["d"])];
+        // Un turno anterior: se queda, y su fichero por ruta aunque cambie de sitio.
+        let new = vec![turno(2, &["x", "a", "b"]), turno(5, &["c"]), turno(7, &["d"]), turno(9, &["e"])];
+        assert_eq!(keep_selection(&old, 0, 1, &new), (0, 2));
+        // El último: se pasa al nuevo último.
+        assert_eq!(keep_selection(&old, 2, 0, &new), (3, 0));
+        // El turno ya no está o el fichero tampoco: el último turno, o el primer fichero.
+        let sin_2 = vec![turno(5, &["c"]), turno(7, &["z"])];
+        assert_eq!(keep_selection(&old, 0, 1, &sin_2), (1, 0));
+        assert_eq!(keep_selection(&old, 2, 0, &sin_2), (1, 0));
+        assert_eq!(keep_selection(&old, 0, 0, &[]), (0, 0));
+    }
+
+    #[test]
+    fn carga_los_cambios_de_una_sesion() {
+        use serde_json::json;
+        let root = tmp("raiz");
+        let proj = root.join("-tmp-p");
+        std::fs::create_dir_all(&proj).unwrap();
+        let edit = |ts: &str, id: &str, path: &str, original: Option<&str>, old: &str, new: &str| {
+            json!({"type":"user","timestamp":ts,
+                "message":{"role":"user","content":[{"tool_use_id":id,"type":"tool_result","content":"ok"}]},
+                "toolUseResult":{"filePath":path,"originalFile":original,
+                    "structuredPatch":[{"oldStart":1,"oldLines":1,"newStart":1,"newLines":1,"lines":[format!("-{old}"),format!("+{new}")]}]}})
+            .to_string()
+        };
+        let lines = [
+            json!({"type":"user","timestamp":"2026-12-03T10:00:00Z","message":{"role":"user","content":"cambia a.rs"}}).to_string(),
+            edit("2026-12-03T10:00:01Z", "t1", "/p/a.rs", Some("\tlet a = 1;\n"), "  let a = 1;", "  let a = 2;"),
+            edit("2026-12-03T10:00:02Z", "t2", "/p/a.rs", None, "  let a = 2;", "  let a = 3;"),
+            edit("2026-12-03T10:00:03Z", "t3", "/p/b.rs", None, "x", "y"),
+        ];
+        std::fs::write(proj.join("s1.jsonl"), lines.join("\n") + "\n").unwrap();
+        let hl = Highlighter::load();
+        let Content::Changes { turns, toks, turn, file } = load_changes("s1", std::slice::from_ref(&root), &root.join("antes"), Some(&hl)) else {
+            panic!("se esperaba Changes");
+        };
+        assert_eq!((turns.len(), turn, file), (1, 0, 0));
+        let diffs = &turns[0].1;
+        // a.rs: dos cambios con `originalFile` en el primero → un solo diff, con el tabulador ya cambiado.
+        let FileDiff::Whole { lines, added: 1, removed: 1, .. } = &diffs[0] else { panic!("{:?}", diffs[0]) };
+        assert_eq!(lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>(), ["    let a = 1;", "  let a = 3;"]);
+        assert!(toks[0][0][0].iter().any(|(_, t)| *t == Tok::Keyword), "resaltado por la extensión: {:?}", toks[0][0]);
+        // b.rs: sin contenido de antes → por separado.
+        assert!(matches!(&diffs[1], FileDiff::Separate { edits, .. } if edits.len() == 1));
+        assert!(matches!(load_changes("otra", std::slice::from_ref(&root), &root, None), Content::Error(e) if e == "Solo hay cambios para sesiones de Claude"));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

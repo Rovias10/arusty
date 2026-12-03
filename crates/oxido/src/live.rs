@@ -236,9 +236,6 @@ pub fn run_hook(agent: Agent) -> ! {
         let pid = agent_pid(std::process::id(), Path::new("/proc"));
         if let Ok(v) = serde_json::from_str::<Value>(&input) {
             let _ = save_before(&before_dir(), &v, now);
-            if v["hook_event_name"] == "SessionStart" {
-                prune_before(&before_dir(), Duration::from_secs(7 * 86400), SystemTime::now());
-            }
         }
         if let Some(e) = parse_hook(agent, &input, pid, now) {
             let _ = store_event(&state_dir(), &e);

@@ -51,6 +51,8 @@ pub enum SidebarAction {
     Shell { cwd: PathBuf },
     /// Ventana «Mapa de agentes» de la sesión.
     AgentMap(Session),
+    /// Visor en modo Cambios con los cambios de la sesión (solo Claude).
+    Changes(Session),
 }
 
 pub struct Sidebar {
@@ -695,6 +697,10 @@ impl Sidebar {
             }
             if ui.button("Mapa de agentes").clicked() {
                 action = Some(SidebarAction::AgentMap(s.clone()));
+                ui.close();
+            }
+            if s.agent == Agent::Claude && ui.button("Ver cambios").clicked() {
+                action = Some(SidebarAction::Changes(s.clone()));
                 ui.close();
             }
         });

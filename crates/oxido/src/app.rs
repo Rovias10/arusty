@@ -519,6 +519,14 @@ impl App {
                     }
                 }
                 "b" => self.sidebar_visible = !self.sidebar_visible,
+                // Pulsarlo con los cambios a la vista cierra el visor.
+                "g" => {
+                    if self.visor_visible && self.viewer.as_ref().is_some_and(|v| v.changes_session().is_some()) {
+                        self.viewer_action(ViewerAction::Close);
+                    } else if let Some(id) = self.focused_pane().and_then(|p| p.session_id.clone()) {
+                        self.open_changes(id);
+                    }
+                }
                 "m" => match self.agent_map.take() {
                     Some(_) => {}
                     None => {
@@ -896,6 +904,7 @@ impl App {
                 self.launch(&cwd, &[], false, None);
             }
             SidebarAction::AgentMap(s) => self.open_agent_map(s.id),
+            SidebarAction::Changes(s) => self.open_changes(s.id),
         }
     }
 
@@ -908,16 +917,26 @@ impl App {
         self.redraw();
     }
 
-    fn open_viewer(&mut self, path: PathBuf, line: Option<u32>) {
+    /// El visor, creado la primera vez que se pide; lo deja visible.
+    fn show_viewer(&mut self) -> &mut Viewer {
         let proxy = Mutex::new(self.proxy.clone());
-        let viewer = self.viewer.get_or_insert_with(|| {
+        self.visor_visible = true;
+        self.redraw();
+        self.viewer.get_or_insert_with(|| {
             Viewer::new(move || {
                 let _ = proxy.lock().map(|p| p.send_event(UserEvent::Sessions));
             })
-        });
-        viewer.open_file(path, line);
-        self.visor_visible = true;
-        self.redraw();
+        })
+    }
+
+    fn open_viewer(&mut self, path: PathBuf, line: Option<u32>) {
+        self.show_viewer().open_file(path, line);
+    }
+
+    /// Modo Cambios del visor para `session`.
+    fn open_changes(&mut self, session: String) {
+        let title = self.sidebar.as_ref().and_then(|sb| sb.title_of(&session)).unwrap_or_default().to_string();
+        self.show_viewer().open_changes(session, title);
     }
 
     fn viewer_action(&mut self, action: ViewerAction) {
@@ -1003,6 +1022,12 @@ impl App {
             if let Some(v) = self.viewer.as_mut() {
                 v.poll();
                 v.cwd = cwd;
+                // Con `OXIDO_VISOR_CAMBIOS` el visor se abre antes de que la barra lateral conozca los títulos.
+                if v.title.is_empty()
+                    && let Some(title) = v.changes_session().and_then(|s| self.sidebar.as_ref()?.title_of(s))
+                {
+                    v.title = title.to_string();
+                }
                 egui::Panel::right("visor")
                     .resizable(true)
                     .default_size(0.45 * width)
@@ -1295,6 +1320,15 @@ impl App {
     /// (también tras `/clear`, que cambia de sesión en el mismo proceso).
     fn on_hook(&mut self, e: crate::live::HookEvent) {
         self.live.apply(&e);
+        // Un cambio de fichero acaba en `ToolDone`: el modo Cambios relee el transcript. `Stop` (fin del
+        // turno) lo relee una vez más por si el último resultado tardó en escribirse.
+        if matches!(e.kind, crate::live::Kind::ToolDone | crate::live::Kind::Stop)
+            && self.visor_visible
+            && let Some(v) = self.viewer.as_mut()
+            && v.changes_session() == Some(e.session.as_str())
+        {
+            v.reload_changes();
+        }
         if let Some(pid) = e.pid {
             let proc_root = Path::new("/proc");
             for pane in self.panes.values_mut() {
@@ -1475,6 +1509,8 @@ impl ApplicationHandler<UserEvent> for App {
             return;
         }
         self.live.load_dir(&crate::live::state_dir());
+        // Las copias de antes de cada cambio que guarda el hook se borran a los 7 días.
+        std::thread::spawn(|| crate::live::prune_before(&crate::live::before_dir(), Duration::from_secs(7 * 86400), SystemTime::now()));
         self.hook_socket = self.listen_hooks();
         let proxy = Mutex::new(self.proxy.clone());
         self.sidebar = Some(Sidebar::new(self.db.clone(), move || {
@@ -1489,6 +1525,10 @@ impl ApplicationHandler<UserEvent> for App {
         // Depuración: `OXIDO_AGENT_MAP=<id de sesión>` abre el mapa de agentes al arrancar.
         if let Ok(id) = std::env::var("OXIDO_AGENT_MAP") {
             self.open_agent_map(id);
+        }
+        // Depuración: `OXIDO_VISOR_CAMBIOS=<id de sesión>` abre el visor en modo Cambios al arrancar.
+        if let Ok(id) = std::env::var("OXIDO_VISOR_CAMBIOS") {
+            self.open_changes(id);
         }
         // Depuración: `OXIDO_VISOR=<ruta>[:línea]` abre el visor al arrancar.
         if let Ok(spec) = std::env::var("OXIDO_VISOR") {

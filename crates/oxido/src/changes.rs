@@ -1,7 +1,5 @@
 //! Turnos de una sesión de Claude Code y los ficheros que cambió cada uno, leídos del transcript.
 //! Sin GPU ni egui: el visor (pieza 4) solo pinta lo que sale de aquí.
-// Aún nada fuera de los tests usa este módulo; la tarea 7 lo conecta al visor.
-#![allow(dead_code)]
 
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -213,6 +211,21 @@ pub enum FileDiff {
     Whole { path: PathBuf, added: usize, removed: usize, lines: Vec<DiffLine> },
     /// Sin contenido de antes, o con un parche que no encaja: los trozos de cada cambio, en orden.
     Separate { path: PathBuf, added: usize, removed: usize, edits: Vec<Vec<DiffLine>> },
+}
+
+impl FileDiff {
+    pub fn path(&self) -> &Path {
+        match self {
+            FileDiff::Whole { path, .. } | FileDiff::Separate { path, .. } => path,
+        }
+    }
+
+    /// Líneas añadidas y quitadas.
+    pub fn counts(&self) -> (usize, usize) {
+        match self {
+            FileDiff::Whole { added, removed, .. } | FileDiff::Separate { added, removed, .. } => (*added, *removed),
+        }
+    }
 }
 
 /// Líneas de contexto alrededor de cada grupo de cambios en un `FileDiff::Whole`.
