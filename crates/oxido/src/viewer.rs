@@ -426,6 +426,8 @@ impl Viewer {
         self.generation += 1;
         let (generation, path, hl, tx, wake) = (self.generation, self.path.clone(), self.hl.clone(), self.tx.clone(), self.wake.clone());
         let session = self.changes_session().map(String::from);
+        // Solo la primera carga enseña antes el texto plano: una recarga deja a la vista el resaltado anterior.
+        let plain_first = matches!(self.content, Content::Loading);
         std::thread::spawn(move || {
             std::thread::sleep(delay);
             let send = |content, mtime, done| {
@@ -444,7 +446,7 @@ impl Viewer {
                     let meta = std::fs::metadata(&path).ok();
                     let mtime = meta.as_ref().and_then(|m| m.modified().ok());
                     // Más de 5 MB no se resalta: basta con una carga.
-                    if meta.is_some_and(|m| (PLAIN_FIRST + 1..=MAX_BYTES).contains(&m.len())) {
+                    if plain_first && meta.is_some_and(|m| (PLAIN_FIRST + 1..=MAX_BYTES).contains(&m.len())) {
                         send(load(&path, None), mtime, false);
                     }
                     send(load(&path, Some(hl.get_or_init(Highlighter::load))), mtime, true);
@@ -1195,6 +1197,35 @@ mod tests {
         }
         assert!(plain, "el texto plano llega antes que el resaltado");
         assert!(matches!(&v.content, Content::Code { toks, .. } if toks.iter().any(|t| !t.is_empty())), "el último mensaje trae el resaltado");
+        std::fs::remove_file(p).unwrap();
+    }
+
+    #[test]
+    fn recargar_grande_no_vuelve_a_texto_plano() {
+        let p = tmp("grande-recarga.rs");
+        let text: String = (0..20_000).map(|i| format!("fn f{i}() {{}}\n")).collect();
+        std::fs::write(&p, text).unwrap();
+        let mut v = Viewer::new(|| {});
+        v.open_file(p.clone(), None);
+        let wait = |v: &mut Viewer, check_plain: bool| {
+            for _ in 0..3000 {
+                v.poll();
+                assert!(
+                    !(check_plain && matches!(&v.content, Content::Code { toks, .. } if toks.iter().all(Vec::is_empty))),
+                    "la recarga no enseña el texto sin resaltar"
+                );
+                if v.loaded == v.generation {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            panic!("la carga no termina");
+        };
+        wait(&mut v, false);
+        v.mtime = None;
+        v.check_file();
+        assert_ne!(v.loaded, v.generation, "check_file lanza la recarga");
+        wait(&mut v, true);
         std::fs::remove_file(p).unwrap();
     }
 

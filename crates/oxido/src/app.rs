@@ -624,8 +624,8 @@ impl App {
                 {
                     match target {
                         links::Target::File { path, .. } if self.mods.shift => links::show_in_folder(path),
-                        // Una carpeta no cabe en el visor: se abre con el gestor de ficheros, como antes del visor.
-                        links::Target::File { ref path, .. } if path.is_dir() => links::open(target, self.config.editor.clone()),
+                        // Una carpeta no cabe en el visor: se enseña en el gestor de ficheros.
+                        links::Target::File { path, .. } if path.is_dir() => links::show_in_folder(path),
                         links::Target::File { path, line, .. } => self.open_viewer(path, line),
                         url => links::open(url, self.config.editor.clone()),
                     }
@@ -1220,8 +1220,13 @@ impl App {
     fn frame(&mut self) {
         let Some(mut g) = self.gfx.take() else { return };
         let raw = g.egui_state.take_egui_input(&g.window);
+        let copied = raw.events.iter().any(|e| matches!(e, egui::Event::Copy));
         let t_frame = Instant::now();
         let mut out = g.egui.clone().run_ui(raw, |ui| self.ui(ui));
+        // egui copia la selección en `on_end_pass`: se limpia después, para que un segundo `Ctrl+C` no repita la copia.
+        if copied {
+            g.egui.with_plugin(|s: &mut egui::text_selection::LabelSelectionState| s.clear_selection());
+        }
         let t_ui = crate::profile::ms(t_frame);
         let t = Instant::now();
         g.egui_state.handle_platform_output(&g.window, out.platform_output);
