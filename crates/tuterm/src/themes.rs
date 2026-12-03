@@ -128,7 +128,8 @@ fn luminance(c: Rgb) -> f64 {
 }
 
 /// Relación de contraste de WCAG 2, de 1 a 21.
-pub fn contrast(a: Rgb, b: Rgb) -> f64 {
+#[cfg(test)]
+fn contrast(a: Rgb, b: Rgb) -> f64 {
     let (la, lb) = (luminance(a), luminance(b));
     (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
 }

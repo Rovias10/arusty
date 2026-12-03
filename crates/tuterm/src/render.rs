@@ -39,6 +39,8 @@ pub struct TermResources {
     viewport: Viewport,
     panes: HashMap<PaneId, PaneText>,
     family: String,
+    /// Alto de línea como múltiplo del tamaño de letra (`font.line_height`).
+    line_height: f32,
     /// Tamaño de letra y alto de línea en píxeles físicos.
     metrics: Metrics,
     /// Ancho y alto de una celda en píxeles físicos.
@@ -48,7 +50,7 @@ pub struct TermResources {
 }
 
 impl TermResources {
-    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat, family: &str, font_px: f32) -> Self {
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat, family: &str, font_px: f32, line_height: f32) -> Self {
         let cache = Cache::new(device);
         let mut r = TermResources {
             font_system: FontSystem::new(),
@@ -58,6 +60,7 @@ impl TermResources {
             _cache: cache,
             panes: HashMap::new(),
             family: family.to_string(),
+            line_height,
             metrics: Metrics::new(font_px, font_px),
             cell_px: (1.0, 1.0),
             coverage: vec![],
@@ -71,9 +74,29 @@ impl TermResources {
         Attrs::new().family(family)
     }
 
+    /// Familias monoespaciadas instaladas, ordenadas y sin repetir.
+    pub fn monospace_families(&self) -> Vec<String> {
+        let mut v: Vec<String> = self
+            .font_system
+            .db()
+            .faces()
+            .filter(|f| f.monospaced)
+            .filter_map(|f| f.families.first().map(|(name, _)| name.clone()))
+            .collect();
+        v.sort_unstable();
+        v.dedup();
+        v
+    }
+
+    /// Cambia la familia de letra (`monospace`: la que elija fontconfig) y vuelve a medir la celda.
+    pub fn set_family(&mut self, family: &str) {
+        self.family = family.to_string();
+        self.set_font_px(self.metrics.font_size);
+    }
+
     /// Cambia el tamaño de letra, mide la celda con la `M` y vacía las filas maquetadas.
     pub fn set_font_px(&mut self, font_px: f32) {
-        let line = (font_px * 1.25).ceil();
+        let line = (font_px * self.line_height).ceil();
         self.metrics = Metrics::new(font_px, line);
         let mut probe = Buffer::new(&mut self.font_system, self.metrics);
         let attrs = self.attrs();

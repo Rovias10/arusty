@@ -8,6 +8,8 @@ use crate::pane::{Pane, PaneEvent};
 use crate::render::{TermCallback, TermResources};
 use crate::sessions::{self, Session};
 use crate::sidebar::{self, Sidebar, SidebarAction};
+use crate::store::Store;
+use crate::themes;
 use stats::Agent;
 use alacritty_terminal::grid::Scroll;
 use alacritty_terminal::index::{Column, Line, Point, Side};
@@ -86,7 +88,14 @@ pub struct App {
     next_repaint: Option<Instant>,
     /// Tiempos de la barra lateral y de los paneles en el frame en curso, para el perfil.
     stage_ms: [f32; 2],
+    /// Ajustes del menú «Apariencia» (tabla `settings`). `None` si la base de datos no se abrió.
+    settings: Option<Store>,
+    /// Familias monoespaciadas instaladas, para el menú «Apariencia».
+    font_families: Vec<String>,
 }
+
+/// Margen interior de cada panel, en puntos: el texto no toca los bordes.
+const PANE_PAD: f32 = 10.0;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Drag {
@@ -106,8 +115,21 @@ fn cut(s: &str, max: usize) -> String {
 
 /// `first_command`: comando de la primera pestaña (`tuterm -e …`). Vacío: la shell del usuario.
 /// `db`: base de datos de `tuterm` (sesiones archivadas y caché de títulos).
-pub fn run(config: Config, first_command: Vec<String>, db: PathBuf) -> Result<(), String> {
+pub fn run(mut config: Config, first_command: Vec<String>, db: PathBuf) -> Result<(), String> {
     let profile = crate::profile::Profile::new();
+    // Tema y fuente elegidos en el menú «Apariencia» mandan sobre `config.toml`; las claves `[theme]`, no.
+    let settings = Store::open(&db).map_err(|e| eprintln!("aviso: no se pudo abrir {}: {e}", db.display())).ok();
+    if let Some(s) = &settings {
+        if let Some(name) = s.get_setting("theme") {
+            config.set_theme(&name);
+        }
+        if let Some(family) = s.get_setting("font_family") {
+            config.font_family = family;
+        }
+        if let Some(size) = s.get_setting("font_size").and_then(|v| v.parse().ok()) {
+            config.font_size = size;
+        }
+    }
     let event_loop = EventLoop::<UserEvent>::with_user_event().build().map_err(|e| e.to_string())?;
     let mut app = App {
         font_pt: config.font_size,
@@ -139,6 +161,8 @@ pub fn run(config: Config, first_command: Vec<String>, db: PathBuf) -> Result<()
         profile,
         next_repaint: None,
         stage_ms: [0.0; 2],
+        settings,
+        font_families: vec![],
     };
     if let Some(spec) = std::env::var_os("TUTERM_SCREENSHOT") {
         let spec = spec.to_string_lossy().into_owned();
@@ -248,6 +272,98 @@ impl App {
             self.cell_px = r.cell_px;
         }
         self.redraw();
+    }
+
+    fn save_setting(&self, key: &str, value: &str) {
+        if let Some(s) = &self.settings {
+            s.set_setting(key, value);
+        }
+    }
+
+    /// Aplica el tema `name` a la rejilla, a egui y a las respuestas OSC de los paneles abiertos, y lo guarda.
+    fn set_theme(&mut self, name: &str) {
+        self.config.set_theme(name);
+        for p in self.panes.values() {
+            p.set_theme(&self.config.theme);
+        }
+        if let Some(g) = &self.gfx {
+            g.egui.set_visuals(themes::visuals(&self.config.theme));
+        }
+        self.save_setting("theme", &self.config.theme_name.clone());
+        self.redraw();
+    }
+
+    fn set_font_family(&mut self, family: &str) {
+        self.config.font_family = family.to_string();
+        if let Some(r) = self.resources() {
+            r.set_family(family);
+            self.cell_px = r.cell_px;
+        }
+        self.save_setting("font_family", family);
+        self.redraw();
+    }
+
+    /// Menú «Apariencia»: tema, familia y tamaño de letra. Se queda abierto hasta un clic fuera.
+    fn appearance_menu(&mut self, ui: &mut egui::Ui) {
+        use egui::containers::menu::{MenuButton, MenuConfig};
+        let mut theme = None;
+        let mut family = None;
+        let mut size = 0.0;
+        let config = MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+        let (button, _) = MenuButton::new("Apariencia").config(config).ui(ui, |ui| {
+            ui.label(egui::RichText::new("Tema").strong());
+            for name in themes::NAMES {
+                let Some(t) = themes::by_name(name) else { continue };
+                ui.horizontal(|ui| {
+                    let swatch = [t.background, t.ansi[1], t.ansi[2], t.ansi[3], t.ansi[4], t.ansi[5], t.ansi[6], t.foreground];
+                    let (r, _) = ui.allocate_exact_size(Vec2::new(8.0 * 11.0, 12.0), egui::Sense::hover());
+                    for (i, c) in swatch.into_iter().enumerate() {
+                        let sq = Rect::from_min_size(Pos2::new(r.min.x + i as f32 * 11.0, r.min.y), Vec2::splat(10.0));
+                        ui.painter().rect_filled(sq, 2.0, color(c));
+                    }
+                    ui.painter().rect_stroke(r.expand(1.0), 2.0, ui.visuals().widgets.noninteractive.bg_stroke, StrokeKind::Outside);
+                    if ui.selectable_label(self.config.theme_name == name, name).clicked() {
+                        theme = Some(name);
+                    }
+                });
+            }
+            ui.separator();
+            ui.label(egui::RichText::new("Fuente").strong());
+            ui.menu_button(cut(&self.config.font_family, 30), |ui| {
+                egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                    for f in std::iter::once("monospace").chain(self.font_families.iter().map(String::as_str)) {
+                        if ui.selectable_label(self.config.font_family == f, f).clicked() {
+                            family = Some(f.to_string());
+                        }
+                    }
+                });
+            });
+            ui.horizontal(|ui| {
+                if ui.button(" - ").clicked() {
+                    size = -1.0;
+                }
+                ui.label(format!("{} pt", self.font_pt));
+                if ui.button(" + ").clicked() {
+                    size = 1.0;
+                }
+            });
+        });
+        // Depuración: `TUTERM_APARIENCIA=1` deja el menú abierto para verlo con `TUTERM_SCREENSHOT`.
+        let popup = egui::Popup::default_response_id(&button);
+        if std::env::var_os("TUTERM_APARIENCIA").is_some() && !egui::Popup::is_id_open(ui.ctx(), popup) {
+            egui::Popup::open_id(ui.ctx(), popup);
+            ui.ctx().request_repaint();
+        }
+        if let Some(name) = theme {
+            self.set_theme(name);
+        }
+        if let Some(f) = family {
+            self.set_font_family(&f);
+        }
+        if size != 0.0 {
+            self.set_font_pt(self.font_pt + size);
+            self.save_setting("font_size", &self.font_pt.to_string());
+        }
     }
 
     fn focused_id(&self) -> Option<PaneId> {
@@ -394,6 +510,7 @@ impl App {
         let pane = self.panes.get(&id)?;
         let (cols, rows) = *self.sizes.get(&id)?;
         let (cw, ch) = self.cell_pt();
+        let rect = rect.shrink(PANE_PAD);
         let x = ((pos.x - rect.min.x) / cw).max(0.0);
         let y = ((pos.y - rect.min.y) / ch).max(0.0);
         let col = (x as u16).min(cols.saturating_sub(1));
@@ -644,6 +761,7 @@ impl App {
                 r.on_hover_text("Clic central: cerrar");
             }
             new_tab = ui.add(egui::Button::new("+").frame(false)).on_hover_text("Ctrl+Shift+T").clicked();
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| self.appearance_menu(ui));
         });
         if let Some(i) = select {
             self.active = i;
@@ -665,7 +783,7 @@ impl App {
             .show(ui, |ui| self.tab_bar(ui));
         if self.sidebar_visible {
             let open: HashSet<String> = self.panes.values().filter_map(|p| p.session_id.clone()).collect();
-            let fill = color(self.config.theme.background).gamma_multiply(0.75);
+            let fill = ui.visuals().panel_fill;
             let mut action = None;
             let t = Instant::now();
             if let Some(sb) = self.sidebar.as_mut() {
@@ -695,9 +813,15 @@ impl App {
         let (cw, ch) = self.cell_pt();
         let ppp = ui.ctx().pixels_per_point();
         self.pane_rects = rects.iter().map(|(id, r)| (*id, Rect::from_min_size(Pos2::new(r.x, r.y), Vec2::new(r.w, r.h)))).collect();
+        let theme = &self.config.theme;
+        let separator = Stroke::new(1.0, color(themes::mix(theme.background, theme.foreground, 0.18)));
+        // Velo sobre los paneles sin foco: el fondo del tema al 22 %.
+        let [vr, vg, vb] = theme.background;
+        let veil = Color32::from_rgba_unmultiplied(vr, vg, vb, 56);
         for (id, r) in &rects {
-            let rect = Rect::from_min_size(Pos2::new(r.x, r.y), Vec2::new(r.w, r.h));
-            let size = layout::cells(*r, cw, ch);
+            let outer = Rect::from_min_size(Pos2::new(r.x, r.y), Vec2::new(r.w, r.h));
+            let rect = outer.shrink(PANE_PAD);
+            let size = layout::cells(layout_rect(rect), cw, ch);
             let Some(pane) = self.panes.get(id) else { continue };
             if self.sizes.get(id) != Some(&size) {
                 pane.resize(size.0, size.1, (cw * ppp, ch * ppp));
@@ -716,8 +840,16 @@ impl App {
                 },
             ));
             self.paint_cursor(&painter, rect, &snap, (cw, ch), *id == focus && self.focused);
-            if rects.len() > 1 && *id == focus {
-                painter.rect_stroke(rect.shrink(0.5), 0.0, Stroke::new(1.0, color(self.config.theme.active_tab_bg)), StrokeKind::Inside);
+            let outer_painter = ui.painter_at(outer);
+            if rects.len() > 1 && *id != focus {
+                outer_painter.rect_filled(outer, 0.0, veil);
+            }
+            // Separador de 1 px en el borde derecho e inferior, salvo en el borde de la zona de paneles.
+            if outer.max.x < area.max.x - 0.5 {
+                outer_painter.vline(outer.max.x - 0.5, outer.y_range(), separator);
+            }
+            if outer.max.y < area.max.y - 0.5 {
+                outer_painter.hline(outer.x_range(), outer.max.y - 0.5, separator);
             }
         }
     }
@@ -935,7 +1067,7 @@ impl App {
         surface.configure(&device, &surface_config);
 
         let egui = egui::Context::default();
-        egui.set_visuals(egui::Visuals::dark());
+        egui.set_visuals(themes::visuals(&self.config.theme));
         let egui_state = egui_winit::State::new(
             egui.clone(),
             egui::ViewportId::ROOT,
@@ -946,8 +1078,9 @@ impl App {
         );
         let mut renderer = egui_wgpu::Renderer::new(&device, format, egui_wgpu::RendererOptions::default());
         let font_px = self.font_pt * 4.0 / 3.0 * window.scale_factor() as f32;
-        let res = TermResources::new(&device, &queue, format, &self.config.font_family, font_px);
+        let res = TermResources::new(&device, &queue, format, &self.config.font_family, font_px, self.config.line_height);
         self.cell_px = res.cell_px;
+        self.font_families = res.monospace_families();
         self.scale = window.scale_factor() as f32;
         renderer.callback_resources.insert(res);
         use winit::raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
