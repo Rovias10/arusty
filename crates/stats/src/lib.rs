@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 /// Dos eventos separados por menos de esto cuentan como tiempo activo.
 const ACTIVE_GAP_SECS: i64 = 5 * 60;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Agent {
     Claude,

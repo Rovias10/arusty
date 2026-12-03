@@ -7,6 +7,7 @@ mod grid;
 mod input;
 mod layout;
 mod links;
+mod live;
 mod pane;
 mod profile;
 mod render;
