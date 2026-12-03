@@ -1136,6 +1136,7 @@ mod tests {
             pid: None,
             at: 0,
             transcript: None,
+            subagent: false,
         };
         use crate::live::Kind::*;
         for tool in ["Edit", "MultiEdit", "Write"] {

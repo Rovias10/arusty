@@ -4,7 +4,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use stats::Agent;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -27,6 +27,10 @@ pub enum Kind {
     Stop,
     /// La sesión terminó.
     End,
+    /// Claude va a compactar el contexto. `detail` es `auto` o `manual`.
+    Compact,
+    /// Un subagente empieza o termina. `detail` es su `agent_type`. No cambia el estado de la sesión.
+    Subagent,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -44,6 +48,9 @@ pub struct HookEvent {
     /// Transcript de la sesión, para detectar la interrupción con Esc.
     #[serde(default)]
     pub transcript: Option<String>,
+    /// El evento lo lanza un subagente (el JSON trae `agent_id`), no el agente principal.
+    #[serde(default)]
+    pub subagent: bool,
 }
 
 /// «Edit app.rs», «Bash cargo»: herramienta y, si se puede, a qué afecta.
@@ -65,7 +72,7 @@ pub fn parse_hook(agent: Agent, stdin: &str, pid: Option<u32>, now_ms: u64) -> O
     let v: Value = serde_json::from_str(stdin).ok()?;
     let session = v["session_id"].as_str().filter(|s| !s.is_empty())?.to_string();
     let (kind, detail) = match v["hook_event_name"].as_str()? {
-        "SessionStart" => (Kind::Start, None),
+        "SessionStart" => (Kind::Start, (v["source"] == "compact").then(|| "compact".to_string())),
         "UserPromptSubmit" => (Kind::Prompt, None),
         "PreToolUse" => (Kind::Tool, tool_detail(&v)),
         "PostToolUse" => (Kind::ToolDone, v["tool_name"].as_str().map(String::from)),
@@ -77,11 +84,19 @@ pub fn parse_hook(agent: Agent, stdin: &str, pid: Option<u32>, now_ms: u64) -> O
         },
         "Stop" => (Kind::Stop, None),
         "SessionEnd" => (Kind::End, None),
+        "PreCompact" => (Kind::Compact, v["trigger"].as_str().map(String::from)),
+        "SubagentStart" | "SubagentStop" => (Kind::Subagent, v["agent_type"].as_str().map(String::from)),
         _ => return None,
     };
     let cwd = v["cwd"].as_str().unwrap_or("").to_string();
     let transcript = v["transcript_path"].as_str().map(String::from);
-    Some(HookEvent { agent, session, kind, detail, cwd, pid, at: now_ms, transcript })
+    let subagent = v["agent_id"].as_str().is_some_and(|id| !id.is_empty());
+    Some(HookEvent { agent, session, kind, detail, cwd, pid, at: now_ms, transcript, subagent })
+}
+
+/// Los eventos de subagentes no se guardan como último estado de la sesión: el estado es del agente principal.
+pub fn persists(e: &HookEvent) -> bool {
+    !e.subagent && e.kind != Kind::Subagent
 }
 
 /// Padre de un proceso según `<proc_root>/<pid>/stat`. El nombre del proceso va entre paréntesis y puede
@@ -246,7 +261,9 @@ pub fn run_hook(agent: Agent) -> ! {
             let _ = save_before(&dir, &v, now);
         }
         if let Some(e) = parse_hook(agent, &input, pid, now) {
-            let _ = store_event(&state_dir(), &e);
+            if persists(&e) {
+                let _ = store_event(&state_dir(), &e);
+            }
             send_event(&socket_path(), &e);
         }
     });
@@ -312,6 +329,8 @@ pub struct LiveStates {
     by_pid: HashMap<u32, String>,
     /// Con `OXIDO_DEBUG_LIVE`, cada cambio de estado se escribe en stderr.
     pub debug: bool,
+    /// Sesiones que están compactando por orden del usuario (`/compact`): al acabar esperan su turno.
+    manual_compact: HashSet<String>,
 }
 
 impl LiveStates {
@@ -336,15 +355,34 @@ impl LiveStates {
         {
             self.set(&old, Status::Closed, old_pid, e.at, "pid");
         }
+        if e.kind == Kind::Subagent {
+            return;
+        }
+        // Un subagente solo cuenta mientras el agente principal trabaja o espera un permiso; con la sesión
+        // en tu turno (el agente principal ya paró) sus herramientas no la reactivan. Un permiso sí cuenta.
+        let active = self.sessions.get(&e.session).is_some_and(|s| matches!(s.status, Status::Running { .. } | Status::Waiting(WaitReason::Permission(_))));
+        if e.subagent && !active && e.kind != Kind::Permission {
+            return;
+        }
         let status = match e.kind {
             Kind::Prompt | Kind::ToolDone => Status::Running { action: None },
             Kind::Tool => Status::Running { action: e.detail.clone() },
             Kind::Permission => Status::Waiting(WaitReason::Permission(e.detail.clone().unwrap_or_default())),
+            Kind::Compact => {
+                if e.detail.as_deref() == Some("manual") {
+                    self.manual_compact.insert(e.session.clone());
+                }
+                Status::Running { action: Some("compactando".into()) }
+            }
+            Kind::Start if e.detail.as_deref() == Some("compact") && !self.manual_compact.remove(&e.session) => Status::Running { action: None },
             Kind::Start | Kind::Idle | Kind::Stop => Status::Waiting(WaitReason::YourTurn),
             Kind::End => Status::Closed,
+            Kind::Subagent => return,
         };
         self.set(&e.session, status, e.pid, e.at, &format!("{:?}", e.kind));
-        if let Some(t) = &e.transcript {
+        if !e.subagent
+            && let Some(t) = &e.transcript
+        {
             self.transcripts.insert(e.session.clone(), t.clone());
         }
     }
@@ -491,6 +529,24 @@ mod tests {
     }
 
     #[test]
+    fn traduce_eventos_nuevos() {
+        let base = |name: &str, extra: &str| format!(r#"{{"session_id":"s1","cwd":"/r","transcript_path":"/t.jsonl","hook_event_name":"{name}"{extra}}}"#);
+        let kind = |name: &str, extra: &str| ev(Agent::Claude, &base(name, extra)).map(|e| (e.kind, e.detail));
+        assert_eq!(kind("PreCompact", r#","trigger":"auto","custom_instructions":"""#), Some((Kind::Compact, Some("auto".into()))));
+        assert_eq!(kind("SubagentStart", r#","agent_id":"a1","agent_type":"Explore""#), Some((Kind::Subagent, Some("Explore".into()))));
+        assert_eq!(
+            kind("SubagentStop", r#","agent_id":"a1","agent_type":"Explore","stop_hook_active":false,"agent_transcript_path":"/a.jsonl""#),
+            Some((Kind::Subagent, Some("Explore".into())))
+        );
+        assert_eq!(kind("SessionStart", r#","source":"compact""#), Some((Kind::Start, Some("compact".into()))));
+        assert_eq!(kind("SessionStart", r#","source":"clear""#), Some((Kind::Start, None)));
+        let sub = |extra: &str| ev(Agent::Claude, &base("PreToolUse", &format!(r#","tool_name":"Read"{extra}"#))).unwrap().subagent;
+        assert!(sub(r#","agent_id":"a1""#));
+        assert!(!sub(""));
+        assert!(!sub(r#","agent_id":"""#));
+    }
+
+    #[test]
     fn entrada_rota_no_da_evento() {
         for bad in ["", "{", "[]", r#"{"hook_event_name":"Stop"}"#, r#"{"session_id":"s","hook_event_name":"Inventado"}"#] {
             assert!(ev(Agent::Claude, bad).is_none(), "{bad:?}");
@@ -528,7 +584,7 @@ mod tests {
     }
 
     fn event(session: &str, kind: Kind) -> HookEvent {
-        HookEvent { agent: Agent::Claude, session: session.into(), kind, detail: None, cwd: "/r".into(), pid: Some(1), at: 5, transcript: None }
+        HookEvent { agent: Agent::Claude, session: session.into(), kind, detail: None, cwd: "/r".into(), pid: Some(1), at: 5, transcript: None, subagent: false }
     }
 
     #[test]
@@ -562,7 +618,11 @@ mod tests {
 
 
     fn ev_at(session: &str, kind: Kind, pid: u32, detail: Option<&str>) -> HookEvent {
-        HookEvent { agent: Agent::Claude, session: session.into(), kind, detail: detail.map(String::from), cwd: "/r".into(), pid: Some(pid), at: 5, transcript: None }
+        HookEvent { agent: Agent::Claude, session: session.into(), kind, detail: detail.map(String::from), cwd: "/r".into(), pid: Some(pid), at: 5, transcript: None, subagent: false }
+    }
+
+    fn ev_sub(session: &str, kind: Kind, pid: u32, detail: Option<&str>) -> HookEvent {
+        HookEvent { subagent: true, ..ev_at(session, kind, pid, detail) }
     }
 
     #[test]
@@ -619,7 +679,7 @@ mod tests {
     }
 
     #[test]
-    fn clear_cambia_de_sesion() {
+    fn fila6_clear_mismo_pid() {
         let now = SystemTime::now();
         let mut l = LiveStates::default();
         l.apply(&ev_at("vieja", Kind::Stop, 7, None));
@@ -627,6 +687,109 @@ mod tests {
         assert_eq!(l.status("vieja", now, now), Status::Closed);
         assert_eq!(l.pid_session(7), Some("nueva"));
         assert_eq!(l.status("nueva", now, now), Status::Waiting(WaitReason::YourTurn), "recién empezada, espera tu mensaje");
+    }
+
+    fn estado(l: &LiveStates, s: &str) -> Status {
+        let now = SystemTime::now();
+        l.status(s, now, now)
+    }
+
+    fn corriendo(a: Option<&str>) -> Status {
+        Status::Running { action: a.map(String::from) }
+    }
+
+    #[test]
+    fn fila2_permiso_concedido_fuera() {
+        let permiso = Status::Waiting(WaitReason::Permission("Bash".into()));
+        let mut l = LiveStates::default();
+        l.apply(&ev_at("s1", Kind::Tool, 7, Some("Bash ls")));
+        l.apply(&ev_at("s1", Kind::Permission, 7, Some("Bash")));
+        assert!(!l.check_pids(|_| true));
+        assert_eq!(estado(&l, "s1"), permiso);
+        l.apply(&ev_at("s1", Kind::ToolDone, 7, None));
+        assert_eq!(estado(&l, "s1"), corriendo(None));
+        l.apply(&ev_at("s1", Kind::Permission, 7, Some("Bash")));
+        l.apply(&ev_at("s1", Kind::Tool, 7, Some("Bash ls")));
+        assert_eq!(estado(&l, "s1"), corriendo(Some("Bash ls")));
+        l.apply(&ev_at("s1", Kind::Permission, 7, Some("Bash")));
+        l.apply(&ev_at("s1", Kind::Stop, 7, None));
+        assert_eq!(estado(&l, "s1"), Status::Waiting(WaitReason::YourTurn));
+    }
+
+    #[test]
+    fn fila4_subagentes_en_paralelo() {
+        let mut l = LiveStates::default();
+        l.apply(&ev_at("s1", Kind::Tool, 7, Some("Agent")));
+        assert_eq!(estado(&l, "s1"), corriendo(Some("Agent")));
+        l.apply(&ev_at("s1", Kind::Subagent, 7, Some("Explore")));
+        l.apply(&ev_at("s1", Kind::Subagent, 7, Some("Explore")));
+        l.apply(&ev_sub("s1", Kind::Tool, 7, Some("Read a.rs")));
+        assert_eq!(estado(&l, "s1"), corriendo(Some("Read a.rs")));
+        let antes = estado(&l, "s1");
+        l.apply(&ev_at("s1", Kind::Subagent, 7, Some("Explore")));
+        assert_eq!(estado(&l, "s1"), antes);
+        l.apply(&ev_at("s1", Kind::ToolDone, 7, Some("Agent")));
+        assert_eq!(estado(&l, "s1"), corriendo(None));
+        l.apply(&ev_at("s1", Kind::Stop, 7, None));
+        assert_eq!(estado(&l, "s1"), Status::Waiting(WaitReason::YourTurn));
+    }
+
+    #[test]
+    fn fila5_stop_con_subagente_en_segundo_plano() {
+        let turno = Status::Waiting(WaitReason::YourTurn);
+        let mut l = LiveStates::default();
+        l.apply(&ev_at("s1", Kind::Prompt, 7, None));
+        l.apply(&ev_at("s1", Kind::Subagent, 7, Some("Explore")));
+        l.apply(&ev_at("s1", Kind::Stop, 7, None));
+        assert_eq!(estado(&l, "s1"), turno);
+        l.apply(&ev_sub("s1", Kind::Tool, 7, Some("Read a.rs")));
+        l.apply(&ev_sub("s1", Kind::ToolDone, 7, None));
+        l.apply(&ev_at("s1", Kind::Subagent, 7, Some("Explore")));
+        assert_eq!(estado(&l, "s1"), turno);
+        l.apply(&ev_sub("s1", Kind::Permission, 7, Some("Bash")));
+        assert_eq!(estado(&l, "s1"), Status::Waiting(WaitReason::Permission("Bash".into())));
+    }
+
+    #[test]
+    fn fila7_compactacion() {
+        let mut l = LiveStates::default();
+        l.apply(&ev_at("s1", Kind::Prompt, 7, None));
+        l.apply(&ev_at("s1", Kind::Compact, 7, Some("auto")));
+        assert_eq!(estado(&l, "s1"), corriendo(Some("compactando")));
+        l.apply(&ev_at("s1", Kind::Start, 7, Some("compact")));
+        assert_eq!(estado(&l, "s1"), corriendo(None));
+        l.apply(&ev_at("s1", Kind::Tool, 7, Some("Edit x.rs")));
+        assert_eq!(estado(&l, "s1"), corriendo(Some("Edit x.rs")));
+        l.apply(&ev_at("s1", Kind::Stop, 7, None));
+        l.apply(&ev_at("s1", Kind::Compact, 7, Some("manual")));
+        assert_eq!(estado(&l, "s1"), corriendo(Some("compactando")));
+        l.apply(&ev_at("s1", Kind::Start, 7, Some("compact")));
+        assert_eq!(estado(&l, "s1"), Status::Waiting(WaitReason::YourTurn));
+    }
+
+    #[test]
+    fn fila8_codex() {
+        let mut l = LiveStates::default();
+        let c = |kind, detail: Option<&str>| HookEvent { agent: Agent::Codex, ..ev_at("c1", kind, 9, detail) };
+        l.apply(&c(Kind::Start, None));
+        assert_eq!(estado(&l, "c1"), Status::Waiting(WaitReason::YourTurn));
+        l.apply(&c(Kind::Prompt, None));
+        assert_eq!(estado(&l, "c1"), corriendo(None));
+        l.apply(&c(Kind::Permission, Some("shell")));
+        assert_eq!(estado(&l, "c1"), Status::Waiting(WaitReason::Permission("shell".into())));
+        l.apply(&c(Kind::ToolDone, None));
+        assert_eq!(estado(&l, "c1"), corriendo(None));
+        l.apply(&c(Kind::Stop, None));
+        assert_eq!(estado(&l, "c1"), Status::Waiting(WaitReason::YourTurn));
+        l.apply(&c(Kind::End, None));
+        assert_eq!(estado(&l, "c1"), Status::Closed);
+    }
+
+    #[test]
+    fn no_guarda_eventos_de_subagentes() {
+        assert!(persists(&ev_at("s1", Kind::Stop, 7, None)));
+        assert!(!persists(&ev_sub("s1", Kind::Tool, 7, Some("Read a.rs"))));
+        assert!(!persists(&ev_at("s1", Kind::Subagent, 7, Some("Explore"))));
     }
 
     #[test]

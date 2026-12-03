@@ -59,6 +59,21 @@ espera() {
   return 1
 }
 
+# transicion <sesión> <antes> <después> <ms>: espera a que la última transición registrada de la sesión sea
+# exactamente `<antes> -> <después>`. Sirve de centinela: tras eventos que no deben cambiar el estado, un evento
+# que sí lo cambia demuestra, por su `<antes>`, que el estado seguía siendo el esperado.
+transicion() {
+  local fin=$(( $(date +%s%N) / 1000000 + $4 )) ult
+  while :; do
+    ult=$(grep -a "^live: $1 " "$LOG" | tail -1 | sed -n 's/^live: [^ ]* \(.*\) ([^()]*)$/\1/p')
+    [ "$ult" = "$2 -> $3" ] && return 0
+    [ $(( $(date +%s%N) / 1000000 )) -ge $fin ] && break
+    sleep 0.1
+  done
+  echo "  esperaba la transición '$2 -> $3' en '$1' y la última es '${ult:-sin registro}'"
+  return 1
+}
+
 # ev <evento> [campos JSON]: cuerpo de un hook de la sesión $S.
 ev() {
   printf '{"session_id":"%s","cwd":"/tmp","hook_event_name":"%s"%s}' "$S" "$1" "${2:+,$2}"
@@ -89,19 +104,28 @@ caso_esc() {
 }
 
 caso_subagentes() {
-  hook claude "$(herramienta Agent)" && espera "$S" 'corriendo*' 1000 || return 1
-  hook claude "$(ev SubagentStart '"agent_id":"a1","agent_type":"general-purpose"')" && espera "$S" 'corriendo*' 1000 || return 1
-  hook claude "$(ev SubagentStart '"agent_id":"a2","agent_type":"general-purpose"')" && espera "$S" 'corriendo*' 1000 || return 1
-  hook claude "$(herramienta Read '"agent_id":"a1","agent_type":"general-purpose"')" && espera "$S" 'corriendo*' 1000 || return 1
-  hook claude "$(ev SubagentStop '"agent_id":"a1","agent_type":"general-purpose"')" && espera "$S" 'corriendo*' 1000
+  local sub='"agent_id":"a1","agent_type":"general-purpose"'
+  hook claude "$(herramienta Agent)" && espera "$S" corriendo:Agent 1000 || return 1
+  # Arrancar subagentes no cambia el estado: el centinela (un mensaje del usuario) parte de corriendo:Agent.
+  hook claude "$(ev SubagentStart "$sub")" && hook claude "$(ev SubagentStart '"agent_id":"a2","agent_type":"general-purpose"')" || return 1
+  hook claude "$(ev UserPromptSubmit)" && transicion "$S" corriendo:Agent corriendo 1000 || return 1
+  hook claude "$(herramienta Agent)" && espera "$S" corriendo:Agent 1000 || return 1
+  hook claude "$(herramienta Read "$sub,\"tool_input\":{\"file_path\":\"/x/a.rs\"}")" && espera "$S" 'corriendo:Read a.rs' 1000 || return 1
+  # Que un subagente termine no cambia el estado: el centinela (Stop del padre) parte de corriendo:Read a.rs.
+  hook claude "$(ev SubagentStop "$sub")" || return 1
+  hook claude "$(ev Stop)" && transicion "$S" 'corriendo:Read a.rs' tu-turno 1000
 }
 
 caso_stop_fondo() {
+  local sub='"agent_id":"a1","agent_type":"general-purpose"'
   hook claude "$(ev UserPromptSubmit)" || return 1
-  hook claude "$(ev SubagentStart '"agent_id":"a1","agent_type":"general-purpose"')" || return 1
+  hook claude "$(ev SubagentStart "$sub")" || return 1
   hook claude "$(ev Stop)" && espera "$S" tu-turno 1000 || return 1
-  hook claude "$(herramienta Read '"agent_id":"a1","agent_type":"general-purpose"')" || return 1
-  hook claude "$(ev SubagentStop '"agent_id":"a1","agent_type":"general-purpose"')" && espera "$S" tu-turno 1000
+  hook claude "$(herramienta Read "$sub")" || return 1
+  hook claude "$(ev SubagentStop "$sub")" || return 1
+  # Ni la herramienta del subagente ni su fin sacan la sesión de tu-turno: el centinela (un mensaje del usuario)
+  # tiene que partir de tu-turno.
+  hook claude "$(ev UserPromptSubmit)" && transicion "$S" tu-turno corriendo 1000
 }
 
 caso_clear() {
