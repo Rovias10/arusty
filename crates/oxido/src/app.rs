@@ -134,6 +134,11 @@ enum Drag {
     Link,
 }
 
+/// Hay texto seleccionado en una etiqueta de egui (en la práctica, en el visor).
+fn viewer_selection(ctx: &egui::Context) -> bool {
+    ctx.with_plugin(|s: &mut egui::text_selection::LabelSelectionState| s.has_selection()).unwrap_or(false)
+}
+
 fn layout_rect(r: Rect) -> layout::Rect {
     layout::Rect { x: r.min.x, y: r.min.y, w: r.width(), h: r.height() }
 }
@@ -610,6 +615,8 @@ impl App {
                 {
                     match target {
                         links::Target::File { path, .. } if self.mods.shift => links::show_in_folder(path),
+                        // Una carpeta no cabe en el visor: se abre con el gestor de ficheros, como antes del visor.
+                        links::Target::File { ref path, .. } if path.is_dir() => links::open(target, self.config.editor.clone()),
                         links::Target::File { path, line, .. } => self.open_viewer(path, line),
                         url => links::open(url, self.config.editor.clone()),
                     }
@@ -1114,7 +1121,9 @@ impl App {
                     size_px: (rect.width() * ppp, rect.height() * ppp),
                 },
             ));
-            self.paint_cursor(&painter, rect, &snap, (cw, ch), *id == focus && self.focused);
+            // Con el teclado en un widget de egui (visor, buscador), el cursor del panel sale hueco.
+            let keyboard = *id == focus && self.focused && !ui.ctx().egui_wants_keyboard_input();
+            self.paint_cursor(&painter, rect, &snap, (cw, ch), keyboard);
             self.update_link_hover(*id, rect, &snap);
             if let Some((_, row, link)) = self.link_hover.as_ref().filter(|h| h.0 == *id) {
                 let x = |col: u16| rect.min.x + col as f32 * cw;
@@ -1526,7 +1535,9 @@ impl ApplicationHandler<UserEvent> for App {
         }
         self.live.load_dir(&crate::live::state_dir());
         // Las copias de antes de cada cambio que guarda el hook se borran a los 7 días.
-        std::thread::spawn(|| crate::live::prune_before(&crate::live::before_dir(), Duration::from_secs(7 * 86400), SystemTime::now()));
+        if let Some(dir) = crate::live::before_dir() {
+            std::thread::spawn(move || crate::live::prune_before(&dir, Duration::from_secs(7 * 86400), SystemTime::now()));
+        }
         self.hook_socket = self.listen_hooks();
         let proxy = Mutex::new(self.proxy.clone());
         self.sidebar = Some(Sidebar::new(self.db.clone(), move || {
@@ -1609,6 +1620,16 @@ impl ApplicationHandler<UserEvent> for App {
         // El teclado es del panel salvo que un widget de egui (el buscador) tenga el foco. Si egui recibiera
         // `Tab` con el foco en el panel, lo usaría para mover el foco entre sus widgets.
         let keyboard = matches!(event, WindowEvent::KeyboardInput { .. } | WindowEvent::Ime(_));
+        // Con el foco en el visor, solo se quedan en él el desplazamiento y copiar (`input::viewer_keeps`).
+        // Otra tecla (`Esc` incluido) le quita el foco y va al panel en este mismo evento.
+        if let WindowEvent::KeyboardInput { event, .. } = &event
+            && event.state == ElementState::Pressed
+            && g.egui.memory(|m| m.has_focus(crate::viewer::focus_id()))
+            && !input::viewer_keeps(&event.logical_key, self.mods, viewer_selection(&g.egui))
+        {
+            g.egui.memory_mut(|m| m.surrender_focus(crate::viewer::focus_id()));
+            g.window.request_redraw();
+        }
         if keyboard && !g.egui.egui_wants_keyboard_input() {
             if let WindowEvent::KeyboardInput { event, .. } = &event
                 && event.state == ElementState::Pressed

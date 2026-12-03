@@ -150,19 +150,20 @@ fn expand_tabs(line: &str, toks: Option<&Toks>) -> (String, Toks) {
 
 /// Lee los turnos de `session` y calcula sus diffs. Se ejecuta en un hilo: un diff puede tardar 500 ms.
 /// `roots`: carpetas de proyectos de Claude; `before_root`: carpeta de las copias del hook (`live::before_dir`).
-pub fn load_changes(session: &str, roots: &[PathBuf], before_root: &Path, hl: Option<&Highlighter>) -> Content {
+/// `before_root`: carpeta de las copias del hook (`live::before_dir`); sin ella, los diffs salen sin el contenido de antes.
+pub fn load_changes(session: &str, roots: &[PathBuf], before_root: Option<&Path>, hl: Option<&Highlighter>) -> Content {
     // Una sesión de Claude recién lanzada no tiene transcript hasta su primer mensaje. Las de Codex no llegan
     // aquí: `App::open_changes` las para antes.
     let Some(main) = crate::changes::transcript_path(roots, session) else {
         return Content::Notice("Aún no hay transcript de esta sesión".into());
     };
     // El mismo saneado que usa `live::save_before` al guardar las copias.
-    let dir = before_root.join(crate::live::sanitize(session));
+    let dir = before_root.map(|r| r.join(crate::live::sanitize(session)));
     let mut toks = vec![];
     let turns: Vec<_> = crate::changes::read_turns(&main)
         .into_iter()
         .map(|t| {
-            let mut diffs = crate::changes::file_diffs(&t, |e| crate::changes::before_of(e, &dir));
+            let mut diffs = crate::changes::file_diffs(&t, |e| crate::changes::before_of(e, dir.as_deref()?));
             toks.push(diffs.iter_mut().map(|d| prepare_diff(d, hl)).collect());
             (t, diffs)
         })
@@ -279,7 +280,12 @@ pub fn focus_id() -> egui::Id {
     egui::Id::unique("visor")
 }
 
-type Loaded = (u64, Content, Option<SystemTime>);
+/// Número de carga, contenido, fecha de modificación y si es el último mensaje de esa carga
+/// (un fichero grande llega primero sin resaltar; ver `PLAIN_FIRST`).
+type Loaded = (u64, Content, Option<SystemTime>, bool);
+
+/// Un fichero de más de esto se enseña primero sin resaltar: syntect tarda unos 2,8 s por MB.
+const PLAIN_FIRST: u64 = 256 << 10;
 
 pub struct Viewer {
     /// Se crea en el hilo de la primera carga y se queda cargado hasta cerrar Óxido.
@@ -402,7 +408,8 @@ impl Viewer {
     /// Si se abre desde el modo Cambios, la flecha «←» vuelve a ellos.
     pub fn open_file(&mut self, path: PathBuf, line: Option<u32>) {
         let prev = std::mem::replace(&mut self.content, Content::Loading);
-        if std::mem::take(&mut self.changes) {
+        // Con el aviso de `show_notice` (sin sesión) no hay cambios a los que volver.
+        if std::mem::take(&mut self.changes) && self.session.is_some() {
             self.back = Some(prev);
         }
         self.path = path;
@@ -421,19 +428,38 @@ impl Viewer {
         let session = self.changes_session().map(String::from);
         std::thread::spawn(move || {
             std::thread::sleep(delay);
-            let hl = hl.get_or_init(Highlighter::load);
-            let (content, mtime) = match session {
-                Some(s) => (load_changes(&s, &crate::sessions::Roots::default_for_home().claude, &crate::live::before_dir(), Some(hl)), None),
-                None => (load(&path, Some(hl)), std::fs::metadata(&path).and_then(|m| m.modified()).ok()),
+            let send = |content, mtime, done| {
+                if tx.send((generation, content, mtime, done)).is_ok() {
+                    wake();
+                }
             };
-            if tx.send((generation, content, mtime)).is_ok() {
-                wake();
+            // Un panic en la carga llega como error: si no, `loaded` no volvería a valer `generation` y el
+            // visor no releería nunca más.
+            let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match &session {
+                Some(s) => {
+                    let roots = crate::sessions::Roots::default_for_home().claude;
+                    send(load_changes(s, &roots, crate::live::before_dir().as_deref(), Some(hl.get_or_init(Highlighter::load))), None, true);
+                }
+                None => {
+                    let meta = std::fs::metadata(&path).ok();
+                    let mtime = meta.as_ref().and_then(|m| m.modified().ok());
+                    // Más de 5 MB no se resalta: basta con una carga.
+                    if meta.is_some_and(|m| (PLAIN_FIRST + 1..=MAX_BYTES).contains(&m.len())) {
+                        send(load(&path, None), mtime, false);
+                    }
+                    send(load(&path, Some(hl.get_or_init(Highlighter::load))), mtime, true);
+                }
+            }));
+            if run.is_err() {
+                send(Content::Error(format!("{}: falló la lectura", path.display())), None, true);
             }
         });
     }
 
     pub fn poll(&mut self) {
-        while let Ok((generation, content, mtime)) = self.rx.try_recv() {
+        // Una misma carga puede mandar dos mensajes (texto plano y luego resaltado): los dos se aceptan.
+        // El desplazamiento se conserva porque el `ScrollArea` no cambia de id, y `jump` ya se gastó con el primero.
+        while let Ok((generation, content, mtime, done)) = self.rx.try_recv() {
             if generation == self.generation {
                 self.content = match (content, &self.content) {
                     (Content::Changes { turns, toks, .. }, Content::Changes { turns: old, turn, file, .. }) => {
@@ -443,8 +469,11 @@ impl Viewer {
                     (content, _) => content,
                 };
                 self.mtime = mtime;
-                self.loaded = generation;
                 self.md_heights.clear();
+                if !done {
+                    continue;
+                }
+                self.loaded = generation;
                 if std::mem::take(&mut self.reload_pending) {
                     self.reload_changes();
                 }
@@ -829,6 +858,9 @@ fn spans_ui(ui: &mut egui::Ui, spans: &[Span], size: f32, strong: bool, wrap: bo
             if s.italic {
                 t = t.italics();
             }
+            if s.strike {
+                t = t.strikethrough();
+            }
             match &s.link {
                 Some(url) => {
                     if ui.link(t.color(ui.visuals().hyperlink_color)).on_hover_text(url).clicked() {
@@ -1116,6 +1148,56 @@ mod tests {
     }
 
     #[test]
+    fn el_aviso_no_deja_flecha_atras() {
+        let p = tmp("tras-aviso.txt");
+        std::fs::write(&p, "uno\n").unwrap();
+        let mut v = Viewer::new(|| {});
+        v.show_notice("Este panel no tiene una sesión de Claude");
+        v.open_file(p.clone(), None);
+        assert!(v.back.is_none(), "sin sesión no hay cambios a los que volver");
+        esperar(&mut v);
+        std::fs::remove_file(p).unwrap();
+    }
+
+    #[test]
+    fn dos_mensajes_de_la_misma_carga() {
+        let mut v = Viewer::new(|| {});
+        v.generation = 3;
+        let code = |toks: Vec<Toks>| Content::Code { lines: vec!["fn f() {}".into()], toks, cut: false };
+        v.tx.send((3, code(vec![]), None, false)).unwrap();
+        v.poll();
+        assert!(matches!(&v.content, Content::Code { toks, .. } if toks.is_empty()), "el texto plano se enseña ya");
+        assert_ne!(v.loaded, v.generation, "la carga sigue en marcha hasta el resaltado");
+        v.tx.send((3, code(vec![vec![(0..2, Tok::Keyword)]]), None, true)).unwrap();
+        v.poll();
+        assert!(matches!(&v.content, Content::Code { toks, .. } if toks.len() == 1), "el resaltado sustituye al texto plano");
+        assert_eq!(v.loaded, 3);
+    }
+
+    #[test]
+    fn fichero_grande_llega_resaltado() {
+        let p = tmp("grande-resaltado.rs");
+        let text: String = (0..20_000).map(|i| format!("fn f{i}() {{}}\n")).collect();
+        assert!(text.len() as u64 > PLAIN_FIRST);
+        std::fs::write(&p, text).unwrap();
+        let mut v = Viewer::new(|| {});
+        v.open_file(p.clone(), None);
+        // syntect tarda segundos con este tamaño: antes llega el texto plano.
+        let mut plain = false;
+        for _ in 0..3000 {
+            v.poll();
+            plain |= matches!(&v.content, Content::Code { toks, .. } if toks.iter().all(Vec::is_empty)) && v.loaded != v.generation;
+            if v.loaded == v.generation {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(plain, "el texto plano llega antes que el resaltado");
+        assert!(matches!(&v.content, Content::Code { toks, .. } if toks.iter().any(|t| !t.is_empty())), "el último mensaje trae el resaltado");
+        std::fs::remove_file(p).unwrap();
+    }
+
+    #[test]
     fn cerrar_olvida_los_cambios() {
         let mut v = Viewer::new(|| {});
         v.show_notice("Este panel no tiene una sesión de Claude");
@@ -1174,7 +1256,7 @@ mod tests {
         ];
         std::fs::write(proj.join("s1.jsonl"), lines.join("\n") + "\n").unwrap();
         let hl = Highlighter::load();
-        let Content::Changes { turns, toks, turn, file } = load_changes("s1", std::slice::from_ref(&root), &root.join("antes"), Some(&hl)) else {
+        let Content::Changes { turns, toks, turn, file } = load_changes("s1", std::slice::from_ref(&root), Some(&root.join("antes")), Some(&hl)) else {
             panic!("se esperaba Changes");
         };
         assert_eq!((turns.len(), turn, file), (1, 0, 0));
@@ -1185,7 +1267,7 @@ mod tests {
         assert!(toks[0][0][0].iter().any(|(_, t)| *t == Tok::Keyword), "resaltado por la extensión: {:?}", toks[0][0]);
         // b.rs: sin contenido de antes → por separado.
         assert!(matches!(&diffs[1], FileDiff::Separate { edits, .. } if edits.len() == 1));
-        assert!(matches!(load_changes("otra", std::slice::from_ref(&root), &root, None), Content::Notice(e) if e == "Aún no hay transcript de esta sesión"));
+        assert!(matches!(load_changes("otra", std::slice::from_ref(&root), Some(&root), None), Content::Notice(e) if e == "Aún no hay transcript de esta sesión"));
         std::fs::remove_dir_all(root).unwrap();
     }
 

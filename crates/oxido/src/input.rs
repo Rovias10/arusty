@@ -133,6 +133,22 @@ pub fn accept_osc52(from: u64, focused_pane: Option<u64>, window_focused: bool, 
     focused_pane == Some(from) && window_focused && len <= OSC52_MAX_BYTES
 }
 
+/// Con el foco en el visor, las teclas que se quedan en él: flechas, RePág/AvPág, Inicio/Fin, copiar
+/// (`Ctrl+Shift+C`, y `Ctrl+C` si hay texto seleccionado: `selection`) y los modificadores sueltos,
+/// que se pulsan antes que la tecla. Las demás (`Esc`, `Tab`, letras, `Ctrl+C` sin selección) le quitan
+/// el foco al visor y van al panel con foco: así `Esc` y `Ctrl+C` siguen parando al agente.
+pub fn viewer_keeps(key: &Key, mods: Mods, selection: bool) -> bool {
+    use NamedKey::*;
+    match key {
+        Key::Named(n) => matches!(
+            n,
+            ArrowUp | ArrowDown | ArrowLeft | ArrowRight | PageUp | PageDown | Home | End | Control | Shift | Alt | AltGraph | Super
+        ),
+        Key::Character(c) => mods.ctrl && !mods.alt && c.eq_ignore_ascii_case("c") && (mods.shift || selection),
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -246,5 +262,22 @@ mod tests {
     fn ruta_soltada() {
         assert_eq!(dropped_path(Path::new("/tmp/mi captura.png")), "'/tmp/mi captura.png' ");
         assert_eq!(dropped_path(Path::new("/tmp/it's.png")), r"'/tmp/it'\''s.png' ");
+    }
+
+    #[test]
+    fn teclas_que_se_quedan_en_el_visor() {
+        let ch = |c: &str| Key::Character(c.into());
+        for k in [NamedKey::ArrowUp, NamedKey::PageDown, NamedKey::Home, NamedKey::End, NamedKey::Control, NamedKey::Shift] {
+            assert!(viewer_keeps(&Key::Named(k), NONE, false), "{k:?}");
+        }
+        assert!(viewer_keeps(&ch("c"), CTRL, true), "Ctrl+C con selección la copia");
+        assert!(!viewer_keeps(&ch("c"), CTRL, false), "Ctrl+C sin selección va al agente");
+        assert!(viewer_keeps(&ch("C"), Mods { shift: true, ..CTRL }, false), "Ctrl+Shift+C copia siempre");
+        for k in [NamedKey::Escape, NamedKey::Tab, NamedKey::Enter, NamedKey::Backspace] {
+            assert!(!viewer_keeps(&Key::Named(k), NONE, true), "{k:?} va al panel");
+        }
+        assert!(!viewer_keeps(&ch("c"), NONE, true), "una letra va al panel");
+        assert!(!viewer_keeps(&ch("d"), CTRL, true));
+        assert!(!viewer_keeps(&ch("c"), Mods { alt: true, ..CTRL }, true));
     }
 }

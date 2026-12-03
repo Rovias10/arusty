@@ -162,11 +162,16 @@ fn write_atomic(dir: &Path, name: &str, data: &[u8]) -> io::Result<PathBuf> {
 }
 
 /// Carpeta con las copias de los ficheros previas a cada edición: `$XDG_CACHE_HOME/oxido/antes`.
-pub fn before_dir() -> PathBuf {
-    std::env::var_os("XDG_CACHE_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".cache"))
-        .join("oxido/antes")
+/// `None` si ni `XDG_CACHE_HOME` ni `HOME` son rutas absolutas: con una relativa, el hook copiaría
+/// dentro del proyecto del agente.
+pub fn before_dir() -> Option<PathBuf> {
+    cache_dir(std::env::var_os("XDG_CACHE_HOME"), std::env::var_os("HOME")).map(|c| c.join("oxido/antes"))
+}
+
+/// `$XDG_CACHE_HOME` o, si no es absoluta, `$HOME/.cache`.
+fn cache_dir(xdg: Option<std::ffi::OsString>, home: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    let abs = |v: Option<std::ffi::OsString>| v.map(PathBuf::from).filter(|p| p.is_absolute());
+    abs(xdg).or_else(|| abs(home).map(|h| h.join(".cache")))
 }
 
 /// FNV-1a de 64 bits de `path`, en 16 dígitos hexadecimales. Es estable entre versiones de Rust,
@@ -199,10 +204,11 @@ pub fn save_before(dir: &Path, input: &Value, now_ms: u64) -> io::Result<Option<
         id if id.is_empty() => format!("{}-{now_ms}", path_key(file)),
         id => id,
     };
-    let data = match std::fs::read(file) {
-        Ok(d) => d,
-        Err(_) => return Ok(None),
-    };
+    // El fichero puede crecer entre `metadata` y la lectura: se lee como mucho un byte más del límite.
+    let mut data = Vec::new();
+    if std::fs::File::open(file).and_then(|f| f.take(MAX_BEFORE + 1).read_to_end(&mut data)).is_err() || data.len() as u64 > MAX_BEFORE {
+        return Ok(None);
+    }
     write_atomic(&dir.join(session), &name, &data).map(Some)
 }
 
@@ -234,8 +240,10 @@ pub fn run_hook(agent: Agent) -> ! {
         let _ = io::stdin().take(1 << 20).read_to_string(&mut input);
         let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
         let pid = agent_pid(std::process::id(), Path::new("/proc"));
-        if let Ok(v) = serde_json::from_str::<Value>(&input) {
-            let _ = save_before(&before_dir(), &v, now);
+        if let Ok(v) = serde_json::from_str::<Value>(&input)
+            && let Some(dir) = before_dir()
+        {
+            let _ = save_before(&dir, &v, now);
         }
         if let Some(e) = parse_hook(agent, &input, pid, now) {
             let _ = store_event(&state_dir(), &e);
@@ -686,5 +694,25 @@ mod tests {
         prune_before(&d, Duration::from_secs(7 * 86400), now);
         assert!(!d.join("vieja").exists());
         assert!(d.join("hoy").exists());
+    }
+
+    #[test]
+    fn carpeta_de_copias_solo_absoluta() {
+        let os = |s: &str| Some(std::ffi::OsString::from(s));
+        assert_eq!(cache_dir(os("/c"), os("/h")), Some(PathBuf::from("/c")));
+        assert_eq!(cache_dir(os("rel"), os("/h")), Some(PathBuf::from("/h/.cache")), "una XDG_CACHE_HOME relativa se ignora");
+        assert_eq!(cache_dir(os(""), os("")), None, "sin rutas absolutas no se copia");
+        assert_eq!(cache_dir(None, os("casa")), None);
+        assert_eq!(cache_dir(None, None), None);
+    }
+
+    #[test]
+    fn no_copia_ficheros_de_mas_de_5_mb() {
+        let d = tmp("antes-grande");
+        let a = d.join("a.bin");
+        std::fs::write(&a, vec![b'x'; MAX_BEFORE as usize + 1]).unwrap();
+        let out = d.join("copias");
+        assert_eq!(save_before(&out, &entrada("Edit", &a, Some("t")), 1).unwrap(), None);
+        assert!(!out.exists());
     }
 }

@@ -10,6 +10,8 @@ pub struct Span {
     pub text: String,
     pub bold: bool,
     pub italic: bool,
+    /// `~~tachado~~`.
+    pub strike: bool,
     pub code: bool,
     pub link: Option<String>,
 }
@@ -32,6 +34,7 @@ struct State {
     spans: Vec<Span>,
     bold: u32,
     italic: u32,
+    strike: u32,
     link: Option<String>,
     /// Una entrada por lista abierta: `Some(n)` es el siguiente número de una lista ordenada.
     lists: Vec<Option<u64>>,
@@ -52,10 +55,19 @@ impl State {
         } else if let Some(alt) = &mut self.image {
             alt.push_str(t);
         } else {
-            let span = Span { text: t.to_string(), bold: self.bold > 0, italic: self.italic > 0, code, link: self.link.clone() };
+            let span = Span {
+                text: t.to_string(),
+                bold: self.bold > 0,
+                italic: self.italic > 0,
+                strike: self.strike > 0,
+                code,
+                link: self.link.clone(),
+            };
             match self.spans.last_mut() {
                 // Une tramos contiguos con el mismo formato: `Text` llega partido en las entidades.
-                Some(l) if (l.bold, l.italic, l.code, &l.link) == (span.bold, span.italic, span.code, &span.link) => l.text.push_str(t),
+                Some(l) if (l.bold, l.italic, l.strike, l.code, &l.link) == (span.bold, span.italic, span.strike, span.code, &span.link) => {
+                    l.text.push_str(t)
+                }
                 _ => self.spans.push(span),
             }
         }
@@ -83,6 +95,7 @@ pub fn parse(text: &str) -> Vec<Block> {
             Event::Start(tag) => match tag {
                 Tag::Strong => st.bold += 1,
                 Tag::Emphasis => st.italic += 1,
+                Tag::Strikethrough => st.strike += 1,
                 Tag::Link { dest_url, .. } => st.link = Some(dest_url.to_string()),
                 Tag::Image { .. } => st.image = Some(String::new()),
                 Tag::BlockQuote(_) => st.quote += 1,
@@ -114,6 +127,7 @@ pub fn parse(text: &str) -> Vec<Block> {
             Event::End(tag) => match tag {
                 TagEnd::Strong => st.bold = st.bold.saturating_sub(1),
                 TagEnd::Emphasis => st.italic = st.italic.saturating_sub(1),
+                TagEnd::Strikethrough => st.strike = st.strike.saturating_sub(1),
                 TagEnd::Link => st.link = None,
                 TagEnd::Image => {
                     let alt = st.image.take().unwrap_or_default();
@@ -156,6 +170,8 @@ pub fn parse(text: &str) -> Vec<Block> {
                 st.flush_text();
                 st.out.push(Block::Rule);
             }
+            // `<br>` en línea es un salto que se ve como espacio; el resto del HTML se descarta.
+            Event::InlineHtml(h) if h.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("<br")) => st.text(" ", false),
             Event::TaskListMarker(done) => st.marker = Some(if done { "☑" } else { "☐" }.to_string()),
             // HTML (en bloque o en línea), notas y fórmulas: se descartan.
             _ => {}
@@ -293,5 +309,16 @@ b
     fn extension() {
         assert!(is_markdown(Path::new("a/B.MD")) && is_markdown(Path::new("x.markdown")));
         assert!(!is_markdown(Path::new("x.rs")));
+    }
+
+    #[test]
+    fn tachado_y_br() {
+        let b = parse("a ~~b~~ c<br>d\n");
+        let Block::Para(s) = &b[0] else { panic!("{b:?}") };
+        assert_eq!(plain(s), "a b c d");
+        assert!(s.iter().any(|x| x.text == "b" && x.strike), "{s:?}");
+        assert!(s.iter().all(|x| x.strike == (x.text == "b")), "{s:?}");
+        let b = parse("x<BR/>y <span>z</span>\n");
+        assert!(matches!(&b[0], Block::Para(s) if plain(s) == "x y z"), "{b:?}");
     }
 }
