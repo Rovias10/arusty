@@ -4,7 +4,10 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use stats::Agent;
-use std::path::Path;
+use std::io::{self, Read, Write};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Kind {
@@ -106,6 +109,67 @@ pub fn agent_pid(start: u32, proc_root: &Path) -> Option<u32> {
     None
 }
 
+/// Carpeta con el último estado de cada sesión: `$XDG_RUNTIME_DIR/oxido/estado` (sin la variable, en `/tmp`).
+pub fn state_dir() -> PathBuf {
+    runtime_dir().join("oxido/estado")
+}
+
+/// Socket por el que Óxido recibe los eventos.
+pub fn socket_path() -> PathBuf {
+    runtime_dir().join("oxido.sock")
+}
+
+fn runtime_dir() -> PathBuf {
+    std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(|| {
+        // SAFETY: getuid no tiene precondiciones.
+        let uid = unsafe { libc_getuid() };
+        PathBuf::from(format!("/tmp/oxido-{uid}"))
+    })
+}
+
+unsafe extern "C" {
+    #[link_name = "getuid"]
+    fn libc_getuid() -> u32;
+}
+
+/// Guarda `e` como último estado de su sesión, con escritura atómica. El nombre del fichero solo lleva
+/// letras, números y guiones, para que un `session_id` raro no escriba fuera de la carpeta.
+pub fn store_event(dir: &Path, e: &HookEvent) -> io::Result<()> {
+    let name: String = e.session.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
+    if name.is_empty() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(dir)?;
+    let tmp = dir.join(format!(".{name}.{}", std::process::id()));
+    std::fs::write(&tmp, serde_json::to_vec(e).unwrap_or_default())?;
+    std::fs::rename(tmp, dir.join(format!("{name}.json")))
+}
+
+/// Envía `e` a Óxido como una línea JSON. Si nadie escucha o tarda más de 50 ms, lo deja estar.
+pub fn send_event(socket: &Path, e: &HookEvent) {
+    let Ok(mut s) = UnixStream::connect(socket) else { return };
+    let _ = s.set_write_timeout(Some(Duration::from_millis(50)));
+    let mut line = serde_json::to_vec(e).unwrap_or_default();
+    line.push(b'\n');
+    let _ = s.write_all(&line);
+}
+
+/// `oxido hook <claude|codex>`: lo ejecutan los hooks del agente. Siempre sale con 0 y sin escribir nada en
+/// la salida estándar, aunque algo falle: un hook de Óxido nunca puede cambiar lo que hace el agente.
+pub fn run_hook(agent: Agent) -> ! {
+    let _ = std::panic::catch_unwind(|| {
+        let mut input = String::new();
+        let _ = io::stdin().take(1 << 20).read_to_string(&mut input);
+        let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+        let pid = agent_pid(std::process::id(), Path::new("/proc"));
+        if let Some(e) = parse_hook(agent, &input, pid, now) {
+            let _ = store_event(&state_dir(), &e);
+            send_event(&socket_path(), &e);
+        }
+    });
+    std::process::exit(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -170,4 +234,45 @@ mod tests {
         let root = fake_proc("sin", &[(3, 1, "bash"), (4, 3, "sh")]);
         assert_eq!(agent_pid(4, &root), None);
     }
+
+    fn tmp(name: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("oxido-live-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn event(session: &str, kind: Kind) -> HookEvent {
+        HookEvent { agent: Agent::Claude, session: session.into(), kind, detail: None, cwd: "/r".into(), pid: Some(1), at: 5 }
+    }
+
+    #[test]
+    fn guarda_ultimo_estado() {
+        let d = tmp("guarda");
+        store_event(&d, &event("s1", Kind::Prompt)).unwrap();
+        store_event(&d, &event("s1", Kind::Stop)).unwrap();
+        let saved: HookEvent = serde_json::from_str(&std::fs::read_to_string(d.join("s1.json")).unwrap()).unwrap();
+        assert_eq!(saved.kind, Kind::Stop);
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1, "sin ficheros temporales sueltos");
+    }
+
+    #[test]
+    fn nombre_de_sesion_saneado() {
+        let d = tmp("saneado");
+        store_event(&d, &event("../fuera", Kind::Stop)).unwrap();
+        assert!(d.join("fuera.json").exists());
+        assert!(!d.parent().unwrap().join("fuera.json").exists());
+    }
+
+    #[test]
+    fn envio_sin_escucha_no_se_cuelga() {
+        let d = tmp("socket");
+        let path = d.join("o.sock");
+        drop(std::os::unix::net::UnixListener::bind(&path).unwrap()); // queda el fichero, sin nadie escuchando
+        let t = std::time::Instant::now();
+        send_event(&path, &event("s1", Kind::Stop));
+        send_event(&d.join("no-existe.sock"), &event("s1", Kind::Stop));
+        assert!(t.elapsed() < std::time::Duration::from_millis(200), "{:?}", t.elapsed());
+    }
+
 }

@@ -53,6 +53,12 @@ fn migrate_from_tuterm() {
 }
 
 fn main() {
+    // Modo hook: lo ejecutan los hooks de Claude Code y de Codex. Va antes que nada y no vuelve.
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("hook") {
+        let agent = if args.get(2).map(String::as_str) == Some("codex") { stats::Agent::Codex } else { stats::Agent::Claude };
+        live::run_hook(agent);
+    }
     migrate_from_tuterm();
     if !std::env::args().any(|a| a == "--list-sessions") {
         // `Óxido -e programa args…` abre la primera pestaña con ese comando.
