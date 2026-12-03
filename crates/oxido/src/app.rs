@@ -1,4 +1,4 @@
-//! Ventana de `tuterm`: bucle de winit, wgpu, egui y los paneles de terminal.
+//! Ventana de Óxido: bucle de winit, wgpu, egui y los paneles de terminal.
 
 use crate::config::{Config, Rgb};
 use crate::grid::{self, Snapshot};
@@ -26,6 +26,7 @@ use std::time::{Duration, Instant};
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, NamedKey};
+use winit::platform::wayland::WindowAttributesExtWayland;
 use winit::window::{Window, WindowId};
 
 #[derive(Debug)]
@@ -67,7 +68,7 @@ pub struct App {
     scale: f32,
     focused: bool,
     first_command: Vec<String>,
-    /// Depuración: `TUTERM_SCREENSHOT=fichero.ppm:ms` guarda el contenido de la ventana pasados `ms`
+    /// Depuración: `OXIDO_SCREENSHOT=fichero.ppm:ms` guarda el contenido de la ventana pasados `ms`
     /// milisegundos y cierra. Solo lee la propia ventana, nunca la pantalla.
     screenshot: Option<(PathBuf, std::time::Instant)>,
     exit_requested: bool,
@@ -99,7 +100,7 @@ pub struct App {
     link_hover: Option<(PaneId, u16, links::Link)>,
     /// Última fila analizada y sus enlaces. Solo se vuelve a analizar si cambia su contenido.
     link_row: Option<(PaneId, u16, Vec<grid::Cell>, Vec<links::Link>)>,
-    /// Depuración: `TUTERM_DEBUG_LINK=x,y` simula `Ctrl` pulsado con el ratón en ese punto (en puntos).
+    /// Depuración: `OXIDO_DEBUG_LINK=x,y` simula `Ctrl` pulsado con el ratón en ese punto (en puntos).
     debug_link: bool,
 }
 
@@ -124,8 +125,8 @@ fn cut(s: &str, max: usize) -> String {
     if s.chars().count() <= max { s.to_string() } else { s.chars().take(max - 1).chain(['…']).collect() }
 }
 
-/// `first_command`: comando de la primera pestaña (`tuterm -e …`). Vacío: la shell del usuario.
-/// `db`: base de datos de `tuterm` (sesiones archivadas y caché de títulos).
+/// `first_command`: comando de la primera pestaña (`Óxido -e …`). Vacío: la shell del usuario.
+/// `db`: base de datos de Óxido (sesiones archivadas y caché de títulos).
 pub fn run(mut config: Config, first_command: Vec<String>, db: PathBuf) -> Result<(), String> {
     let profile = crate::profile::Profile::new();
     // Tema y fuente elegidos en el menú «Apariencia» mandan sobre `config.toml`; las claves `[theme]`, no.
@@ -165,8 +166,8 @@ pub fn run(mut config: Config, first_command: Vec<String>, db: PathBuf) -> Resul
         drag: Drag::None,
         last_click: (Instant::now(), Pos2::ZERO, 0),
         wheel: 0.0,
-        // Medición: `TUTERM_SIDEBAR=0` arranca con la barra lateral oculta.
-        sidebar_visible: std::env::var("TUTERM_SIDEBAR").map_or(true, |v| v != "0"),
+        // Medición: `OXIDO_SIDEBAR=0` arranca con la barra lateral oculta.
+        sidebar_visible: std::env::var("OXIDO_SIDEBAR").map_or(true, |v| v != "0"),
         sidebar: None,
         db,
         profile,
@@ -179,13 +180,13 @@ pub fn run(mut config: Config, first_command: Vec<String>, db: PathBuf) -> Resul
         link_row: None,
         debug_link: false,
     };
-    if let Some((x, y)) = std::env::var("TUTERM_DEBUG_LINK").ok().as_deref().and_then(|v| v.split_once(','))
+    if let Some((x, y)) = std::env::var("OXIDO_DEBUG_LINK").ok().as_deref().and_then(|v| v.split_once(','))
         && let (Ok(x), Ok(y)) = (x.parse(), y.parse())
     {
         app.cursor = Pos2::new(x, y);
         app.debug_link = true;
     }
-    if let Some(spec) = std::env::var_os("TUTERM_SCREENSHOT") {
+    if let Some(spec) = std::env::var_os("OXIDO_SCREENSHOT") {
         let spec = spec.to_string_lossy().into_owned();
         let (path, ms) = spec.rsplit_once(':').unwrap_or((&spec, "3000"));
         let delay = std::time::Duration::from_millis(ms.parse().unwrap_or(3000));
@@ -369,9 +370,9 @@ impl App {
                 }
             });
         });
-        // Depuración: `TUTERM_APARIENCIA=1` deja el menú abierto para verlo con `TUTERM_SCREENSHOT`.
+        // Depuración: `OXIDO_APARIENCIA=1` deja el menú abierto para verlo con `OXIDO_SCREENSHOT`.
         let popup = egui::Popup::default_response_id(&button);
-        if std::env::var_os("TUTERM_APARIENCIA").is_some() && !egui::Popup::is_id_open(ui.ctx(), popup) {
+        if std::env::var_os("OXIDO_APARIENCIA").is_some() && !egui::Popup::is_id_open(ui.ctx(), popup) {
             egui::Popup::open_id(ui.ctx(), popup);
             ui.ctx().request_repaint();
         }
@@ -440,7 +441,7 @@ impl App {
         pane.write(input::paste_bytes(text, bracketed));
     }
 
-    /// Atajos de `tuterm`. Devuelve `true` si la tecla era un atajo y no debe llegar al panel.
+    /// Atajos de Óxido. Devuelve `true` si la tecla era un atajo y no debe llegar al panel.
     fn shortcut(&mut self, key: &Key) -> bool {
         let m = self.mods;
         let area = layout_rect(self.term_area);
@@ -635,7 +636,7 @@ impl App {
     }
 
     fn mouse_move(&mut self, pos: Pos2) {
-        // Con `TUTERM_DEBUG_LINK` el ratón real no mueve el punto simulado.
+        // Con `OXIDO_DEBUG_LINK` el ratón real no mueve el punto simulado.
         if self.debug_link {
             return;
         }
@@ -814,7 +815,7 @@ impl App {
                 // El directorio ya no existe: shell en el antepasado más cercano que exista, con el error a la vista.
                 let cwd = s.cwd.ancestors().find(|p| p.is_dir()).map_or_else(home, Path::to_path_buf);
                 let script = r#"printf '%s\n\n' "$1"; exec "${SHELL:-fish}""#;
-                let argv: Vec<String> = ["sh", "-c", script, "tuterm", &msg].map(String::from).to_vec();
+                let argv: Vec<String> = ["sh", "-c", script, "Óxido", &msg].map(String::from).to_vec();
                 self.launch(&cwd, &argv, split, None);
             }
         }
@@ -830,7 +831,7 @@ impl App {
             SidebarAction::OpenSplit(s) => self.open_session(&s, true, self.default_account()),
             SidebarAction::OpenAs(s, account) => self.open_session(&s, false, Some(account)),
             SidebarAction::New { cwd, agent: Agent::Claude, account } => {
-                // El id lo pone `tuterm`: la pestaña queda enlazada a su fila en cuanto aparezca el transcript.
+                // El id lo pone Óxido: la pestaña queda enlazada a su fila en cuanto aparezca el transcript.
                 let id = sidebar::new_session_id();
                 let argv = crate::accounts::claude_argv(account, &["--session-id", &id]);
                 let pane = self.launch(&cwd, &argv, false, (!id.is_empty()).then_some(id.clone()));
@@ -925,7 +926,7 @@ impl App {
         });
         let t = Instant::now();
         if let Some(map) = self.agent_map.as_mut() {
-            // Con `TUTERM_AGENT_MAP` la ventana se abre antes de que la barra lateral conozca los títulos.
+            // Con `OXIDO_AGENT_MAP` la ventana se abre antes de que la barra lateral conozca los títulos.
             if map.title.is_empty()
                 && let Some(title) = self.sidebar.as_ref().and_then(|sb| sb.title_of(&map.session))
             {
@@ -1105,7 +1106,7 @@ impl App {
             let offscreen_view = offscreen.as_ref().map(|t| t.create_view(&Default::default()));
             for target in std::iter::once(&view).chain(offscreen_view.as_ref()) {
                 let pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("tuterm"),
+                    label: Some("Óxido"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                         view: target,
                         resolve_target: None,
@@ -1142,7 +1143,7 @@ impl App {
         if let Some(res) = g.renderer.callback_resources.get_mut::<TermResources>() {
             res.end_frame(&alive);
         }
-        if std::env::var_os("TUTERM_DEBUG_FRAMES").is_some() {
+        if std::env::var_os("OXIDO_DEBUG_FRAMES").is_some() {
             eprintln!("frame: repaint_delay={:?}", out.viewport_output.get(&egui::ViewportId::ROOT).map(|v| v.repaint_delay));
         }
         match out.viewport_output.get(&egui::ViewportId::ROOT).map(|v| v.repaint_delay) {
@@ -1163,7 +1164,9 @@ impl App {
 
     fn init_gfx(&mut self, el: &ActiveEventLoop) -> Result<(), String> {
         let attrs = Window::default_attributes()
-            .with_title("tuterm")
+            .with_title("Óxido")
+            // Identificador de la ventana en Wayland: KDE lo cruza con `oxido.desktop` para ponerle el icono.
+            .with_name("oxido", "oxido")
             .with_inner_size(winit::dpi::LogicalSize::new(1280.0, 800.0))
             // Una captura de depuración no debe quitar el foco (ni las teclas) a la ventana del usuario.
             .with_active(self.screenshot.is_none());
@@ -1179,7 +1182,7 @@ impl App {
         }))
         .map_err(|e| format!("no hay adaptador Vulkan: {e}"))?;
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("tuterm"),
+            label: Some("Óxido"),
             // Con `Performance`, wgpu reserva unos 240 MB de memoria de GPU en la Intel Iris Xe.
             memory_hints: wgpu::MemoryHints::MemoryUsage,
             ..Default::default()
@@ -1191,7 +1194,7 @@ impl App {
             .into_iter()
             .find(|f| caps.formats.contains(f))
             .unwrap_or(caps.formats[0]);
-        if std::env::var_os("TUTERM_DEBUG_FRAMES").is_some() {
+        if std::env::var_os("OXIDO_DEBUG_FRAMES").is_some() {
             eprintln!("formatos de superficie: {:?}, elegido {format:?}", caps.formats);
         }
         let size = window.inner_size();
@@ -1259,7 +1262,7 @@ impl ApplicationHandler<UserEvent> for App {
             return;
         }
         if let Err(e) = self.init_gfx(el) {
-            eprintln!("tuterm: no se pudo iniciar la ventana: {e}");
+            eprintln!("Óxido: no se pudo iniciar la ventana: {e}");
             el.exit();
             return;
         }
@@ -1273,12 +1276,12 @@ impl ApplicationHandler<UserEvent> for App {
             el.exit();
             return;
         }
-        // Depuración: `TUTERM_AGENT_MAP=<id de sesión>` abre el mapa de agentes al arrancar.
-        if let Ok(id) = std::env::var("TUTERM_AGENT_MAP") {
+        // Depuración: `OXIDO_AGENT_MAP=<id de sesión>` abre el mapa de agentes al arrancar.
+        if let Ok(id) = std::env::var("OXIDO_AGENT_MAP") {
             self.open_agent_map(id);
         }
-        // Medición: `TUTERM_BENCH_PANES=n` abre `n` paneles en total, repartidos en dos pestañas.
-        let bench: usize = std::env::var("TUTERM_BENCH_PANES").ok().and_then(|n| n.parse().ok()).unwrap_or(0);
+        // Medición: `OXIDO_BENCH_PANES=n` abre `n` paneles en total, repartidos en dos pestañas.
+        let bench: usize = std::env::var("OXIDO_BENCH_PANES").ok().and_then(|n| n.parse().ok()).unwrap_or(0);
         for i in 1..bench {
             if i == bench / 2 {
                 self.open_tab(&cwd, &argv);
@@ -1293,7 +1296,7 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Pane(e) => e,
             UserEvent::Sessions => return self.redraw(),
         };
-        if std::env::var_os("TUTERM_DEBUG_FRAMES").is_some() {
+        if std::env::var_os("OXIDO_DEBUG_FRAMES").is_some() {
             eprintln!("evento: {event:?}");
         }
         match event {
@@ -1361,7 +1364,7 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 self.mods = Mods { ctrl: s.control_key(), shift: s.shift_key(), alt: s.alt_key() };
             }
-            // Con un widget de egui enfocado, los atajos de `tuterm` siguen funcionando.
+            // Con un widget de egui enfocado, los atajos de Óxido siguen funcionando.
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
                 let exit = self.shortcut(&event.logical_key) && self.exit_requested;
                 if exit {
@@ -1394,7 +1397,7 @@ impl ApplicationHandler<UserEvent> for App {
     }
 }
 
-/// Copia una textura de la ventana a un PPM (RGB sin comprimir). Solo para `TUTERM_SCREENSHOT`.
+/// Copia una textura de la ventana a un PPM (RGB sin comprimir). Solo para `OXIDO_SCREENSHOT`.
 fn save_ppm(device: &wgpu::Device, queue: &wgpu::Queue, tex: &wgpu::Texture, format: wgpu::TextureFormat, path: &Path) {
     let (w, h) = (tex.width(), tex.height());
     let row = (w * 4).div_ceil(256) * 256;

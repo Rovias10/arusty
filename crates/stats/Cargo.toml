@@ -5,7 +5,7 @@ edition = "2024"
 description = "Uso de tokens de Claude Code y Codex CLI a partir de sus transcripts locales"
 
 [[bin]]
-name = "tuterm-stats"
+name = "oxido-stats"
 path = "src/main.rs"
 
 [dependencies]

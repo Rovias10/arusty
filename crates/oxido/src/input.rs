@@ -1,5 +1,5 @@
 //! Teclas, pegado y ficheros soltados → bytes para el PTY, con las secuencias de xterm.
-//! Los atajos propios de `tuterm` se filtran antes, en `app`.
+//! Los atajos propios de Óxido se filtran antes, en `app`.
 
 use std::path::Path;
 use winit::keyboard::{Key, NamedKey};

@@ -2075,6 +2075,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxido"
+version = "0.1.0"
+dependencies = [
+ "alacritty_terminal",
+ "chrono",
+ "egui",
+ "egui-wgpu",
+ "egui-winit",
+ "glyphon",
+ "pollster",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "smithay-clipboard",
+ "stats",
+ "toml",
+ "wgpu",
+ "winit",
+ "zstd",
+]
+
+[[package]]
 name = "parking_lot"
 version = "0.12.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3107,28 +3129,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d2df906b07856748fa3f6e0ad0cbaa047052d4a7dd609e231c4f72cee8c36f31"
 dependencies = [
  "core_maths",
-]
-
-[[package]]
-name = "tuterm"
-version = "0.1.0"
-dependencies = [
- "alacritty_terminal",
- "chrono",
- "egui",
- "egui-wgpu",
- "egui-winit",
- "glyphon",
- "pollster",
- "rusqlite",
- "serde",
- "serde_json",
- "smithay-clipboard",
- "stats",
- "toml",
- "wgpu",
- "winit",
- "zstd",
 ]
 
 [[package]]

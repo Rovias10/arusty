@@ -1,4 +1,4 @@
-//! Perfilado de frames con `TUTERM_PROFILE=1`: tiempos por fase y latencia de la salida del PTY a pantalla.
+//! Perfilado de frames con `OXIDO_PROFILE=1`: tiempos por fase y latencia de la salida del PTY a pantalla.
 //! Al cerrar imprime p50, p95 y máximo de cada medida.
 
 use std::time::Instant;
@@ -20,7 +20,7 @@ pub struct Profile {
 
 impl Profile {
     pub fn new() -> Profile {
-        Profile { on: std::env::var_os("TUTERM_PROFILE").is_some(), started: Some(Instant::now()), ..Default::default() }
+        Profile { on: std::env::var_os("OXIDO_PROFILE").is_some(), started: Some(Instant::now()), ..Default::default() }
     }
 
     pub fn output_arrived(&mut self) {

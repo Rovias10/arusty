@@ -16,33 +16,53 @@ mod store;
 mod usage;
 mod themes;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 fn data_dir() -> PathBuf {
     std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/share"))
-        .join("tuterm")
+        .join("oxido")
 }
 
 fn config_path() -> PathBuf {
     std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config"))
-        .join("tuterm/config.toml")
+        .join("oxido/config.toml")
+}
+
+/// Hasta diciembre de 2026 la aplicación se llamaba `tuterm`: traslada sus datos y su configuración
+/// a las carpetas nuevas la primera vez que arranca Óxido. No toca nada si la carpeta nueva ya existe.
+fn migrate_from_tuterm() {
+    let data = data_dir();
+    let config = config_path().parent().map(Path::to_path_buf).unwrap_or_default();
+    for (new, old) in [(&data, data.with_file_name("tuterm")), (&config, config.with_file_name("tuterm"))] {
+        if !new.exists()
+            && old.is_dir()
+            && let Err(e) = std::fs::rename(&old, new)
+        {
+            eprintln!("aviso: no se pudo trasladar {} a {}: {e}", old.display(), new.display());
+        }
+    }
+    let (old_db, new_db) = (data.join("tuterm.db"), data.join("oxido.db"));
+    if old_db.exists() && !new_db.exists() {
+        let _ = std::fs::rename(old_db, new_db);
+    }
 }
 
 fn main() {
+    migrate_from_tuterm();
     if !std::env::args().any(|a| a == "--list-sessions") {
-        // `tuterm -e programa args…` abre la primera pestaña con ese comando.
+        // `Óxido -e programa args…` abre la primera pestaña con ese comando.
         let first: Vec<String> = std::env::args().skip_while(|a| a != "-e").skip(1).collect();
-        if let Err(e) = app::run(config::Config::load(&config_path()), first, data_dir().join("tuterm.db")) {
-            eprintln!("tuterm: {e}");
+        if let Err(e) = app::run(config::Config::load(&config_path()), first, data_dir().join("oxido.db")) {
+            eprintln!("Óxido: {e}");
             std::process::exit(1);
         }
         return;
     }
-    let store = store::Store::open(&data_dir().join("tuterm.db")).expect("no se pudo abrir la base de datos de tuterm");
+    let store = store::Store::open(&data_dir().join("oxido.db")).expect("no se pudo abrir la base de datos de Óxido");
     if std::env::args().any(|a| a == "--list-sessions") {
         let t = std::time::Instant::now();
         let roots = sessions::Roots::default_for_home();

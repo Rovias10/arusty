@@ -1,7 +1,7 @@
 //! Uso de tokens de Claude Code y Codex CLI leído de sus transcripts locales.
 //!
 //! `load` lee los ficheros en paralelo y devuelve un `Dataset` normalizado.
-//! `summarize` lo filtra y lo agrega. El binario `tuterm-stats` solo pinta el `Summary`.
+//! `summarize` lo filtra y lo agrega. El binario `oxido-stats` solo pinta el `Summary`.
 
 mod claude;
 mod codex;

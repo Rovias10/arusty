@@ -1,4 +1,4 @@
-//! Estado local de `tuterm` en SQLite: sesiones archivadas, alias, caché de títulos y ajustes de apariencia.
+//! Estado local de Óxido en SQLite: sesiones archivadas, alias, caché de títulos y ajustes de apariencia.
 
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::{HashMap, HashSet};

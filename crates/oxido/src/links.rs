@@ -206,10 +206,10 @@ mod tests {
 
     #[test]
     fn rutas_de_claude_code() {
-        let app = "crates/tuterm/src/app.rs";
-        assert_eq!(found(&format!("  ⎿  Read {app} (120 lines)")), [(10, 33, file(app, None, None))]);
-        assert_eq!(found("● Update(crates/tuterm/src/app.rs)"), [(9, 32, file(app, None, None))]);
-        assert_eq!(found("crates/tuterm/src/app.rs:120:7."), [(0, 29, file(app, Some(120), Some(7)))]);
+        let app = "crates/oxido/src/app.rs";
+        assert_eq!(found(&format!("  ⎿  Read {app} (120 lines)")), [(10, 32, file(app, None, None))]);
+        assert_eq!(found("● Update(crates/oxido/src/app.rs)"), [(9, 31, file(app, None, None))]);
+        assert_eq!(found("crates/oxido/src/app.rs:120:7."), [(0, 28, file(app, Some(120), Some(7)))]);
         assert_eq!(found("en Cargo.toml:3, mira"), [(3, 14, file("Cargo.toml", Some(3), None))]);
     }
 

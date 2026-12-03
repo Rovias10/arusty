@@ -7,7 +7,7 @@ fn fixtures() -> PathBuf {
 }
 
 fn temp_dir(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("tuterm-stats-{}-{name}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("oxido-stats-{}-{name}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     dir

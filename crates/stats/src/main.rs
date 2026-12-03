@@ -1,4 +1,4 @@
-//! `tuterm-stats`: pinta en la terminal el `Summary` de la librería `stats`.
+//! `oxido-stats`: pinta en la terminal el `Summary` de la librería `stats`.
 
 use chrono::{DateTime, Duration, Local, NaiveDate, Utc};
 use clap::{Parser, ValueEnum};
@@ -6,7 +6,7 @@ use stats::{Agent, Filter, Row, Summary, Totals, Window};
 
 #[derive(Parser)]
 #[command(
-    name = "tuterm-stats",
+    name = "oxido-stats",
     about = "Uso de tokens de Claude Code y Codex CLI, leído de los transcripts locales"
 )]
 struct Args {
@@ -111,7 +111,7 @@ fn print_summary(s: &Summary, args: &Args) {
             }
         );
     }
-    println!("tuterm-stats · {scope}");
+    println!("oxido-stats · {scope}");
 
     let t = &s.totals;
     table(

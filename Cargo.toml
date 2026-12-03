@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/stats", "crates/tuterm"]
+members = ["crates/stats", "crates/oxido"]
 
 [profile.release]
 lto = true

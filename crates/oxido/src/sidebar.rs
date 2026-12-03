@@ -75,7 +75,7 @@ pub struct Sidebar {
     usage_rx: mpsc::Receiver<UsageData>,
     /// Pide al hilo de uso que relea ya (tras `cswap switch`).
     usage_ctl: mpsc::Sender<()>,
-    /// Cuenta de `cswap` para las sesiones de Claude que abre `tuterm`; `None`, la global.
+    /// Cuenta de `cswap` para las sesiones de Claude que abre Óxido; `None`, la global.
     default_account: Option<u32>,
     usage_open: bool,
     new_menu: bool,
@@ -234,7 +234,7 @@ impl Sidebar {
         self.dirty = true;
     }
 
-    /// Pinta la barra. `open_ids`: sesiones que ya tienen un panel en `tuterm`.
+    /// Pinta la barra. `open_ids`: sesiones que ya tienen un panel en Óxido.
     pub fn ui(&mut self, ui: &mut egui::Ui, open_ids: &HashSet<String>) -> Option<SidebarAction> {
         self.poll();
         ui.add_space(6.0);
@@ -378,7 +378,7 @@ impl Sidebar {
         });
     }
 
-    /// Cuenta de `cswap` para las sesiones de Claude que abre `tuterm`; `None`, la global.
+    /// Cuenta de `cswap` para las sesiones de Claude que abre Óxido; `None`, la global.
     pub fn default_account(&self) -> Option<u32> {
         self.default_account
     }
@@ -446,11 +446,11 @@ impl Sidebar {
                     ui.close();
                 }
                 if self.default_account == Some(a.number) {
-                    if ui.button("Dejar de usarla en tuterm (volver a la global)").clicked() {
+                    if ui.button("Dejar de usarla en Óxido (volver a la global)").clicked() {
                         self.set_default_account(None);
                         ui.close();
                     }
-                } else if ui.button("Usarla en las sesiones nuevas de tuterm").clicked() {
+                } else if ui.button("Usarla en las sesiones nuevas de Óxido").clicked() {
                     self.set_default_account(Some(a.number));
                     ui.close();
                 }
@@ -467,7 +467,7 @@ impl Sidebar {
                     ui.close();
                 }
             });
-            menu.response.on_hover_text(format!("{}\nClic: nueva sesión, usarla en tuterm o hacerla global", a.email));
+            menu.response.on_hover_text(format!("{}\nClic: nueva sesión, usarla en Óxido o hacerla global", a.email));
             if let Some(plan) = &a.plan {
                 ui.weak(plan);
             }
@@ -475,7 +475,7 @@ impl Sidebar {
                 ui.label(RichText::new("global").small()).on_hover_text("La cuenta de VS Code y de `claude` a secas");
             }
             if for_new {
-                ui.label(RichText::new("nuevas").small().strong()).on_hover_text("tuterm abre con ella las sesiones nuevas y las reanudadas");
+                ui.label(RichText::new("nuevas").small().strong()).on_hover_text("Óxido abre con ella las sesiones nuevas y las reanudadas");
             }
             if a.stale {
                 ui.weak("· dato viejo");

@@ -1,4 +1,4 @@
-//! `~/.config/tuterm/config.toml`. Todas las claves son opcionales.
+//! `~/.config/oxido/config.toml`. Todas las claves son opcionales.
 
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -182,14 +182,14 @@ mod tests {
     use std::path::Path;
 
     fn temp_file(name: &str, content: &str) -> std::path::PathBuf {
-        let p = std::env::temp_dir().join(format!("tuterm-config-{}-{name}.toml", std::process::id()));
+        let p = std::env::temp_dir().join(format!("oxido-config-{}-{name}.toml", std::process::id()));
         std::fs::write(&p, content).unwrap();
         p
     }
 
     #[test]
     fn config_por_defecto_es_noctalia() {
-        let c = Config::load(Path::new("/nonexistent/tuterm/config.toml"));
+        let c = Config::load(Path::new("/nonexistent/Óxido/config.toml"));
         assert_eq!(c.theme.background, [0x28, 0x2a, 0x36]);
         assert_eq!(c.theme.ansi[0], [0x21, 0x22, 0x2c]);
         assert_eq!(c.theme.ansi[15], [0xff, 0xff, 0xff]);

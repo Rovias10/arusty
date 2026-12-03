@@ -1,4 +1,4 @@
-//! Cuentas de Claude gestionadas con `cswap` (claude-swap). `tuterm` solo lee `cswap list --json` y lanza
+//! Cuentas de Claude gestionadas con `cswap` (claude-swap). Óxido solo lee `cswap list --json` y lanza
 //! `cswap run N -- …`, que aísla cada cuenta con su propio `CLAUDE_CONFIG_DIR` sin tocar el login normal.
 
 use crate::usage::Limit;

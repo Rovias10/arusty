@@ -1,5 +1,5 @@
 [package]
-name = "tuterm"
+name = "oxido"
 version = "0.1.0"
 edition = "2024"
 description = "Terminal para supervisar agentes IA"
