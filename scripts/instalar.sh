@@ -33,6 +33,9 @@ update-desktop-database "$(dirname "$DESKTOP")" 2>/dev/null || true
 gtk-update-icon-cache -q "$ICONS" 2>/dev/null || true
 kbuildsycoca6 >/dev/null 2>&1 || true
 
+# Hooks de Claude Code y Codex para el estado en vivo (copia de seguridad la primera vez; no duplica).
+python3 -I scripts/hooks.py
+
 echo "Instalado:"
 echo "  $BIN"
 echo "  $ICONS/scalable/apps/oxido.svg"
