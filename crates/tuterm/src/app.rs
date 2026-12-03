@@ -4,6 +4,7 @@ use crate::config::{Config, Rgb};
 use crate::grid::{self, Snapshot};
 use crate::input::{self, Mods};
 use crate::layout::{self, Dir, PaneId, Tab};
+use crate::links;
 use crate::pane::{Pane, PaneEvent};
 use crate::render::{TermCallback, TermResources};
 use crate::sessions::{self, Session};
@@ -86,6 +87,12 @@ pub struct App {
     next_repaint: Option<Instant>,
     /// Tiempos de la barra lateral y de los paneles en el frame en curso, para el perfil.
     stage_ms: [f32; 2],
+    /// Enlace bajo el ratón con `Ctrl` pulsado: panel, fila y enlace. Se calcula al pintar.
+    link_hover: Option<(PaneId, u16, links::Link)>,
+    /// Última fila analizada y sus enlaces. Solo se vuelve a analizar si cambia su contenido.
+    link_row: Option<(PaneId, u16, Vec<grid::Cell>, Vec<links::Link>)>,
+    /// Depuración: `TUTERM_DEBUG_LINK=x,y` simula `Ctrl` pulsado con el ratón en ese punto (en puntos).
+    debug_link: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -94,6 +101,8 @@ enum Drag {
     /// Arrastrando un separador; guarda la posición anterior del ratón.
     Separator(Pos2),
     Select(PaneId),
+    /// `Ctrl+clic` abrió un enlace: al soltar no se envía nada al programa.
+    Link,
 }
 
 fn layout_rect(r: Rect) -> layout::Rect {
@@ -139,7 +148,16 @@ pub fn run(config: Config, first_command: Vec<String>, db: PathBuf) -> Result<()
         profile,
         next_repaint: None,
         stage_ms: [0.0; 2],
+        link_hover: None,
+        link_row: None,
+        debug_link: false,
     };
+    if let Some((x, y)) = std::env::var("TUTERM_DEBUG_LINK").ok().as_deref().and_then(|v| v.split_once(','))
+        && let (Ok(x), Ok(y)) = (x.parse(), y.parse())
+    {
+        app.cursor = Pos2::new(x, y);
+        app.debug_link = true;
+    }
     if let Some(spec) = std::env::var_os("TUTERM_SCREENSHOT") {
         let spec = spec.to_string_lossy().into_owned();
         let (path, ms) = spec.rsplit_once(':').unwrap_or((&spec, "3000"));
@@ -415,6 +433,14 @@ impl App {
                     return;
                 }
                 let Some((id, rect)) = self.pane_at(pos) else { return };
+                // `Ctrl+clic` en un enlace lo abre, también con el informe de ratón del programa activo.
+                if self.mods.ctrl
+                    && let Some(target) = self.link_at(pos)
+                {
+                    links::open(target, self.config.editor.clone());
+                    self.drag = Drag::Link;
+                    return;
+                }
                 if let Some(tab) = self.tabs.get_mut(self.active) {
                     tab.focus = id;
                 }
@@ -457,7 +483,8 @@ impl App {
                         Some(t) => self.copy(t, true),
                         None => pane.term.lock().selection = None,
                     }
-                } else if over_term
+                } else if self.drag != Drag::Link
+                    && over_term
                     && let Some((id, rect)) = self.pane_at(pos)
                     && let Some((_, _, col, row)) = self.cell_at(id, rect, pos)
                 {
@@ -480,6 +507,10 @@ impl App {
     }
 
     fn mouse_move(&mut self, pos: Pos2) {
+        // Con `TUTERM_DEBUG_LINK` el ratón real no mueve el punto simulado.
+        if self.debug_link {
+            return;
+        }
         self.cursor = pos;
         match self.drag {
             Drag::Separator(last) => {
@@ -496,9 +527,42 @@ impl App {
                     sel.update(point, side);
                 }
             }
-            Drag::None => return,
+            // Con `Ctrl` pulsado, el subrayado del enlace sigue al ratón.
+            Drag::None | Drag::Link if self.mods.ctrl || self.link_hover.is_some() => {}
+            Drag::None | Drag::Link => return,
         }
         self.redraw();
+    }
+
+    /// Enlace bajo `pos`, según lo que encontró el último frame.
+    fn link_at(&self, pos: Pos2) -> Option<links::Target> {
+        let (id, row, link) = self.link_hover.as_ref()?;
+        let rect = self.pane_at(pos).filter(|(p, _)| p == id)?.1;
+        let (_, _, col, r) = self.cell_at(*id, rect, pos)?;
+        (r == *row && (link.first..=link.last).contains(&col)).then(|| link.target.clone())
+    }
+
+    /// Busca el enlace bajo el ratón si `Ctrl` está pulsado. Solo analiza la fila del ratón, y solo si cambió.
+    fn update_link_hover(&mut self, id: PaneId, rect: Rect, snap: &Snapshot) {
+        if !(self.mods.ctrl || self.debug_link) || !rect.contains(self.cursor) {
+            return;
+        }
+        let (cw, ch) = self.cell_pt();
+        let col = ((self.cursor.x - rect.min.x) / cw) as u16;
+        let row = ((self.cursor.y - rect.min.y) / ch) as u16;
+        let Some(cells) = snap.lines.get(row as usize) else { return };
+        let fresh = matches!(&self.link_row, Some((p, r, c, _)) if *p == id && *r == row && c == cells);
+        if !fresh {
+            let text: Vec<_> = cells.iter().map(|c| (c.col, c.ch, c.wide)).collect();
+            let cwd = self.panes.get(&id).map(|p| p.cwd.clone()).unwrap_or_default();
+            self.link_row = Some((id, row, cells.clone(), links::find(&text, &cwd, &home())));
+        }
+        let osc8 = snap.hyperlinks.iter().find(|h| h.0 == row && (h.1..=h.2).contains(&col));
+        let link = match osc8 {
+            Some((_, first, last, uri)) => Some(links::Link { first: *first, last: *last, target: links::Target::Url(uri.clone()) }),
+            None => self.link_row.as_ref().and_then(|r| r.3.iter().find(|l| (l.first..=l.last).contains(&col)).cloned()),
+        };
+        self.link_hover = link.map(|l| (id, row, l));
     }
 
     fn mouse_wheel(&mut self, delta: MouseScrollDelta) {
@@ -694,6 +758,7 @@ impl App {
         let rects = tab.rects(layout::Rect { x: area.min.x, y: area.min.y, w: area.width(), h: area.height() });
         let (cw, ch) = self.cell_pt();
         let ppp = ui.ctx().pixels_per_point();
+        self.link_hover = None;
         self.pane_rects = rects.iter().map(|(id, r)| (*id, Rect::from_min_size(Pos2::new(r.x, r.y), Vec2::new(r.w, r.h)))).collect();
         for (id, r) in &rects {
             let rect = Rect::from_min_size(Pos2::new(r.x, r.y), Vec2::new(r.w, r.h));
@@ -716,6 +781,13 @@ impl App {
                 },
             ));
             self.paint_cursor(&painter, rect, &snap, (cw, ch), *id == focus && self.focused);
+            self.update_link_hover(*id, rect, &snap);
+            if let Some((_, row, link)) = self.link_hover.as_ref().filter(|h| h.0 == *id) {
+                let x = |col: u16| rect.min.x + col as f32 * cw;
+                let y = rect.min.y + (*row as f32 + 1.0) * ch - 1.0;
+                painter.hline(x(link.first)..=x(link.last + 1), y, Stroke::new(1.0, color(self.config.theme.cursor)));
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
             if rects.len() > 1 && *id == focus {
                 painter.rect_stroke(rect.shrink(0.5), 0.0, Stroke::new(1.0, color(self.config.theme.active_tab_bg)), StrokeKind::Inside);
             }
@@ -1076,6 +1148,10 @@ impl ApplicationHandler<UserEvent> for App {
             }
             WindowEvent::ModifiersChanged(m) => {
                 let s = m.state();
+                // Pulsar o soltar `Ctrl` muestra o quita el subrayado del enlace bajo el ratón.
+                if s.control_key() != self.mods.ctrl {
+                    self.redraw();
+                }
                 self.mods = Mods { ctrl: s.control_key(), shift: s.shift_key(), alt: s.alt_key() };
             }
             // Con un widget de egui enfocado, los atajos de `tuterm` siguen funcionando.
