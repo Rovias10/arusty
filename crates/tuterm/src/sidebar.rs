@@ -31,11 +31,21 @@ pub enum Item {
     Row(usize),
 }
 
+/// Lo que lee el hilo de uso: Claude (`~/.claude.json`), Codex y las cuentas de `cswap`.
+#[derive(Clone, Default)]
+struct UsageData {
+    claude: Option<PlanUsage>,
+    codex: Option<PlanUsage>,
+    accounts: Option<Vec<crate::accounts::Account>>,
+}
+
 pub enum SidebarAction {
     Open(Session),
     OpenSplit(Session),
-    /// Sesión nueva de un agente en `cwd`.
-    New { cwd: PathBuf, agent: Agent },
+    /// Reanudar la sesión con una cuenta concreta de `cswap`.
+    OpenAs(Session, u32),
+    /// Sesión nueva de un agente en `cwd`. `account`: cuenta de `cswap`; `None`, la global.
+    New { cwd: PathBuf, agent: Agent, account: Option<u32> },
     /// Shell en `cwd`.
     Shell { cwd: PathBuf },
     /// Ventana «Mapa de agentes» de la sesión.
@@ -61,8 +71,12 @@ pub struct Sidebar {
     /// Sección «Archivadas» al final de la lista desplegada. Empieza desplegada.
     archived_open: bool,
     /// Uso del plan de Claude y de Codex; lo lee un hilo aparte.
-    usage: (Option<PlanUsage>, Option<PlanUsage>),
-    usage_rx: mpsc::Receiver<(Option<PlanUsage>, Option<PlanUsage>)>,
+    usage: UsageData,
+    usage_rx: mpsc::Receiver<UsageData>,
+    /// Pide al hilo de uso que relea ya (tras `cswap switch`).
+    usage_ctl: mpsc::Sender<()>,
+    /// Cuenta de `cswap` para las sesiones de Claude que abre `tuterm`; `None`, la global.
+    default_account: Option<u32>,
     usage_open: bool,
     new_menu: bool,
     folder: String,
@@ -110,6 +124,7 @@ impl Sidebar {
         });
         // Uso del plan: `~/.claude.json` cuando cambia y el último rollout de Codex cada minuto.
         let (usage_tx, usage_rx) = mpsc::channel();
+        let (usage_ctl, ctl_rx) = mpsc::channel::<()>();
         std::thread::spawn(move || {
             let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
             let claude_json = std::env::var_os("CLAUDE_CONFIG_DIR")
@@ -117,22 +132,28 @@ impl Sidebar {
             let codex_roots = Roots::default_for_home().codex;
             let mut seen: Option<SystemTime> = None;
             let mut codex = None;
+            let mut accounts = None;
+            let mut forced = false;
             for tick in 0u64.. {
                 let modified = std::fs::metadata(&claude_json).and_then(|m| m.modified()).ok();
-                if tick % 4 == 0 || modified != seen {
-                    if tick % 4 == 0 {
+                if forced || tick % 4 == 0 || modified != seen {
+                    if forced || tick % 4 == 0 {
                         codex = crate::usage::read_codex(&codex_roots);
+                        accounts = crate::accounts::list();
                     }
                     seen = modified;
-                    if usage_tx.send((crate::usage::read_claude(&claude_json), codex.clone())).is_err() {
+                    let data = UsageData { claude: crate::usage::read_claude(&claude_json), codex: codex.clone(), accounts: accounts.clone() };
+                    if usage_tx.send(data).is_err() {
                         return;
                     }
                     wake_usage();
                 }
-                std::thread::sleep(std::time::Duration::from_secs(15));
+                // Cada 15 s, o antes si alguien pide releer.
+                forced = ctl_rx.recv_timeout(std::time::Duration::from_secs(15)).is_ok();
             }
         });
         let store = Store::open(&db).map_err(|e| eprintln!("aviso: no se podrá archivar: {e}")).ok();
+        let default_account = store.as_ref().and_then(|st| st.get_setting("account")).and_then(|v| v.parse().ok());
         let archived = store.as_ref().map(Store::archived).unwrap_or_default();
         let shown = store.as_ref().map(Store::shown_projects).unwrap_or_default();
         let aliases = store.as_ref().map(Store::aliases).unwrap_or_default();
@@ -148,8 +169,10 @@ impl Sidebar {
             choosing_projects: false,
             query: String::new(),
             archived_open: true,
-            usage: (None, None),
+            usage: UsageData::default(),
             usage_rx,
+            usage_ctl,
+            default_account,
             usage_open: true,
             new_menu: false,
             folder: String::new(),
@@ -214,9 +237,8 @@ impl Sidebar {
     /// Pinta la barra. `open_ids`: sesiones que ya tienen un panel en `tuterm`.
     pub fn ui(&mut self, ui: &mut egui::Ui, open_ids: &HashSet<String>) -> Option<SidebarAction> {
         self.poll();
-        let mut action = None;
         ui.add_space(6.0);
-        self.usage_ui(ui);
+        let mut action = self.usage_ui(ui);
         ui.horizontal(|ui| {
             if ui.button("+ Nueva sesión").clicked() {
                 self.new_menu = !self.new_menu;
@@ -356,38 +378,118 @@ impl Sidebar {
         });
     }
 
-    /// «Cuenta y uso»: los límites del plan de Claude y de Codex, con una barra por límite.
-    fn usage_ui(&mut self, ui: &mut egui::Ui) {
-        let (claude, codex) = self.usage.clone();
-        if claude.is_none() && codex.is_none() {
-            return;
+    /// Cuenta de `cswap` para las sesiones de Claude que abre `tuterm`; `None`, la global.
+    pub fn default_account(&self) -> Option<u32> {
+        self.default_account
+    }
+
+    /// Nombre corto de una cuenta de `cswap`, para la pestaña.
+    pub fn account_short(&self, number: u32) -> Option<String> {
+        let accounts = self.usage.accounts.as_ref()?;
+        accounts.iter().find(|a| a.number == number).map(|a| a.short().to_string())
+    }
+
+    fn set_default_account(&mut self, account: Option<u32>) {
+        self.default_account = account;
+        if let Some(store) = &self.store {
+            store.set_setting("account", &account.map_or_else(String::new, |n| n.to_string()));
+        }
+    }
+
+    /// «Cuenta y uso»: con `cswap`, cada cuenta con sus límites y un menú para usarla; sin él, el uso de
+    /// `~/.claude.json`. Después, Codex.
+    fn usage_ui(&mut self, ui: &mut egui::Ui) -> Option<SidebarAction> {
+        let UsageData { claude, codex, accounts } = self.usage.clone();
+        let accounts = accounts.filter(|a| !a.is_empty());
+        if claude.is_none() && codex.is_none() && accounts.is_none() {
+            return None;
         }
         if self.header_ui(ui, "Cuenta y uso", 0, self.usage_open).clicked() {
             self.usage_open = !self.usage_open;
         }
         if !self.usage_open {
-            return;
+            return None;
         }
         let now = SystemTime::now();
-        for (agent, usage) in [(Agent::Claude, claude), (Agent::Codex, codex)] {
-            let Some(u) = usage else { continue };
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(if agent == Agent::Claude { "Claude" } else { "Codex" }).color(agent_color(agent)).strong());
-                if let Some(plan) = &u.plan {
-                    ui.weak(plan);
+        let mut action = None;
+        match &accounts {
+            Some(list) => {
+                for a in list {
+                    if let Some(act) = self.account_ui(ui, a, now) {
+                        action = Some(act);
+                    }
                 }
-                // Dato viejo: Claude Code y Codex solo lo actualizan mientras se usan.
-                let age = now.duration_since(u.fetched_at).unwrap_or_default();
-                if age > std::time::Duration::from_secs(30 * 60) {
-                    ui.weak(format!("· dato de {}", ago(now, u.fetched_at)));
-                }
-            });
-            for l in &u.limits {
-                limit_ui(ui, l, now);
             }
-            ui.add_space(4.0);
+            None => {
+                if let Some(u) = &claude {
+                    plan_ui(ui, Agent::Claude, u, now);
+                }
+            }
+        }
+        if let Some(u) = &codex {
+            plan_ui(ui, Agent::Codex, u, now);
         }
         ui.separator();
+        action
+    }
+
+    /// Una cuenta de `cswap`: nombre con su menú, plan, marcas y límites.
+    fn account_ui(&mut self, ui: &mut egui::Ui, a: &crate::accounts::Account, now: SystemTime) -> Option<SidebarAction> {
+        let mut action = None;
+        let for_new = self.default_account == Some(a.number) || (self.default_account.is_none() && a.active);
+        ui.horizontal(|ui| {
+            let name = RichText::new(a.short()).color(agent_color(Agent::Claude)).strong();
+            let menu = ui.menu_button(name, |ui| {
+                let cwd = self.selected_cwd.clone().filter(|p| p.is_dir()).unwrap_or_else(home);
+                if ui.button("Nueva sesión con esta cuenta").on_hover_text(format!("en {}", cwd.display())).clicked() {
+                    action = Some(SidebarAction::New { cwd, agent: Agent::Claude, account: Some(a.number) });
+                    ui.close();
+                }
+                if self.default_account == Some(a.number) {
+                    if ui.button("Dejar de usarla en tuterm (volver a la global)").clicked() {
+                        self.set_default_account(None);
+                        ui.close();
+                    }
+                } else if ui.button("Usarla en las sesiones nuevas de tuterm").clicked() {
+                    self.set_default_account(Some(a.number));
+                    ui.close();
+                }
+                if !a.active
+                    && ui.button("Hacerla la cuenta global").on_hover_text("cswap switch: cambia también VS Code y `claude` a secas").clicked()
+                {
+                    let (n, ctl) = (a.number, self.usage_ctl.clone());
+                    std::thread::spawn(move || {
+                        if let Err(e) = crate::accounts::switch_global(n) {
+                            eprintln!("aviso: cswap switch {n} falló: {e}");
+                        }
+                        let _ = ctl.send(());
+                    });
+                    ui.close();
+                }
+            });
+            menu.response.on_hover_text(format!("{}\nClic: nueva sesión, usarla en tuterm o hacerla global", a.email));
+            if let Some(plan) = &a.plan {
+                ui.weak(plan);
+            }
+            if a.active {
+                ui.label(RichText::new("global").small()).on_hover_text("La cuenta de VS Code y de `claude` a secas");
+            }
+            if for_new {
+                ui.label(RichText::new("nuevas").small().strong()).on_hover_text("tuterm abre con ella las sesiones nuevas y las reanudadas");
+            }
+            if a.stale {
+                ui.weak("· dato viejo");
+            }
+        });
+        if a.limits.iter().all(|l| expired(l, now)) {
+            ui.label(RichText::new("Sin datos recientes").small().weak());
+        } else {
+            for l in &a.limits {
+                limit_ui(ui, l, now);
+            }
+        }
+        ui.add_space(4.0);
+        action
     }
 
     /// Cabecera de un proyecto. Clic: plegar o desplegar. Clic derecho: ocultar el proyecto.
@@ -515,6 +617,17 @@ impl Sidebar {
                 ui.ctx().copy_text(s.id.clone());
                 ui.close();
             }
+            let accounts = self.usage.accounts.clone().unwrap_or_default();
+            if s.agent == Agent::Claude && accounts.len() > 1 {
+                ui.menu_button("Abrir con la cuenta", |ui| {
+                    for a in &accounts {
+                        if ui.button(format!("{} · {}", a.name(), a.plan.as_deref().unwrap_or(""))).clicked() {
+                            action = Some(SidebarAction::OpenAs(s.clone(), a.number));
+                            ui.close();
+                        }
+                    }
+                });
+            }
             if ui.button("Abrir en un panel dividido").clicked() {
                 action = Some(SidebarAction::OpenSplit(s.clone()));
                 ui.close();
@@ -538,14 +651,14 @@ impl Sidebar {
                     continue;
                 }
                 if ui.button(&s.project).on_hover_text(s.cwd.display().to_string()).clicked() {
-                    action = Some(SidebarAction::New { cwd: s.cwd.clone(), agent: Agent::Claude });
+                    action = Some(SidebarAction::New { cwd: s.cwd.clone(), agent: Agent::Claude, account: self.default_account });
                 }
             }
             ui.horizontal(|ui| {
                 ui.add(egui::TextEdit::singleline(&mut self.folder).hint_text("Otra carpeta…").desired_width(170.0));
                 let dir = expand_home(&self.folder);
                 if ui.add_enabled(dir.is_dir(), egui::Button::new("Abrir")).clicked() {
-                    action = Some(SidebarAction::New { cwd: dir, agent: Agent::Claude });
+                    action = Some(SidebarAction::New { cwd: dir, agent: Agent::Claude, account: self.default_account });
                 }
             });
         });
@@ -563,10 +676,10 @@ impl Sidebar {
         ui.horizontal(|ui| {
             let hint = format!("en {}", cwd.display());
             if ui.button(RichText::new("Claude").color(agent_color(Agent::Claude))).on_hover_text(&hint).clicked() {
-                action = Some(SidebarAction::New { cwd: cwd.clone(), agent: Agent::Claude });
+                action = Some(SidebarAction::New { cwd: cwd.clone(), agent: Agent::Claude, account: self.default_account });
             }
             if ui.button(RichText::new("Codex").color(agent_color(Agent::Codex))).on_hover_text(&hint).clicked() {
-                action = Some(SidebarAction::New { cwd: cwd.clone(), agent: Agent::Codex });
+                action = Some(SidebarAction::New { cwd: cwd.clone(), agent: Agent::Codex, account: None });
             }
             if ui.button("fish").on_hover_text(&hint).clicked() {
                 action = Some(SidebarAction::Shell { cwd: cwd.clone() });
@@ -621,6 +734,24 @@ fn expired(l: &crate::usage::Limit, now: SystemTime) -> bool {
     l.resets_at.is_some_and(|t| t <= now)
 }
 
+/// Uso leído del propio agente (sin `cswap`): nombre, plan, antigüedad del dato y límites.
+fn plan_ui(ui: &mut egui::Ui, agent: Agent, u: &PlanUsage, now: SystemTime) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(if agent == Agent::Claude { "Claude" } else { "Codex" }).color(agent_color(agent)).strong());
+        if let Some(plan) = &u.plan {
+            ui.weak(plan);
+        }
+        // Dato viejo: Claude Code y Codex solo lo actualizan mientras se usan.
+        if now.duration_since(u.fetched_at).unwrap_or_default() > std::time::Duration::from_secs(30 * 60) {
+            ui.weak(format!("· dato de {}", ago(now, u.fetched_at)));
+        }
+    });
+    for l in &u.limits {
+        limit_ui(ui, l, now);
+    }
+    ui.add_space(4.0);
+}
+
 /// Porcentaje redondeado hacia arriba, como en VS Code. «—» si la ventana ya se reinició: el dato es viejo.
 fn limit_percent(l: &crate::usage::Limit, now: SystemTime) -> String {
     if expired(l, now) { "—".into() } else { format!("{:.0} %", l.percent.ceil()) }
@@ -634,13 +765,19 @@ fn limit_reset(l: &crate::usage::Limit, now: SystemTime) -> String {
     }
 }
 
-/// Un límite: nombre y porcentaje, barra coloreada por gravedad y cuándo se reinicia.
+/// Un límite en dos líneas: nombre, hora de reinicio y porcentaje; debajo, la barra coloreada por gravedad.
+/// El texto completo del reinicio va en el tooltip.
 fn limit_ui(ui: &mut egui::Ui, l: &crate::usage::Limit, now: SystemTime) {
-    ui.horizontal(|ui| {
-        ui.label(&l.label);
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.label(limit_percent(l, now)));
-    });
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 5.0), egui::Sense::hover());
+    let row = ui
+        .horizontal(|ui| {
+            ui.label(&l.label);
+            if let Some(at) = l.resets_at.filter(|_| !expired(l, now)) {
+                ui.label(RichText::new(when_short(now, at)).small().weak());
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.label(limit_percent(l, now)));
+        })
+        .response;
+    let (rect, bar) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 5.0), egui::Sense::hover());
     let p = ui.painter();
     p.rect_filled(rect, 2.5, ui.visuals().widgets.inactive.bg_fill);
     let fill = match l.percent {
@@ -654,7 +791,21 @@ fn limit_ui(ui: &mut egui::Ui, l: &crate::usage::Limit, now: SystemTime) {
     }
     let reset = limit_reset(l, now);
     if !reset.is_empty() {
-        ui.label(RichText::new(reset).small().weak());
+        row.on_hover_text(&reset);
+        bar.on_hover_text(reset);
+    }
+    ui.add_space(2.0);
+}
+
+/// Reinicio en corto para la línea del límite: «13:50», «mañana 09:00» o «sáb 5».
+fn when_short(now: SystemTime, at: SystemTime) -> String {
+    use chrono::{Datelike, Local};
+    const DAYS: [&str; 7] = ["lun", "mar", "mié", "jue", "vie", "sáb", "dom"];
+    let (now, at) = (chrono::DateTime::<Local>::from(now), chrono::DateTime::<Local>::from(at));
+    match (at.date_naive() - now.date_naive()).num_days() {
+        0 => at.format("%H:%M").to_string(),
+        1 => format!("mañana {}", at.format("%H:%M")),
+        _ => format!("{} {}", DAYS[at.weekday().num_days_from_monday() as usize], at.day()),
     }
 }
 

@@ -1,4 +1,5 @@
 mod agent_map;
+mod accounts;
 mod agents;
 mod app;
 mod config;

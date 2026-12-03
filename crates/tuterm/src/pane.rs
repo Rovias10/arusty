@@ -94,6 +94,8 @@ pub struct Pane {
     pub title: String,
     /// Nombre del programa, para la pestaña cuando no hay título.
     pub label: String,
+    /// Cuenta de `cswap` con la que corre (nombre corto), para la pestaña. `None`: la global.
+    pub account: Option<String>,
     /// Directorio donde se lanzó. Las pestañas y divisiones nuevas arrancan aquí.
     pub cwd: PathBuf,
     pty: EventLoopSender,
@@ -170,7 +172,7 @@ impl Pane {
         let _ = listener.pty.set(tx.clone());
         event_loop.spawn();
         let colors = listener.colors.clone();
-        Ok(Pane { term, session_id: None, title: String::new(), label, cwd: cwd.to_path_buf(), pty: tx, colors })
+        Ok(Pane { term, session_id: None, title: String::new(), label, account: None, cwd: cwd.to_path_buf(), pty: tx, colors })
     }
 
     /// Cambia los colores con los que el panel responde a OSC 10/11/12 y a OSC 4.

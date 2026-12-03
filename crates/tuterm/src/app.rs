@@ -746,10 +746,14 @@ impl App {
     fn tab_title(&self, tab: &Tab) -> String {
         let Some(p) = self.panes.get(&tab.focus) else { return String::new() };
         let session = p.session_id.as_deref().and_then(|id| self.sidebar.as_ref()?.title_of(id));
-        match session {
+        let title = match session {
             Some(t) => t.to_string(),
             None if p.title.is_empty() => p.label.clone(),
             None => p.title.clone(),
+        };
+        match &p.account {
+            Some(a) => format!("{title} · {a}"),
+            None => title,
         }
     }
 
@@ -766,7 +770,7 @@ impl App {
     }
 
     /// Abre `argv` en `cwd`, en una pestaña nueva o dividiendo el panel con foco, y lo enlaza con `session`.
-    fn launch(&mut self, cwd: &Path, argv: &[String], split: bool, session: Option<String>) {
+    fn launch(&mut self, cwd: &Path, argv: &[String], split: bool, session: Option<String>) -> Option<PaneId> {
         let id = if split {
             let id = self.spawn_pane(cwd, argv);
             if let (Some(id), Some(tab)) = (id, self.tabs.get_mut(self.active)) {
@@ -780,14 +784,32 @@ impl App {
             p.session_id = session;
         }
         self.redraw();
+        id
     }
 
-    fn open_session(&mut self, s: &Session, split: bool) {
+    /// Marca el panel con la cuenta de `cswap` con la que se lanzó, para la pestaña.
+    fn tag_account(&mut self, pane: Option<PaneId>, account: Option<u32>) {
+        let short = account.and_then(|n| self.sidebar.as_ref()?.account_short(n));
+        if let Some(p) = pane.and_then(|id| self.panes.get_mut(&id)) {
+            p.account = short;
+        }
+    }
+
+    /// Reanuda una sesión. Las de Claude se abren con `account` (cuenta de `cswap`) si hay una.
+    fn open_session(&mut self, s: &Session, split: bool, account: Option<u32>) {
         if !split && self.focus_session(&s.id) {
             return;
         }
         match sessions::resume_command(s) {
-            Ok((cwd, argv)) => self.launch(&cwd, &argv, split, Some(s.id.clone())),
+            Ok((cwd, argv)) => {
+                let account = account.filter(|_| s.agent == Agent::Claude);
+                let argv = match account {
+                    Some(_) => crate::accounts::claude_argv(account, &argv[1..].iter().map(String::as_str).collect::<Vec<_>>()),
+                    None => argv,
+                };
+                let pane = self.launch(&cwd, &argv, split, Some(s.id.clone()));
+                self.tag_account(pane, account);
+            }
             Err(msg) => {
                 // El directorio ya no existe: shell en el antepasado más cercano que exista, con el error a la vista.
                 let cwd = s.cwd.ancestors().find(|p| p.is_dir()).map_or_else(home, Path::to_path_buf);
@@ -798,18 +820,28 @@ impl App {
         }
     }
 
+    fn default_account(&self) -> Option<u32> {
+        self.sidebar.as_ref().and_then(Sidebar::default_account)
+    }
+
     fn sidebar_action(&mut self, action: SidebarAction) {
         match action {
-            SidebarAction::Open(s) => self.open_session(&s, false),
-            SidebarAction::OpenSplit(s) => self.open_session(&s, true),
-            SidebarAction::New { cwd, agent: Agent::Claude } => {
+            SidebarAction::Open(s) => self.open_session(&s, false, self.default_account()),
+            SidebarAction::OpenSplit(s) => self.open_session(&s, true, self.default_account()),
+            SidebarAction::OpenAs(s, account) => self.open_session(&s, false, Some(account)),
+            SidebarAction::New { cwd, agent: Agent::Claude, account } => {
                 // El id lo pone `tuterm`: la pestaña queda enlazada a su fila en cuanto aparezca el transcript.
                 let id = sidebar::new_session_id();
-                let argv: Vec<String> = ["claude", "--session-id", &id].map(String::from).to_vec();
-                self.launch(&cwd, &argv, false, (!id.is_empty()).then_some(id.clone()));
+                let argv = crate::accounts::claude_argv(account, &["--session-id", &id]);
+                let pane = self.launch(&cwd, &argv, false, (!id.is_empty()).then_some(id.clone()));
+                self.tag_account(pane, account);
             }
-            SidebarAction::New { cwd, agent: Agent::Codex } => self.launch(&cwd, &["codex".to_string()], false, None),
-            SidebarAction::Shell { cwd } => self.launch(&cwd, &[], false, None),
+            SidebarAction::New { cwd, agent: Agent::Codex, .. } => {
+                self.launch(&cwd, &["codex".to_string()], false, None);
+            }
+            SidebarAction::Shell { cwd } => {
+                self.launch(&cwd, &[], false, None);
+            }
             SidebarAction::AgentMap(s) => self.open_agent_map(s.id),
         }
     }
@@ -862,10 +894,6 @@ impl App {
 
     fn ui(&mut self, ui: &mut egui::Ui) {
         let bg = color(self.config.theme.background);
-        egui::Panel::top("pestanas")
-            .exact_size(30.0)
-            .frame(egui::Frame::NONE.fill(color(self.config.theme.inactive_tab_bg).gamma_multiply(0.6)).inner_margin(egui::Margin::symmetric(6, 2)))
-            .show(ui, |ui| self.tab_bar(ui));
         if self.sidebar_visible {
             let open: HashSet<String> = self.panes.values().filter_map(|p| p.session_id.clone()).collect();
             let fill = ui.visuals().panel_fill;
@@ -882,6 +910,12 @@ impl App {
                 self.sidebar_action(a);
             }
         }
+        // Después de la barra lateral: así las pestañas solo ocupan el ancho de los paneles y la barra
+        // lateral llega hasta arriba.
+        egui::Panel::top("pestanas")
+            .exact_size(30.0)
+            .frame(egui::Frame::NONE.fill(color(self.config.theme.inactive_tab_bg).gamma_multiply(0.6)).inner_margin(egui::Margin::symmetric(6, 2)))
+            .show(ui, |ui| self.tab_bar(ui));
         egui::CentralPanel::default().frame(egui::Frame::NONE.fill(bg)).show(ui, |ui| {
             let area = ui.max_rect();
             self.term_area = area;
