@@ -656,7 +656,7 @@ impl Sidebar {
             self.set_archived(&s.id, !archived);
         } else if response.clicked() {
             self.selected_cwd = Some(s.cwd.clone());
-            if open || !needs_confirm(now, s.last_activity) {
+            if open || !needs_confirm(now, s.last_activity, &status) {
                 action = Some(SidebarAction::Open(s.clone()));
             } else {
                 self.confirm = Some(s.clone());
@@ -1047,9 +1047,10 @@ pub fn older_than(sessions: &[Session], project: &str, days: u64, now: SystemTim
         .collect()
 }
 
-/// Pedir confirmación antes de reanudar una sesión con actividad de hace menos de 2 minutos.
-pub fn needs_confirm(now: SystemTime, last_activity: SystemTime) -> bool {
-    now.duration_since(last_activity).unwrap_or_default() < RECENT
+/// Pedir confirmación antes de reanudar una sesión con actividad de hace menos de 2 minutos,
+/// salvo si está cerrada (`SessionEnd` o PID muerto): entonces ningún proceso la usa.
+pub fn needs_confirm(now: SystemTime, last_activity: SystemTime, status: &Status) -> bool {
+    *status != Status::Closed && now.duration_since(last_activity).unwrap_or_default() < RECENT
 }
 
 /// Id para `claude --session-id`: un UUID v4 que genera el kernel.
@@ -1240,8 +1241,12 @@ mod tests {
     #[test]
     fn confirmar_si_actividad_reciente() {
         let now = SystemTime::now();
-        assert!(needs_confirm(now, now - Duration::from_secs(30)));
-        assert!(!needs_confirm(now, now - Duration::from_secs(5 * 60)));
+        let none = Status::NoData;
+        assert!(needs_confirm(now, now - Duration::from_secs(30), &none));
+        assert!(!needs_confirm(now, now - Duration::from_secs(5 * 60), &none));
+        // Cerrada (SessionEnd o PID muerto): ningún proceso la usa, no hay que preguntar.
+        assert!(!needs_confirm(now, now - Duration::from_secs(30), &Status::Closed));
+        assert!(needs_confirm(now, now - Duration::from_secs(30), &Status::Waiting(WaitReason::YourTurn)));
     }
 
     #[test]
