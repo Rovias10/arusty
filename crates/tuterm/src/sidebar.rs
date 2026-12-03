@@ -5,7 +5,7 @@ use crate::sessions::{Discovery, Roots, Session};
 use crate::store::Store;
 use egui::{Color32, RichText};
 use stats::Agent;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, SystemTime};
@@ -15,6 +15,8 @@ const RECENT: Duration = Duration::from_secs(120);
 const REFRESH: Duration = Duration::from_secs(2);
 /// Grupos abiertos al arrancar; el resto empieza plegado.
 const OPEN_GROUPS: usize = 6;
+/// «Archivar las de más de 5 días» en el menú de cada proyecto.
+const OLD_DAYS: u64 = 5;
 /// Alto de cada fila de la lista, sin el espacio entre filas. Todas miden igual para pintar solo las visibles.
 const ROW_H: f32 = 22.0;
 
@@ -42,6 +44,12 @@ pub struct Sidebar {
     rx: mpsc::Receiver<Vec<Session>>,
     store: Option<Store>,
     archived: HashSet<String>,
+    /// `session_id → alias` puesto por el usuario.
+    aliases: HashMap<String, String>,
+    /// Sesión que se está renombrando y el texto del campo.
+    renaming: Option<(String, String)>,
+    /// El campo de renombrar pide el foco en su primer frame.
+    rename_focus: bool,
     /// Proyectos elegidos en «Proyectos»; vacío, todos.
     shown: HashSet<String>,
     /// La lista muestra las casillas de «Proyectos» en vez de las sesiones.
@@ -93,11 +101,15 @@ impl Sidebar {
         let store = Store::open(&db).map_err(|e| eprintln!("aviso: no se podrá archivar: {e}")).ok();
         let archived = store.as_ref().map(Store::archived).unwrap_or_default();
         let shown = store.as_ref().map(Store::shown_projects).unwrap_or_default();
+        let aliases = store.as_ref().map(Store::aliases).unwrap_or_default();
         Sidebar {
             sessions: vec![],
             rx,
             store,
             archived,
+            aliases,
+            renaming: None,
+            rename_focus: false,
             shown,
             choosing_projects: false,
             query: String::new(),
@@ -131,8 +143,20 @@ impl Sidebar {
         }
     }
 
+    /// Alias de la sesión o, si no tiene, su título.
     pub fn title_of(&self, id: &str) -> Option<&str> {
-        self.sessions.iter().find(|s| s.id == id).map(|s| s.title.as_str())
+        self.sessions.iter().find(|s| s.id == id).map(|s| shown_title(s, &self.aliases))
+    }
+
+    fn set_alias(&mut self, id: &str, alias: &str) {
+        if let Some(store) = &self.store {
+            store.set_alias(id, alias);
+        }
+        match alias.trim() {
+            "" => self.aliases.remove(id),
+            a => self.aliases.insert(id.to_string(), a.to_string()),
+        };
+        self.dirty = true;
     }
 
     fn set_archived(&mut self, id: &str, archived: bool) {
@@ -185,7 +209,7 @@ impl Sidebar {
             let none = HashSet::new();
             let expanded = self.expanded.as_ref().unwrap_or(&none);
             self.items =
-                build_items(&self.sessions, &self.archived, &self.query, self.show_archived, expanded, &self.shown);
+                build_items(&self.sessions, &self.archived, &self.query, self.show_archived, expanded, &self.shown, &self.aliases);
             self.dirty = false;
         }
         let now = SystemTime::now();
@@ -209,6 +233,12 @@ impl Sidebar {
                         response.context_menu(|ui| {
                             if ui.button("Ocultar este proyecto").clicked() {
                                 self.set_shown(project, false);
+                                ui.close();
+                            }
+                            if ui.button(format!("Archivar las de más de {OLD_DAYS} días")).clicked() {
+                                for id in older_than(&self.sessions, project, OLD_DAYS, SystemTime::now()) {
+                                    self.set_archived(&id, true);
+                                }
                                 ui.close();
                             }
                         });
@@ -320,6 +350,21 @@ impl Sidebar {
                 .max_rect(egui::Rect::from_min_max(egui::pos2(rect.min.x + 20.0, rect.min.y), rect.max).shrink2(egui::vec2(2.0, 2.0)))
                 .layout(egui::Layout::right_to_left(egui::Align::Center)),
         );
+        if let Some((_, text)) = self.renaming.as_mut().filter(|(id, _)| *id == s.id) {
+            let edit = row.add(egui::TextEdit::singleline(text).hint_text(&s.title).desired_width(f32::INFINITY));
+            if std::mem::take(&mut self.rename_focus) {
+                edit.request_focus();
+            }
+            // Enter guarda; Esc o un clic fuera cancelan. Un alias igual al título no se guarda.
+            if edit.lost_focus() {
+                let enter = row.input(|i| i.key_pressed(egui::Key::Enter));
+                let (id, text) = self.renaming.take().unwrap_or_default();
+                if enter {
+                    self.set_alias(&id, if text.trim() == s.title { "" } else { &text });
+                }
+            }
+            return None;
+        }
         let mut archive_clicked = false;
         if response.hovered() {
             let label = if self.show_archived { "Recuperar" } else { "Archivar" };
@@ -338,7 +383,7 @@ impl Sidebar {
             };
         }
         row.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-            let title = RichText::new(&s.title);
+            let title = RichText::new(shown_title(s, &self.aliases));
             let title = if open { title.strong() } else { title };
             ui.add(egui::Label::new(title).truncate().selectable(false));
         });
@@ -353,15 +398,31 @@ impl Sidebar {
                 self.confirm = Some(s.clone());
             }
         }
-        let cache_line = s.cache.as_ref().map_or_else(String::new, |c| match c.remaining(now) {
-            Some(left) => format!("\nCaché activa: quedan {} min · contexto {} tokens", left.as_secs().div_ceil(60), tokens(c.context)),
-            None => format!(
-                "\nCaché caducada ({}): reanudarla reescribe ~{} tokens",
-                ago(now, c.last_request + c.ttl),
-                tokens(c.context)
-            ),
-        });
-        response.on_hover_text(format!("{}\n{}{cache_line}", s.title, s.cwd.display())).context_menu(|ui| {
+        // El tooltip solo se construye al pasar el ratón.
+        let tooltip = |ui: &mut egui::Ui| {
+            ui.set_max_width(420.0);
+            let cache_line = s.cache.as_ref().map_or_else(String::new, |c| match c.remaining(now) {
+                Some(left) => format!("\nCaché activa: quedan {} min · contexto {} tokens", left.as_secs().div_ceil(60), tokens(c.context)),
+                None => format!(
+                    "\nCaché caducada ({}): reanudarla reescribe ~{} tokens",
+                    ago(now, c.last_request + c.ttl),
+                    tokens(c.context)
+                ),
+            });
+            ui.add(egui::Label::new(format!("{}\n{}{cache_line}", s.title, s.cwd.display())).wrap());
+            if let Some(p) = &s.preview {
+                ui.separator();
+                ui.weak("Último mensaje:");
+                ui.add(egui::Label::new(p).wrap());
+            }
+        };
+        response.on_hover_ui(tooltip).context_menu(|ui| {
+            if ui.button("Renombrar…").clicked() {
+                let text = self.aliases.get(&s.id).cloned().unwrap_or_else(|| s.title.clone());
+                self.renaming = Some((s.id.clone(), text));
+                self.rename_focus = true;
+                ui.close();
+            }
             if ui.button(if self.show_archived { "Recuperar" } else { "Archivar" }).clicked() {
                 self.set_archived(&s.id, !self.show_archived);
                 ui.close();
@@ -525,11 +586,12 @@ pub fn build_items(
     show_archived: bool,
     expanded: &HashSet<String>,
     shown: &HashSet<String>,
+    aliases: &HashMap<String, String>,
 ) -> Vec<Item> {
     let mut groups: Vec<(&str, Vec<usize>)> = vec![];
     for (i, s) in sessions.iter().enumerate() {
         let hidden = !shown.is_empty() && !shown.contains(&s.project);
-        if hidden || archived.contains(&s.id) != show_archived || !matches_query(s, query) {
+        if hidden || archived.contains(&s.id) != show_archived || !matches_query(s, aliases.get(&s.id).map(String::as_str), query) {
             continue;
         }
         match groups.iter_mut().find(|(p, _)| *p == s.project) {
@@ -549,10 +611,26 @@ pub fn build_items(
     items
 }
 
-/// El buscador compara, sin distinguir mayúsculas, con el título y con el proyecto.
-pub fn matches_query(s: &Session, query: &str) -> bool {
+/// El buscador compara, sin distinguir mayúsculas, con el alias, el título y el proyecto.
+pub fn matches_query(s: &Session, alias: Option<&str>, query: &str) -> bool {
     let q = query.trim().to_lowercase();
-    q.is_empty() || s.title.to_lowercase().contains(&q) || s.project.to_lowercase().contains(&q)
+    let has = |t: &str| t.to_lowercase().contains(&q);
+    q.is_empty() || alias.is_some_and(has) || has(&s.title) || has(&s.project)
+}
+
+/// Alias de la sesión o, si no tiene, su título.
+pub fn shown_title<'a>(s: &'a Session, aliases: &'a HashMap<String, String>) -> &'a str {
+    aliases.get(&s.id).map_or(&s.title, String::as_str)
+}
+
+/// Ids de las sesiones de `project` sin actividad en los últimos `days` días.
+pub fn older_than(sessions: &[Session], project: &str, days: u64, now: SystemTime) -> Vec<String> {
+    let limit = Duration::from_secs(days * 86400);
+    sessions
+        .iter()
+        .filter(|s| s.project == project && now.duration_since(s.last_activity).unwrap_or_default() > limit)
+        .map(|s| s.id.clone())
+        .collect()
 }
 
 /// Pedir confirmación antes de reanudar una sesión con actividad de hace menos de 2 minutos.
@@ -579,6 +657,7 @@ mod tests {
             title: title.into(),
             last_activity: SystemTime::now(),
             cache: None,
+            preview: None,
         }
     }
 
@@ -591,7 +670,7 @@ mod tests {
         let all = vec![named("a1", "uno", "a"), named("b1", "dos", "b"), named("a2", "tres", "a")];
         let none = HashSet::new();
         let expanded: HashSet<String> = ["a".to_string()].into();
-        let items = build_items(&all, &none, "", false, &expanded, &none);
+        let items = build_items(&all, &none, "", false, &expanded, &none, &HashMap::new());
         assert_eq!(items, [Item::Header("a".into(), 2, true), Item::Row(0), Item::Row(2), Item::Header("b".into(), 1, false)]);
     }
 
@@ -600,9 +679,9 @@ mod tests {
         let all = vec![named("a1", "uno", "a"), named("b1", "dos", "b"), named("a2", "tres", "a")];
         let archived: HashSet<String> = ["a1".to_string()].into();
         let none = HashSet::new();
-        assert_eq!(build_items(&all, &archived, "", false, &none, &none), [Item::Header("b".into(), 1, false), Item::Header("a".into(), 1, false)], "el grupo con la sesión visible más reciente va primero");
-        assert_eq!(build_items(&all, &archived, "tres", false, &none, &none), [Item::Header("a".into(), 1, true), Item::Row(2)]);
-        assert_eq!(build_items(&all, &archived, "", true, &none, &none), [Item::Header("a".into(), 1, false)]);
+        assert_eq!(build_items(&all, &archived, "", false, &none, &none, &HashMap::new()), [Item::Header("b".into(), 1, false), Item::Header("a".into(), 1, false)], "el grupo con la sesión visible más reciente va primero");
+        assert_eq!(build_items(&all, &archived, "tres", false, &none, &none, &HashMap::new()), [Item::Header("a".into(), 1, true), Item::Row(2)]);
+        assert_eq!(build_items(&all, &archived, "", true, &none, &none, &HashMap::new()), [Item::Header("a".into(), 1, false)]);
     }
 
     #[test]
@@ -610,9 +689,9 @@ mod tests {
         let all = vec![named("a1", "uno", "a"), named("b1", "dos", "b"), named("c1", "tres", "c")];
         let none = HashSet::new();
         let shown: HashSet<String> = ["a".to_string(), "c".to_string()].into();
-        let items = build_items(&all, &none, "", false, &none, &shown);
+        let items = build_items(&all, &none, "", false, &none, &shown, &HashMap::new());
         assert_eq!(items, [Item::Header("a".into(), 1, false), Item::Header("c".into(), 1, false)]);
-        let items = build_items(&all, &none, "dos", false, &none, &shown);
+        let items = build_items(&all, &none, "dos", false, &none, &shown, &HashMap::new());
         assert!(items.is_empty(), "la búsqueda tampoco enseña proyectos ocultos");
     }
 
@@ -631,11 +710,34 @@ mod tests {
     #[test]
     fn buscador_por_titulo_y_proyecto() {
         let s = session("Métricas de conversión", "mi-proyecto");
-        assert!(matches_query(&s, ""));
-        assert!(matches_query(&s, "MI-PROYECTO"));
-        assert!(matches_query(&s, "métricas"));
-        assert!(matches_query(&s, "MÉTRICAS"));
-        assert!(!matches_query(&s, "shopify"));
+        assert!(matches_query(&s, None, ""));
+        assert!(matches_query(&s, None, "MI-PROYECTO"));
+        assert!(matches_query(&s, None, "métricas"));
+        assert!(matches_query(&s, None, "MÉTRICAS"));
+        assert!(!matches_query(&s, None, "shopify"));
+    }
+
+    #[test]
+    fn alias_sustituye_al_titulo_y_se_busca() {
+        let s = named("a1", "título original", "p");
+        let aliases: HashMap<String, String> = [("a1".to_string(), "Mi alias".to_string())].into();
+        assert_eq!(shown_title(&s, &aliases), "Mi alias");
+        assert_eq!(shown_title(&s, &HashMap::new()), "título original");
+        assert!(matches_query(&s, Some("Mi alias"), "ALIAS"));
+        assert!(matches_query(&s, Some("Mi alias"), "original"), "el título original también se busca");
+        assert!(!matches_query(&s, None, "alias"));
+        let all = vec![s, named("b1", "otra", "p")];
+        let none = HashSet::new();
+        assert_eq!(build_items(&all, &none, "mi alias", false, &none, &none, &aliases), [Item::Header("p".into(), 1, true), Item::Row(0)]);
+    }
+
+    #[test]
+    fn sesiones_de_mas_de_n_dias_de_un_proyecto() {
+        let now = SystemTime::now();
+        let at = |id: &str, project: &str, days: u64| Session { last_activity: now - Duration::from_secs(days * 86400 + 60), ..named(id, "t", project) };
+        let all = vec![at("nueva", "a", 1), at("vieja", "a", 6), at("otra", "b", 9), at("justo", "a", 5), at("antigua", "a", 30)];
+        assert_eq!(older_than(&all, "a", 5, now), ["vieja", "justo", "antigua"]);
+        assert!(older_than(&all, "c", 5, now).is_empty());
     }
 
     #[test]
