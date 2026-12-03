@@ -1,0 +1,143 @@
+#!/usr/bin/env bash
+# Simula los hooks de Claude Code y Codex contra una instancia aislada de Óxido y comprueba el estado
+# en vivo de cada fila de la tabla de estados. Uso: scripts/simular-hooks.sh [caso…]
+# Casos: permiso-oxido permiso-fuera esc subagentes stop-fondo clear compactar codex (sin argumentos: todos).
+# Imprime OK o FALLO por caso y sale con 1 si alguno falla. Solo mata el PID de la instancia que lanza.
+set -u
+cd "$(dirname "$0")/.."
+ROOT=$PWD
+OXIDO=$ROOT/target/release/oxido
+BASE=/tmp/claude-1000/oxido-prueba
+RT=/tmp/claude-1000/rt
+LOG=$BASE/oxido.log
+# probar.sh usa wayland-0 por defecto; en esta máquina el socket es wayland-1.
+export WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-/run/user/$(id -u)/wayland-1}
+mkdir -p "$BASE/cache"
+
+rm -f "$RT/oxido.sock"
+OXIDO_SCREENSHOT=$BASE/sim.ppm:90000 scripts/probar.sh -e sh -c 'sleep 600' >/dev/null &
+PID=$!
+trap 'kill "$PID" 2>/dev/null' EXIT
+
+for _ in $(seq 100); do
+  [ -S "$RT/oxido.sock" ] && break
+  kill -0 "$PID" 2>/dev/null || { echo "Óxido se cerró al arrancar; mira $LOG"; exit 1; }
+  sleep 0.1
+done
+[ -S "$RT/oxido.sock" ] || { echo "Óxido no abrió $RT/oxido.sock en 10 s"; exit 1; }
+
+# Envía el JSON a `oxido hook <agente>` con el entorno de la instancia de prueba. El hook no puede
+# escribir nada ni salir con error. La pausa deja que Óxido procese el evento antes de leer el registro.
+hook() {
+  local out rc
+  out=$(printf '%s' "$2" | env XDG_RUNTIME_DIR=$RT XDG_CACHE_HOME=$BASE/cache "$OXIDO" hook "$1" 2>&1)
+  rc=$?
+  if [ -n "$out" ] || [ $rc -ne 0 ]; then
+    echo "  el hook escribió ${#out} bytes y salió con $rc: $out"
+    return 1
+  fi
+  sleep 0.15
+}
+
+# Última etiqueta de estado de una sesión en el registro, o vacío.
+ultimo() {
+  grep -a "^live: $1 " "$LOG" | tail -1 | sed -n 's/^live: [^ ]* .* -> \(.*\) ([^()]*)$/\1/p'
+}
+
+# espera <sesión> <patrón> <ms>: sondea cada 100 ms hasta que el estado actual case con el patrón
+# (glob: `corriendo` exacto, `corriendo*`, `permiso:*`).
+espera() {
+  local fin=$(( $(date +%s%N) / 1000000 + $3 )) ahora
+  while :; do
+    ahora=$(ultimo "$1")
+    # shellcheck disable=SC2254
+    case "$ahora" in $2) return 0 ;; esac
+    [ $(( $(date +%s%N) / 1000000 )) -ge $fin ] && break
+    sleep 0.1
+  done
+  echo "  esperaba '$2' en '$1' y el estado es '${ahora:-sin registro}'"
+  return 1
+}
+
+# ev <evento> [campos JSON]: cuerpo de un hook de la sesión $S.
+ev() {
+  printf '{"session_id":"%s","cwd":"/tmp","hook_event_name":"%s"%s}' "$S" "$1" "${2:+,$2}"
+}
+herramienta() { ev PreToolUse "\"tool_name\":\"$1\"${2:+,$2}"; }
+permiso() { ev Notification '"notification_type":"permission_prompt","message":"Claude needs your permission"'; }
+
+caso_permiso_oxido() {
+  hook claude "$(herramienta Bash)" && hook claude "$(permiso)" && espera "$S" 'permiso:*' 2000 || return 1
+  echo "  la tecla que concede el permiso se prueba a mano y con fila1_permiso_concedido_desde_oxido"
+}
+
+caso_permiso_fuera() {
+  hook claude "$(herramienta Bash)" && hook claude "$(permiso)" || return 1
+  sleep 2
+  espera "$S" 'permiso:*' 500 || return 1
+  hook claude "$(ev PostToolUse '"tool_name":"Bash"')" && espera "$S" corriendo 2000
+}
+
+caso_esc() {
+  local t=$BASE/t-esc.jsonl
+  echo '{"type":"assistant","message":{"content":"hola"}}' >"$t"
+  hook claude "$(herramienta Bash "\"transcript_path\":\"$t\"")" || return 1
+  hook claude "$(ev Notification "\"notification_type\":\"permission_prompt\",\"message\":\"Claude needs your permission\",\"transcript_path\":\"$t\"")" || return 1
+  sleep 0.2
+  echo '{"type":"user","message":{"role":"user","content":[{"type":"text","text":"[Request interrupted by user for tool use]"}]}}' >>"$t"
+  espera "$S" tu-turno 1500
+}
+
+caso_subagentes() {
+  hook claude "$(herramienta Agent)" && espera "$S" 'corriendo*' 1000 || return 1
+  hook claude "$(ev SubagentStart '"agent_id":"a1","agent_type":"general-purpose"')" && espera "$S" 'corriendo*' 1000 || return 1
+  hook claude "$(ev SubagentStart '"agent_id":"a2","agent_type":"general-purpose"')" && espera "$S" 'corriendo*' 1000 || return 1
+  hook claude "$(herramienta Read '"agent_id":"a1","agent_type":"general-purpose"')" && espera "$S" 'corriendo*' 1000 || return 1
+  hook claude "$(ev SubagentStop '"agent_id":"a1","agent_type":"general-purpose"')" && espera "$S" 'corriendo*' 1000
+}
+
+caso_stop_fondo() {
+  hook claude "$(ev UserPromptSubmit)" || return 1
+  hook claude "$(ev SubagentStart '"agent_id":"a1","agent_type":"general-purpose"')" || return 1
+  hook claude "$(ev Stop)" && espera "$S" tu-turno 1000 || return 1
+  hook claude "$(herramienta Read '"agent_id":"a1","agent_type":"general-purpose"')" || return 1
+  hook claude "$(ev SubagentStop '"agent_id":"a1","agent_type":"general-purpose"')" && espera "$S" tu-turno 1000
+}
+
+caso_clear() {
+  local a=sim-clear-a-$$ b=sim-clear-b-$$
+  printf '{"session_id":"%s","cwd":"/tmp","hook_event_name":"SessionStart","source":"startup"}' "$a" >"$BASE/clear-a.json"
+  printf '{"session_id":"%s","cwd":"/tmp","hook_event_name":"SessionStart","source":"clear"}' "$b" >"$BASE/clear-b.json"
+  # `is_agent` reconoce el proceso por el nombre de argv[0]. El `true` final evita que bash sustituya
+  # el proceso por `sleep`, que ya no se llamaría `claude`.
+  local h="env XDG_RUNTIME_DIR=$RT XDG_CACHE_HOME=$BASE/cache $OXIDO hook claude"
+  bash -c "exec -a claude bash -c '$h <$BASE/clear-a.json; sleep 0.5; $h <$BASE/clear-b.json; sleep 3; true'" &
+  espera "$a" 'cerrada' 3000 && espera "$b" tu-turno 3000
+}
+
+caso_compactar() {
+  hook claude "$(ev UserPromptSubmit)" || return 1
+  hook claude "$(ev PreCompact '"trigger":"auto"')" && espera "$S" corriendo:compactando 1000 || return 1
+  hook claude "$(ev SessionStart '"source":"compact"')" && espera "$S" corriendo 1000 || return 1
+  hook claude "$(herramienta Edit)" && espera "$S" corriendo:Edit 1000
+}
+
+caso_codex() {
+  hook codex "$(ev SessionStart)" && espera "$S" tu-turno 1000 || return 1
+  hook codex "$(ev UserPromptSubmit)" && espera "$S" corriendo 1000 || return 1
+  hook codex "$(ev PermissionRequest '"tool_name":"shell"')" && espera "$S" permiso:shell 1000 || return 1
+  hook codex "$(ev PostToolUse '"tool_name":"shell"')" && espera "$S" corriendo 1000 || return 1
+  hook codex "$(ev Stop)" && espera "$S" tu-turno 1000
+}
+
+CASOS=("$@")
+[ ${#CASOS[@]} -eq 0 ] && CASOS=(permiso-oxido permiso-fuera esc subagentes stop-fondo clear compactar codex)
+fallos=0
+for c in "${CASOS[@]}"; do
+  S=sim-$c-$$
+  if ! declare -F "caso_${c//-/_}" >/dev/null; then
+    echo "FALLO $c: caso desconocido"; fallos=1; continue
+  fi
+  if "caso_${c//-/_}"; then echo "OK $c"; else echo "FALLO $c"; fallos=1; fi
+done
+exit $fallos
