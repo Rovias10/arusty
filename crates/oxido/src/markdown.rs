@@ -102,12 +102,14 @@ pub fn parse(text: &str) -> Vec<Block> {
                     });
                 }
                 Tag::CodeBlock(kind) => {
+                    st.flush_text(); // en un ítem ajustado, su texto sale antes que el código
                     let lang = match kind {
                         CodeBlockKind::Fenced(info) => info.split_whitespace().next().unwrap_or("").to_string(),
                         CodeBlockKind::Indented => String::new(),
                     };
                     st.code = Some((lang, String::new()));
                 }
+                Tag::Table(_) => st.flush_text(),
                 Tag::TableRow => st.row.clear(),
                 _ => {}
             },
@@ -152,7 +154,10 @@ pub fn parse(text: &str) -> Vec<Block> {
             Event::Code(t) => st.text(&t, true),
             Event::SoftBreak => st.text(" ", false),
             Event::HardBreak => st.text("\n", false),
-            Event::Rule => st.out.push(Block::Rule),
+            Event::Rule => {
+                st.flush_text();
+                st.out.push(Block::Rule);
+            }
             Event::TaskListMarker(done) => st.marker = Some(if done { "☑" } else { "☐" }.to_string()),
             // HTML (en bloque o en línea), notas y fórmulas: se descartan.
             _ => {}
@@ -234,6 +239,56 @@ mod tests {
         let t = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/superpowers/plans/2026-12-03-estado-en-vivo.md")).unwrap();
         let b = parse(&t);
         assert!(matches!(b.first(), Some(Block::Heading(1, _))));
+    }
+
+    #[test]
+    fn codigo_dentro_de_item_ajustado() {
+        let b = parse("- texto
+  ```rust
+  let x;
+  ```
+- solo
+
+  ```
+  y
+  ```
+");
+        assert_eq!(b.len(), 4, "{b:?}");
+        assert!(matches!(&b[0], Block::Item { marker, spans, .. } if marker == "•" && plain(spans) == "texto"));
+        assert!(matches!(&b[1], Block::Code { lang, .. } if lang == "rust"));
+        assert!(matches!(&b[2], Block::Item { spans, .. } if plain(spans) == "solo"));
+        assert!(matches!(&b[3], Block::Code { .. }));
+        assert_eq!(b.iter().filter(|x| matches!(x, Block::Item { spans, .. } if spans.is_empty())).count(), 0);
+        // Un ítem que solo contiene código: viñeta vacía y después el código, sin un segundo ítem.
+        let b = parse("- ```
+  y
+  ```
+");
+        assert!(matches!(&b[0], Block::Item { marker, spans, .. } if marker == "•" && spans.is_empty()));
+        assert!(matches!(&b[1], Block::Code { .. }));
+        assert_eq!(b.len(), 2, "{b:?}");
+    }
+
+    #[test]
+    fn salto_duro() {
+        let b = parse("a  
+b
+");
+        assert!(matches!(&b[0], Block::Para(s) if plain(s) == "a\nb"));
+    }
+
+    #[test]
+    fn lista_ordenada_desde_3() {
+        let b = parse("3. a\n4. b\n");
+        assert!(matches!(&b[0], Block::Item { marker, .. } if marker == "3."));
+        assert!(matches!(&b[1], Block::Item { marker, .. } if marker == "4."));
+    }
+
+    #[test]
+    fn enlace_en_celda_de_tabla() {
+        let b = parse("| a |\n|---|\n| [x](https://y) |\n");
+        let Block::Table { rows, .. } = &b[0] else { panic!("{b:?}") };
+        assert_eq!(rows[0][0][0].link.as_deref(), Some("https://y"));
     }
 
     #[test]
