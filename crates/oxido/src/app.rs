@@ -34,6 +34,8 @@ pub enum UserEvent {
     Pane(PaneEvent),
     /// La barra lateral tiene una lista de sesiones nueva.
     Sessions,
+    /// Evento de un hook de Claude Code o de Codex, recibido por el socket.
+    Hook(crate::live::HookEvent),
 }
 
 struct Gfx {
@@ -88,6 +90,10 @@ pub struct App {
     profile: crate::profile::Profile,
     /// Redibujo diferido que pidió egui (por ejemplo, la cuenta atrás de la caché en la barra lateral).
     next_repaint: Option<Instant>,
+    /// Estado en vivo de las sesiones (pieza 3).
+    pub live: crate::live::LiveStates,
+    /// Próxima comprobación de PID vivos y de interrupciones.
+    next_live_check: Instant,
     /// Tiempos de la barra lateral, de los paneles y del mapa de agentes en el frame en curso, para el perfil.
     stage_ms: [f32; 3],
     /// Ajustes del menú «Apariencia» (tabla `settings`). `None` si la base de datos no se abrió.
@@ -172,6 +178,8 @@ pub fn run(mut config: Config, first_command: Vec<String>, db: PathBuf) -> Resul
         db,
         profile,
         next_repaint: None,
+        live: crate::live::LiveStates::default(),
+        next_live_check: Instant::now(),
         stage_ms: [0.0; 3],
         settings,
         font_families: vec![],
@@ -1159,6 +1167,64 @@ impl App {
         self.gfx = Some(g);
     }
 
+    /// Escucha el socket de los hooks en un hilo y manda cada evento al bucle principal.
+    fn listen_hooks(&self) {
+        use std::io::BufRead;
+        use std::os::unix::net::{UnixListener, UnixStream};
+        let path = crate::live::socket_path();
+        // Un socket que queda de un Óxido que se cerró mal: si nadie contesta, se borra.
+        if path.exists() && UnixStream::connect(&path).is_err() {
+            let _ = std::fs::remove_file(&path);
+        }
+        let listener = match UnixListener::bind(&path) {
+            Ok(l) => l,
+            Err(e) => {
+                eprintln!("aviso: sin estado en vivo ({}: {e}); ¿hay otro Óxido abierto?", path.display());
+                return;
+            }
+        };
+        let proxy = Mutex::new(self.proxy.clone());
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+                for line in std::io::BufReader::new(stream).lines().map_while(Result::ok) {
+                    if let Ok(e) = serde_json::from_str::<crate::live::HookEvent>(&line) {
+                        let _ = proxy.lock().map(|p| p.send_event(UserEvent::Hook(e)));
+                    }
+                }
+            }
+        });
+    }
+
+    /// Aplica un evento de hook y, si su agente corre dentro de un panel, enlaza ese panel con la sesión
+    /// (también tras `/clear`, que cambia de sesión en el mismo proceso).
+    fn on_hook(&mut self, e: crate::live::HookEvent) {
+        self.live.apply(&e);
+        if let Some(pid) = e.pid {
+            let proc_root = Path::new("/proc");
+            for pane in self.panes.values_mut() {
+                if crate::live::descends_from(pid, pane.child_pid, proc_root) {
+                    pane.session_id = Some(e.session.clone());
+                }
+            }
+        }
+        self.redraw();
+    }
+
+    /// Cierra las sesiones cuyo proceso murió y pasa a «tu turno» las interrumpidas con Esc.
+    /// Devuelve `true` si cambió algún estado.
+    fn check_live(&mut self) -> bool {
+        let mut changed = self.live.check_pids(|p| Path::new(&format!("/proc/{p}")).exists());
+        for session in self.live.running_sessions() {
+            let tail = self.live.transcript_of(&session).and_then(|t| crate::live::read_tail(Path::new(t)));
+            if tail.as_deref().is_some_and(crate::live::interrupted) {
+                self.live.mark_interrupted(&session);
+                changed = true;
+            }
+        }
+        changed
+    }
+
     /// El ratón está sobre los paneles y no sobre una ventana o menú de egui.
     fn over_term(&self) -> bool {
         let Some(g) = &self.gfx else { return false };
@@ -1246,19 +1312,25 @@ impl App {
 impl ApplicationHandler<UserEvent> for App {
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
         use winit::event_loop::ControlFlow;
-        match self.next_repaint {
-            Some(t) if t <= Instant::now() => {
-                self.next_repaint = None;
+        let now = Instant::now();
+        if now >= self.next_live_check {
+            self.next_live_check = now + Duration::from_secs(2);
+            if self.check_live() {
                 self.redraw();
-                el.set_control_flow(ControlFlow::Wait);
             }
-            Some(t) => el.set_control_flow(ControlFlow::WaitUntil(t)),
-            None => el.set_control_flow(ControlFlow::Wait),
         }
+        if self.next_repaint.is_some_and(|t| t <= now) {
+            self.next_repaint = None;
+            self.redraw();
+        }
+        let wake = self.next_repaint.map_or(self.next_live_check, |t| t.min(self.next_live_check));
+        el.set_control_flow(ControlFlow::WaitUntil(wake));
     }
 
     fn exiting(&mut self, _: &ActiveEventLoop) {
         self.profile.report();
+        // Sin este socket, los hooks no esperan a nadie; el próximo Óxido lo vuelve a crear.
+        let _ = std::fs::remove_file(crate::live::socket_path());
     }
 
     fn resumed(&mut self, el: &ActiveEventLoop) {
@@ -1270,6 +1342,8 @@ impl ApplicationHandler<UserEvent> for App {
             el.exit();
             return;
         }
+        self.live.load_dir(&crate::live::state_dir());
+        self.listen_hooks();
         let proxy = Mutex::new(self.proxy.clone());
         self.sidebar = Some(Sidebar::new(self.db.clone(), move || {
             let _ = proxy.lock().map(|p| p.send_event(UserEvent::Sessions));
@@ -1299,6 +1373,7 @@ impl ApplicationHandler<UserEvent> for App {
         let event = match event {
             UserEvent::Pane(e) => e,
             UserEvent::Sessions => return self.redraw(),
+            UserEvent::Hook(e) => return self.on_hook(e),
         };
         if std::env::var_os("OXIDO_DEBUG_FRAMES").is_some() {
             eprintln!("evento: {event:?}");

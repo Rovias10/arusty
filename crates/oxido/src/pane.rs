@@ -94,6 +94,8 @@ pub struct Pane {
     pub title: String,
     /// Nombre del programa, para la pestaña cuando no hay título.
     pub label: String,
+    /// PID del proceso que lanzó el panel. Un evento de hook es de este panel si su agente desciende de él.
+    pub child_pid: u32,
     /// Cuenta de `cswap` con la que corre (nombre corto), para la pestaña. `None`: la global.
     pub account: Option<String>,
     /// Directorio donde se lanzó. Las pestañas y divisiones nuevas arrancan aquí.
@@ -167,12 +169,13 @@ impl Pane {
             env: HashMap::from([("TERM".into(), "xterm-256color".into()), ("COLORTERM".into(), "truecolor".into())]),
         };
         let pty = tty::new(&options, window_size(cols, rows, cell_px), id)?;
+        let child_pid = pty.child().id();
         let event_loop = EventLoop::new(term.clone(), listener.clone(), pty, true, false)?;
         let tx = event_loop.channel();
         let _ = listener.pty.set(tx.clone());
         event_loop.spawn();
         let colors = listener.colors.clone();
-        Ok(Pane { term, session_id: None, title: String::new(), label, account: None, cwd: cwd.to_path_buf(), pty: tx, colors })
+        Ok(Pane { child_pid, term, session_id: None, title: String::new(), label, account: None, cwd: cwd.to_path_buf(), pty: tx, colors })
     }
 
     /// Cambia los colores con los que el panel responde a OSC 10/11/12 y a OSC 4.
