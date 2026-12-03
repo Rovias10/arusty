@@ -618,14 +618,14 @@ impl App {
                 }
                 let Some((id, rect)) = self.pane_at(pos) else { return };
                 // `Ctrl+clic` en un enlace lo abre, también con el informe de ratón del programa activo:
-                // un fichero en el visor (con `Shift`, su carpeta) y una URL en el navegador.
+                // un fichero en el visor (con `Shift`, su carpeta con él seleccionado) y una URL en el navegador.
                 if self.mods.ctrl
                     && let Some(target) = self.link_at(pos)
                 {
                     match target {
                         links::Target::File { path, .. } if self.mods.shift => links::show_in_folder(path),
-                        // Una carpeta no cabe en el visor: se enseña en el gestor de ficheros.
-                        links::Target::File { path, .. } if path.is_dir() => links::show_in_folder(path),
+                        // Una carpeta no cabe en el visor: se abre ella misma en el gestor de ficheros.
+                        links::Target::File { path, .. } if path.is_dir() => links::open_folder(path),
                         links::Target::File { path, line, .. } => self.open_viewer(path, line),
                         url => links::open(url, self.config.editor.clone()),
                     }

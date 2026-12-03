@@ -180,6 +180,15 @@ pub fn show_in_folder(path: PathBuf) {
     });
 }
 
+/// Plantilla que abre una carpeta en el gestor de ficheros. Va fija: ni el `editor` de `config.toml`
+/// ni `code -g` deben recibir una carpeta.
+const OPEN_FOLDER: &str = "xdg-open {path}";
+
+/// Abre la carpeta `path` en el gestor de ficheros, en un hilo aparte.
+pub fn open_folder(path: PathBuf) {
+    open(Target::File { path, line: None, col: None }, Some(OPEN_FOLDER.into()));
+}
+
 /// Ejecuta `argv` sin entrada ni salida, en su propio grupo de procesos, y espera a que acabe para
 /// no dejar zombis. Devuelve `true` si salió con 0.
 fn run(argv: &[String]) -> bool {
@@ -237,6 +246,12 @@ mod tests {
 
     fn file(rel: &str, line: Option<u32>, col: Option<u32>) -> Target {
         Target::File { path: root().join(rel), line, col }
+    }
+
+    #[test]
+    fn una_carpeta_se_abre_con_xdg_open_aunque_haya_editor() {
+        let dir = Target::File { path: "/tmp/mi carpeta".into(), line: None, col: None };
+        assert_eq!(command(&dir, Some(OPEN_FOLDER), true), ["xdg-open", "/tmp/mi carpeta"]);
     }
 
     #[test]
