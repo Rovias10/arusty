@@ -1,4 +1,5 @@
-//! Resaltado de sintaxis del visor con syntect (solo el analizador, sin sus temas):
+//! Resaltado de sintaxis del visor con syntect (solo el analizador, sin sus temas) y las
+//! sintaxis de `two-face` (las de bat: incluyen TypeScript, TSX, TOML y Dockerfile):
 //! cada tramo de una línea recibe un `Tok` y `color` lo traduce a un color ANSI del tema.
 // El panel del visor (tarea 6) todavía no usa este módulo.
 #![allow(dead_code)]
@@ -29,9 +30,9 @@ pub struct Highlighter {
 }
 
 impl Highlighter {
-    /// Carga las sintaxis incluidas en syntect. Es caro: se llama en un hilo.
+    /// Carga las sintaxis de `two-face`. Es caro: se llama en un hilo.
     pub fn load() -> Highlighter {
-        Highlighter { set: SyntaxSet::load_defaults_newlines() }
+        Highlighter { set: two_face::syntax::extra_newlines() }
     }
 
     /// Tramos (rango de bytes dentro de la línea, sin el salto de línea) de cada línea de `text`.
@@ -39,16 +40,16 @@ impl Highlighter {
     /// Sin sintaxis, cada línea no vacía es un solo tramo `Plain`.
     pub fn lines(&self, text: &str, path: &Path) -> Vec<Vec<(Range<usize>, Tok)>> {
         let Some(syntax) = self.syntax(text, path) else {
-            return text.lines().map(|l| if l.is_empty() { vec![] } else { vec![(0..l.len(), Tok::Plain)] }).collect();
+            return LinesWithEndings::from(text).map(|l| plano(trim_eol(l).len())).collect();
         };
         let mut state = ParseState::new(syntax);
         let mut stack = ScopeStack::new();
         let mut out = Vec::new();
         for line in LinesWithEndings::from(text) {
-            let len = line.trim_end_matches(['\n', '\r']).len();
+            let len = trim_eol(line).len();
             let mut spans: Vec<(Range<usize>, Tok)> = Vec::new();
             let Ok(ops) = state.parse_line(line, &self.set) else {
-                out.push(if len == 0 { vec![] } else { vec![(0..len, Tok::Plain)] });
+                out.push(plano(len));
                 continue;
             };
             let mut start = 0;
@@ -72,9 +73,18 @@ impl Highlighter {
     }
 
     fn syntax(&self, text: &str, path: &Path) -> Option<&SyntaxReference> {
-        let by_ext = path.extension().and_then(|e| e.to_str()).and_then(|e| self.set.find_syntax_by_extension(e));
-        by_ext.or_else(|| self.set.find_syntax_by_first_line(text.lines().next().unwrap_or("")))
+        // Sin extensión (`Makefile`, `Dockerfile`) se busca por el nombre completo.
+        let by_name = path.extension().or_else(|| path.file_name()).and_then(|e| e.to_str());
+        by_name.and_then(|e| self.set.find_syntax_by_extension(e)).or_else(|| self.set.find_syntax_by_first_line(text.lines().next().unwrap_or("")))
     }
+}
+
+fn trim_eol(line: &str) -> &str {
+    line.trim_end_matches(['\n', '\r'])
+}
+
+fn plano(len: usize) -> Vec<(Range<usize>, Tok)> {
+    if len == 0 { vec![] } else { vec![(0..len, Tok::Plain)] }
 }
 
 /// Categoría de la pila: el ámbito más interno con categoría. La puntuación solo cuenta si no hay
@@ -97,7 +107,7 @@ fn scope_name(scope: &Scope) -> String {
 
 /// Categoría de un ámbito de syntect (`comment.line.rust`, `keyword.control`…).
 pub fn tok_of(scope: &str) -> Tok {
-    const TABLA: [(&str, Tok); 11] = [
+    const TABLA: &[(&str, Tok)] = &[
         ("comment", Tok::Comment),
         ("string", Tok::String),
         ("constant.numeric", Tok::Number),
@@ -108,7 +118,6 @@ pub fn tok_of(scope: &str) -> Tok {
         ("entity.name.function", Tok::Function),
         ("support.function", Tok::Function),
         ("punctuation", Tok::Punct),
-        ("", Tok::Plain),
     ];
     TABLA
         .iter()
@@ -151,6 +160,38 @@ mod tests {
     fn shebang_elige_sintaxis() {
         let l = Highlighter::load().lines("#!/bin/sh\necho 1 # x", Path::new("script"));
         assert!(l[1].iter().any(|(_, t)| *t == Tok::Comment), "{:?}", l[1]);
+    }
+
+    fn hay_token(texto: &str, ruta: &str) -> bool {
+        let l = Highlighter::load().lines(texto, Path::new(ruta));
+        l.iter().flatten().any(|(_, t)| *t != Tok::Plain)
+    }
+
+    #[test]
+    fn sintaxis_de_two_face() {
+        assert!(hay_token("const x: number = 1;\n", "a.ts"));
+        assert!(hay_token("const x = <div>{1}</div>;\n", "a.tsx"));
+        assert!(hay_token("[a]\nb = \"c\" # d\n", "Cargo.toml"));
+        assert!(hay_token("FROM rust:1\n# x\n", "Dockerfile"));
+        assert!(hay_token("all:\n\techo hola # x\n", "Makefile"));
+    }
+
+    #[test]
+    fn rangos_en_limites_de_caracter_y_contiguos() {
+        let texto = "let s = \"año\"; // ñandú\r\nfn ñ() {}\r\n\r\nx";
+        for ruta in ["x.rs", "x.zzz"] {
+            let l = Highlighter::load().lines(texto, Path::new(ruta));
+            assert_eq!(l.len(), 4, "{ruta}");
+            for (linea, tramos) in texto.lines().zip(&l) {
+                let mut fin = 0;
+                for (r, _) in tramos {
+                    assert_eq!(r.start, fin, "{ruta}: hueco en {tramos:?}");
+                    assert!(linea.is_char_boundary(r.start) && linea.is_char_boundary(r.end), "{ruta}");
+                    fin = r.end;
+                }
+                assert_eq!(fin, linea.len(), "{ruta}: no cubre {linea:?}");
+            }
+        }
     }
 
     #[test]
