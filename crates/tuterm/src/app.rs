@@ -81,6 +81,9 @@ pub struct App {
     pub sidebar_visible: bool,
     sidebar: Option<Sidebar>,
     db: PathBuf,
+    profile: crate::profile::Profile,
+    /// Tiempos de la barra lateral y de los paneles en el frame en curso, para el perfil.
+    stage_ms: [f32; 2],
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -126,9 +129,12 @@ pub fn run(config: Config, first_command: Vec<String>, db: PathBuf) -> Result<()
         drag: Drag::None,
         last_click: (Instant::now(), Pos2::ZERO, 0),
         wheel: 0.0,
-        sidebar_visible: true,
+        // Medición: `TUTERM_SIDEBAR=0` arranca con la barra lateral oculta.
+        sidebar_visible: std::env::var("TUTERM_SIDEBAR").map_or(true, |v| v != "0"),
         sidebar: None,
         db,
+        profile: crate::profile::Profile::new(),
+        stage_ms: [0.0; 2],
     };
     if let Some(spec) = std::env::var_os("TUTERM_SCREENSHOT") {
         let spec = spec.to_string_lossy().into_owned();
@@ -657,12 +663,14 @@ impl App {
             let open: HashSet<String> = self.panes.values().filter_map(|p| p.session_id.clone()).collect();
             let fill = color(self.config.theme.background).gamma_multiply(0.75);
             let mut action = None;
+            let t = Instant::now();
             if let Some(sb) = self.sidebar.as_mut() {
                 egui::Panel::left("sesiones")
                     .exact_size(270.0)
                     .frame(egui::Frame::NONE.fill(fill).inner_margin(egui::Margin::symmetric(8, 4)))
                     .show(ui, |ui| action = sb.ui(ui, &open));
             }
+            self.stage_ms[0] = crate::profile::ms(t);
             if let Some(a) = action {
                 self.sidebar_action(a);
             }
@@ -670,7 +678,9 @@ impl App {
         egui::CentralPanel::default().frame(egui::Frame::NONE.fill(bg)).show(ui, |ui| {
             let area = ui.max_rect();
             self.term_area = area;
+            let t = Instant::now();
             self.paint_tab(ui, area);
+            self.stage_ms[1] = crate::profile::ms(t);
         });
     }
 
@@ -765,10 +775,17 @@ impl App {
     fn frame(&mut self) {
         let Some(mut g) = self.gfx.take() else { return };
         let raw = g.egui_state.take_egui_input(&g.window);
+        let t_frame = Instant::now();
         let out = g.egui.clone().run_ui(raw, |ui| self.ui(ui));
+        let t_ui = crate::profile::ms(t_frame);
+        let t = Instant::now();
         g.egui_state.handle_platform_output(&g.window, out.platform_output);
         let ppp = out.pixels_per_point;
         let prims = g.egui.tessellate(out.shapes, ppp);
+        let t_tess = crate::profile::ms(t);
+        let mut t_prep = 0.0;
+        let t = Instant::now();
+        let _ = t_prep;
         let screen = egui_wgpu::ScreenDescriptor {
             size_in_pixels: [g.surface_config.width, g.surface_config.height],
             pixels_per_point: ppp,
@@ -779,7 +796,9 @@ impl App {
             }
         }
 
-        let frame = match g.surface.get_current_texture() {
+        let got = g.surface.get_current_texture();
+        let t_wait = crate::profile::ms(t);
+        let frame = match got {
             wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => Some(f),
             _ => {
                 g.surface.configure(&g.device, &g.surface_config);
@@ -791,7 +810,9 @@ impl App {
         if let Some(frame) = frame {
             let view = frame.texture.create_view(&Default::default());
             let mut enc = g.device.create_command_encoder(&Default::default());
+            let t = Instant::now();
             let mut cmds = g.renderer.update_buffers(&g.device, &g.queue, &mut enc, &prims, &screen);
+            t_prep = crate::profile::ms(t);
             let [r, gr, b] = self.config.theme.background.map(|v| v as f64 / 255.0);
             let offscreen = capture.as_ref().map(|_| {
                 g.device.create_texture(&wgpu::TextureDescriptor {
@@ -825,6 +846,12 @@ impl App {
             cmds.push(enc.finish());
             g.queue.submit(cmds);
             g.queue.present(frame);
+            let [sb, panes] = self.stage_ms;
+            use std::sync::atomic::Ordering::Relaxed;
+            let shape = crate::render::SHAPE_US.swap(0, Relaxed) as f32 / 1000.0;
+            let glyphon = crate::render::PREPARE_US.swap(0, Relaxed) as f32 / 1000.0;
+            let rows = crate::render::ROWS_SHAPED.swap(0, Relaxed) as f32;
+            self.profile.frame([sb, panes, t_ui, t_tess, t_prep, shape, glyphon, rows, t_wait, crate::profile::ms(t_frame)]);
             if let (Some(path), Some(tex)) = (capture, offscreen) {
                 save_ppm(&g.device, &g.queue, &tex, g.surface_config.format, &path);
                 self.exit_requested = true;
@@ -928,6 +955,10 @@ impl App {
 }
 
 impl ApplicationHandler<UserEvent> for App {
+    fn exiting(&mut self, _: &ActiveEventLoop) {
+        self.profile.report();
+    }
+
     fn resumed(&mut self, el: &ActiveEventLoop) {
         if self.gfx.is_some() {
             return;
@@ -967,7 +998,10 @@ impl ApplicationHandler<UserEvent> for App {
             eprintln!("evento: {event:?}");
         }
         match event {
-            PaneEvent::Wakeup(_) => self.redraw(),
+            PaneEvent::Wakeup(_) => {
+                self.profile.output_arrived();
+                self.redraw();
+            }
             PaneEvent::Title(id, title) => {
                 if let Some(p) = self.panes.get_mut(&id) {
                     p.title = title;

@@ -10,6 +10,12 @@ use glyphon::{
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Microsegundos de maquetación (cosmic-text) y de preparación (glyphon) desde la última lectura. Solo para el perfil.
+pub static SHAPE_US: AtomicU64 = AtomicU64::new(0);
+pub static PREPARE_US: AtomicU64 = AtomicU64::new(0);
+pub static ROWS_SHAPED: AtomicU64 = AtomicU64::new(0);
 
 /// Un tramo de una fila: texto que empieza en la columna `col`, ya maquetado.
 struct Segment {
@@ -17,15 +23,11 @@ struct Segment {
     buffer: Buffer,
 }
 
-#[derive(Default)]
-struct RowCache {
-    cells: Vec<Cell>,
-    segments: Vec<Segment>,
-}
-
 struct PaneText {
     renderer: TextRenderer,
-    rows: Vec<RowCache>,
+    /// Maquetación de cada fila visible, por contenido. Una línea que sube con el scroll conserva su
+    /// maquetación: solo se maquetan las líneas nuevas. Con caché por posición se rehacían todas.
+    rows: HashMap<Vec<Cell>, Vec<Segment>>,
 }
 
 /// Estado de glyphon compartido por todos los paneles. Vive en `egui_wgpu::Renderer::callback_resources`.
@@ -149,17 +151,23 @@ impl CallbackTrait for TermCallback {
         res.viewport.update(queue, Resolution { width: screen.size_in_pixels[0], height: screen.size_in_pixels[1] });
 
         // Vuelve a maquetar solo las filas que cambiaron desde el frame anterior.
-        let (renderer, mut rows) = match res.panes.remove(&self.pane) {
+        let (renderer, mut old) = match res.panes.remove(&self.pane) {
             Some(p) => (Some(p.renderer), p.rows),
-            None => (None, vec![]),
+            None => (None, HashMap::new()),
         };
-        rows.resize_with(self.snapshot.lines.len(), RowCache::default);
-        for (row, cells) in rows.iter_mut().zip(&self.snapshot.lines) {
-            if row.cells != *cells || (row.segments.is_empty() && !cells.is_empty()) {
-                row.segments = res.segments(cells);
-                row.cells = cells.clone();
+        let t = std::time::Instant::now();
+        let mut rows = HashMap::with_capacity(self.snapshot.lines.len());
+        for cells in &self.snapshot.lines {
+            if cells.is_empty() || rows.contains_key(cells) {
+                continue;
             }
+            let segments = old.remove(cells).unwrap_or_else(|| {
+                ROWS_SHAPED.fetch_add(1, Ordering::Relaxed);
+                res.segments(cells)
+            });
+            rows.insert(cells.clone(), segments);
         }
+        SHAPE_US.fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
         let renderer = renderer
             .unwrap_or_else(|| TextRenderer::new(&mut res.atlas, device, wgpu::MultisampleState::default(), None));
         let mut pane = PaneText { renderer, rows };
@@ -172,8 +180,9 @@ impl CallbackTrait for TermCallback {
             right: (x0 + self.size_px.0) as i32,
             bottom: (y0 + self.size_px.1) as i32,
         };
-        let areas = pane.rows.iter().enumerate().flat_map(|(r, row)| {
-            row.segments.iter().map(move |s| TextArea {
+        let lines = &self.snapshot.lines;
+        let areas = lines.iter().enumerate().filter_map(|(r, cells)| Some((r, pane.rows.get(cells)?))).flat_map(|(r, segments)| {
+            segments.iter().map(move |s| TextArea {
                 buffer: &s.buffer,
                 left: x0 + s.col as f32 * cw,
                 top: y0 + r as f32 * ch,
@@ -184,7 +193,10 @@ impl CallbackTrait for TermCallback {
             })
         });
         let TermResources { font_system, swash, atlas, viewport, .. } = res;
-        if let Err(e) = pane.renderer.prepare(device, queue, font_system, atlas, viewport, areas, swash) {
+        let t = std::time::Instant::now();
+        let result = pane.renderer.prepare(device, queue, font_system, atlas, viewport, areas, swash);
+        PREPARE_US.fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
+        if let Err(e) = result {
             eprintln!("aviso: glyphon no pudo preparar el texto: {e}");
         }
         res.panes.insert(self.pane, pane);

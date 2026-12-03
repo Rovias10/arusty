@@ -1,0 +1,61 @@
+//! Perfilado de frames con `TUTERM_PROFILE=1`: tiempos por fase y latencia de la salida del PTY a pantalla.
+//! Al cerrar imprime p50, p95 y máximo de cada medida.
+
+use std::time::Instant;
+
+pub const STAGES: [&str; 10] = [
+    "barra", "paneles", "egui total", "teselar", "prep. GPU", "  maquetar", "  glyphon", "  filas maq.", "esperar img", "frame total",
+];
+
+#[derive(Default)]
+pub struct Profile {
+    pub on: bool,
+    frames: Vec<[f32; 10]>,
+    /// Primera salida del PTY desde el último frame presentado.
+    pending: Option<Instant>,
+    latencies: Vec<f32>,
+}
+
+impl Profile {
+    pub fn new() -> Profile {
+        Profile { on: std::env::var_os("TUTERM_PROFILE").is_some(), ..Default::default() }
+    }
+
+    pub fn output_arrived(&mut self) {
+        if self.on && self.pending.is_none() {
+            self.pending = Some(Instant::now());
+        }
+    }
+
+    pub fn frame(&mut self, stages: [f32; 10]) {
+        if !self.on {
+            return;
+        }
+        self.frames.push(stages);
+        if let Some(t) = self.pending.take() {
+            self.latencies.push(t.elapsed().as_secs_f32() * 1000.0);
+        }
+    }
+
+    pub fn report(&self) {
+        if !self.on || self.frames.is_empty() {
+            return;
+        }
+        let stats = |mut v: Vec<f32>| {
+            v.sort_by(f32::total_cmp);
+            let at = |q: f32| v[((v.len() - 1) as f32 * q) as usize];
+            format!("p50 {:>6.2}  p95 {:>6.2}  máx {:>6.2} ms", at(0.5), at(0.95), at(1.0))
+        };
+        eprintln!("perfil: {} frames", self.frames.len());
+        for (i, name) in STAGES.iter().enumerate() {
+            eprintln!("  {name:<12} {}", stats(self.frames.iter().map(|f| f[i]).collect()));
+        }
+        if !self.latencies.is_empty() {
+            eprintln!("  {:<12} {}  ({} muestras)", "PTY→pantalla", stats(self.latencies.clone()), self.latencies.len());
+        }
+    }
+}
+
+pub fn ms(t: Instant) -> f32 {
+    t.elapsed().as_secs_f32() * 1000.0
+}

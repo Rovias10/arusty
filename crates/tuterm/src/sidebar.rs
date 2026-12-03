@@ -1,7 +1,7 @@
 //! Barra lateral: sesiones de Claude Code y Codex agrupadas por proyecto, con buscador y archivo.
 //! Un hilo aparte relee los transcripts cada 2 s; la interfaz solo pinta la última lista recibida.
 
-use crate::sessions::{self, Discovery, Roots, Session};
+use crate::sessions::{Discovery, Roots, Session};
 use crate::store::Store;
 use egui::{Color32, RichText};
 use stats::Agent;
@@ -13,8 +13,18 @@ use std::time::{Duration, SystemTime};
 /// Una sesión con actividad más reciente que esto puede seguir abierta en otra parte.
 const RECENT: Duration = Duration::from_secs(120);
 const REFRESH: Duration = Duration::from_secs(2);
-/// Grupos abiertos al arrancar; el resto empieza plegado para no maquetar cientos de filas por frame.
+/// Grupos abiertos al arrancar; el resto empieza plegado.
 const OPEN_GROUPS: usize = 6;
+/// Alto de cada fila de la lista, sin el espacio entre filas. Todas miden igual para pintar solo las visibles.
+const ROW_H: f32 = 22.0;
+
+/// Una fila de la lista plana: la cabecera de un proyecto (nombre, sesiones, abierto) o una sesión.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Item {
+    Header(String, usize, bool),
+    /// Índice en `Sidebar::sessions`.
+    Row(usize),
+}
 
 pub enum SidebarAction {
     Open(Session),
@@ -38,6 +48,11 @@ pub struct Sidebar {
     selected_cwd: Option<PathBuf>,
     confirm: Option<Session>,
     pub focus_search: bool,
+    /// Proyectos desplegados. `None` hasta recibir la primera lista.
+    expanded: Option<HashSet<String>>,
+    /// Lista plana ya filtrada; se reconstruye solo cuando `dirty`.
+    items: Vec<Item>,
+    dirty: bool,
 }
 
 impl Sidebar {
@@ -83,6 +98,9 @@ impl Sidebar {
             selected_cwd: None,
             confirm: None,
             focus_search: false,
+            expanded: None,
+            items: vec![],
+            dirty: true,
         }
     }
 
@@ -90,6 +108,17 @@ impl Sidebar {
     pub fn poll(&mut self) {
         while let Ok(list) = self.rx.try_recv() {
             self.sessions = list;
+            self.dirty = true;
+        }
+        if self.expanded.is_none() && !self.sessions.is_empty() {
+            let mut open = HashSet::new();
+            for s in &self.sessions {
+                if open.len() >= OPEN_GROUPS {
+                    break;
+                }
+                open.insert(s.project.clone());
+            }
+            self.expanded = Some(open);
         }
     }
 
@@ -106,6 +135,7 @@ impl Sidebar {
         } else {
             self.archived.remove(id);
         }
+        self.dirty = true;
     }
 
     /// Pinta la barra. `open_ids`: sesiones que ya tienen un panel en `tuterm`.
@@ -125,8 +155,12 @@ impl Sidebar {
         if std::mem::take(&mut self.focus_search) {
             search.request_focus();
         }
+        if search.changed() {
+            self.dirty = true;
+        }
         if search.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.query.clear();
+            self.dirty = true;
             search.surrender_focus();
         }
         ui.add_space(4.0);
@@ -134,39 +168,75 @@ impl Sidebar {
         let footer = egui::Panel::bottom("pie-barra").exact_size(64.0).show(ui, |ui| self.footer_ui(ui));
         action = action.or(footer.inner);
 
+        if self.dirty {
+            let none = HashSet::new();
+            let expanded = self.expanded.as_ref().unwrap_or(&none);
+            self.items = build_items(&self.sessions, &self.archived, &self.query, self.show_archived, expanded);
+            self.dirty = false;
+        }
         let now = SystemTime::now();
-        let visible: Vec<Session> = self
-            .sessions
-            .iter()
-            .filter(|s| self.archived.contains(&s.id) == self.show_archived && matches_query(s, &self.query))
-            .cloned()
-            .collect();
-        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-            if visible.is_empty() {
-                ui.weak(if self.sessions.is_empty() { "Leyendo sesiones…" } else { "Ninguna sesión coincide" });
-            }
-            let searching = !self.query.is_empty();
-            for (i, (project, list)) in sessions::group_by_project(&visible).into_iter().enumerate() {
-                let header = egui::CollapsingHeader::new(RichText::new(&project).strong())
-                    .id_salt(("grupo", &project))
-                    .default_open(i < OPEN_GROUPS)
-                    .open(searching.then_some(true));
-                header.show(ui, |ui| {
-                    for s in list {
-                        if let Some(a) = self.row_ui(ui, s, open_ids.contains(&s.id), now) {
+        let items = std::mem::take(&mut self.items);
+        if items.is_empty() {
+            ui.weak(if self.sessions.is_empty() { "Leyendo sesiones…" } else { "Ninguna sesión coincide" });
+        }
+        // Solo se maquetan las filas visibles: con cientos de sesiones, pintar todas costaba ~3,5 ms por frame.
+        egui::ScrollArea::vertical().auto_shrink(false).show_rows(ui, ROW_H, items.len(), |ui, range| {
+            for item in &items[range] {
+                match item {
+                    Item::Header(project, n, open) => {
+                        if self.header_ui(ui, project, *n, *open) {
+                            let expanded = self.expanded.get_or_insert_with(HashSet::new);
+                            if !expanded.remove(project) {
+                                expanded.insert(project.clone());
+                            }
+                            self.dirty = true;
+                        }
+                    }
+                    Item::Row(i) => {
+                        let Some(s) = self.sessions.get(*i).cloned() else { continue };
+                        if let Some(a) = self.row_ui(ui, &s, open_ids.contains(&s.id), now) {
                             action = Some(a);
                         }
                     }
-                });
+                }
             }
         });
+        if !self.dirty {
+            self.items = items;
+        }
         action.or_else(|| self.confirm_ui(ui))
+    }
+
+    /// Cabecera de un proyecto. Devuelve `true` si se pulsó (plegar o desplegar).
+    fn header_ui(&self, ui: &mut egui::Ui, project: &str, n: usize, open: bool) -> bool {
+        let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW_H), egui::Sense::click());
+        let color = ui.visuals().text_color();
+        let c = egui::pos2(rect.min.x + 6.0, rect.center().y);
+        let points = if open {
+            vec![c + egui::vec2(-4.0, -2.0), c + egui::vec2(4.0, -2.0), c + egui::vec2(0.0, 3.0)]
+        } else {
+            vec![c + egui::vec2(-2.0, -4.0), c + egui::vec2(3.0, 0.0), c + egui::vec2(-2.0, 4.0)]
+        };
+        ui.painter().add(egui::Shape::convex_polygon(points, color, egui::Stroke::NONE));
+        let font = egui::TextStyle::Body.resolve(ui.style());
+        let galley = ui.painter().layout_no_wrap(project.to_string(), font.clone(), color);
+        let text_pos = egui::pos2(rect.min.x + 16.0, rect.center().y - galley.size().y / 2.0);
+        let width = galley.size().x;
+        ui.painter().galley(text_pos, galley, color);
+        ui.painter().text(
+            egui::pos2(text_pos.x + width + 6.0, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            n.to_string(),
+            font,
+            ui.visuals().weak_text_color(),
+        );
+        response.clicked()
     }
 
     fn row_ui(&mut self, ui: &mut egui::Ui, s: &Session, open: bool, now: SystemTime) -> Option<SidebarAction> {
         let tint = agent_color(s.agent);
         let width = ui.available_width();
-        let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 22.0), egui::Sense::click());
+        let (rect, response) = ui.allocate_exact_size(egui::vec2(width, ROW_H), egui::Sense::click());
         if response.hovered() || open {
             let fill = if open { ui.visuals().selection.bg_fill.gamma_multiply(0.35) } else { ui.visuals().widgets.hovered.bg_fill };
             ui.painter().rect_filled(rect, 4.0, fill);
@@ -267,6 +337,7 @@ impl Sidebar {
         let label = if self.show_archived { "← Volver a las sesiones".to_string() } else { format!("Archivadas ({n})") };
         if ui.selectable_label(self.show_archived, label).clicked() {
             self.show_archived = !self.show_archived;
+            self.dirty = true;
         }
         action
     }
@@ -332,6 +403,36 @@ pub fn ago(now: SystemTime, t: SystemTime) -> String {
     }
 }
 
+/// Lista plana de cabeceras y filas. Con búsqueda, todos los grupos van abiertos.
+pub fn build_items(
+    sessions: &[Session],
+    archived: &HashSet<String>,
+    query: &str,
+    show_archived: bool,
+    expanded: &HashSet<String>,
+) -> Vec<Item> {
+    let mut groups: Vec<(&str, Vec<usize>)> = vec![];
+    for (i, s) in sessions.iter().enumerate() {
+        if archived.contains(&s.id) != show_archived || !matches_query(s, query) {
+            continue;
+        }
+        match groups.iter_mut().find(|(p, _)| *p == s.project) {
+            Some((_, rows)) => rows.push(i),
+            None => groups.push((&s.project, vec![i])),
+        }
+    }
+    let searching = !query.trim().is_empty();
+    let mut items = vec![];
+    for (project, rows) in groups {
+        let open = searching || expanded.contains(project);
+        items.push(Item::Header(project.to_string(), rows.len(), open));
+        if open {
+            items.extend(rows.into_iter().map(Item::Row));
+        }
+    }
+    items
+}
+
 /// El buscador compara, sin distinguir mayúsculas, con el título y con el proyecto.
 pub fn matches_query(s: &Session, query: &str) -> bool {
     let q = query.trim().to_lowercase();
@@ -362,6 +463,29 @@ mod tests {
             title: title.into(),
             last_activity: SystemTime::now(),
         }
+    }
+
+    fn named(id: &str, title: &str, project: &str) -> Session {
+        Session { id: id.into(), ..session(title, project) }
+    }
+
+    #[test]
+    fn lista_plana_con_grupos_plegados() {
+        let all = vec![named("a1", "uno", "a"), named("b1", "dos", "b"), named("a2", "tres", "a")];
+        let none = HashSet::new();
+        let expanded: HashSet<String> = ["a".to_string()].into();
+        let items = build_items(&all, &none, "", false, &expanded);
+        assert_eq!(items, [Item::Header("a".into(), 2, true), Item::Row(0), Item::Row(2), Item::Header("b".into(), 1, false)]);
+    }
+
+    #[test]
+    fn lista_plana_busqueda_abre_todo_y_archivo_filtra() {
+        let all = vec![named("a1", "uno", "a"), named("b1", "dos", "b"), named("a2", "tres", "a")];
+        let archived: HashSet<String> = ["a1".to_string()].into();
+        let none = HashSet::new();
+        assert_eq!(build_items(&all, &archived, "", false, &none), [Item::Header("b".into(), 1, false), Item::Header("a".into(), 1, false)], "el grupo con la sesión visible más reciente va primero");
+        assert_eq!(build_items(&all, &archived, "tres", false, &none), [Item::Header("a".into(), 1, true), Item::Row(2)]);
+        assert_eq!(build_items(&all, &archived, "", true, &none), [Item::Header("a".into(), 1, false)]);
     }
 
     #[test]

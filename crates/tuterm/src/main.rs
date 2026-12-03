@@ -4,6 +4,7 @@ mod grid;
 mod input;
 mod layout;
 mod pane;
+mod profile;
 mod render;
 mod sessions;
 mod sidebar;
