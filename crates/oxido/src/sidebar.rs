@@ -552,7 +552,8 @@ impl Sidebar {
             paint_bar(ui.painter(), bar_rect, l, now, pal, ui.visuals().widgets.inactive.bg_fill);
             ui.painter().text(egui::pos2(left + slot - S1, rect.center().y), egui::Align2::RIGHT_CENTER, limit_percent(l, now), font.clone(), pal.weak);
         }
-        response
+        let tip = resets_tooltip(&[five, week], now);
+        if tip.is_empty() { response } else { response.on_hover_text(tip) }
     }
 
     /// Una cuenta de `cswap`: nombre con su menú, plan, marcas y límites.
@@ -945,6 +946,18 @@ fn limit_reset(l: &crate::usage::Limit, now: SystemTime) -> String {
         Some(at) => format!("Se reinicia {}", when(now, at)),
         None => String::new(),
     }
+}
+
+/// Texto del tooltip de la línea plegada: una línea por límite, «<nombre>: Se reinicia …».
+fn resets_tooltip(limits: &[Option<&crate::usage::Limit>], now: SystemTime) -> String {
+    let lines: Vec<String> = limits
+        .iter()
+        .flatten()
+        .map(|l| (l, limit_reset(l, now)))
+        .filter(|(_, r)| !r.is_empty())
+        .map(|(l, r)| format!("{}: {r}", l.label))
+        .collect();
+    lines.join("\n")
 }
 
 /// Un límite en dos líneas: nombre, hora de reinicio y porcentaje; debajo, la barra coloreada por gravedad.
@@ -1358,6 +1371,17 @@ mod tests {
         assert_eq!(limit_percent(&l(36.4, 600), now), "37 %", "redondeo hacia arriba, como VS Code");
         assert_eq!(limit_percent(&l(100.0, -60), now), "—", "si la ventana ya se reinició, el porcentaje viejo no vale");
         assert!(limit_reset(&l(10.0, -60), now).contains("reinici"));
+    }
+
+    #[test]
+    fn tooltip_de_la_linea_plegada() {
+        let now = SystemTime::now();
+        let l = |label: &str, secs: u64| crate::usage::Limit { label: label.into(), percent: 10.0, resets_at: Some(now + Duration::from_secs(secs)) };
+        let (five, week) = (l("Sesión", 600), l("Semanal", 86_400 * 3));
+        let tip = resets_tooltip(&[Some(&five), Some(&week)], now);
+        assert_eq!(tip.lines().count(), 2, "una línea por límite");
+        assert!(tip.starts_with("Sesión: Se reinicia") && tip.contains("\nSemanal: Se reinicia"));
+        assert_eq!(resets_tooltip(&[None, None], now), "", "sin límites no hay tooltip");
     }
 
     #[test]
