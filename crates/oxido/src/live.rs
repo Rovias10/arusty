@@ -495,7 +495,6 @@ impl LiveStates {
     }
 
     /// Milisegundos Unix del último cambio de estado de `session`.
-    #[allow(dead_code)] // la usa la tarea 8 de la fase 3
     pub fn since(&self, session: &str) -> Option<u64> {
         self.sessions.get(session).map(|e| e.since)
     }

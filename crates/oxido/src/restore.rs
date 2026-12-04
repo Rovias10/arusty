@@ -1,11 +1,9 @@
 //! Estado de restauración: pestañas, árbol de paneles y sesión de cada panel. Solo tipos y funciones puras:
 //! no conoce `App`, egui ni el PTY.
-// Task 8 conecta este módulo con `app.rs` y quita los `allow(dead_code)`.
-#![allow(dead_code)]
-
 use crate::accounts;
 use crate::layout::{PaneId, Tab};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use stats::Agent;
 
@@ -67,8 +65,18 @@ pub fn pane_cwd(p: &SavedPane) -> (PathBuf, Option<String>) {
     if p.cwd.is_dir() {
         return (p.cwd.clone(), None);
     }
-    let near = p.cwd.ancestors().find(|a| a.is_dir()).map(PathBuf::from).unwrap_or_else(|| std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default());
+    let near = p.cwd.ancestors().find(|a| a.is_dir()).map(PathBuf::from).unwrap_or_else(|| std::env::var_os("HOME").filter(|h| !h.is_empty()).map_or_else(|| "/".into(), PathBuf::from));
     (near, Some(format!("El directorio ya no existe: {}", p.cwd.display())))
+}
+
+/// Cambia el `cwd` de cada panel sin sesión por el de `cwds` (el directorio actual de su shell), si lo hay.
+pub fn with_cwds(mut saved: Saved, cwds: &HashMap<PaneId, PathBuf>) -> Saved {
+    for p in saved.panes.iter_mut().filter(|p| p.session.is_none()) {
+        if let Some(cwd) = cwds.get(&p.id) {
+            p.cwd = cwd.clone();
+        }
+    }
+    saved
 }
 
 #[cfg(test)]
@@ -127,5 +135,20 @@ mod tests {
         let (cwd, notice) = pane_cwd(&p);
         assert_eq!(cwd, std::path::PathBuf::from("/tmp"));
         assert!(notice.unwrap().contains("/tmp/no-existe-oxido/a/b"));
+    }
+
+    #[test]
+    fn cwd_actual_de_las_shells() {
+        let saved = Saved { version: VERSION, tabs: vec![Tab::new(1)], active: 0, panes: vec![pane(1, None), pane(2, Some("s1"))] };
+        let cwds = HashMap::from([(1, PathBuf::from("/usr")), (2, PathBuf::from("/usr"))]);
+        let out = with_cwds(saved, &cwds);
+        assert_eq!(out.panes[0].cwd, PathBuf::from("/usr"));
+        assert_eq!(out.panes[1].cwd, PathBuf::from("/tmp"), "un panel con sesión guarda el cwd de lanzamiento");
+    }
+
+    #[test]
+    fn cwd_relativo_sin_antepasado() {
+        let p = SavedPane { cwd: "no-existe-oxido/a".into(), ..pane(1, None) };
+        assert!(!pane_cwd(&p).0.as_os_str().is_empty(), "nunca un cwd vacío");
     }
 }

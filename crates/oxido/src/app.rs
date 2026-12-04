@@ -8,6 +8,7 @@ use crate::layout::{self, Dir, PaneId, Tab};
 use crate::links;
 use crate::pane::{Pane, PaneEvent};
 use crate::render::{TermCallback, TermResources};
+use crate::restore::{self, SavedPane};
 use crate::search::{self, Search};
 use crate::sessions::{self, Session};
 use crate::sidebar::{self, Sidebar, SidebarAction};
@@ -138,7 +139,15 @@ pub struct App {
     palette_run: Option<Action>,
     /// Esta instancia creó `oxido.sock` (ver `listen_hooks`) y lo borra al cerrarse.
     hook_socket: bool,
+    /// Hilo que guarda el estado de restauración en `settings.restore`: recibe el JSON de `saved` y los
+    /// `(panel, child_pid)` de los paneles sin sesión. `None` si esta instancia no restaura (ni guarda).
+    saver: Option<(std::sync::mpsc::Sender<SaveMsg>, std::thread::JoinHandle<()>)>,
+    /// Último JSON enviado a `saver`.
+    last_saved: String,
 }
+
+/// Mensaje al hilo de guardado: JSON de `App::saved` y `(panel, child_pid)` de los paneles sin sesión.
+type SaveMsg = (String, Vec<(PaneId, u32)>);
 
 /// Margen interior de cada panel, en puntos: el texto no toca los bordes.
 const PANE_PAD: f32 = S2;
@@ -240,6 +249,8 @@ pub fn run(mut config: Config, first_command: Vec<String>, db: PathBuf) -> Resul
         viewer: None,
         visor_visible: false,
         hook_socket: false,
+        saver: None,
+        last_saved: String::new(),
     };
     if let Some((x, y)) = std::env::var("OXIDO_DEBUG_LINK").ok().as_deref().and_then(|v| v.split_once(','))
         && let (Ok(x), Ok(y)) = (x.parse(), y.parse())
@@ -259,6 +270,19 @@ pub fn run(mut config: Config, first_command: Vec<String>, db: PathBuf) -> Resul
         });
     }
     event_loop.run_app(&mut app).map_err(|e| e.to_string())
+}
+
+/// Shell que imprime `msg` antes de arrancar (`$1` de `sh -c`, nunca dentro del script).
+fn notice_argv(msg: &str) -> Vec<String> {
+    let script = r#"printf '%s\n\n' "$1"; exec "${SHELL:-fish}""#;
+    ["sh", "-c", script, "Óxido", msg].map(String::from).to_vec()
+}
+
+/// JSON que guarda el hilo de `saver`: el de `saved` con el directorio actual de cada shell (`/proc/<pid>/cwd`).
+/// Sin pestañas, vacío: el próximo arranque abre la pestaña normal.
+fn state_to_write(json: &str, shells: &[(PaneId, u32)]) -> String {
+    let cwds = shells.iter().filter_map(|(id, pid)| Some((*id, std::fs::read_link(format!("/proc/{pid}/cwd")).ok()?))).collect();
+    restore::parse(json).and_then(|s| serde_json::to_string(&restore::with_cwds(s, &cwds)).ok()).unwrap_or_default()
 }
 
 fn color(c: Rgb) -> Color32 {
@@ -957,6 +981,7 @@ impl App {
         let short = account.and_then(|n| self.sidebar.as_ref()?.account_short(n));
         if let Some(p) = pane.and_then(|id| self.panes.get_mut(&id)) {
             p.account = short;
+            p.account_number = account;
         }
     }
 
@@ -978,11 +1003,107 @@ impl App {
             Err(msg) => {
                 // El directorio ya no existe: shell en el antepasado más cercano que exista, con el error a la vista.
                 let cwd = s.cwd.ancestors().find(|p| p.is_dir()).map_or_else(home, Path::to_path_buf);
-                let script = r#"printf '%s\n\n' "$1"; exec "${SHELL:-fish}""#;
-                let argv: Vec<String> = ["sh", "-c", script, "Óxido", &msg].map(String::from).to_vec();
-                self.launch(&cwd, &argv, split, None);
+                self.launch(&cwd, &notice_argv(&msg), split, None);
             }
         }
+    }
+
+    /// Estado de restauración: las pestañas, la activa y un `SavedPane` por panel, con su `cwd` de lanzamiento.
+    fn saved(&self) -> restore::Saved {
+        let panes = self
+            .tabs
+            .iter()
+            .flat_map(Tab::panes)
+            .filter_map(|id| {
+                let p = self.panes.get(&id)?;
+                let agent = p.session_id.as_deref().and_then(|s| self.live.agent(s).or_else(|| Some(self.sidebar.as_ref()?.session(s)?.agent)));
+                Some(SavedPane {
+                    id,
+                    cwd: p.cwd.clone(),
+                    session: p.session_id.clone(),
+                    agent: agent.unwrap_or(Agent::Claude),
+                    account: p.account_number,
+                    account_name: p.account.clone(),
+                })
+            })
+            .collect();
+        restore::Saved { version: restore::VERSION, tabs: self.tabs.clone(), active: self.active, panes }
+    }
+
+    /// `(panel, child_pid)` de los paneles sin sesión: su `cwd` guardado será el actual de la shell.
+    fn shells(&self) -> Vec<(PaneId, u32)> {
+        self.panes.iter().filter(|(_, p)| p.session_id.is_none()).map(|(id, p)| (*id, p.child_pid)).collect()
+    }
+
+    /// Manda el estado al hilo de guardado si cambió desde el último envío. Solo serializa: la E/S va en el hilo.
+    fn save_state(&mut self) {
+        let Some((tx, _)) = &self.saver else { return };
+        let Ok(json) = serde_json::to_string(&self.saved()) else { return };
+        if json != self.last_saved {
+            let _ = tx.send((json.clone(), self.shells()));
+            self.last_saved = json;
+        }
+    }
+
+    /// Hilo de guardado, con su propia conexión a SQLite. Si se acumulan estados, escribe solo el último.
+    fn spawn_saver(&mut self) {
+        let (tx, rx) = std::sync::mpsc::channel::<SaveMsg>();
+        let db = self.db.clone();
+        let handle = std::thread::spawn(move || {
+            let store = match Store::open(&db) {
+                Ok(s) => s,
+                Err(e) => return eprintln!("aviso: no se pudo abrir {} para guardar las pestañas: {e}", db.display()),
+            };
+            while let Ok(mut msg) = rx.recv() {
+                while let Ok(newer) = rx.try_recv() {
+                    msg = newer;
+                }
+                store.set_setting("restore", &state_to_write(&msg.0, &msg.1));
+            }
+        });
+        self.saver = Some((tx, handle));
+    }
+
+    /// Reabre las pestañas de `settings.restore`. `false` si no hay nada que restaurar o no se abrió ningún panel.
+    fn restore_saved(&mut self) -> bool {
+        // Las sesiones de los paneles del Óxido anterior murieron con él: que salgan «cerradas» y no pidan confirmación.
+        self.live.check_pids(|p| Path::new(&format!("/proc/{p}")).exists());
+        let Some(saved) = self.settings.as_ref().and_then(|s| s.get_setting("restore")).and_then(|j| restore::parse(&j)) else {
+            return false;
+        };
+        // Cada `SavedPane` se usa una sola vez: una hoja repetida o sin datos abre la shell en `$HOME`.
+        let mut panes: HashMap<PaneId, SavedPane> = saved.panes.into_iter().map(|p| (p.id, p)).collect();
+        let now = SystemTime::now();
+        for mut tab in saved.tabs {
+            // `remap` da a cada hoja un panel nuevo, corrige un foco que no es hoja y limita las proporciones.
+            if !tab.remap(|old| self.restore_pane(panes.remove(&old), now)) {
+                self.tabs.push(tab);
+            }
+        }
+        self.active = saved.active.min(self.tabs.len().saturating_sub(1));
+        self.redraw();
+        !self.tabs.is_empty()
+    }
+
+    /// Lanza un panel guardado. Una sesión con actividad de hace menos de 2 min que no está «cerrada» pregunta
+    /// antes de reanudarse (`needs_confirm`). Si su directorio ya no existe, abre la shell con el aviso.
+    fn restore_pane(&mut self, saved: Option<SavedPane>, now: SystemTime) -> Option<PaneId> {
+        let p = saved.unwrap_or_else(|| SavedPane { id: 0, cwd: home(), session: None, agent: Agent::Claude, account: None, account_name: None });
+        let (cwd, notice) = restore::pane_cwd(&p);
+        if let Some(msg) = notice {
+            return self.spawn_pane(&cwd, &notice_argv(&msg));
+        }
+        let confirm = p.session.as_deref().is_some_and(|s| {
+            let last = SystemTime::UNIX_EPOCH + Duration::from_millis(self.live.since(s).unwrap_or(0));
+            sidebar::needs_confirm(now, last, &self.live.status(s, last, now))
+        });
+        let id = self.spawn_pane(&cwd, &restore::pane_argv(&p, confirm))?;
+        if let Some(pane) = self.panes.get_mut(&id) {
+            pane.session_id = p.session;
+            pane.account = p.account_name;
+            pane.account_number = p.account;
+        }
+        Some(id)
     }
 
     fn default_account(&self) -> Option<u32> {
@@ -1829,6 +1950,7 @@ impl ApplicationHandler<UserEvent> for App {
             if self.check_live() {
                 self.redraw();
             }
+            self.save_state();
         }
         if self.debug_search.as_ref().is_some_and(|(at, _)| *at <= now)
             && let Some((_, query)) = self.debug_search.take()
@@ -1852,6 +1974,14 @@ impl ApplicationHandler<UserEvent> for App {
 
     fn exiting(&mut self, _: &ActiveEventLoop) {
         self.profile.report();
+        // Estado final, aunque no haya cambiado (el `cwd` de las shells sí puede); se espera a que el hilo lo escriba.
+        if let Some((tx, handle)) = self.saver.take() {
+            if let Ok(json) = serde_json::to_string(&self.saved()) {
+                let _ = tx.send((json, self.shells()));
+            }
+            drop(tx);
+            let _ = handle.join();
+        }
         // Sin este socket, los hooks no esperan a nadie; el próximo Óxido lo vuelve a crear.
         // Solo si lo creó esta instancia: el de otro Óxido abierto (o una instancia de prueba) se queda.
         if self.hook_socket {
@@ -1880,10 +2010,19 @@ impl ApplicationHandler<UserEvent> for App {
             let _ = proxy.lock().map(|p| p.send_event(UserEvent::Sessions));
         }));
         let cwd = std::env::current_dir().unwrap_or_else(|_| home());
+        let restore_on = restore::enabled(
+            self.config.restore,
+            &self.first_command,
+            std::env::vars_os().map(|(k, _)| k.to_string_lossy().into_owned()),
+        );
         let argv = std::mem::take(&mut self.first_command);
-        if self.open_tab(&cwd, &argv).is_none() {
+        if !(restore_on && self.restore_saved()) && self.open_tab(&cwd, &argv).is_none() {
             el.exit();
             return;
+        }
+        // Sin restauración no hay guardado: una instancia de prueba o con `-e` nunca pisa el estado guardado.
+        if restore_on {
+            self.spawn_saver();
         }
         // Depuración: `OXIDO_AGENT_MAP=<id de sesión>` abre el mapa de agentes al arrancar.
         if let Ok(id) = std::env::var("OXIDO_AGENT_MAP") {

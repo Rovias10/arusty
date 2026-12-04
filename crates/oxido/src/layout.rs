@@ -88,13 +88,16 @@ impl Node {
     }
 
     /// Sustituye cada hoja, de izquierda a derecha, por el siguiente valor de `new`; una hoja con `None` se quita y su
-    /// hermano ocupa su sitio. `None`: no queda ninguna.
-    #[allow(dead_code)] // Task 8 lo usa desde `Tab::remap` y quita este allow.
+    /// hermano ocupa su sitio. `None`: no queda ninguna. Cada proporción queda en 0,1–0,9 (0,5 si no es finita): el
+    /// árbol puede venir de un JSON guardado.
     fn remap(self, new: &mut impl Iterator<Item = Option<PaneId>>) -> Option<Node> {
         match self {
             Node::Leaf(_) => new.next().flatten().map(Node::Leaf),
             Node::Split { dir, ratio, a, b } => match (a.remap(new), b.remap(new)) {
-                (Some(a), Some(b)) => Some(Node::Split { dir, ratio, a: Box::new(a), b: Box::new(b) }),
+                (Some(a), Some(b)) => {
+                    let ratio = if ratio.is_finite() { ratio.clamp(0.1, 0.9) } else { 0.5 };
+                    Some(Node::Split { dir, ratio, a: Box::new(a), b: Box::new(b) })
+                }
                 (a, b) => a.or(b),
             },
         }
@@ -192,7 +195,6 @@ impl Tab {
 
     /// Cambia cada panel por `f(panel)`. Un panel con `None` se quita como en `close`. El foco sigue a su panel; si
     /// se quita, pasa al siguiente panel que queda (o al anterior). Devuelve `true` si la pestaña queda vacía.
-    #[allow(dead_code)] // Task 8 lo conecta con `app.rs` y quita este allow.
     pub fn remap(&mut self, f: impl FnMut(PaneId) -> Option<PaneId>) -> bool {
         let old = self.panes();
         let mapped: Vec<Option<PaneId>> = old.iter().copied().map(f).collect();
@@ -373,5 +375,19 @@ mod tests {
         assert_eq!(t.panes(), [11, 13]);
         assert_eq!(t.focus, 13);
         assert!(t.remap(|_| None), "sin paneles la pestaña queda vacía");
+        let mut bad = Tab::new(1);
+        bad.split(Dir::Vertical, 2);
+        if let Node::Split { ratio, .. } = &mut bad.root {
+            *ratio = f32::INFINITY;
+        }
+        bad.focus = 99;
+        assert!(!bad.remap(Some));
+        assert_eq!(bad.rects(AREA)[0].1.w, 500.0, "una proporción no finita vuelve a 0,5");
+        assert_eq!(bad.focus, 1, "un foco que no es hoja pasa al primer panel");
+        if let Node::Split { ratio, .. } = &mut bad.root {
+            *ratio = -3.0;
+        }
+        bad.remap(Some);
+        assert_eq!(bad.rects(AREA)[0].1.w, 100.0, "la proporción se limita a 0,1");
     }
 }
