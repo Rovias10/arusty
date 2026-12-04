@@ -24,7 +24,7 @@ install -d -m 0700 "$XDG_RUNTIME_DIR"
 for n in bus systemd; do
   if [ -n "$SIN_SCOPE" ]; then
     rm -f "$XDG_RUNTIME_DIR/$n"
-  elif [ -e "$REAL_RT/$n" ]; then
+  elif [ "$REAL_RT" != "$XDG_RUNTIME_DIR" ] && [ -e "$REAL_RT/$n" ]; then
     ln -sfn "$REAL_RT/$n" "$XDG_RUNTIME_DIR/$n"
   fi
 done
