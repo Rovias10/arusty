@@ -213,6 +213,15 @@ pub mod scale {
     pub const FIGURE: f32 = 20.0;
 }
 
+/// Velo que se pinta sobre un panel sin foco: el fondo del tema con alfa `(1 - dim) * 255`. `dim >= 1.0` lo desactiva.
+pub fn veil(bg: Rgb, dim: f32) -> Option<egui::Color32> {
+    if dim >= 1.0 {
+        return None;
+    }
+    let [r, g, b] = bg;
+    Some(egui::Color32::from_rgba_unmultiplied(r, g, b, ((1.0 - dim) * 255.0).round() as u8))
+}
+
 /// Opacidad del punto de una sesión que corre en el instante `t` (s): va de 0,55 a 1 y vuelve cada 0,8 s.
 pub fn pulse(t: f64) -> f32 {
     0.55 + 0.45 * (t * std::f64::consts::TAU / 1.6).sin().abs() as f32
@@ -264,6 +273,14 @@ pub fn visuals(t: &Theme) -> egui::Visuals {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn velo_del_panel_sin_foco() {
+        let bg = Theme::default().background;
+        assert_eq!(veil(bg, 1.0), None, "1,0 lo desactiva");
+        assert_eq!(veil(bg, 0.78).unwrap().a(), 56, "el mismo velo que antes de la fase 2");
+        assert_eq!(veil(bg, 0.5).unwrap().a(), 128);
+    }
 
     #[test]
     fn todos_los_nombres_tienen_tema_y_noctalia_es_el_de_por_defecto() {

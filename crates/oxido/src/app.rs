@@ -1134,9 +1134,8 @@ impl App {
         self.pane_rects = rects.iter().map(|(id, r)| (*id, Rect::from_min_size(Pos2::new(r.x, r.y), Vec2::new(r.w, r.h)))).collect();
         let theme = &self.config.theme;
         let separator = Stroke::new(1.0, self.palette.border);
-        // Velo sobre los paneles sin foco: el fondo del tema al 22 %.
-        let [vr, vg, vb] = theme.background;
-        let veil = Color32::from_rgba_unmultiplied(vr, vg, vb, 56);
+        // Velo sobre los paneles sin foco (`dim_unfocused`); `None` si está desactivado.
+        let veil = themes::veil(theme.background, self.config.dim_unfocused);
         for (id, r) in &rects {
             let outer = Rect::from_min_size(Pos2::new(r.x, r.y), Vec2::new(r.w, r.h));
             let rect = outer.shrink(PANE_PAD);
@@ -1169,7 +1168,7 @@ impl App {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
             let outer_painter = ui.painter_at(outer);
-            if rects.len() > 1 && *id != focus {
+            if let Some(veil) = veil.filter(|_| rects.len() > 1 && *id != focus) {
                 outer_painter.rect_filled(outer, 0.0, veil);
             }
             // Separador de 1 px en el borde derecho e inferior, salvo en el borde de la zona de paneles.

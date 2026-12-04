@@ -13,6 +13,8 @@ pub struct Config {
     /// Alto de línea como múltiplo del tamaño de letra (`font.line_height`).
     pub line_height: f32,
     pub scrollback: usize,
+    /// Opacidad con la que se ve el panel sin foco, de 0,3 a 1,0 (`dim_unfocused`). 1,0 lo desactiva.
+    pub dim_unfocused: f32,
     /// Nombre del tema de `themes::NAMES` en uso, y sus colores con las claves `[theme]` ya aplicadas.
     pub theme_name: String,
     pub theme: Theme,
@@ -76,6 +78,7 @@ impl Default for Config {
             font_size: 12.0,
             line_height: 1.3,
             scrollback: 10_000,
+            dim_unfocused: 0.78,
             theme_name: crate::themes::NAMES[0].into(),
             theme: Theme::default(),
             overrides: vec![],
@@ -89,6 +92,7 @@ struct Raw {
     #[serde(default)]
     font: RawFont,
     scrollback: Option<usize>,
+    dim_unfocused: Option<f32>,
     editor: Option<String>,
     #[serde(default)]
     theme: HashMap<String, String>,
@@ -124,6 +128,9 @@ impl Config {
         }
         if let Some(s) = raw.scrollback {
             c.scrollback = s;
+        }
+        if let Some(d) = raw.dim_unfocused {
+            c.dim_unfocused = d.clamp(0.3, 1.0);
         }
         c.editor = raw.editor;
         for (key, value) in raw.theme {
@@ -185,6 +192,14 @@ mod tests {
         let p = std::env::temp_dir().join(format!("oxido-config-{}-{name}.toml", std::process::id()));
         std::fs::write(&p, content).unwrap();
         p
+    }
+
+    #[test]
+    fn atenuado_configurable_y_acotado() {
+        assert_eq!(Config::default().dim_unfocused, 0.78);
+        assert_eq!(Config::load(&temp_file("dim-off", "dim_unfocused = 1.0\n")).dim_unfocused, 1.0);
+        assert_eq!(Config::load(&temp_file("dim-bajo", "dim_unfocused = 0.1\n")).dim_unfocused, 0.3);
+        assert_eq!(Config::load(&temp_file("dim-alto", "dim_unfocused = 2.0\n")).dim_unfocused, 1.0);
     }
 
     #[test]
