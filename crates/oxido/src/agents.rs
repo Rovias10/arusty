@@ -197,9 +197,7 @@ impl Loader {
     /// Carriles de la sesión `session`, padres antes que hijos y hermanos por hora de inicio.
     /// Lista vacía si no encuentra la sesión.
     pub fn load(&mut self, roots: &Roots, session: &str, now: SystemTime) -> Vec<Run> {
-        let file = format!("{session}.jsonl");
-        let claude = roots.claude.iter().flat_map(|r| read_dir(r)).map(|d| d.join(&file)).find(|p| p.is_file());
-        match claude {
+        match claude_path(roots, session) {
             Some(path) => self.claude(&path, session, now),
             None => self.codex(roots, session, now),
         }
@@ -331,6 +329,34 @@ fn order(nodes: Vec<Node>) -> Vec<Run> {
         stack.extend(children[i].iter().rev().map(|&c| (c, Some(at), depth + 1)));
     }
     out
+}
+
+/// `<raíz>/<cwd codificado>/<sesión>.jsonl` de una sesión de Claude Code.
+fn claude_path(roots: &Roots, session: &str) -> Option<PathBuf> {
+    let file = format!("{session}.jsonl");
+    roots.claude.iter().flat_map(|r| read_dir(r)).map(|d| d.join(&file)).find(|p| p.is_file())
+}
+
+/// Transcript de la sesión `session` y el agente al que pertenece. Claude Code, por su nombre de fichero;
+/// Codex, el rollout cuyo `session_meta` tiene ese id (se miran antes los que lo llevan en el nombre).
+pub fn find_transcript(roots: &Roots, session: &str) -> Option<(stats::Agent, PathBuf)> {
+    if let Some(path) = claude_path(roots, session) {
+        return Some((stats::Agent::Claude, path));
+    }
+    let mut paths = vec![];
+    for root in &roots.codex {
+        stats::walk(root, &mut |p| {
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if name.starts_with("rollout-") && (name.ends_with(".jsonl") || name.ends_with(".jsonl.zst")) {
+                paths.push(p.to_path_buf());
+            }
+        });
+    }
+    paths.sort_by_key(|p| !p.to_string_lossy().contains(session));
+    paths
+        .into_iter()
+        .find(|p| codex_meta(p).is_some_and(|m| m.id == session))
+        .map(|p| (stats::Agent::Codex, p))
 }
 
 fn read_dir(dir: &Path) -> impl Iterator<Item = PathBuf> {
