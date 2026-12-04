@@ -130,7 +130,10 @@ impl Config {
             c.scrollback = s;
         }
         if let Some(d) = raw.dim_unfocused {
-            c.dim_unfocused = d.clamp(0.3, 1.0);
+            // NaN e infinito no son una opacidad: se queda el valor por defecto.
+            if d.is_finite() {
+                c.dim_unfocused = d.clamp(0.3, 1.0);
+            }
         }
         c.editor = raw.editor;
         for (key, value) in raw.theme {
@@ -200,6 +203,8 @@ mod tests {
         assert_eq!(Config::load(&temp_file("dim-off", "dim_unfocused = 1.0\n")).dim_unfocused, 1.0);
         assert_eq!(Config::load(&temp_file("dim-bajo", "dim_unfocused = 0.1\n")).dim_unfocused, 0.3);
         assert_eq!(Config::load(&temp_file("dim-alto", "dim_unfocused = 2.0\n")).dim_unfocused, 1.0);
+        assert_eq!(Config::load(&temp_file("dim-nan", "dim_unfocused = nan\n")).dim_unfocused, 0.78);
+        assert_eq!(Config::load(&temp_file("dim-inf", "dim_unfocused = inf\n")).dim_unfocused, 0.78);
     }
 
     #[test]
