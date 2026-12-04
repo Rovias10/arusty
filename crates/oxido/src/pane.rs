@@ -100,6 +100,11 @@ pub struct Pane {
     pub account: Option<String>,
     /// Número de esa cuenta en `cswap`, para reanudar la sesión con ella al restaurar.
     pub account_number: Option<u32>,
+    /// Directorio de arranque de la sesión enlazada, si lo dio un hook o la restauración. Claude busca la sesión
+    /// por ese directorio al reanudarla.
+    pub session_cwd: Option<PathBuf>,
+    /// Milisegundos Unix del arranque del panel: un «cerrada» anterior no es de su agente.
+    pub started: u64,
     /// Directorio donde se lanzó. Las pestañas y divisiones nuevas arrancan aquí.
     pub cwd: PathBuf,
     pty: EventLoopSender,
@@ -177,7 +182,7 @@ impl Pane {
         let _ = listener.pty.set(tx.clone());
         event_loop.spawn();
         let colors = listener.colors.clone();
-        Ok(Pane { child_pid, term, session_id: None, title: String::new(), label, account: None, account_number: None, cwd: cwd.to_path_buf(), pty: tx, colors })
+        Ok(Pane { child_pid, term, session_id: None, title: String::new(), label, account: None, account_number: None, session_cwd: None, started: crate::live::now_ms(), cwd: cwd.to_path_buf(), pty: tx, colors })
     }
 
     /// Cambia los colores con los que el panel responde a OSC 10/11/12 y a OSC 4.

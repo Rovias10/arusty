@@ -142,8 +142,6 @@ pub struct App {
     /// Hilo que guarda el estado de restauración en `settings.restore`: recibe el JSON de `saved` y los
     /// `(panel, child_pid)` de los paneles sin sesión. `None` si esta instancia no restaura (ni guarda).
     saver: Option<(std::sync::mpsc::Sender<SaveMsg>, std::thread::JoinHandle<()>)>,
-    /// Último JSON enviado a `saver`.
-    last_saved: String,
 }
 
 /// Mensaje al hilo de guardado: JSON de `App::saved` y `(panel, child_pid)` de los paneles sin sesión.
@@ -250,7 +248,6 @@ pub fn run(mut config: Config, first_command: Vec<String>, db: PathBuf) -> Resul
         visor_visible: false,
         hook_socket: false,
         saver: None,
-        last_saved: String::new(),
     };
     if let Some((x, y)) = std::env::var("OXIDO_DEBUG_LINK").ok().as_deref().and_then(|v| v.split_once(','))
         && let (Ok(x), Ok(y)) = (x.parse(), y.parse())
@@ -1008,19 +1005,28 @@ impl App {
         }
     }
 
-    /// Estado de restauración: las pestañas, la activa y un `SavedPane` por panel, con su `cwd` de lanzamiento.
+    /// Estado de restauración: las pestañas, la activa y un `SavedPane` por panel. La sesión y el `cwd` de cada
+    /// panel los decide `restore::pane_session`; el directorio de arranque de la sesión sale de la barra lateral o,
+    /// si aún no la conoce, del primer hook que enlazó el panel.
     fn saved(&self) -> restore::Saved {
+        use crate::live::Status;
+        let now = SystemTime::now();
         let panes = self
             .tabs
             .iter()
             .flat_map(Tab::panes)
             .filter_map(|id| {
                 let p = self.panes.get(&id)?;
-                let agent = p.session_id.as_deref().and_then(|s| self.live.agent(s).or_else(|| Some(self.sidebar.as_ref()?.session(s)?.agent)));
+                let s = p.session_id.as_deref();
+                let known = s.and_then(|s| self.sidebar.as_ref()?.session(s));
+                let closed_since = s.filter(|s| self.live.status(s, now, now) == Status::Closed).and_then(|s| self.live.since(s));
+                let session_cwd = known.map(|k| k.cwd.as_path()).or(p.session_cwd.as_deref());
+                let (session, cwd) = restore::pane_session(s, closed_since, p.started, &p.cwd, session_cwd);
+                let agent = s.and_then(|s| self.live.agent(s)).or(known.map(|k| k.agent));
                 Some(SavedPane {
                     id,
-                    cwd: p.cwd.clone(),
-                    session: p.session_id.clone(),
+                    cwd,
+                    session,
                     agent: agent.unwrap_or(Agent::Claude),
                     account: p.account_number,
                     account_name: p.account.clone(),
@@ -1030,18 +1036,14 @@ impl App {
         restore::Saved { version: restore::VERSION, tabs: self.tabs.clone(), active: self.active, panes }
     }
 
-    /// `(panel, child_pid)` de los paneles sin sesión: su `cwd` guardado será el actual de la shell.
-    fn shells(&self) -> Vec<(PaneId, u32)> {
-        self.panes.iter().filter(|(_, p)| p.session_id.is_none()).map(|(id, p)| (*id, p.child_pid)).collect()
-    }
-
-    /// Manda el estado al hilo de guardado si cambió desde el último envío. Solo serializa: la E/S va en el hilo.
-    fn save_state(&mut self) {
+    /// Serializa el estado y lo manda al hilo de guardado con los `(panel, child_pid)` de los paneles que se
+    /// guardan sin sesión. Una vez por comprobación (1-2 s); el hilo resuelve los `cwd` y decide si escribe.
+    fn save_state(&self) {
         let Some((tx, _)) = &self.saver else { return };
-        let Ok(json) = serde_json::to_string(&self.saved()) else { return };
-        if json != self.last_saved {
-            let _ = tx.send((json.clone(), self.shells()));
-            self.last_saved = json;
+        let saved = self.saved();
+        let shells = saved.panes.iter().filter(|p| p.session.is_none()).filter_map(|p| Some((p.id, self.panes.get(&p.id)?.child_pid))).collect();
+        if let Ok(json) = serde_json::to_string(&saved) {
+            let _ = tx.send((json, shells));
         }
     }
 
@@ -1054,11 +1056,17 @@ impl App {
                 Ok(s) => s,
                 Err(e) => return eprintln!("aviso: no se pudo abrir {} para guardar las pestañas: {e}", db.display()),
             };
+            // Se compara el texto final, con los `cwd` de `/proc` ya puestos: un `cd` en una shell también se guarda.
+            let mut last = store.get_setting("restore");
             while let Ok(mut msg) = rx.recv() {
                 while let Ok(newer) = rx.try_recv() {
                     msg = newer;
                 }
-                store.set_setting("restore", &state_to_write(&msg.0, &msg.1));
+                let text = state_to_write(&msg.0, &msg.1);
+                if last.as_deref() != Some(text.as_str()) {
+                    store.set_setting("restore", &text);
+                    last = Some(text);
+                }
             }
         });
         self.saver = Some((tx, handle));
@@ -1099,6 +1107,7 @@ impl App {
         });
         let id = self.spawn_pane(&cwd, &restore::pane_argv(&p, confirm))?;
         if let Some(pane) = self.panes.get_mut(&id) {
+            pane.session_cwd = p.session.is_some().then_some(cwd);
             pane.session_id = p.session;
             pane.account = p.account_name;
             pane.account_number = p.account;
@@ -1776,6 +1785,10 @@ impl App {
             let proc_root = Path::new("/proc");
             for pane in self.panes.values_mut() {
                 if crate::live::descends_from(pid, pane.child_pid, proc_root) {
+                    // El `cwd` del primer hook de la sesión es su directorio de arranque (el agente aún no hizo `cd`).
+                    if pane.session_id.as_deref() != Some(e.session.as_str()) {
+                        pane.session_cwd = Some(PathBuf::from(&e.cwd));
+                    }
                     pane.session_id = Some(e.session.clone());
                 }
             }
@@ -1975,10 +1988,8 @@ impl ApplicationHandler<UserEvent> for App {
     fn exiting(&mut self, _: &ActiveEventLoop) {
         self.profile.report();
         // Estado final, aunque no haya cambiado (el `cwd` de las shells sí puede); se espera a que el hilo lo escriba.
+        self.save_state();
         if let Some((tx, handle)) = self.saver.take() {
-            if let Ok(json) = serde_json::to_string(&self.saved()) {
-                let _ = tx.send((json, self.shells()));
-            }
             drop(tx);
             let _ = handle.join();
         }
@@ -2014,7 +2025,7 @@ impl ApplicationHandler<UserEvent> for App {
             self.config.restore,
             &self.first_command,
             std::env::vars_os().map(|(k, _)| k.to_string_lossy().into_owned()),
-        );
+        ) && self.hook_socket; // sin el socket hay otro Óxido abierto: sus sesiones y su estado guardado son suyos
         let argv = std::mem::take(&mut self.first_command);
         if !(restore_on && self.restore_saved()) && self.open_tab(&cwd, &argv).is_none() {
             el.exit();

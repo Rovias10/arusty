@@ -4,7 +4,7 @@ use crate::accounts;
 use crate::layout::{PaneId, Tab};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use stats::Agent;
 
 pub const VERSION: u32 = 1;
@@ -67,6 +67,16 @@ pub fn pane_cwd(p: &SavedPane) -> (PathBuf, Option<String>) {
     }
     let near = p.cwd.ancestors().find(|a| a.is_dir()).map(PathBuf::from).unwrap_or_else(|| std::env::var_os("HOME").filter(|h| !h.is_empty()).map_or_else(|| "/".into(), PathBuf::from));
     (near, Some(format!("El directorio ya no existe: {}", p.cwd.display())))
+}
+
+/// Sesión y `cwd` que se guardan de un panel vivo. Si su sesión se cerró después de arrancar el panel
+/// (`closed_since` > `started`), el agente salió y el panel es una shell: sin sesión y con el `cwd` de lanzamiento,
+/// que `with_cwds` cambia por el actual. Con sesión, su directorio de arranque (`session_cwd`) o, sin él, el de lanzamiento.
+pub fn pane_session(session: Option<&str>, closed_since: Option<u64>, started: u64, launch_cwd: &Path, session_cwd: Option<&Path>) -> (Option<String>, PathBuf) {
+    match session {
+        Some(s) if closed_since.is_none_or(|t| t <= started) => (Some(s.to_string()), session_cwd.unwrap_or(launch_cwd).to_path_buf()),
+        _ => (None, launch_cwd.to_path_buf()),
+    }
 }
 
 /// Cambia el `cwd` de cada panel sin sesión por el de `cwds` (el directorio actual de su shell), si lo hay.
@@ -144,6 +154,16 @@ mod tests {
         let out = with_cwds(saved, &cwds);
         assert_eq!(out.panes[0].cwd, PathBuf::from("/usr"));
         assert_eq!(out.panes[1].cwd, PathBuf::from("/tmp"), "un panel con sesión guarda el cwd de lanzamiento");
+    }
+
+    #[test]
+    fn sesion_y_cwd_de_cada_panel() {
+        let (home, proj) = (Path::new("/home/u"), Path::new("/home/u/proj"));
+        assert_eq!(pane_session(None, None, 10, home, None), (None, home.into()), "una shell guarda su cwd de lanzamiento");
+        assert_eq!(pane_session(Some("s"), None, 10, home, Some(proj)), (Some("s".into()), proj.into()), "con sesión, su directorio de arranque");
+        assert_eq!(pane_session(Some("s"), None, 10, home, None), (Some("s".into()), home.into()));
+        assert_eq!(pane_session(Some("s"), Some(5), 10, home, Some(proj)).0.as_deref(), Some("s"), "un «cerrada» de antes del panel no cuenta");
+        assert_eq!(pane_session(Some("s"), Some(20), 10, home, Some(proj)), (None, home.into()), "el agente salió: vuelve a ser shell");
     }
 
     #[test]
