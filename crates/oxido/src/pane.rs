@@ -137,17 +137,15 @@ fn window_size(cols: u16, rows: u16, cell_px: (f32, f32)) -> WindowSize {
 /// Etiqueta, programa y argumentos de un panel. La etiqueta sale del programa original; con `scope`,
 /// el programa que se ejecuta es `systemd-run`, que lo lanza en su propio scope.
 fn command(argv: &[String], scope: bool) -> (String, String, Vec<String>) {
-    let (program, args) = match argv.split_first() {
+    let (mut program, mut args) = match argv.split_first() {
         Some((program, args)) => (program.clone(), args.to_vec()),
         None => (std::env::var("SHELL").unwrap_or_else(|_| "fish".into()), vec![]),
     };
     let label = program.rsplit('/').next().unwrap_or("").to_string();
     if scope {
-        let (program, args) = crate::resources::scoped(&program, &args);
-        (label, program, args)
-    } else {
-        (label, program, args)
+        (program, args) = crate::resources::scoped(&program, &args);
     }
+    (label, program, args)
 }
 
 impl Pane {

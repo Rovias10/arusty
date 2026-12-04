@@ -145,7 +145,7 @@ pub struct App {
     /// `(panel, child_pid)` de los paneles sin sesión. `None` si esta instancia no restaura (ni guarda).
     saver: Option<(std::sync::mpsc::Sender<SaveMsg>, std::thread::JoinHandle<()>)>,
     /// Comprobación de `systemd-run` en curso; `resumed` la une antes de abrir el primer panel.
-    scope_check: Option<std::thread::JoinHandle<bool>>,
+    scope_check: Option<std::sync::mpsc::Receiver<bool>>,
     /// Los paneles se lanzan en su scope de systemd (`systemd-run` funciona aquí).
     scope: bool,
     /// Último consumo leído de cada panel con scope.
@@ -258,7 +258,13 @@ pub fn run(mut config: Config, first_command: Vec<String>, db: PathBuf) -> Resul
         visor_visible: false,
         hook_socket: false,
         saver: None,
-        scope_check: Some(std::thread::spawn(|| crate::resources::scope_works("systemd-run"))),
+        scope_check: Some({
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(crate::resources::scope_works("systemd-run"));
+            });
+            rx
+        }),
         scope: false,
         resources: HashMap::new(),
         res_tx: None,
@@ -2111,7 +2117,8 @@ impl ApplicationHandler<UserEvent> for App {
             el.exit();
             return;
         }
-        self.scope = self.scope_check.take().is_some_and(|h| h.join().unwrap_or(false));
+        // Si el gestor de usuario no contesta en 500 ms, los paneles arrancan sin scope.
+        self.scope = self.scope_check.take().is_some_and(|rx| rx.recv_timeout(Duration::from_millis(500)).unwrap_or(false));
         if self.scope {
             self.spawn_resource_reader();
         }
@@ -2196,7 +2203,7 @@ impl ApplicationHandler<UserEvent> for App {
                     .iter()
                     .filter_map(|(id, p)| Some((p.session_id.clone()?, crate::resources::format(self.resources.get(id)?))))
                     .collect();
-                if self.sidebar.as_mut().is_some_and(|sb| sb.set_resources(by_session)) {
+                if self.sidebar.as_mut().is_some_and(|sb| sb.set_resources(by_session)) && self.sidebar_visible {
                     self.redraw();
                 }
                 return;
