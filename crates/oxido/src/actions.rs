@@ -121,7 +121,7 @@ pub fn from_key(key: &Key, mods: Mods) -> Option<Action> {
 }
 
 /// La acción de una tecla pulsada con el foco en un campo de texto de Óxido (búsqueda o paleta). `Copiar` y `Pegar`
-/// quedan fuera: en el campo copian y pegan su texto.
+/// quedan fuera: la tecla llega antes a egui y después `run_action` copia o pega en el campo, no en el panel.
 pub fn from_key_in_field(key: &Key, mods: Mods) -> Option<Action> {
     from_key(key, mods).filter(|a| !matches!(a, Action::Copy | Action::Paste))
 }

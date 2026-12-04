@@ -637,6 +637,11 @@ pub fn parse_notify(stdout: &str, stderr: &str) -> Option<Option<String>> {
     (stdout.trim() == "ir").then(|| stderr.lines().map(str::trim).rfind(|l| !l.is_empty()).map(String::from))
 }
 
+/// `notify-send` salió con error porque no conoce `--activation-token-fd` (libnotify anterior a 0.8.8).
+pub fn token_fd_unknown(success: bool, stderr: &str) -> bool {
+    !success && stderr.contains("activation-token-fd")
+}
+
 /// «Claude needs your permission to use Bash» → «Bash». El hook `PermissionRequest` ya trae la herramienta.
 pub fn permission_label(detail: &str) -> &str {
     detail.rsplit_once(" to use ").map_or(detail, |(_, tool)| tool)
@@ -672,6 +677,9 @@ mod tests {
         assert_eq!(parse_notify("", ""), None, "cerrada sin pulsar");
         assert_eq!(parse_notify("ir\n", ""), Some(None), "pulsada sin token: solo foco interno");
         assert_eq!(parse_notify("ir\n", "aviso de glib\ntoken-123\n"), Some(Some("token-123".into())));
+        assert!(token_fd_unknown(false, "Unknown option --activation-token-fd=2\n"), "libnotify 0.8.3: se repite sin la opción");
+        assert!(!token_fd_unknown(true, ""), "salió bien");
+        assert!(!token_fd_unknown(false, "Cannot connect to the notification daemon"), "otro error: no se repite");
     }
 
     #[test]

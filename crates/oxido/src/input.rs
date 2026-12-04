@@ -164,8 +164,12 @@ pub fn viewer_keeps(key: &Key, mods: Mods, selection: bool) -> bool {
 /// `Ctrl+C` sin `Shift`, que las cierra y llega al programa del panel en el mismo evento (el programa
 /// sigue pudiendo parar con `Ctrl+C`). `Esc` lo trata la barra o la paleta: la cierra y no llega.
 pub fn overlay_keeps(key: &Key, mods: Mods) -> bool {
-    let ctrl_c = mods.ctrl && !mods.shift && !mods.alt && matches!(key, Key::Character(c) if c.eq_ignore_ascii_case("c"));
-    !ctrl_c
+    !is_ctrl_c(key, mods)
+}
+
+/// `Ctrl+C` sin `Shift` ni `Alt`: la interrupción que llega al programa del panel.
+pub fn is_ctrl_c(key: &Key, mods: Mods) -> bool {
+    mods.ctrl && !mods.shift && !mods.alt && matches!(key, Key::Character(c) if c.eq_ignore_ascii_case("c"))
 }
 
 #[cfg(test)]

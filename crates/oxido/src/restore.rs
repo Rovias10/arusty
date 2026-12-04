@@ -2,9 +2,12 @@
 //! no conoce `App`, egui ni el PTY.
 use crate::accounts;
 use crate::layout::{PaneId, Tab};
+use crate::live::{Status, WaitReason};
+use crate::sidebar;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 use stats::Agent;
 
 pub const VERSION: u32 = 1;
@@ -58,6 +61,14 @@ printf '%s\n' 'Esta sesión tuvo actividad hace menos de 2 minutos y puede segui
 read -r _
 exec "$@""#;
     ["sh", "-c", SCRIPT, "oxido"].iter().map(|s| s.to_string()).chain(argv).collect()
+}
+
+/// Preguntar antes de reanudar una sesión restaurada: con actividad de hace menos de 2 min y sin «cerrada»
+/// (`sidebar::needs_confirm`) o, aunque la actividad sea antigua, «corriendo» o «permiso». La llamada va después de
+/// `check_pids`, que cierra las de PID muerto: esos estados son de un proceso vivo que usa el mismo transcript
+/// (una herramienta larga no mueve `since`).
+pub fn confirm(now: SystemTime, last_activity: SystemTime, status: &Status) -> bool {
+    matches!(status, Status::Running { .. } | Status::Waiting(WaitReason::Permission(_))) || sidebar::needs_confirm(now, last_activity, status)
 }
 
 /// El `cwd` guardado si sigue siendo un directorio; si no, su antepasado más cercano que exista (o `$HOME`) y un aviso.
@@ -164,6 +175,20 @@ mod tests {
         assert_eq!(pane_session(Some("s"), None, 10, home, None), (Some("s".into()), home.into()));
         assert_eq!(pane_session(Some("s"), Some(5), 10, home, Some(proj)).0.as_deref(), Some("s"), "un «cerrada» de antes del panel no cuenta");
         assert_eq!(pane_session(Some("s"), Some(20), 10, home, Some(proj)), (None, home.into()), "el agente salió: vuelve a ser shell");
+    }
+
+    #[test]
+    fn cuando_preguntar_al_restaurar() {
+        use std::time::Duration;
+        let now = SystemTime::now();
+        let (old, recent) = (now - Duration::from_secs(10 * 60), now - Duration::from_secs(30));
+        let running = Status::Running { action: Some("Bash".into()) };
+        assert!(confirm(now, old, &running), "una herramienta larga en otra parte: corriendo sin actividad reciente");
+        assert!(confirm(now, old, &Status::Waiting(WaitReason::Permission("Bash".into()))));
+        assert!(!confirm(now, old, &Status::Waiting(WaitReason::YourTurn)), "tu turno antiguo: se reanuda sin preguntar");
+        assert!(confirm(now, recent, &Status::Waiting(WaitReason::YourTurn)), "actividad reciente");
+        assert!(!confirm(now, recent, &Status::Closed), "cerrada: ningún proceso la usa");
+        assert!(!confirm(now, old, &Status::NoData));
     }
 
     #[test]

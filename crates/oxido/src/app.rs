@@ -570,9 +570,10 @@ impl App {
             Action::SplitVertical => self.split(Dir::Vertical),
             Action::SplitHorizontal => self.split(Dir::Horizontal),
             Action::Copy => {
-                // Con el foco en el visor, copia lo seleccionado en él: egui lo hace al recibir `Copy`.
+                // Con el foco en el visor o en un campo de texto, copia lo seleccionado en él: egui lo hace al recibir
+                // `Copy` (egui-winit solo lo genera con `Ctrl+C` sin `Shift`).
                 if let Some(g) = self.gfx.as_mut()
-                    && g.egui.memory(|m| m.has_focus(crate::viewer::focus_id()))
+                    && (g.egui.memory(|m| m.has_focus(crate::viewer::focus_id())) || g.egui.text_edit_focused())
                 {
                     g.egui_state.egui_input_mut().events.push(egui::Event::Copy);
                 } else {
@@ -582,9 +583,18 @@ impl App {
                     }
                 }
             }
+            // Con un campo de texto enfocado (búsqueda, paleta, buscador de la barra), pega en él y no en el panel:
+            // egui-winit solo pega con `Ctrl+V` sin `Shift`.
             Action::Paste => {
-                if let (Some(text), Some(id)) = (self.clipboard_text(false), self.focused_id()) {
-                    self.paste_into(id, &text);
+                let field = self.gfx.as_ref().is_some_and(|g| g.egui.text_edit_focused());
+                if let Some(text) = self.clipboard_text(false) {
+                    if field {
+                        if let Some(g) = self.gfx.as_mut() {
+                            g.egui_state.egui_input_mut().events.push(egui::Event::Paste(text));
+                        }
+                    } else if let Some(id) = self.focused_id() {
+                        self.paste_into(id, &text);
+                    }
                 }
             }
             Action::ToggleSidebar => self.sidebar_visible = !self.sidebar_visible,
@@ -872,6 +882,15 @@ impl App {
         if let Some(bytes) = bytes {
             pane.term.lock().scroll_display(Scroll::Bottom);
             pane.write(bytes);
+            // `Ctrl+C` en la pregunta de la restauración abre la shell: el panel ya no guarda esa sesión.
+            if pane.pending_session.is_some()
+                && input::is_ctrl_c(&event.logical_key, self.mods)
+                && let Some(id) = self.focused_id()
+                && let Some(p) = self.panes.get_mut(&id)
+            {
+                p.pending_session = None;
+            }
+            let Some(pane) = self.focused_pane() else { return };
             // Solo observa: los bytes ya salieron y no cambian.
             if let Some(id) = pane.session_id.clone()
                 && let Some(k) = input::live_key(&event.logical_key, self.mods)
@@ -1017,9 +1036,11 @@ impl App {
             .flat_map(Tab::panes)
             .filter_map(|id| {
                 let p = self.panes.get(&id)?;
-                let s = p.session_id.as_deref();
+                let s = p.session_id.as_deref().or(p.pending_session.as_deref());
                 let known = s.and_then(|s| self.sidebar.as_ref()?.session(s));
-                let closed_since = s.filter(|s| self.live.status(s, now, now) == Status::Closed).and_then(|s| self.live.since(s));
+                // Una sesión pendiente se guarda aunque se cierre en otra parte: su panel aún no la ha reanudado.
+                let closed_since =
+                    p.session_id.as_deref().filter(|s| self.live.status(s, now, now) == Status::Closed).and_then(|s| self.live.since(s));
                 let session_cwd = known.map(|k| k.cwd.as_path()).or(p.session_cwd.as_deref());
                 let (session, cwd) = restore::pane_session(s, closed_since, p.started, &p.cwd, session_cwd);
                 let agent = s.and_then(|s| self.live.agent(s)).or(known.map(|k| k.agent));
@@ -1093,8 +1114,8 @@ impl App {
         !self.tabs.is_empty()
     }
 
-    /// Lanza un panel guardado. Una sesión con actividad de hace menos de 2 min que no está «cerrada» pregunta
-    /// antes de reanudarse (`needs_confirm`). Si su directorio ya no existe, abre la shell con el aviso.
+    /// Lanza un panel guardado. Una sesión que puede seguir abierta en otra parte pregunta antes de reanudarse
+    /// (`restore::confirm`). Si su directorio ya no existe, abre la shell con el aviso.
     fn restore_pane(&mut self, saved: Option<SavedPane>, now: SystemTime) -> Option<PaneId> {
         let p = saved.unwrap_or_else(|| SavedPane { id: 0, cwd: home(), session: None, agent: Agent::Claude, account: None, account_name: None });
         let (cwd, notice) = restore::pane_cwd(&p);
@@ -1103,12 +1124,18 @@ impl App {
         }
         let confirm = p.session.as_deref().is_some_and(|s| {
             let last = SystemTime::UNIX_EPOCH + Duration::from_millis(self.live.since(s).unwrap_or(0));
-            sidebar::needs_confirm(now, last, &self.live.status(s, last, now))
+            restore::confirm(now, last, &self.live.status(s, last, now))
         });
         let id = self.spawn_pane(&cwd, &restore::pane_argv(&p, confirm))?;
         if let Some(pane) = self.panes.get_mut(&id) {
             pane.session_cwd = p.session.is_some().then_some(cwd);
-            pane.session_id = p.session;
+            // Con la pregunta en pantalla el panel aún no es de la sesión: si se elige la shell, no debe enlazarse.
+            // Si se reanuda, el hook `SessionStart` la enlaza por PID.
+            if confirm {
+                pane.pending_session = p.session;
+            } else {
+                pane.session_id = p.session;
+            }
             pane.account = p.account_name;
             pane.account_number = p.account;
         }
@@ -1361,7 +1388,7 @@ impl App {
         }
         *sel = (*sel).min(entries.len().saturating_sub(1));
         let moved = down || up;
-        let mut chosen = if enter { entries.get(*sel).map(|e| e.action) } else { None };
+        let mut chosen = None;
         let pal = &self.palette;
         // Un clic fuera de la paleta la cierra (el clic sigue su camino). Se decide con el rectángulo del frame
         // anterior y antes de pintar: así el campo no recupera el foco que ese clic le dio a otro widget.
@@ -1389,6 +1416,10 @@ impl App {
                         if edit.changed() {
                             entries = actions::filter(query);
                             *sel = 0;
+                        }
+                        // Enter elige de la lista filtrada con el texto de este frame, no con la del anterior.
+                        if enter {
+                            chosen = entries.get(*sel).map(|e| e.action);
                         }
                         let row_h = TEXT + 2.0 * S1;
                         egui::ScrollArea::vertical().max_height(row_h * 10.0).auto_shrink([false, true]).show(ui, |ui| {
@@ -1821,12 +1852,22 @@ impl App {
         };
         let (proxy, session) = (Mutex::new(self.proxy.clone()), session.to_string());
         // `notify-send -A` espera a que se pulse o se cierre la notificación: va en su propio hilo.
-        // Con `--activation-token-fd=2` escribe en stderr el token para traer la ventana al frente.
+        // Con `--activation-token-fd=2` escribe en stderr el token para traer la ventana al frente. libnotify
+        // anterior a 0.8.8 (Pop!_OS 24.04) no conoce esa opción y sale con error: se repite sin ella.
         std::thread::spawn(move || {
-            let out = std::process::Command::new("notify-send")
-                .args(["-a", "Óxido", "-i", "oxido", "-A", "ir=Ir", "--activation-token-fd=2", &title, &body])
-                .output();
-            let Ok(o) = out else { return };
+            let run = |token: bool| {
+                let mut args = vec!["-a", "Óxido", "-i", "oxido", "-A", "ir=Ir"];
+                if token {
+                    args.push("--activation-token-fd=2");
+                }
+                std::process::Command::new("notify-send").args(args).args([&title, &body]).output()
+            };
+            let Ok(mut o) = run(true) else { return };
+            if crate::live::token_fd_unknown(o.status.success(), &String::from_utf8_lossy(&o.stderr)) {
+                let Ok(again) = run(false) else { return };
+                // Sin la opción no hay token: su stderr no se lee como tal.
+                o = std::process::Output { stderr: Vec::new(), ..again };
+            }
             if let Some(token) = crate::live::parse_notify(&String::from_utf8_lossy(&o.stdout), &String::from_utf8_lossy(&o.stderr)) {
                 let _ = proxy.lock().map(|p| p.send_event(UserEvent::Focus(session, token)));
             }
