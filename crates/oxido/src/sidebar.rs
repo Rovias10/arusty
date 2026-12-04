@@ -68,6 +68,8 @@ pub struct Sidebar {
     archived: HashSet<String>,
     /// `session_id → alias` puesto por el usuario.
     aliases: HashMap<String, String>,
+    /// `session_id → «1,2 GB · 35 %»`: consumo del panel de cada sesión abierta, ya formateado.
+    resources: HashMap<String, String>,
     /// Sesión que se está renombrando y el texto del campo.
     renaming: Option<(String, String)>,
     /// El campo de renombrar pide el foco en su primer frame.
@@ -187,6 +189,7 @@ impl Sidebar {
             store,
             archived,
             aliases,
+            resources: HashMap::new(),
             renaming: None,
             rename_focus: false,
             shown,
@@ -256,6 +259,13 @@ impl Sidebar {
     /// Alias de la sesión o, si no tiene, su título.
     pub fn title_of(&self, id: &str) -> Option<&str> {
         self.sessions.iter().find(|s| s.id == id).map(|s| shown_title(s, &self.aliases))
+    }
+
+    /// Guarda el texto de cada sesión. Devuelve si cambió algo, para no redibujar sin motivo.
+    pub fn set_resources(&mut self, by_session: HashMap<String, String>) -> bool {
+        let changed = self.resources != by_session;
+        self.resources = by_session;
+        changed
     }
 
     fn set_alias(&mut self, id: &str, alias: &str) {
@@ -707,10 +717,11 @@ impl Sidebar {
             let title = if open { title.strong() } else if archived { title.weak() } else { title };
             ui.add(egui::Label::new(title).truncate().selectable(false));
         });
-        // Segunda línea: el estado en su color y, si la caché sigue viva, «caché N min».
+        // Segunda línea: el estado en su color y, si la caché sigue viva, «caché N min»; después RAM y CPU del panel.
         let (text, tone) = status_line(&status);
         let cache = cache_line(s.cache.as_ref().and_then(|c| c.remaining(now)));
-        if !text.is_empty() || cache.is_some() {
+        let usage = self.resources.get(&s.id);
+        if !text.is_empty() || cache.is_some() || usage.is_some() {
             let font = egui::TextStyle::Small.resolve(ui.style());
             let color = match tone {
                 Tone::Agent => tint,
@@ -719,9 +730,13 @@ impl Sidebar {
             };
             let mut job = egui::text::LayoutJob::default();
             job.append(&text, 0.0, egui::TextFormat::simple(font.clone(), color));
-            if let Some(cache) = cache {
+            if let Some(cache) = &cache {
                 let sep = if text.is_empty() { "" } else { " · " };
-                job.append(&format!("{sep}{cache}"), 0.0, egui::TextFormat::simple(font, pal.weak));
+                job.append(&format!("{sep}{cache}"), 0.0, egui::TextFormat::simple(font.clone(), pal.weak));
+            }
+            if let Some(usage) = usage {
+                let sep = if text.is_empty() && cache.is_none() { "" } else { " · " };
+                job.append(&format!("{sep}{usage}"), 0.0, egui::TextFormat::simple(font, pal.weak));
             }
             let mut line = ui.new_child(egui::UiBuilder::new().max_rect(second).layout(egui::Layout::left_to_right(egui::Align::Center)));
             line.add(egui::Label::new(job).truncate().selectable(false));

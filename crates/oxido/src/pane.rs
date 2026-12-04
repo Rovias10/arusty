@@ -134,6 +134,22 @@ fn window_size(cols: u16, rows: u16, cell_px: (f32, f32)) -> WindowSize {
     WindowSize { num_cols: cols, num_lines: rows, cell_width: cell_px.0 as u16, cell_height: cell_px.1 as u16 }
 }
 
+/// Etiqueta, programa y argumentos de un panel. La etiqueta sale del programa original; con `scope`,
+/// el programa que se ejecuta es `systemd-run`, que lo lanza en su propio scope.
+fn command(argv: &[String], scope: bool) -> (String, String, Vec<String>) {
+    let (program, args) = match argv.split_first() {
+        Some((program, args)) => (program.clone(), args.to_vec()),
+        None => (std::env::var("SHELL").unwrap_or_else(|_| "fish".into()), vec![]),
+    };
+    let label = program.rsplit('/').next().unwrap_or("").to_string();
+    if scope {
+        let (program, args) = crate::resources::scoped(&program, &args);
+        (label, program, args)
+    } else {
+        (label, program, args)
+    }
+}
+
 impl Pane {
     /// Lanza `argv` en `cwd` dentro de un PTY. Con `argv` vacío lanza `$SHELL` o, si no está, `fish`.
     #[allow(clippy::too_many_arguments)]
@@ -145,6 +161,7 @@ impl Pane {
         cell_px: (f32, f32),
         scrollback: usize,
         theme: &Theme,
+        scope: bool,
         notify: impl Fn(PaneEvent) + Send + Sync + 'static,
     ) -> io::Result<Pane> {
         let listener = Listener {
@@ -160,18 +177,8 @@ impl Pane {
             listener.clone(),
         )));
 
-        let label = argv
-            .first()
-            .cloned()
-            .unwrap_or_else(|| std::env::var("SHELL").unwrap_or_else(|_| "fish".into()))
-            .rsplit('/')
-            .next()
-            .unwrap_or("")
-            .to_string();
-        let shell = match argv.split_first() {
-            Some((program, args)) => tty::Shell::new(program.clone(), args.to_vec()),
-            None => tty::Shell::new(std::env::var("SHELL").unwrap_or_else(|_| "fish".into()), vec![]),
-        };
+        let (label, program, args) = command(argv, scope);
+        let shell = tty::Shell::new(program, args);
         let options = tty::Options {
             shell: Some(shell),
             working_directory: Some(cwd.to_path_buf()),
@@ -245,7 +252,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let tx = std::sync::Mutex::new(tx);
         let argv: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
-        let p = Pane::spawn(7, &std::env::temp_dir(), &argv, (40, 5), (8.0, 16.0), 100, &Theme::default(), move |e| {
+        let p = Pane::spawn(7, &std::env::temp_dir(), &argv, (40, 5), (8.0, 16.0), 100, &Theme::default(), false, move |e| {
             let _ = tx.lock().unwrap().send(e);
         })
         .unwrap();
@@ -260,6 +267,16 @@ mod tests {
             }
         }
         panic!("no llegó PaneEvent::Exit");
+    }
+
+    #[test]
+    fn etiqueta_sin_envoltorio() {
+        let (label, program, args) = command(&["/usr/bin/claude".into(), "--resume".into(), "s1".into()], true);
+        assert_eq!(label, "claude");
+        assert_eq!(program, "systemd-run");
+        assert_eq!(args.last().map(String::as_str), Some("s1"));
+        let (_, program, _) = command(&["claude".into()], false);
+        assert_eq!(program, "claude");
     }
 
     #[test]

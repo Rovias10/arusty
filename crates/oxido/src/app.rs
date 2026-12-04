@@ -44,6 +44,8 @@ pub enum UserEvent {
     Focus(String, Option<String>),
     /// El hilo de lectura de transcripts encontró sesiones interrumpidas con Esc: `(sesión, since)`.
     Interrupted(Vec<(String, u64)>),
+    /// El hilo de recursos leyó el consumo de los paneles que tienen scope.
+    Resources(Vec<(PaneId, crate::resources::Usage)>),
 }
 
 struct Gfx {
@@ -142,6 +144,14 @@ pub struct App {
     /// Hilo que guarda el estado de restauración en `settings.restore`: recibe el JSON de `saved` y los
     /// `(panel, child_pid)` de los paneles sin sesión. `None` si esta instancia no restaura (ni guarda).
     saver: Option<(std::sync::mpsc::Sender<SaveMsg>, std::thread::JoinHandle<()>)>,
+    /// Comprobación de `systemd-run` en curso; `resumed` la une antes de abrir el primer panel.
+    scope_check: Option<std::thread::JoinHandle<bool>>,
+    /// Los paneles se lanzan en su scope de systemd (`systemd-run` funciona aquí).
+    scope: bool,
+    /// Último consumo leído de cada panel con scope.
+    resources: HashMap<PaneId, crate::resources::Usage>,
+    /// Paneles hacia el hilo que lee sus cgroups (solo con `scope`).
+    res_tx: Option<std::sync::mpsc::Sender<Vec<(PaneId, u32)>>>,
 }
 
 /// Mensaje al hilo de guardado: JSON de `App::saved` y `(panel, child_pid)` de los paneles sin sesión.
@@ -248,6 +258,10 @@ pub fn run(mut config: Config, first_command: Vec<String>, db: PathBuf) -> Resul
         visor_visible: false,
         hook_socket: false,
         saver: None,
+        scope_check: Some(std::thread::spawn(|| crate::resources::scope_works("systemd-run"))),
+        scope: false,
+        resources: HashMap::new(),
+        res_tx: None,
     };
     if let Some((x, y)) = std::env::var("OXIDO_DEBUG_LINK").ok().as_deref().and_then(|v| v.split_once(','))
         && let (Ok(x), Ok(y)) = (x.parse(), y.parse())
@@ -327,7 +341,7 @@ impl App {
         let notify = move |e: PaneEvent| {
             let _ = proxy.lock().map(|p| p.send_event(UserEvent::Pane(e)));
         };
-        match Pane::spawn(id, cwd, argv, (80, 24), self.cell_px, self.config.scrollback, &self.config.theme, notify) {
+        match Pane::spawn(id, cwd, argv, (80, 24), self.cell_px, self.config.scrollback, &self.config.theme, self.scope, notify) {
             Ok(p) => {
                 self.panes.insert(id, p);
                 Some(id)
@@ -1272,7 +1286,14 @@ impl App {
                 if r.middle_clicked() {
                     close = Some(i);
                 }
-                r.on_hover_text("Clic central: cerrar");
+                r.on_hover_ui(|ui| {
+                    for id in tab.panes() {
+                        if let (Some(p), Some(u)) = (self.panes.get(&id), self.resources.get(&id)) {
+                            ui.label(format!("{}: {}", p.label, crate::resources::format(u)));
+                        }
+                    }
+                    ui.label("Clic central: cerrar");
+                });
             }
             new_tab = ui.add(egui::Button::new("+").frame(false)).on_hover_text("Ctrl+Shift+T").clicked();
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| self.appearance_menu(ui));
@@ -1910,6 +1931,43 @@ impl App {
         });
     }
 
+    /// Hilo que lee RAM y CPU del cgroup de cada panel. Si se acumulan listas, lee solo la última.
+    /// Cada ruta se calcula la primera vez que se ve el PID; hasta que el proceso pasa a su scope no hay ruta.
+    fn spawn_resource_reader(&mut self) {
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<(PaneId, u32)>>();
+        self.res_tx = Some(tx);
+        let proxy = Mutex::new(self.proxy.clone());
+        std::thread::spawn(move || {
+            let own = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+            let mut dirs: HashMap<u32, PathBuf> = HashMap::new();
+            let mut before: HashMap<u32, (u64, Instant)> = HashMap::new();
+            while let Ok(mut list) = rx.recv() {
+                while let Ok(newer) = rx.try_recv() {
+                    list = newer;
+                }
+                dirs.retain(|pid, _| list.iter().any(|(_, p)| p == pid));
+                before.retain(|pid, _| list.iter().any(|(_, p)| p == pid));
+                let mut out = vec![];
+                for (id, pid) in list {
+                    if !dirs.contains_key(&pid)
+                        && let Ok(text) = std::fs::read_to_string(format!("/proc/{pid}/cgroup"))
+                        && let Some(path) = crate::resources::pane_cgroup(&text, &own)
+                    {
+                        dirs.insert(pid, PathBuf::from("/sys/fs/cgroup").join(path.trim_start_matches('/')));
+                    }
+                    let Some((anon, usec)) = dirs.get(&pid).and_then(|d| crate::resources::read_usage(d)) else { continue };
+                    let now = Instant::now();
+                    let cpu = before.get(&pid).map_or(0.0, |(prev, at)| {
+                        crate::resources::cpu_percent(*prev, usec, now.duration_since(*at).as_millis() as u64)
+                    });
+                    before.insert(pid, (usec, now));
+                    out.push((id, crate::resources::Usage { anon, cpu }));
+                }
+                let _ = proxy.lock().map(|p| p.send_event(UserEvent::Resources(out)));
+            }
+        });
+    }
+
     /// El ratón está sobre los paneles y no sobre una ventana o menú de egui.
     fn over_term(&self) -> bool {
         let Some(g) = &self.gfx else { return false };
@@ -2005,6 +2063,9 @@ impl ApplicationHandler<UserEvent> for App {
                 self.redraw();
             }
             self.save_state();
+            if let Some(tx) = &self.res_tx {
+                let _ = tx.send(self.panes.iter().map(|(id, p)| (*id, p.child_pid)).collect());
+            }
         }
         if self.debug_search.as_ref().is_some_and(|(at, _)| *at <= now)
             && let Some((_, query)) = self.debug_search.take()
@@ -2049,6 +2110,10 @@ impl ApplicationHandler<UserEvent> for App {
             eprintln!("Óxido: no se pudo iniciar la ventana: {e}");
             el.exit();
             return;
+        }
+        self.scope = self.scope_check.take().is_some_and(|h| h.join().unwrap_or(false));
+        if self.scope {
+            self.spawn_resource_reader();
         }
         self.live.load_dir(&crate::live::state_dir());
         // Las copias de antes de cada cambio que guarda el hook se borran a los 7 días.
@@ -2121,6 +2186,21 @@ impl ApplicationHandler<UserEvent> for App {
                 return self.redraw();
             }
             UserEvent::Hook(e) => return self.on_hook(*e),
+            UserEvent::Resources(list) => {
+                if std::env::var_os("OXIDO_DEBUG_FRAMES").is_some() {
+                    eprintln!("recursos: {list:?}");
+                }
+                self.resources = list.into_iter().collect();
+                let by_session = self
+                    .panes
+                    .iter()
+                    .filter_map(|(id, p)| Some((p.session_id.clone()?, crate::resources::format(self.resources.get(id)?))))
+                    .collect();
+                if self.sidebar.as_mut().is_some_and(|sb| sb.set_resources(by_session)) {
+                    self.redraw();
+                }
+                return;
+            }
             UserEvent::Interrupted(list) => {
                 let mut changed = false;
                 for (session, since) in list {

@@ -1,6 +1,3 @@
-// La tarea 2 conecta este módulo a la aplicación y quita este allow.
-#![allow(dead_code)]
-
 use std::path::Path;
 use std::process::{Command, Stdio};
 
