@@ -1,5 +1,6 @@
 //! Ventana de Óxido: bucle de winit, wgpu, egui y los paneles de terminal.
 
+use crate::actions::{self, Action};
 use crate::config::{Config, Rgb};
 use crate::grid::{self, Snapshot};
 use crate::input::{self, Mods};
@@ -485,97 +486,99 @@ impl App {
 
     /// Atajos de Óxido. Devuelve `true` si la tecla era un atajo y no debe llegar al panel.
     fn shortcut(&mut self, key: &Key) -> bool {
-        let m = self.mods;
+        let Some(a) = actions::from_key(key, self.mods) else { return false };
+        self.run_action(a);
+        self.redraw();
+        true
+    }
+
+    /// Ejecuta una acción de la tabla `actions::ACTIONS` (atajo o paleta).
+    fn run_action(&mut self, a: Action) {
         let area = layout_rect(self.term_area);
-        match key {
-            Key::Named(NamedKey::Tab) if m.ctrl && !self.tabs.is_empty() => {
+        match a {
+            Action::NextTab | Action::PrevTab if !self.tabs.is_empty() => {
                 let n = self.tabs.len();
-                self.active = if m.shift { (self.active + n - 1) % n } else { (self.active + 1) % n };
+                self.active =
+                    if a == Action::PrevTab { (self.active + n - 1) % n } else { (self.active + 1) % n };
             }
-            Key::Named(arrow @ (NamedKey::ArrowLeft | NamedKey::ArrowRight | NamedKey::ArrowUp | NamedKey::ArrowDown))
-                if m.ctrl && m.shift =>
-            {
-                let (dx, dy) = match arrow {
-                    NamedKey::ArrowLeft => (-1, 0),
-                    NamedKey::ArrowRight => (1, 0),
-                    NamedKey::ArrowUp => (0, -1),
+            Action::NextTab | Action::PrevTab => {}
+            Action::FocusLeft | Action::FocusRight | Action::FocusUp | Action::FocusDown => {
+                let (dx, dy) = match a {
+                    Action::FocusLeft => (-1, 0),
+                    Action::FocusRight => (1, 0),
+                    Action::FocusUp => (0, -1),
                     _ => (0, 1),
                 };
                 if let Some(t) = self.tabs.get_mut(self.active) {
                     t.focus_towards(area, dx, dy);
                 }
             }
-            Key::Character(c) if m.ctrl && m.shift => match c.to_lowercase().as_str() {
-                "t" => {
-                    let cwd = self.focused_cwd();
-                    self.open_tab(&cwd, &[]);
+            Action::NewTab => {
+                let cwd = self.focused_cwd();
+                self.open_tab(&cwd, &[]);
+            }
+            Action::ClosePane => {
+                if let Some(id) = self.focused_id() {
+                    // Soltar el panel cierra su PTY; `close_pane` llega con su `PaneEvent::Exit`.
+                    self.panes.remove(&id);
+                    self.forget_pane(id);
                 }
-                "w" => {
-                    if let Some(id) = self.focused_id() {
-                        // Soltar el panel cierra su PTY; `close_pane` llega con su `PaneEvent::Exit`.
-                        self.panes.remove(&id);
-                        self.forget_pane(id);
+            }
+            Action::SplitVertical => self.split(Dir::Vertical),
+            Action::SplitHorizontal => self.split(Dir::Horizontal),
+            Action::Copy => {
+                // Con el foco en el visor, copia lo seleccionado en él: egui lo hace al recibir `Copy`.
+                if let Some(g) = self.gfx.as_mut()
+                    && g.egui.memory(|m| m.has_focus(crate::viewer::focus_id()))
+                {
+                    g.egui_state.egui_input_mut().events.push(egui::Event::Copy);
+                } else {
+                    let text = self.focused_pane().and_then(|p| p.term.lock().selection_to_string());
+                    if let Some(text) = text {
+                        self.copy(text, false);
                     }
                 }
-                "d" => self.split(Dir::Vertical),
-                "e" => self.split(Dir::Horizontal),
-                "c" => {
-                    // Con el foco en el visor, copia lo seleccionado en él: egui lo hace al recibir `Copy`.
-                    if let Some(g) = self.gfx.as_mut()
-                        && g.egui.memory(|m| m.has_focus(crate::viewer::focus_id()))
-                    {
-                        g.egui_state.egui_input_mut().events.push(egui::Event::Copy);
-                    } else {
-                        let text = self.focused_pane().and_then(|p| p.term.lock().selection_to_string());
-                        if let Some(text) = text {
-                            self.copy(text, false);
-                        }
+            }
+            Action::Paste => {
+                if let (Some(text), Some(id)) = (self.clipboard_text(false), self.focused_id()) {
+                    self.paste_into(id, &text);
+                }
+            }
+            Action::ToggleSidebar => self.sidebar_visible = !self.sidebar_visible,
+            // Pulsarlo con los cambios a la vista cierra el visor.
+            Action::Changes => {
+                if self.visor_visible && self.viewer.as_ref().is_some_and(Viewer::is_changes) {
+                    self.viewer_action(ViewerAction::Close);
+                } else {
+                    match self.focused_pane().and_then(|p| p.session_id.clone()) {
+                        Some(id) => self.open_changes(id),
+                        None => self.show_viewer().show_notice("Este panel no tiene una sesión de Claude"),
                     }
                 }
-                "v" => {
-                    if let (Some(text), Some(id)) = (self.clipboard_text(false), self.focused_id()) {
-                        self.paste_into(id, &text);
+            }
+            Action::AgentMap => match self.agent_map.take() {
+                Some(_) => {}
+                None => {
+                    if let Some(id) = self.focused_pane().and_then(|p| p.session_id.clone()) {
+                        self.open_agent_map(id);
                     }
                 }
-                "b" => self.sidebar_visible = !self.sidebar_visible,
-                // Pulsarlo con los cambios a la vista cierra el visor.
-                "g" => {
-                    if self.visor_visible && self.viewer.as_ref().is_some_and(Viewer::is_changes) {
-                        self.viewer_action(ViewerAction::Close);
-                    } else {
-                        match self.focused_pane().and_then(|p| p.session_id.clone()) {
-                            Some(id) => self.open_changes(id),
-                            None => self.show_viewer().show_notice("Este panel no tiene una sesión de Claude"),
-                        }
-                    }
-                }
-                "m" => match self.agent_map.take() {
-                    Some(_) => {}
-                    None => {
-                        if let Some(id) = self.focused_pane().and_then(|p| p.session_id.clone()) {
-                            self.open_agent_map(id);
-                        }
-                    }
-                },
-                "+" => self.set_font_pt(self.font_pt + 1.0),
-                _ => return false,
             },
-            Key::Character(c) if m.ctrl && !m.alt && c.as_str() == "k" => {
+            Action::SearchSessions => {
                 self.sidebar_visible = true;
                 if let Some(sb) = self.sidebar.as_mut() {
                     sb.focus_search = true;
                 }
             }
-            Key::Character(c) if m.ctrl && !m.alt => match c.as_str() {
-                "=" | "+" => self.set_font_pt(self.font_pt + 1.0),
-                "-" => self.set_font_pt(self.font_pt - 1.0),
-                "0" => self.set_font_pt(self.config.font_size),
-                _ => return false,
-            },
-            _ => return false,
+            Action::FontBigger => self.set_font_pt(self.font_pt + 1.0),
+            Action::FontSmaller => self.set_font_pt(self.font_pt - 1.0),
+            Action::FontReset => self.set_font_pt(self.config.font_size),
+            // Las rellenan las tareas siguientes de la fase 3; mientras tanto consumen la tecla.
+            Action::NextWaiting => {}   // tarea de «siguiente sesión que espera»
+            Action::Palette => {}       // tarea de la paleta de órdenes
+            Action::SearchHistory => {} // tarea de la búsqueda en el historial
+            Action::Maximize => {}      // tarea de maximizar el panel
         }
-        self.redraw();
-        true
     }
 
     /// Quita un panel ya soltado de su pestaña, y la pestaña si queda vacía.
