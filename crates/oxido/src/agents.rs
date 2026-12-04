@@ -337,26 +337,39 @@ fn claude_path(roots: &Roots, session: &str) -> Option<PathBuf> {
     roots.claude.iter().flat_map(|r| read_dir(r)).map(|d| d.join(&file)).find(|p| p.is_file())
 }
 
-/// Transcript de la sesión `session` y el agente al que pertenece. Claude Code, por su nombre de fichero;
-/// Codex, el rollout cuyo `session_meta` tiene ese id (se miran antes los que lo llevan en el nombre).
-pub fn find_transcript(roots: &Roots, session: &str) -> Option<(stats::Agent, PathBuf)> {
-    if let Some(path) = claude_path(roots, session) {
-        return Some((stats::Agent::Claude, path));
-    }
-    let mut paths = vec![];
-    for root in &roots.codex {
-        stats::walk(root, &mut |p| {
-            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            if name.starts_with("rollout-") && (name.ends_with(".jsonl") || name.ends_with(".jsonl.zst")) {
-                paths.push(p.to_path_buf());
+/// Busca el transcript de una sesión. Guarda el `session_meta` de cada rollout de Codex ya leído:
+/// con reintentos, solo se abren los ficheros nuevos.
+#[derive(Default)]
+pub struct Finder {
+    codex_meta: HashMap<PathBuf, CodexMeta>,
+}
+
+impl Finder {
+    /// Transcript de la sesión `session` y el agente al que pertenece. Claude Code, por su nombre de fichero;
+    /// Codex, el rollout cuyo `session_meta` tiene ese id (se miran antes los que lo llevan en el nombre).
+    pub fn find(&mut self, roots: &Roots, session: &str) -> Option<(stats::Agent, PathBuf)> {
+        if let Some(path) = claude_path(roots, session) {
+            return Some((stats::Agent::Claude, path));
+        }
+        let mut paths = vec![];
+        for root in &roots.codex {
+            stats::walk(root, &mut |p| {
+                let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if name.starts_with("rollout-") && (name.ends_with(".jsonl") || name.ends_with(".jsonl.zst")) {
+                    paths.push(p.to_path_buf());
+                }
+            });
+        }
+        paths.sort_by_key(|p| !p.to_string_lossy().contains(session));
+        paths.into_iter().find_map(|p| {
+            // Solo se guarda un `session_meta` leído: un rollout recién creado puede no tener aún su primera línea.
+            if !self.codex_meta.contains_key(&p) {
+                let m = codex_meta(&p)?;
+                self.codex_meta.insert(p.clone(), m);
             }
-        });
+            (self.codex_meta[&p].id == session).then_some((stats::Agent::Codex, p))
+        })
     }
-    paths.sort_by_key(|p| !p.to_string_lossy().contains(session));
-    paths
-        .into_iter()
-        .find(|p| codex_meta(p).is_some_and(|m| m.id == session))
-        .map(|p| (stats::Agent::Codex, p))
 }
 
 fn read_dir(dir: &Path) -> impl Iterator<Item = PathBuf> {

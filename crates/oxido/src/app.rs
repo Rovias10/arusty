@@ -634,6 +634,12 @@ impl App {
             }
             // Con la conversación de esa sesión a la vista, la cierra; con otra, se abre sobre la sesión del panel.
             Action::Conversation => match self.focused_pane().and_then(|p| p.session_id.clone()) {
+                // Con los cambios de una edición a la vista, vuelve a la conversación guardada de esa sesión.
+                Some(id) if self.visor_visible && self.viewer.as_ref().and_then(Viewer::parked_session) == Some(id.as_str()) => {
+                    if let Some(v) = self.viewer.as_mut() {
+                        v.restore_conversation();
+                    }
+                }
                 Some(id) if self.visor_visible && self.viewer.as_ref().and_then(Viewer::conversation_session) == Some(id.as_str()) => {
                     self.viewer_action(ViewerAction::Close);
                 }
@@ -1262,7 +1268,6 @@ impl App {
             if let Some(title) = sb.title_of(c.session()) {
                 c.title = title.to_string();
             }
-            return;
         }
         let Some(s) = v.changes_session().and_then(|id| sb.session(id)) else { return };
         v.title = sb.title_of(&s.id).unwrap_or_default().to_string();

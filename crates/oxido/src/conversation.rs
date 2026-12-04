@@ -1,7 +1,7 @@
 //! Conversación de una sesión: el transcript convertido en `Item`s (usuario, respuesta, comentarios,
 //! herramientas y razonamiento). Módulo puro: sin egui ni hilos.
 
-use crate::agents::{find_transcript, read_lines};
+use crate::agents::{Finder, read_lines};
 use crate::sessions::Roots;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -31,6 +31,8 @@ pub enum Item {
     Reply { text: String, at_ms: u64 },
     Note { text: String, author: Option<String>, at_ms: u64 },
     Thinking { text: String },
+    /// El usuario interrumpió al agente (`[Request interrupted by user]`): el turno acaba sin respuesta.
+    Interrupted,
     Tool { id: String, name: String, summary: String, kind: ToolKind, result: Option<String>, error: bool },
 }
 
@@ -40,16 +42,19 @@ pub struct Update {
     pub appended: Vec<Item>,
     /// Ítems ya emitidos que cambian; el índice cuenta desde el primer `Item` de la conversación.
     pub changed: Vec<(usize, Item)>,
+    /// Agente del transcript encontrado. Solo lo pone el hilo lector, y `None` si aún no hay transcript.
+    pub agent: Option<stats::Agent>,
 }
 
 impl Update {
     pub fn is_empty(&self) -> bool {
-        self.appended.is_empty() && self.changed.is_empty()
+        self.appended.is_empty() && self.changed.is_empty() && self.agent.is_none()
     }
 
     /// Suma `next`, que sigue a `self`, en un solo `Update`. `base` es el número de ítems emitidos
     /// antes de `self`: un cambio de `next` sobre un ítem de `self.appended` lo modifica ahí mismo.
     pub fn merge(&mut self, next: Update, base: usize) {
+        self.agent = next.agent.or(self.agent);
         for (idx, item) in next.changed {
             if idx >= base {
                 self.appended[idx - base] = item;
@@ -72,10 +77,10 @@ pub fn apply(items: &mut Vec<Item>, u: Update) {
     items.extend(u.appended);
 }
 
-/// Pasa el último `Note` sin autor posterior al último `User` a `Reply`. Devuelve si cambió algo.
+/// Pasa el último `Note` sin autor posterior al último `User` (o interrupción) a `Reply`. Devuelve si cambió algo.
 /// Si el último texto del turno ya es un `Reply`, no hace nada.
 pub fn close_turn(items: &mut [Item]) -> bool {
-    let start = items.iter().rposition(|i| matches!(i, Item::User { .. })).map_or(0, |p| p + 1);
+    let start = items.iter().rposition(|i| matches!(i, Item::User { .. } | Item::Interrupted)).map_or(0, |p| p + 1);
     let Some(p) = items[start..].iter().rposition(|i| matches!(i, Item::Reply { .. } | Item::Note { author: None, .. }))
     else {
         return false;
@@ -146,16 +151,40 @@ fn at_ms(v: &Value) -> u64 {
         .map_or(0, |d| d.timestamp_millis().max(0) as u64)
 }
 
+/// El texto entero es un solo bloque `<etiqueta>…</etiqueta>` (sin atributos en la de cierre).
+/// `<pasted_content id=…>` no cuenta: es lo que pegó la persona y su cierre lleva atributos.
+fn tag_block(t: &str) -> bool {
+    let Some(rest) = t.strip_prefix('<') else { return false };
+    let name: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-')).collect();
+    !name.is_empty() && t.trim_end().ends_with(&format!("</{name}>"))
+}
+
 /// Texto que no es de la persona: contexto que Claude Code inyecta como mensaje de usuario.
 fn injected(text: &str) -> bool {
-    let t = text.trim_start();
-    t.is_empty() || ["<command-", "<local-command-", "<system-reminder>"].iter().any(|p| t.starts_with(p))
+    let t = text.trim();
+    t.is_empty()
+        || ["<command-", "<local-command-", "<system-reminder>", "<task-notification>", "<browser_instruction>", "<ide_"]
+            .iter()
+            .any(|p| t.starts_with(p))
+        || tag_block(t)
+}
+
+/// La persona cortó al agente: Claude Code lo anota como un mensaje de usuario.
+fn interruption(text: &str) -> bool {
+    text.trim().starts_with("[Request interrupted by user")
 }
 
 /// Texto que no es de la persona: contexto que Codex inyecta como mensaje de usuario.
 fn codex_injected(text: &str) -> bool {
     let t = text.trim_start();
     t.is_empty() || ["# AGENTS.md instructions", "<environment_context>", "<user_instructions>"].iter().any(|p| t.starts_with(p))
+}
+
+fn hash(s: &str) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    s.hash(&mut h);
+    h.finish()
 }
 
 /// Une el `text` de cada bloque de un array (`content` o `summary`).
@@ -169,8 +198,8 @@ pub struct Reader {
     agent: stats::Agent,
     /// Ítems emitidos hasta ahora.
     n: usize,
-    /// Bloques ya vistos (`message.id` + bloque): Claude repite líneas.
-    seen: HashSet<String>,
+    /// Hash de 64 bits de los bloques ya vistos (`message.id` + bloque): Claude repite líneas.
+    seen: HashSet<u64>,
     /// Herramientas sin resultado: id → (índice, ítem).
     pending: HashMap<String, (usize, Item)>,
     /// Último `Note` sin autor del turno abierto: pasa a `Reply` con el siguiente `User`.
@@ -302,29 +331,51 @@ impl Reader {
         }
     }
 
+    /// Añade un mensaje del usuario; el último comentario del turno anterior pasa a respuesta.
+    fn push_user(&mut self, u: &mut Update, text: String, at_ms: u64) {
+        if let Some((idx, Item::Note { text, at_ms, .. })) = self.open_note.take() {
+            self.change(u, idx, Item::Reply { text, at_ms });
+        }
+        self.push(u, Item::User { text, at_ms });
+    }
+
     fn user(&mut self, v: &Value, u: &mut Update) {
         let at = at_ms(v);
-        let meta = v["isMeta"].as_bool().unwrap_or(false);
+        // Contexto que Claude Code escribe como mensaje de usuario sin serlo: ficheros de contexto (`isMeta`),
+        // el resumen de una compactación y los avisos de tareas (`origin.kind` distinto de `human`).
+        let foreign = v["isMeta"].as_bool().unwrap_or(false)
+            || v["isCompactSummary"].as_bool().unwrap_or(false)
+            || v["origin"]["kind"].as_str().is_some_and(|k| k != "human");
         let content = &v["message"]["content"];
         let texts: Vec<(Option<&str>, &Value)> = match content {
             Value::String(s) => vec![(Some(s.as_str()), &Value::Null)],
             Value::Array(blocks) => blocks.iter().map(|b| (None, b)).collect(),
             _ => vec![],
         };
+        let (mut said, mut image) = (false, false);
         for (plain, block) in texts {
             let text = plain.or_else(|| (block["type"] == "text").then(|| block["text"].as_str()).flatten());
             if let Some(text) = text {
-                if meta || injected(text) {
+                if foreign || injected(text) {
                     continue;
                 }
-                if let Some((idx, Item::Note { text, at_ms, .. })) = self.open_note.take() {
-                    self.change(u, idx, Item::Reply { text, at_ms });
+                said = true;
+                if interruption(text) {
+                    self.open_note = None;
+                    self.push(u, Item::Interrupted);
+                } else {
+                    self.push_user(u, clip(text, TEXT_MAX), at);
                 }
-                self.push(u, Item::User { text: clip(text, TEXT_MAX), at_ms: at });
             } else if block["type"] == "tool_result" {
                 let error = block["is_error"].as_bool().unwrap_or(false);
                 self.close_tool(u, block["tool_use_id"].as_str(), &block["content"], error);
+            } else if block["type"] == "image" {
+                image = true;
             }
+        }
+        // Un mensaje que solo lleva una imagen también cierra el turno.
+        if image && !said && !foreign {
+            self.push_user(u, "[imagen]".to_string(), at);
         }
     }
 
@@ -341,7 +392,7 @@ impl Reader {
                 Some("thinking") => format!("{mid}/thinking/{}", b["thinking"].as_str().unwrap_or_default()),
                 _ => continue,
             };
-            if !mid.is_empty() && !self.seen.insert(key) {
+            if !mid.is_empty() && !self.seen.insert(hash(&key)) {
                 continue;
             }
             match b["type"].as_str() {
@@ -369,6 +420,8 @@ impl Reader {
 }
 
 const REFRESH: Duration = Duration::from_secs(1);
+/// Espera máxima entre búsquedas mientras el transcript no existe.
+const SEARCH_MAX: Duration = Duration::from_secs(10);
 
 /// Lo nuevo de la conversación, que llega del hilo lector. Al soltarlo, el hilo termina en su siguiente vuelta.
 pub struct Feed {
@@ -383,37 +436,51 @@ impl Drop for Feed {
 }
 
 /// Lee el transcript de la sesión en un hilo aparte cada `REFRESH` y envía lo nuevo. `wake` avisa a la
-/// interfaz. Si el transcript aún no existe, lo vuelve a buscar en cada vuelta.
+/// interfaz. El primer `Update` llega aunque esté vacío: lleva el agente si hay transcript y `None` si aún no
+/// existe. Mientras no existe, lo busca con una espera creciente (1 s, 2 s, 4 s… hasta `SEARCH_MAX`).
 pub fn watch(session: String, wake: impl Fn() + Send + 'static) -> Feed {
     let (tx, rx) = mpsc::channel();
     let alive = Arc::new(AtomicBool::new(true));
     let flag = alive.clone();
     std::thread::spawn(move || {
         let roots = Roots::default_for_home();
+        let mut finder = Finder::default();
         // Transcript, lector y offset; `done` para un `.zst`, que se lee una sola vez.
         let mut source: Option<(std::path::PathBuf, Reader)> = None;
         let (mut offset, mut done) = (0, false);
+        let (mut search_wait, mut first) = (REFRESH, true);
         while flag.load(Ordering::Relaxed) {
+            let mut batch = Update::default();
             if source.is_none() {
-                source = find_transcript(&roots, &session).map(|(agent, path)| (path, Reader::new(agent)));
+                source = finder.find(&roots, &session).map(|(agent, path)| {
+                    batch.agent = Some(agent);
+                    (path, Reader::new(agent))
+                });
             }
+            let wait = if source.is_some() {
+                REFRESH
+            } else {
+                let w = search_wait;
+                search_wait = (search_wait * 2).min(SEARCH_MAX);
+                w
+            };
             if let (Some((path, reader)), false) = (&mut source, done) {
                 let base = reader.emitted();
-                let mut batch = Update::default();
                 offset = read_lines(path, offset, |line| {
                     let next = reader.feed(line);
                     batch.merge(next, base);
-                    true
+                    flag.load(Ordering::Relaxed)
                 });
                 done = path.extension().is_some_and(|e| e == "zst");
-                if !batch.is_empty() {
-                    if tx.send(batch).is_err() {
-                        return;
-                    }
-                    wake();
-                }
             }
-            std::thread::sleep(REFRESH);
+            if first || !batch.is_empty() {
+                first = false;
+                if tx.send(batch).is_err() {
+                    return;
+                }
+                wake();
+            }
+            std::thread::sleep(wait);
         }
     });
     Feed { rx, alive }
@@ -508,6 +575,107 @@ mod tests {
             user("<local-command-stdout>hecho</local-command-stdout>", "2026-12-04T10:00:00.000Z"),
         ]);
         assert!(items.is_empty(), "{items:?}");
+    }
+
+    /// Línea `user` con `content` y campos extra, con la forma de las reales de Claude Code.
+    fn user_line(content: serde_json::Value, extra: serde_json::Value) -> String {
+        let mut v = json!({"type":"user","timestamp":"2026-12-04T10:00:00.000Z","message":{"role":"user","content":content}});
+        for (k, x) in extra.as_object().unwrap() {
+            v[k] = x.clone();
+        }
+        v.to_string()
+    }
+
+    #[test]
+    fn tarea_terminada_no_es_un_mensaje() {
+        let notice = "<task-notification>\n<task-id>br02wg3xl</task-id>\n<status>completed</status>\n</task-notification>";
+        let items = run(&[
+            assistant("m1", json!({"type":"text","text":"Lanzado."}), "2026-12-04T10:00:00.000Z"),
+            user_line(json!(notice), json!({"origin":{"kind":"task-notification","producer":"session-task"}})),
+            // Sin `origin`, también se descarta por la etiqueta.
+            user_line(json!(notice), json!({})),
+        ]);
+        assert!(matches!(&items[..], [Item::Note { .. }]), "{items:?}");
+    }
+
+    #[test]
+    fn resumen_de_compactacion_no_es_un_mensaje() {
+        let items = run(&[user_line(
+            json!("This session is being continued from a previous conversation that ran out of context."),
+            json!({"isCompactSummary":true}),
+        )]);
+        assert!(items.is_empty(), "{items:?}");
+    }
+
+    #[test]
+    fn contexto_del_navegador_y_del_ide_no_es_un_mensaje() {
+        let human = json!({"origin":{"kind":"human"}});
+        let items = run(&[
+            user_line(
+                json!([{"type":"text","text":"<browser_instruction># Claude in Chrome\nUse tabs_context_mcp</browser_instruction>"},
+                       {"type":"text","text":"abre la pagina"}]),
+                human.clone(),
+            ),
+            user_line(
+                json!([{"type":"text","text":"<ide_opened_file>The user opened the file /a/b.rs in the IDE.</ide_opened_file>"},
+                       {"type":"text","text":"crea la ruta"}]),
+                human.clone(),
+            ),
+            user_line(json!([{"type":"text","text":"<ide_selection>The user selected lines 1 to 3</ide_selection>"}]), human),
+        ]);
+        let texts: Vec<&str> = items.iter().map(|i| if let Item::User { text, .. } = i { text.as_str() } else { "?" }).collect();
+        assert_eq!(texts, ["abre la pagina", "crea la ruta"]);
+    }
+
+    #[test]
+    fn un_bloque_de_etiqueta_no_es_un_mensaje() {
+        let items = run(&[
+            user("<mcp-resource>contenido</mcp-resource>", "2026-12-04T10:00:00.000Z"),
+            user("<new-thing attr=\"x\">algo</new-thing>", "2026-12-04T10:00:00.000Z"),
+        ]);
+        assert!(items.is_empty(), "{items:?}");
+    }
+
+    #[test]
+    fn los_mensajes_de_la_persona_se_conservan() {
+        let pasted = "\n\n<pasted_content id=\"87d6\">\nlog\n</pasted_content id=\"87d6\">\n";
+        let items = run(&[
+            user_line(json!("Sigue"), json!({"origin":{"kind":"human"}})),
+            user_line(json!(pasted), json!({"origin":{"kind":"human"}})),
+            user("usa <div> y </div> en el HTML", "2026-12-04T10:00:00.000Z"),
+        ]);
+        assert_eq!(items.len(), 3, "{items:?}");
+    }
+
+    #[test]
+    fn interrupcion_cierra_el_turno_sin_respuesta() {
+        let mut items = run(&[
+            user("haz algo", "2026-12-04T10:00:00.000Z"),
+            assistant("m1", json!({"type":"text","text":"Voy a empezar"}), "2026-12-04T10:00:01.000Z"),
+            user_line(json!([{"type":"text","text":"[Request interrupted by user]"}]), json!({})),
+        ]);
+        assert!(matches!(&items[..], [Item::User { .. }, Item::Note { .. }, Item::Interrupted]), "{items:?}");
+        assert!(!close_turn(&mut items), "el comentario del turno interrumpido no pasa a respuesta");
+    }
+
+    #[test]
+    fn mensaje_solo_con_imagen() {
+        let items = run(&[
+            assistant("m1", json!({"type":"text","text":"Hecho"}), "2026-12-04T10:00:00.000Z"),
+            user_line(json!([{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AAAA"}}]), json!({})),
+            // Un mensaje de contexto con la ruta de la imagen no cuenta.
+            user_line(json!([{"type":"text","text":"[Image: source: /tmp/a.png]"}]), json!({"isMeta":true})),
+        ]);
+        assert!(matches!(&items[..], [Item::Reply { .. }, Item::User { text, .. }] if text == "[imagen]"), "{items:?}");
+    }
+
+    #[test]
+    fn el_agente_viaja_en_el_update() {
+        let mut a = Update { agent: Some(stats::Agent::Codex), ..Default::default() };
+        a.merge(Update::default(), 0);
+        assert_eq!(a.agent, Some(stats::Agent::Codex));
+        assert!(!a.is_empty(), "un Update con solo el agente se envía");
+        assert!(Update::default().is_empty());
     }
 
     #[test]
@@ -685,7 +853,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(d.join("claude")).unwrap();
         std::fs::create_dir_all(d.join("codex")).unwrap();
-        assert!(crate::agents::find_transcript(&roots_in(&d), "no-existe").is_none());
+        assert!(crate::agents::Finder::default().find(&roots_in(&d), "no-existe").is_none());
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -699,12 +867,38 @@ mod tests {
         std::fs::write(day.join("rollout-a.jsonl"), "{\"type\":\"session_meta\",\"payload\":{\"id\":\"otra\"}}\n").unwrap();
         std::fs::write(day.join("rollout-b.jsonl"), "{\"type\":\"session_meta\",\"payload\":{\"id\":\"cx-1\"}}\n").unwrap();
         std::fs::write(d.join("claude/-repo/cl-1.jsonl"), "{}\n").unwrap();
-        let (agent, path) = crate::agents::find_transcript(&roots_in(&d), "cx-1").unwrap();
+        let (agent, path) = crate::agents::Finder::default().find(&roots_in(&d), "cx-1").unwrap();
         assert_eq!(agent, stats::Agent::Codex);
         assert!(path.ends_with("rollout-b.jsonl"));
-        let (agent, path) = crate::agents::find_transcript(&roots_in(&d), "cl-1").unwrap();
+        let (agent, path) = crate::agents::Finder::default().find(&roots_in(&d), "cl-1").unwrap();
         assert_eq!(agent, stats::Agent::Claude);
         assert!(path.ends_with("-repo/cl-1.jsonl"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn el_buscador_guarda_el_meta_de_cada_rollout() {
+        let d = std::env::temp_dir().join(format!("oxido-conversation-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let day = d.join("codex/2026/11/01");
+        std::fs::create_dir_all(&day).unwrap();
+        std::fs::create_dir_all(d.join("claude")).unwrap();
+        let a = day.join("rollout-a.jsonl");
+        std::fs::write(&a, "{\"type\":\"session_meta\",\"payload\":{\"id\":\"otra\"}}\n").unwrap();
+        // Un rollout recién creado, sin su primera línea completa.
+        let b = day.join("rollout-b.jsonl");
+        std::fs::write(&b, "{\"type\":\"sess").unwrap();
+        let roots = roots_in(&d);
+        let mut finder = crate::agents::Finder::default();
+        assert!(finder.find(&roots, "cx-1").is_none());
+        // Con `a` ya guardado, no se vuelve a abrir: aunque cambie, se sigue leyendo su meta guardado.
+        std::fs::write(&a, "{\"type\":\"session_meta\",\"payload\":{\"id\":\"cx-1\"}}\n").unwrap();
+        assert!(finder.find(&roots, "cx-1").is_none());
+        // El rollout incompleto se lee otra vez cuando ya está entero.
+        std::fs::write(&b, "{\"type\":\"session_meta\",\"payload\":{\"id\":\"cx-1\"}}\n").unwrap();
+        let (agent, path) = finder.find(&roots, "cx-1").unwrap();
+        assert_eq!(agent, stats::Agent::Codex);
+        assert!(path.ends_with("rollout-b.jsonl"));
         let _ = std::fs::remove_dir_all(&d);
     }
 

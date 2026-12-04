@@ -341,6 +341,10 @@ pub struct Viewer {
     conversation: Option<ConversationView>,
     /// `tool_use_id` de la edición que `open_changes_at` quiere ver al llegar los cambios.
     pending_edit: Option<String>,
+    /// La edición pedida no está en ningún turno de los cambios: se avisa en la cabecera del cuerpo.
+    edit_missing: bool,
+    /// La conversación desde la que se abrió Cambios: sigue viva y la flecha «←» vuelve a ella.
+    parked: Option<ConversationView>,
 }
 
 impl Viewer {
@@ -369,12 +373,16 @@ impl Viewer {
             reload_pending: false,
             conversation: None,
             pending_edit: None,
+            edit_missing: false,
+            parked: None,
         }
     }
 
     /// Enseña los cambios de `session`, con el último turno y su primer fichero elegidos.
     pub fn open_changes(&mut self, session: String, title: String) {
         self.conversation = None;
+        self.parked = None;
+        self.edit_missing = false;
         self.session = Some(session);
         self.title = title;
         self.session_cwd = PathBuf::new();
@@ -386,9 +394,19 @@ impl Viewer {
     }
 
     /// Como `open_changes`, y al llegar los cambios elige el turno y el fichero de la edición `tool_use_id`.
+    /// La conversación abierta se guarda, con sus ítems y su posición, y la flecha «←» de Cambios vuelve a ella.
     pub fn open_changes_at(&mut self, session: String, title: String, tool_use_id: String) {
+        let keep = self.conversation.take();
         self.open_changes(session, title);
+        self.parked = keep;
         self.pending_edit = Some(tool_use_id);
+    }
+
+    /// Vuelve de Cambios a la conversación guardada por `open_changes_at`. Sin ella, no hace nada.
+    fn back_to_conversation(&mut self) {
+        let Some(view) = self.parked.take() else { return };
+        self.close();
+        self.conversation = Some(view);
     }
 
     /// Enseña la conversación de `view`, que se queda en su sesión. Cierra el modo anterior.
@@ -402,9 +420,21 @@ impl Viewer {
         self.conversation.as_ref().map(ConversationView::session)
     }
 
-    /// La conversación abierta, para completar su título y su agente o cerrar su turno.
+    /// Sesión de la conversación guardada mientras se ven los cambios de una de sus ediciones.
+    pub fn parked_session(&self) -> Option<&str> {
+        self.parked.as_ref().map(ConversationView::session)
+    }
+
+    /// Vuelve a la conversación guardada. Devuelve si había una.
+    pub fn restore_conversation(&mut self) -> bool {
+        let had = self.parked.is_some();
+        self.back_to_conversation();
+        had
+    }
+
+    /// La conversación abierta o, en su defecto, la guardada: para completar su título y su agente o cerrar su turno.
     pub fn conversation_mut(&mut self) -> Option<&mut ConversationView> {
-        self.conversation.as_mut()
+        self.conversation.as_mut().or(self.parked.as_mut())
     }
 
     /// Modo Cambios sin sesión, con un aviso en el cuerpo (un panel sin sesión, una sesión de Codex).
@@ -419,6 +449,8 @@ impl Viewer {
     /// Al cerrar el visor: olvida los cambios (y la flecha «←» hacia ellos) y tira la carga en marcha.
     pub fn close(&mut self) {
         self.conversation = None;
+        self.parked = None;
+        self.edit_missing = false;
         self.pending_edit = None;
         self.changes = false;
         self.back = None;
@@ -507,7 +539,7 @@ impl Viewer {
     }
 
     pub fn poll(&mut self) {
-        if let Some(c) = self.conversation.as_mut() {
+        for c in self.conversation.iter_mut().chain(self.parked.iter_mut()) {
             c.poll();
         }
         // Una misma carga puede mandar dos mensajes (texto plano y luego resaltado): los dos se aceptan.
@@ -523,9 +555,12 @@ impl Viewer {
                 };
                 if let Content::Changes { turns, turn, file, .. } = &mut self.content
                     && let Some(id) = self.pending_edit.take()
-                    && let Some(t) = turn_of(turns, &id)
                 {
-                    (*turn, *file) = (t, file_of(&turns[t], &id).unwrap_or(0));
+                    match turn_of(turns, &id) {
+                        Some(t) => (*turn, *file) = (t, file_of(&turns[t], &id).unwrap_or(0)),
+                        // Una edición que falló no tiene `structuredPatch`: no está en ningún turno.
+                        None => self.edit_missing = true,
+                    }
                 }
                 self.mtime = mtime;
                 self.md_heights.clear();
@@ -590,6 +625,9 @@ impl Viewer {
             }
             Content::Markdown { source, .. } if self.source => code_rows(ui, source, &[], self.line, jump, keys, &font, theme),
             Content::Changes { turns, toks, turn, file } => {
+                if self.edit_missing {
+                    ui.colored_label(rgb(theme.ansi[3]), "Esta edición no tiene cambios guardados");
+                }
                 if let Some(a) = changes_ui(ui, turns, toks, turn, file, &self.session_cwd, keys, &font, theme) {
                     action = Some(a);
                 }
@@ -618,7 +656,12 @@ impl Viewer {
             return action;
         }
         if self.changes {
+            let mut to_conversation = false;
+            let parked = self.parked.is_some();
             ui.horizontal(|ui| {
+                if parked {
+                    to_conversation = back_button(ui).on_hover_text("Volver a la conversación").clicked();
+                }
                 ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button("×").on_hover_text("Cerrar el visor").clicked() {
                         action = Some(ViewerAction::Close);
@@ -641,6 +684,9 @@ impl Viewer {
                     ui.add(Label::new(RichText::new(title).strong()).truncate());
                 });
             });
+            if to_conversation {
+                self.back_to_conversation();
+            }
             return action;
         }
         let mut back = false;
@@ -977,8 +1023,9 @@ fn estimate_height(block: &Block, size: f32, width: f32) -> f32 {
 }
 
 /// Un bloque de Markdown. `code` son las líneas preparadas de un `Block::Code`; sin ellas se pintan las del
-/// propio bloque, sin resaltar. Devuelve el enlace pulsado.
-pub(crate) fn block_ui(ui: &mut egui::Ui, i: usize, block: &Block, code: Option<&(Vec<String>, Vec<Toks>)>, size: f32, theme: &Theme) -> Option<String> {
+/// propio bloque, sin resaltar. Con `wrap`, un bloque de código parte las líneas largas al ancho de la vista
+/// (la conversación no tiene desplazamiento horizontal). Devuelve el enlace pulsado.
+pub(crate) fn block_ui(ui: &mut egui::Ui, i: usize, block: &Block, code: Option<&(Vec<String>, Vec<Toks>)>, size: f32, theme: &Theme, wrap: bool) -> Option<String> {
     let mono = FontId::monospace(size);
     let (bg, fg) = (theme.background, theme.foreground);
     match block {
@@ -1032,7 +1079,12 @@ pub(crate) fn block_ui(ui: &mut egui::Ui, i: usize, block: &Block, code: Option<
                     }
                     append_line(&mut job, line, toks.get(n), &mono, theme);
                 }
-                ui.label(job);
+                if wrap {
+                    job.wrap.break_anywhere = true;
+                    ui.add(Label::new(job).wrap());
+                } else {
+                    ui.label(job);
+                }
             });
             None
         }
@@ -1084,7 +1136,7 @@ fn markdown_ui(ui: &mut egui::Ui, blocks: &[Block], code: &[(Vec<String>, Vec<To
                 continue;
             }
             let top = ui.cursor().min.y;
-            let clicked = block_ui(ui, i, block, code.get(i), size, theme);
+            let clicked = block_ui(ui, i, block, code.get(i), size, theme, false);
             if let Some(url) = clicked {
                 link = link_action(&url, doc);
             }
@@ -1421,5 +1473,24 @@ mod tests {
             _ => panic!("se esperaba Markdown"),
         }
         std::fs::remove_file(p).unwrap();
+    }
+    #[test]
+    fn cambios_desde_la_conversacion_la_guardan() {
+        let mut v = Viewer::new(|| {});
+        v.open_conversation(ConversationView::new("sesion-x".into(), String::new(), None, || {}));
+        assert_eq!(v.conversation_session(), Some("sesion-x"));
+        v.open_changes_at("sesion-x".into(), String::new(), "t1".into());
+        assert!(v.is_changes());
+        assert_eq!(v.conversation_session(), None);
+        assert_eq!(v.parked_session(), Some("sesion-x"));
+        assert!(v.conversation_mut().is_some(), "la guardada sigue recibiendo lo nuevo");
+        assert!(v.restore_conversation());
+        assert_eq!(v.conversation_session(), Some("sesion-x"));
+        assert!(!v.is_changes());
+        assert_eq!(v.parked_session(), None);
+        // Cambios abierto por otro camino no guarda nada.
+        v.open_changes("sesion-x".into(), String::new());
+        assert_eq!(v.parked_session(), None);
+        assert!(!v.restore_conversation());
     }
 }

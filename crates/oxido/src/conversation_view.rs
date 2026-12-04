@@ -40,8 +40,12 @@ pub struct ConversationView {
     session: String,
     /// Título de la sesión; lo completa `App` si llega vacío.
     pub title: String,
-    /// Agente de la sesión; lo completa `App` si llega sin él.
+    /// Agente de la sesión: lo completa `App` con la barra lateral y lo fija el transcript al encontrarlo.
     pub agent: Option<stats::Agent>,
+    /// Llegó el primer `Update` del hilo lector. Hasta entonces se ve «Cargando…».
+    loaded: bool,
+    /// El hilo encontró el transcript de la sesión.
+    found: bool,
     feed: Feed,
     items: Vec<Item>,
     rows: Vec<Row>,
@@ -81,14 +85,14 @@ fn estimate(item: &Item, lines: usize, len: usize, width: f32) -> f32 {
     match item {
         Item::User { .. } | Item::Reply { .. } => line + wrapped * line + S2 * 3.0,
         Item::Note { .. } => wrapped * line + S2,
-        Item::Tool { .. } | Item::Thinking { .. } => line + S2,
+        Item::Tool { .. } | Item::Thinking { .. } | Item::Interrupted => line + S2,
     }
 }
 
 fn size_of(item: &Item) -> (usize, usize) {
     let text = match item {
         Item::User { text, .. } | Item::Reply { text, .. } | Item::Note { text, .. } | Item::Thinking { text } => text,
-        Item::Tool { .. } => return (1, 0),
+        Item::Tool { .. } | Item::Interrupted => return (1, 0),
     };
     (text.bytes().filter(|&b| b == b'\n').count() + 1, text.len())
 }
@@ -114,6 +118,8 @@ impl ConversationView {
             session,
             title,
             agent,
+            loaded: false,
+            found: false,
             feed,
             items: vec![],
             rows: vec![],
@@ -136,6 +142,11 @@ impl ConversationView {
         let mut got = false;
         while let Ok(update) = self.feed.rx.try_recv() {
             got = true;
+            self.loaded = true;
+            if let Some(a) = update.agent {
+                self.agent = Some(a);
+                self.found = true;
+            }
             let before = self.items.len();
             let changed: Vec<usize> = update.changed.iter().map(|(i, _)| *i).collect();
             conversation::apply(&mut self.items, update);
@@ -161,7 +172,7 @@ impl ConversationView {
         if self.agent != Some(stats::Agent::Claude) || !conversation::close_turn(&mut self.items) {
             return false;
         }
-        let from = self.items.iter().rposition(|i| matches!(i, Item::User { .. })).map_or(0, |p| p + 1);
+        let from = self.items.iter().rposition(|i| matches!(i, Item::User { .. } | Item::Interrupted)).map_or(0, |p| p + 1);
         for r in &mut self.rows[from..] {
             r.blocks = None;
             r.measured = false;
@@ -182,7 +193,11 @@ impl ConversationView {
             self.dirty = true;
         }
         if self.items.is_empty() {
-            ui.weak("Aún no hay mensajes en esta sesión");
+            ui.weak(match (self.loaded, self.found) {
+                (false, _) => "Cargando…",
+                (true, false) => "Esta sesión aún no tiene transcript",
+                (true, true) => "Aún no hay mensajes en esta sesión",
+            });
             return None;
         }
         self.refresh_offsets();
@@ -259,7 +274,7 @@ fn markdown_body(ui: &mut egui::Ui, ctx: &Ctx, i: usize, text: &str, row: &mut R
     let mut link = None;
     for (b, block) in blocks.iter().enumerate() {
         // La separación entre bloques va dentro de `block_ui`; el identificador de las tablas no se repite entre filas.
-        if let Some(url) = block_ui(ui, i << 16 | b & 0xffff, block, None, TEXT, ctx.theme) {
+        if let Some(url) = block_ui(ui, i << 16 | b & 0xffff, block, None, TEXT, ctx.theme, true) {
             link = Some(url);
         }
         ui.add_space(S1);
@@ -321,13 +336,17 @@ fn paint_row(ui: &mut egui::Ui, ctx: &Ctx, i: usize, item: &Item, row: &mut Row,
         Item::Thinking { text } => {
             let can_open = !text.is_empty();
             let shown = open.contains(&i);
-            let clicked = line_row(ui, ctx, "┊", "pensó", "", None, can_open.then_some(shown), can_open, "");
+            let clicked = line_row(ui, ctx, "┊", "pensó", "", None, can_open.then_some(shown), can_open, "") != Click::None;
             if can_open && clicked {
                 toggle(open, i);
             }
             if shown && can_open {
                 ui.add(Label::new(RichText::new(text.as_str()).size(SMALL).italics().color(pal.weak)).wrap());
             }
+            None
+        }
+        Item::Interrupted => {
+            ui.add(Label::new(RichText::new("Interrumpido por el usuario").size(SMALL).italics().color(pal.weak)).selectable(false));
             None
         }
         Item::Tool { id, name, summary, kind, result, error } => {
@@ -337,29 +356,31 @@ fn paint_row(ui: &mut egui::Ui, ctx: &Ctx, i: usize, item: &Item, row: &mut Row,
                 (Some(_), false) => (Mark::Ok, pal.ok),
                 (Some(_), true) => (Mark::Err, pal.alert),
             };
-            let (hint, expandable) = match kind {
-                ToolKind::Plain => ("", true),
-                ToolKind::Edit => ("Abrir los cambios de esta edición", false),
-                ToolKind::Subagent => ("Abrir el mapa de agentes", false),
+            // Todas las herramientas se despliegan. En una edición y en un subagente, el clic en el nombre abre
+            // los cambios o el mapa y solo la flecha despliega.
+            let hint = match kind {
+                ToolKind::Plain => "",
+                ToolKind::Edit => "Abrir los cambios de esta edición",
+                ToolKind::Subagent => "Abrir el mapa de agentes",
             };
-            let clicked = line_row(ui, ctx, "", name, summary, Some(mark), Some(shown && expandable), true, hint);
+            let click = line_row(ui, ctx, "", name, summary, Some(mark), Some(shown), true, hint);
             let mut action = None;
-            if clicked {
-                match kind {
-                    ToolKind::Plain => toggle(open, i),
-                    ToolKind::Edit => action = Some(ConvAction::OpenChanges { tool_use_id: id.clone() }),
-                    ToolKind::Subagent => action = Some(ConvAction::AgentMap),
-                }
+            match (click, kind) {
+                (Click::None, _) => {}
+                (Click::Row, ToolKind::Plain) | (Click::Arrow, _) => toggle(open, i),
+                (Click::Row, ToolKind::Edit) => action = Some(ConvAction::OpenChanges { tool_use_id: id.clone() }),
+                (Click::Row, ToolKind::Subagent) => action = Some(ConvAction::AgentMap),
             }
-            if shown && expandable {
+            if shown {
                 let body = match result.as_deref() {
                     Some("") => "(sin salida)",
                     Some(r) => r,
                     None => "Sin resultado todavía",
                 };
+                let color = if *error { pal.alert } else { rgb(fg) };
                 Frame::NONE.fill(pal.bar_bg).corner_radius(RADIUS).inner_margin(S2 as i8).show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
-                    ui.add(Label::new(RichText::new(body).monospace().size(SMALL).color(rgb(fg))).wrap());
+                    ui.add(Label::new(RichText::new(body).monospace().size(SMALL).color(color)).wrap());
                 });
             }
             action
@@ -382,17 +403,27 @@ enum Mark {
     Err,
 }
 
-/// Una línea de una herramienta o del razonamiento: `icon name summary … mark chevron`. Devuelve si se pulsó.
+/// Dónde se pulsó una línea de `line_row`.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Click {
+    None,
+    /// En la línea, fuera de la flecha.
+    Row,
+    /// En la flecha de desplegar (y la marca que la precede).
+    Arrow,
+}
+
+/// Una línea de una herramienta o del razonamiento: `icon name summary … mark chevron`. Devuelve dónde se pulsó.
 /// `chevron`: `Some(abierta)` dibuja `▸` o `▾`. `hover`: texto al pasar el ratón.
 #[allow(clippy::too_many_arguments)]
-fn line_row(ui: &mut egui::Ui, ctx: &Ctx, icon: &str, name: &str, summary: &str, mark: Option<(Mark, egui::Color32)>, chevron: Option<bool>, clickable: bool, hover: &str) -> bool {
+fn line_row(ui: &mut egui::Ui, ctx: &Ctx, icon: &str, name: &str, summary: &str, mark: Option<(Mark, egui::Color32)>, chevron: Option<bool>, clickable: bool, hover: &str) -> Click {
     let (bg, fg) = (ctx.theme.background, ctx.theme.foreground);
     let pal = ctx.pal;
     let h = TEXT * 1.5;
     let sense = if clickable { Sense::click() } else { Sense::hover() };
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), h), sense);
     if !ui.is_rect_visible(rect) {
-        return false;
+        return Click::None;
     }
     let p = ui.painter();
     if resp.hovered() && clickable {
@@ -413,9 +444,12 @@ fn line_row(ui: &mut egui::Ui, ctx: &Ctx, icon: &str, name: &str, summary: &str,
     text(p, name, FontId::proportional(TEXT), name_color, &mut x);
     // De derecha a izquierda: el chevron y la marca, y lo que sobra es para el resumen.
     let mut right = rect.right() - S1;
+    // Desde aquí a la derecha cuenta como la flecha: es lo que despliega.
+    let mut arrow_from = rect.right();
     if let Some(open) = chevron {
         let g = p.layout_no_wrap(if open { "▾" } else { "▸" }.into(), FontId::monospace(TEXT), pal.weak);
         right -= g.size().x;
+        arrow_from = right - S1;
         p.galley(egui::pos2(right, mid - g.size().y / 2.0), g, pal.weak);
         right -= S1;
     }
@@ -454,7 +488,13 @@ fn line_row(ui: &mut egui::Ui, ctx: &Ctx, icon: &str, name: &str, summary: &str,
     if !hover.is_empty() {
         resp.clone().on_hover_text(hover);
     }
-    resp.clicked()
+    if !resp.clicked() {
+        return Click::None;
+    }
+    match resp.interact_pointer_pos() {
+        Some(pos) if pos.x >= arrow_from => Click::Arrow,
+        _ => Click::Row,
+    }
 }
 
 #[cfg(test)]
