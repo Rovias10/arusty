@@ -6,6 +6,7 @@ mod agents;
 mod app;
 mod changes;
 mod config;
+mod conversation;
 mod grid;
 mod highlight;
 mod input;

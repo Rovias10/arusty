@@ -339,7 +339,7 @@ fn read_dir(dir: &Path) -> impl Iterator<Item = PathBuf> {
 
 /// Llama a `f` con cada línea completa desde `offset` mientras devuelva `true`, y devuelve el offset
 /// tras la última línea leída. Un `.zst` se descomprime siempre desde el principio.
-fn read_lines(path: &Path, offset: u64, mut f: impl FnMut(&str) -> bool) -> u64 {
+pub(crate) fn read_lines(path: &Path, offset: u64, mut f: impl FnMut(&str) -> bool) -> u64 {
     let Ok(mut file) = File::open(path) else { return offset };
     let mut reader: Box<dyn BufRead> = if path.extension().is_some_and(|e| e == "zst") {
         match zstd::Decoder::new(file) {
