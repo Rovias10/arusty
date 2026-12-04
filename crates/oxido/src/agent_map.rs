@@ -4,6 +4,7 @@
 use crate::agents::{self, Feed, Run, Status};
 use crate::config::{Rgb, Theme};
 use crate::sidebar::tokens;
+use crate::themes::Palette;
 use crate::themes::scale::{FIGURE, RADIUS, S1, S2, S3, SMALL, TEXT};
 use egui::{Align2, Color32, CornerRadius, FontId, Rect, RichText, Sense, Stroke, StrokeKind, pos2, vec2};
 use std::time::Duration;
@@ -45,7 +46,8 @@ impl AgentMap {
     }
 
     /// Pinta la ventana. Devuelve `false` cuando el usuario la cierra.
-    pub fn show(&mut self, ctx: &egui::Context, theme: &Theme) -> bool {
+    /// `pal`: colores de texto de la interfaz; `pal.weak` se lee también en los temas claros.
+    pub fn show(&mut self, ctx: &egui::Context, theme: &Theme, pal: &Palette) -> bool {
         while let Ok(runs) = self.feed.rx.try_recv() {
             self.summary = summarize(&runs);
             self.runs = runs;
@@ -74,7 +76,7 @@ impl AgentMap {
             .show(ctx, |ui| {
                 ui.visuals_mut().override_text_color = Some(fg);
                 open = self.header(ui, fg);
-                self.body(ui, theme);
+                self.body(ui, theme, pal);
             });
         if open && self.summary.working {
             // El borde de los agentes que trabajan cambia de intensidad dos veces por segundo, no en cada vsync.
@@ -109,9 +111,9 @@ impl AgentMap {
         open
     }
 
-    fn body(&self, ui: &mut egui::Ui, theme: &Theme) {
+    fn body(&self, ui: &mut egui::Ui, theme: &Theme, pal: &Palette) {
         let fg = rgb(theme.foreground);
-        let weak = fg.gamma_multiply(0.55);
+        let weak = pal.weak;
         if self.runs.is_empty() {
             let text = if self.loaded { "No hay transcripts de esta sesión." } else { "Leyendo los transcripts…" };
             ui.centered_and_justified(|ui| ui.label(RichText::new(text).color(weak).size(TEXT)));
@@ -140,10 +142,10 @@ impl AgentMap {
         let line = ui.available_rect_before_wrap();
         ui.painter().hline(line.x_range(), line.top(), Stroke::new(1.0, fg.gamma_multiply(0.1)));
         ui.add_space(S2);
-        self.timeline(ui, theme);
+        self.timeline(ui, theme, pal);
     }
 
-    fn timeline(&self, ui: &mut egui::Ui, theme: &Theme) {
+    fn timeline(&self, ui: &mut egui::Ui, theme: &Theme, pal: &Palette) {
         let fg = rgb(theme.foreground);
         let bg = rgb(theme.background);
         let now = chrono::Utc::now().timestamp_millis();
@@ -155,24 +157,24 @@ impl AgentMap {
         let width = ui.available_width();
         // Hueco a la derecha para las etiquetas que no caben en su barra.
         let (axis, _) = ui.allocate_exact_size(vec2(width, AXIS_H), Sense::hover());
-        let plot = axis.x_range().shrink(8.0);
+        let plot = axis.x_range().shrink(S2);
         let x_of = |t: i64| plot.min + (t - t0) as f32 / (t1 - t0) as f32 * plot.span();
         let offset = chrono::Local::now().offset().local_minus_utc() as i64 * 1000;
         let (step, marks) = ticks(t0, t1, plot.span(), TICK_GAP, offset);
         let fmt = if t1 - t0 > 86_400_000 { "%d/%m %H:%M" } else if step < 60_000 { "%H:%M:%S" } else { "%H:%M" };
         for &t in &marks {
             let label = chrono::DateTime::from_timestamp_millis(t).map(|d| d.with_timezone(&chrono::Local).format(fmt).to_string());
-            ui.painter().text(pos2(x_of(t), axis.center().y), Align2::CENTER_CENTER, label.unwrap_or_default(), FontId::proportional(SMALL), fg.gamma_multiply(0.5));
+            ui.painter().text(pos2(x_of(t), axis.center().y), Align2::CENTER_CENTER, label.unwrap_or_default(), FontId::proportional(SMALL), pal.weak);
         }
 
         let breath = if self.summary.working { 0.5 + 0.5 * (ui.input(|i| i.time) * std::f64::consts::PI).sin() as f32 } else { 0.0 };
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            let (area, _) = ui.allocate_exact_size(vec2(width, LANE_H * self.runs.len() as f32 + 8.0), Sense::hover());
-            let painter = ui.painter_at(area.expand2(vec2(0.0, 4.0)));
+            let (area, _) = ui.allocate_exact_size(vec2(width, LANE_H * self.runs.len() as f32 + S2), Sense::hover());
+            let painter = ui.painter_at(area.expand2(vec2(0.0, S1)));
             for &t in &marks {
                 painter.vline(x_of(t), area.y_range(), Stroke::new(1.0, fg.gamma_multiply(0.06)));
             }
-            let lane = |i: usize| Rect::from_min_size(pos2(area.min.x, area.min.y + 4.0 + i as f32 * LANE_H), vec2(width, LANE_H));
+            let lane = |i: usize| Rect::from_min_size(pos2(area.min.x, area.min.y + S1 + i as f32 * LANE_H), vec2(width, LANE_H));
             let bar = |i: usize| {
                 let r = &self.runs[i];
                 let (a, b) = (x_of(r.start), x_of(end_of(r)).max(x_of(r.start) + 4.0));
@@ -218,7 +220,7 @@ impl AgentMap {
                     // Tarjeta propia en vez del tooltip de egui, que es gris y no sigue el tema.
                     // En la mitad inferior de la pantalla se abre hacia arriba para no salirse.
                     let below = p.y < ui.ctx().content_rect().center().y;
-                    let (pivot, offset) = if below { (Align2::LEFT_TOP, vec2(16.0, 16.0)) } else { (Align2::LEFT_BOTTOM, vec2(16.0, -12.0)) };
+                    let (pivot, offset) = if below { (Align2::LEFT_TOP, vec2(S2 * 2.0, S2 * 2.0)) } else { (Align2::LEFT_BOTTOM, vec2(S2 * 2.0, -S3)) };
                     egui::Area::new(ui.scope_id().with("tarjeta"))
                         .order(egui::Order::Tooltip)
                         .pivot(pivot)
@@ -231,7 +233,7 @@ impl AgentMap {
                                 .corner_radius(RADIUS * 2.0)
                                 .inner_margin(S3 as i8)
                                 .shadow(ui.visuals().popup_shadow)
-                                .show(ui, |ui| card(ui, r, c, theme));
+                                .show(ui, |ui| card(ui, r, c, theme, pal));
                         });
                 }
             }
@@ -336,9 +338,9 @@ fn status_text(s: Status) -> &'static str {
 }
 
 /// Tarjeta al pasar el ratón por un carril.
-fn card(ui: &mut egui::Ui, r: &Run, color: Color32, theme: &Theme) {
+fn card(ui: &mut egui::Ui, r: &Run, color: Color32, theme: &Theme, pal: &Palette) {
     let fg = rgb(theme.foreground);
-    let weak = fg.gamma_multiply(0.55);
+    let weak = pal.weak;
     ui.set_max_width(400.0);
     ui.horizontal(|ui| {
         let (dot, _) = ui.allocate_exact_size(vec2(10.0, 16.0), Sense::hover());

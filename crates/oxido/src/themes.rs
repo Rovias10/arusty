@@ -150,7 +150,8 @@ fn c32(c: Rgb) -> egui::Color32 {
 pub const CLAUDE: Rgb = [0xd9, 0x77, 0x57];
 pub const CODEX: Rgb = [0x50, 0xfa, 0x7b];
 
-/// Colores de la interfaz derivados del tema. Todos los textos llegan a 4,5:1 sobre `bar_bg`.
+/// Colores de la interfaz derivados del tema. Todos los textos llegan a 4,5:1 sobre los fondos de fila
+/// (`row_backgrounds`): `bar_bg`, la fila abierta y la fila bajo el ratón.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Palette {
     pub bar_bg: egui::Color32,
@@ -174,25 +175,41 @@ impl Palette {
     }
 }
 
-/// `c` si ya llega a `min`:1 de contraste sobre `bg`; si no, `c` mezclado hacia `toward` en pasos de 0,05
-/// hasta el primero que llega. Si ninguno llega, `toward`.
-fn readable(c: Rgb, bg: Rgb, toward: Rgb, min: f64) -> Rgb {
-    (0..=20).map(|i| mix(c, toward, i as f32 * 0.05)).find(|&m| contrast(m, bg) >= min).unwrap_or(toward)
+/// `c` si ya llega a `min`:1 de contraste sobre todos los `bgs`; si no, `c` mezclado hacia `toward` en pasos
+/// de 0,05 hasta el primero que llega. Si ninguno llega, `toward`.
+fn readable(c: Rgb, bgs: &[Rgb], toward: Rgb, min: f64) -> Rgb {
+    (0..=20).map(|i| mix(c, toward, i as f32 * 0.05)).find(|&m| bgs.iter().all(|&bg| contrast(m, bg) >= min)).unwrap_or(toward)
 }
+
+/// Fondo de la barra lateral: el del tema con un 4 % del texto.
+fn bar_of(t: &Theme) -> Rgb {
+    mix(t.background, t.foreground, 0.04)
+}
+
+/// Los tres fondos de una fila de la barra lateral: la barra, la fila abierta (`selection.bg_fill` al 35 % sobre
+/// la barra, `sidebar.rs`, `row_ui`) y la fila bajo el ratón (`widgets.hovered.bg_fill` de `visuals`).
+pub fn row_backgrounds(t: &Theme) -> [Rgb; 3] {
+    let bar = bar_of(t);
+    [bar, mix(bar, t.selection_bg, 0.35), mix(t.background, t.foreground, HOVER)]
+}
+
+/// Proporción del texto en el fondo de un control bajo el ratón (`visuals`, `widgets.hovered`).
+const HOVER: f32 = 0.18;
 
 pub fn palette(t: &Theme) -> Palette {
     let (bg, fg) = (t.background, t.foreground);
-    let bar = mix(bg, fg, 0.04);
+    let bar = bar_of(t);
+    let rows = row_backgrounds(t);
     // Los acentos se oscurecen hacia negro en los temas claros y se aclaran hacia el texto en los oscuros:
     // así conservan el tono. Mezclar hacia el texto gris de un tema claro dejaba todos los colores iguales.
     let toward = if is_light(t) { [0, 0, 0] } else { fg };
-    let text = |c: Rgb| c32(readable(c, bar, toward, 4.5));
+    let text = |c: Rgb| c32(readable(c, &rows, toward, 4.5));
     Palette {
         bar_bg: c32(bar),
         viewer_bg: c32(bg),
         border: c32(mix(bg, fg, 0.18)),
         selection: c32(t.selection_bg),
-        weak: c32(readable(mix(bg, fg, 0.55), bar, fg, 4.5)),
+        weak: c32(readable(mix(bg, fg, 0.55), &rows, toward, 4.5)),
         alert: text(t.ansi[1]),
         wait: text(t.ansi[3]),
         ok: text(t.ansi[2]),
@@ -262,7 +279,7 @@ pub fn visuals(t: &Theme) -> egui::Visuals {
     v.window_corner_radius = egui::CornerRadius::same(scale::RADIUS as u8);
     v.menu_corner_radius = egui::CornerRadius::same(scale::RADIUS as u8);
     let w = &mut v.widgets;
-    for (state, k) in [(&mut w.inactive, 0.10), (&mut w.hovered, 0.18), (&mut w.active, 0.26), (&mut w.open, 0.14)] {
+    for (state, k) in [(&mut w.inactive, 0.10), (&mut w.hovered, HOVER), (&mut w.active, 0.26), (&mut w.open, 0.14)] {
         state.bg_fill = c32(mix(bg, fg, k));
         state.weak_bg_fill = c32(mix(bg, fg, k));
         state.fg_stroke.color = c32(fg);
@@ -332,17 +349,23 @@ mod tests {
     #[test]
     fn colores_legibles_en_los_ocho_temas() {
         for n in NAMES {
-            let p = palette(&by_name(n).unwrap());
-            for (que, c) in [("débil", p.weak), ("aviso", p.alert), ("espera", p.wait), ("ok", p.ok), ("claude", p.claude), ("codex", p.codex)] {
-                let r = contrast(rgb_of(c), rgb_of(p.bar_bg));
-                assert!(r >= 4.5, "{n}: {que} {r:.2}:1");
+            let t = by_name(n).unwrap();
+            let p = palette(&t);
+            let [bar, open, hover] = row_backgrounds(&t);
+            assert_eq!(bar, rgb_of(p.bar_bg));
+            assert_eq!(hover, rgb_of(visuals(&t).widgets.hovered.bg_fill), "{n}: el fondo bajo el ratón es el de egui");
+            for (fondo, bg) in [("barra", bar), ("fila abierta", open), ("ratón", hover)] {
+                for (que, c) in [("débil", p.weak), ("aviso", p.alert), ("espera", p.wait), ("ok", p.ok), ("claude", p.claude), ("codex", p.codex)] {
+                    let r = contrast(rgb_of(c), bg);
+                    assert!(r >= 4.5, "{n}: {que} sobre {fondo} {r:.2}:1");
+                }
             }
         }
         let t = Theme::default();
         assert_eq!(palette(&t).wait, c32(t.ansi[3]), "un color que ya se lee no cambia");
         let mut t = by_name("Catppuccin Latte").unwrap();
         t.ansi[3] = t.background;
-        assert!(contrast(rgb_of(palette(&t).wait), mix(t.background, t.foreground, 0.04)) >= 4.5, "[theme] con el amarillo igual que el fondo");
+        assert!(contrast(rgb_of(palette(&t).wait), bar_of(&t)) >= 4.5, "[theme] con el amarillo igual que el fondo");
     }
 
     #[test]

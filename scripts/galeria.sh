@@ -6,6 +6,7 @@
 # Deja las capturas en /tmp/claude-1000/galeria/<AAAA-MM-DD-HHMMSS>[-ETIQUETA]/<tema>-{barra,mapa}.png.
 # La última línea que imprime es esa carpeta. Sale con 1 si falta alguna captura.
 set -u
+command -v sqlite3 >/dev/null || { echo "falta sqlite3" >&2; exit 1; }
 cd "$(dirname "$0")/.."
 ROOT=$PWD
 OXIDO=$ROOT/target/release/oxido

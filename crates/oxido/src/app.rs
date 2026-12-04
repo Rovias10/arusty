@@ -844,7 +844,7 @@ impl App {
             .chain(tab.panes().into_iter().filter(|p| *p != tab.focus))
             .filter_map(|id| {
                 let session = self.panes.get(&id)?.session_id.as_deref()?;
-                let agent = self.sidebar.as_ref().and_then(|sb| sb.agent_of(session)).unwrap_or(Agent::Claude);
+                let agent = self.live.agent(session).unwrap_or(Agent::Claude);
                 Some((agent, self.live.status(session, now, now)))
             })
             .collect();
@@ -1032,6 +1032,10 @@ impl App {
                         }
                     };
                     ui.painter().circle_filled(rect.center(), S2 / 2.0, c);
+                    // Sobre el fondo de la pestaña activa el punto apenas se ve (1,02 a 1,16:1): lleva un borde del texto.
+                    if i == self.active {
+                        ui.painter().circle_stroke(rect.center(), S2 / 2.0, egui::Stroke::new(1.0, color(fg)));
+                    }
                 }
                 let r = r.response;
                 if r.clicked() {
@@ -1117,7 +1121,7 @@ impl App {
             {
                 map.title = title.to_string();
             }
-            if !map.show(ui.ctx(), &self.config.theme) {
+            if !map.show(ui.ctx(), &self.config.theme, &self.palette) {
                 self.agent_map = None;
             }
         }

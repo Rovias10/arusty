@@ -339,6 +339,8 @@ struct Entry {
     /// El agente principal paró (fin de turno, Esc o sesión recién empezada). Un subagente ya solo puede
     /// pedir permiso, y al resolverse ese permiso la sesión vuelve a «tu turno».
     stopped: bool,
+    /// Agente de la sesión, del último `HookEvent` aplicado. Colorea el punto de la pestaña.
+    agent: Agent,
 }
 
 pub fn now_ms() -> u64 {
@@ -382,13 +384,15 @@ impl LiveStates {
             _ => true,
         };
         let asker = matches!(status, Status::Waiting(WaitReason::Permission(_))).then(|| by.map(String::from)).flatten();
+        // `apply` lo corrige tras llamar aquí; los demás cambios (tecla, PID, transcript) conservan el que había.
+        let agent = old.map_or(Agent::Claude, |e| e.agent);
         if before != status {
             self.version += 1;
             if self.debug {
                 eprintln!("{}", debug_line(session, &before, &status, cause));
             }
         }
-        self.sessions.insert(session.to_string(), Entry { status, pid, since, asker, stopped });
+        self.sessions.insert(session.to_string(), Entry { status, pid, since, asker, stopped, agent });
     }
 
     pub fn apply(&mut self, e: &HookEvent) {
@@ -449,6 +453,9 @@ impl LiveStates {
             _ => e.at,
         };
         self.set(&e.session, status, e.pid, since, &format!("{:?}", e.kind), e.agent_id.as_deref());
+        if let Some(entry) = self.sessions.get_mut(&e.session) {
+            entry.agent = e.agent;
+        }
         // Solo los transcripts de Claude: `interrupted` no reconoce el formato de los rollouts de Codex.
         if e.agent_id.is_none()
             && e.agent == Agent::Claude
@@ -456,6 +463,11 @@ impl LiveStates {
         {
             self.transcripts.insert(e.session.clone(), t.clone());
         }
+    }
+
+    /// Agente de `session` según sus hooks. `None` si no ha llegado ninguno.
+    pub fn agent(&self, session: &str) -> Option<Agent> {
+        self.sessions.get(session).map(|e| e.agent)
     }
 
     pub fn status(&self, session: &str, last_activity: SystemTime, now: SystemTime) -> Status {
@@ -953,6 +965,16 @@ mod tests {
         let c = HookEvent { agent: Agent::Codex, transcript: Some("/r.jsonl".into()), ..ev_at("c1", Kind::Prompt, 9, None) };
         l.apply(&c);
         assert!(l.watched().is_empty(), "`interrupted` no entiende los rollouts de Codex");
+    }
+
+    #[test]
+    fn la_entrada_guarda_el_agente_del_hook() {
+        let mut l = LiveStates::default();
+        assert_eq!(l.agent("c1"), None);
+        l.apply(&HookEvent { agent: Agent::Codex, ..ev_at("c1", Kind::Prompt, 9, None) });
+        assert_eq!(l.agent("c1"), Some(Agent::Codex), "sin barra lateral, el punto de la pestaña sale verde");
+        assert!(l.on_key("c1", LiveKey::Interrupt, 10));
+        assert_eq!(l.agent("c1"), Some(Agent::Codex), "una tecla conserva el agente");
     }
 
     #[test]
