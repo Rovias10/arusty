@@ -1,9 +1,11 @@
 //! Pestañas como árbol binario de paneles. Solo geometría: no sabe nada de PTY ni de egui.
 
+use serde::{Deserialize, Serialize};
+
 pub type PaneId = u64;
 
 /// `Vertical`: separador vertical, paneles lado a lado. `Horizontal`: uno encima de otro.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Dir {
     Horizontal,
     Vertical,
@@ -37,7 +39,7 @@ impl Rect {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Node {
     Leaf(PaneId),
     Split { dir: Dir, ratio: f32, a: Box<Node>, b: Box<Node> },
@@ -85,6 +87,19 @@ impl Node {
         Some(first)
     }
 
+    /// Sustituye cada hoja, de izquierda a derecha, por el siguiente valor de `new`; una hoja con `None` se quita y su
+    /// hermano ocupa su sitio. `None`: no queda ninguna.
+    #[allow(dead_code)] // Task 8 lo usa desde `Tab::remap` y quita este allow.
+    fn remap(self, new: &mut impl Iterator<Item = Option<PaneId>>) -> Option<Node> {
+        match self {
+            Node::Leaf(_) => new.next().flatten().map(Node::Leaf),
+            Node::Split { dir, ratio, a, b } => match (a.remap(new), b.remap(new)) {
+                (Some(a), Some(b)) => Some(Node::Split { dir, ratio, a: Box::new(a), b: Box::new(b) }),
+                (a, b) => a.or(b),
+            },
+        }
+    }
+
     /// Ajusta la división cuyo separador pasa a menos de `GRAB_PX` de `from` para llevarlo a `to`.
     fn drag(&mut self, area: Rect, from: (f32, f32), to: (f32, f32)) -> bool {
         const GRAB_PX: f32 = 4.0;
@@ -104,10 +119,12 @@ impl Node {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Tab {
     root: Node,
     pub focus: PaneId,
-    /// El panel con foco ocupa toda la pestaña; el árbol no cambia.
+    /// El panel con foco ocupa toda la pestaña; el árbol no cambia. No se guarda: una pestaña restaurada arranca sin maximizar.
+    #[serde(skip)]
     zoomed: bool,
 }
 
@@ -170,6 +187,23 @@ impl Tab {
         {
             self.focus = sibling;
         }
+        false
+    }
+
+    /// Cambia cada panel por `f(panel)`. Un panel con `None` se quita como en `close`. El foco sigue a su panel; si
+    /// se quita, pasa al siguiente panel que queda (o al anterior). Devuelve `true` si la pestaña queda vacía.
+    #[allow(dead_code)] // Task 8 lo conecta con `app.rs` y quita este allow.
+    pub fn remap(&mut self, f: impl FnMut(PaneId) -> Option<PaneId>) -> bool {
+        let old = self.panes();
+        let mapped: Vec<Option<PaneId>> = old.iter().copied().map(f).collect();
+        let Some(root) = self.root.clone().remap(&mut mapped.iter().copied()) else { return true };
+        let at = old.iter().position(|p| *p == self.focus).unwrap_or(0);
+        if mapped.iter().any(Option::is_none) {
+            self.zoomed = false;
+        }
+        let near = mapped[at..].iter().chain(mapped[..at].iter().rev()).flatten().next();
+        self.focus = mapped[at].or(near.copied()).unwrap_or(self.focus);
+        self.root = root;
         false
     }
 
@@ -328,5 +362,16 @@ mod tests {
             assert!(c >= 2 && l >= 1, "{c}x{l}");
         }
         assert_eq!(cells(Rect { x: 0.0, y: 0.0, w: 800.0, h: 320.0 }, 8.0, 16.0), (100, 20));
+    }
+
+    #[test]
+    fn renumerar_paneles() {
+        let mut t = Tab::new(1);
+        t.split(Dir::Vertical, 2);
+        t.split(Dir::Horizontal, 3);
+        assert!(!t.remap(|p| (p != 2).then_some(p + 10)));
+        assert_eq!(t.panes(), [11, 13]);
+        assert_eq!(t.focus, 13);
+        assert!(t.remap(|_| None), "sin paneles la pestaña queda vacía");
     }
 }

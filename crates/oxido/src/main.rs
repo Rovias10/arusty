@@ -16,6 +16,7 @@ mod live;
 mod pane;
 mod profile;
 mod render;
+mod restore;
 mod search;
 mod sessions;
 mod sidebar;

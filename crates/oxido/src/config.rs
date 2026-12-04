@@ -22,6 +22,8 @@ pub struct Config {
     overrides: Vec<(String, Rgb)>,
     /// Orden que abre un fichero con `Ctrl+clic`, con `{path}`, `{line}` y `{col}`. `None`: `code -g` o `xdg-open`.
     pub editor: Option<String>,
+    /// Reabrir al arrancar las pestañas y paneles de la vez anterior (`restore`).
+    pub restore: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -83,6 +85,7 @@ impl Default for Config {
             theme: Theme::default(),
             overrides: vec![],
             editor: None,
+            restore: true,
         }
     }
 }
@@ -94,6 +97,7 @@ struct Raw {
     scrollback: Option<usize>,
     dim_unfocused: Option<f32>,
     editor: Option<String>,
+    restore: Option<bool>,
     #[serde(default)]
     theme: HashMap<String, String>,
 }
@@ -136,6 +140,9 @@ impl Config {
             }
         }
         c.editor = raw.editor;
+        if let Some(r) = raw.restore {
+            c.restore = r;
+        }
         for (key, value) in raw.theme {
             let Some(rgb) = parse_hex(&value) else {
                 eprintln!("aviso: color no válido en theme.{key}: {value:?} (usa \"#rrggbb\")");
@@ -226,6 +233,13 @@ mod tests {
         assert_eq!(c.editor.as_deref(), Some("nvim +{line} {path}"));
         assert_eq!(c.theme.ansi[1], [1, 2, 3]);
         assert_eq!(c.theme.ansi[2], [0x50, 0xfa, 0x7b]);
+    }
+
+    #[test]
+    fn restaurar_por_defecto_y_configurable() {
+        assert!(Config::default().restore);
+        assert!(!Config::load(&temp_file("restore-off", "restore = false\n")).restore);
+        assert!(Config::load(&temp_file("restore-on", "restore = true\n")).restore);
     }
 
     #[test]
