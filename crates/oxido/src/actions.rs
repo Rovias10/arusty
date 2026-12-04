@@ -120,6 +120,12 @@ pub fn from_key(key: &Key, mods: Mods) -> Option<Action> {
     })
 }
 
+/// La acción de una tecla pulsada con el foco en un campo de texto de Óxido (búsqueda o paleta). `Copiar` y `Pegar`
+/// quedan fuera: en el campo copian y pegan su texto.
+pub fn from_key_in_field(key: &Key, mods: Mods) -> Option<Action> {
+    from_key(key, mods).filter(|a| !matches!(a, Action::Copy | Action::Paste))
+}
+
 /// «Ctrl+Shift+T», «Ctrl+Tab», «Ctrl+Shift+flecha izquierda».
 pub fn chord_text(c: &Chord) -> String {
     let mut s = String::from("Ctrl+");
@@ -215,6 +221,19 @@ mod tests {
             Palette, SearchHistory, Maximize,
         ];
         assert_eq!(ACTIONS.iter().map(|e| e.action).collect::<Vec<_>>(), todas);
+    }
+
+    #[test]
+    fn atajos_con_el_foco_en_un_campo() {
+        let cs = Mods { ctrl: true, shift: true, alt: false };
+        let c = Mods { ctrl: true, ..Mods::default() };
+        assert_eq!(from_key_in_field(&ch("P"), cs), Some(Action::Palette));
+        assert_eq!(from_key_in_field(&ch("F"), cs), Some(Action::SearchHistory));
+        assert_eq!(from_key_in_field(&ch("k"), c), Some(Action::SearchSessions));
+        assert_eq!(from_key_in_field(&ch("C"), cs), None, "copiar es del campo");
+        assert_eq!(from_key_in_field(&ch("V"), cs), None, "pegar es del campo");
+        assert_eq!(from_key_in_field(&ch("p"), Mods::default()), None, "una letra se escribe");
+        assert_eq!(from_key_in_field(&ch("c"), c), None, "Ctrl+C lo trata overlay_keeps");
     }
 
     #[test]

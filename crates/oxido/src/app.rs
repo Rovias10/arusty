@@ -1233,7 +1233,12 @@ impl App {
         let moved = down || up;
         let mut chosen = if enter { entries.get(*sel).map(|e| e.action) } else { None };
         let pal = &self.palette;
-        let area = egui::Area::new(egui::Id::unique("paleta-ventana"))
+        // Un clic fuera de la paleta la cierra (el clic sigue su camino). Se decide con el rectángulo del frame
+        // anterior y antes de pintar: así el campo no recupera el foco que ese clic le dio a otro widget.
+        let area_id = egui::Id::unique("paleta-ventana");
+        let outside = ctx.input(|i| i.pointer.any_pressed())
+            && ctx.pointer_interact_pos().zip(ctx.memory(|m| m.area_rect(area_id))).is_some_and(|(p, r)| !r.contains(p));
+        egui::Area::new(area_id)
             .order(egui::Order::Foreground)
             .pivot(egui::Align2::CENTER_TOP)
             .fixed_pos(Pos2::new(self.term_area.center().x, self.term_area.min.y + S3))
@@ -1248,7 +1253,9 @@ impl App {
                         let edit = ui.add(
                             egui::TextEdit::singleline(query).id(id).hint_text("Buscar una orden").desired_width(f32::INFINITY),
                         );
-                        edit.request_focus();
+                        if !outside {
+                            edit.request_focus();
+                        }
                         if edit.changed() {
                             entries = actions::filter(query);
                             *sel = 0;
@@ -1273,12 +1280,13 @@ impl App {
                         });
                     });
             });
-        // Un clic fuera de la paleta la cierra (el clic sigue su camino).
-        let outside = ctx.input(|i| i.pointer.any_pressed()) && ctx.pointer_interact_pos().is_some_and(|p| !area.response.rect.contains(p));
         if chosen.is_some() || outside {
             self.palette_run = chosen;
             self.palette_open = None;
-            ctx.memory_mut(|m| m.surrender_focus(id));
+            // Con un clic fuera, el foco puede ser ya de otro widget: solo se suelta si sigue en la paleta.
+            if ctx.memory(|m| m.has_focus(id)) {
+                ctx.memory_mut(|m| m.surrender_focus(id));
+            }
         }
     }
 
@@ -1997,6 +2005,13 @@ impl ApplicationHandler<UserEvent> for App {
                     return;
                 }
             } else if matches!(key, Key::Named(NamedKey::Tab)) && !self.mods.ctrl && !self.mods.alt {
+                return;
+            } else if actions::from_key_in_field(key, self.mods).is_some() {
+                // Un atajo de Óxido (`Ctrl+Shift+P` cierra la paleta, `Ctrl+Shift+F` vuelve a la búsqueda…) no se escribe en el campo.
+                self.shortcut(key);
+                if self.exit_requested {
+                    el.exit();
+                }
                 return;
             }
         }
