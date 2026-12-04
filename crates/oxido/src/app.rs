@@ -91,6 +91,8 @@ pub struct App {
     /// Fracción de línea acumulada de la rueda (los touchpads envían píxeles).
     wheel: f32,
     pub sidebar_visible: bool,
+    /// Panel con foco y sesión que pidió la última pulsación de `Ctrl+Shift+Espacio` sin llegar a tener panel.
+    last_waiting: Option<(Option<PaneId>, String)>,
     sidebar: Option<Sidebar>,
     db: PathBuf,
     profile: crate::profile::Profile,
@@ -199,6 +201,7 @@ pub fn run(mut config: Config, first_command: Vec<String>, db: PathBuf) -> Resul
         // Medición: `OXIDO_SIDEBAR=0` arranca con la barra lateral oculta.
         sidebar_visible: std::env::var("OXIDO_SIDEBAR").map_or(true, |v| v != "0"),
         sidebar: None,
+        last_waiting: None,
         db,
         profile,
         next_repaint: None,
@@ -866,22 +869,26 @@ impl App {
     /// Ctrl+Shift+Espacio: da el foco a la siguiente sesión que espera (permisos primero). Si no tiene panel,
     /// la reanuda, o muestra la confirmación en la barra lateral.
     fn focus_next_waiting(&mut self) {
-        let known = |id: &String| {
-            self.sidebar.as_ref().is_some_and(|sb| sb.session(id).is_some()) || self.panes.values().any(|p| p.session_id.as_deref() == Some(id))
-        };
-        let order: Vec<String> = self.live.waiting_order(crate::live::now_ms()).into_iter().filter(known).collect();
-        let current = self.focused_pane().and_then(|p| p.session_id.clone());
-        let Some(next) = crate::live::next_in(&order, current.as_deref()).cloned() else { return };
+        let in_sidebar = |id: &str| self.sidebar.as_ref().is_some_and(|sb| sb.session(id).is_some());
+        let has_pane = |id: &str| self.panes.values().any(|p| p.session_id.as_deref() == Some(id));
+        let order: Vec<String> = self.live.waiting_order(crate::live::now_ms()).into_iter().filter(|id| in_sidebar(id) || has_pane(id)).collect();
+        let pane = self.focused_id();
+        let focused_session = self.focused_pane().and_then(|p| p.session_id.as_deref());
+        let current = crate::live::waiting_current(pane, focused_session, self.last_waiting.as_ref());
+        let Some(next) = crate::live::next_in(&order, current).cloned() else { return };
         if self.focus_session(&next) {
+            self.last_waiting = None;
             self.redraw();
             return;
         }
+        // Sin panel: queda pedida, para que repetir la tecla pase a la siguiente aunque la confirmación se cancele.
+        self.last_waiting = Some((pane, next.clone()));
         let now = SystemTime::now();
         let Some(s) = self.sidebar.as_ref().and_then(|sb| sb.session(&next)).cloned() else { return };
         let status = self.live.status(&s.id, s.last_activity, now);
-        self.sidebar_visible = true;
-        if let Some(action) = self.sidebar.as_mut().and_then(|sb| sb.request_open(&s, &status, now)) {
-            self.sidebar_action(action);
+        match self.sidebar.as_mut().and_then(|sb| sb.request_open(&s, &status, now)) {
+            Some(action) => self.sidebar_action(action),
+            None => self.sidebar_visible = true, // hay una confirmación guardada: que se vea
         }
         self.redraw();
     }

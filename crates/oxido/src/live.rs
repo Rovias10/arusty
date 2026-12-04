@@ -356,6 +356,16 @@ pub fn next_in<'a>(order: &'a [String], current: Option<&str>) -> Option<&'a Str
     order.get(i)
 }
 
+/// Sesión desde la que se cuenta el siguiente `Ctrl+Shift+Espacio`. Si la pulsación anterior pidió una
+/// sesión sin panel (`last`: panel con foco y sesión pedida) y el foco no ha cambiado, cuenta desde la pedida:
+/// así la tecla no reabre la misma confirmación. Si no, la del panel con foco.
+pub fn waiting_current<'a>(pane: Option<crate::layout::PaneId>, session: Option<&'a str>, last: Option<&'a (Option<crate::layout::PaneId>, String)>) -> Option<&'a str> {
+    match last {
+        Some((p, asked)) if *p == pane => Some(asked),
+        _ => session,
+    }
+}
+
 /// Una sesión sin eventos y sin actividad desde hace más de esto se da por cerrada.
 const STALE: Duration = Duration::from_secs(3600);
 
@@ -401,6 +411,11 @@ impl LiveStates {
                 eprintln!("{}", debug_line(session, &before, &status, cause));
             }
         }
+        // Esperando de forma continuada: `since` es desde cuándo espera, no la hora del último evento repetido.
+        let since = match old {
+            Some(e) if e.status == status && matches!(status, Status::Waiting(_)) => e.since,
+            _ => since,
+        };
         self.sessions.insert(session.to_string(), Entry { status, pid, since, asker, stopped, agent });
     }
 
@@ -684,6 +699,28 @@ mod tests {
         assert_eq!(next_in(&order, Some("c")).map(String::as_str), Some("a"));
         assert_eq!(next_in(&order, Some("x")).map(String::as_str), Some("a"));
         assert_eq!(next_in(&[], Some("a")), None);
+    }
+
+    #[test]
+    fn esperar_de_forma_continuada_conserva_el_since() {
+        let mut l = LiveStates::default();
+        l.apply(&evento("a", Kind::Stop, 1_000));
+        l.apply(&evento("a", Kind::Idle, 5_000));
+        assert_eq!(l.since("a"), Some(1_000));
+        l.apply(&evento("b", Kind::Permission, 2_000));
+        l.apply(&evento("b", Kind::Permission, 6_000));
+        assert_eq!(l.since("b"), Some(2_000));
+        l.apply(&evento("c", Kind::Stop, 3_000));
+        assert_eq!(l.waiting_order(10_000), ["b", "a", "c"]);
+    }
+
+    #[test]
+    fn repetir_la_tecla_avanza_tras_una_confirmacion() {
+        let last = Some((Some(7), "x".to_string()));
+        assert_eq!(waiting_current(Some(7), Some("a"), None), Some("a"));
+        assert_eq!(waiting_current(Some(7), Some("a"), last.as_ref()), Some("x"), "mismo panel: sigue desde la pedida");
+        assert_eq!(waiting_current(Some(8), Some("a"), last.as_ref()), Some("a"), "otro panel: el del foco");
+        assert_eq!(waiting_current(None, None, last.as_ref()), None);
     }
 
     fn ev(agent: Agent, json: &str) -> Option<HookEvent> {
