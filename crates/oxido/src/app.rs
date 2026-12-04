@@ -39,8 +39,8 @@ pub enum UserEvent {
     Sessions,
     /// Evento de un hook de Claude Code o de Codex, recibido por el socket.
     Hook(Box<crate::live::HookEvent>),
-    /// Se pulsó «Abrir» en la notificación de esa sesión.
-    Focus(String),
+    /// «Ir» pulsado en la notificación: sesión y token de xdg-activation, si `notify-send` lo dio.
+    Focus(String, Option<String>),
     /// El hilo de lectura de transcripts encontró sesiones interrumpidas con Esc: `(sesión, since)`.
     Interrupted(Vec<(String, u64)>),
 }
@@ -1687,12 +1687,14 @@ impl App {
         };
         let (proxy, session) = (Mutex::new(self.proxy.clone()), session.to_string());
         // `notify-send -A` espera a que se pulse o se cierre la notificación: va en su propio hilo.
+        // Con `--activation-token-fd=2` escribe en stderr el token para traer la ventana al frente.
         std::thread::spawn(move || {
             let out = std::process::Command::new("notify-send")
-                .args(["-a", "Óxido", "-i", "oxido", "-A", "abrir=Abrir", &title, &body])
+                .args(["-a", "Óxido", "-i", "oxido", "-A", "ir=Ir", "--activation-token-fd=2", &title, &body])
                 .output();
-            if out.is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "abrir") {
-                let _ = proxy.lock().map(|p| p.send_event(UserEvent::Focus(session)));
+            let Ok(o) = out else { return };
+            if let Some(token) = crate::live::parse_notify(&String::from_utf8_lossy(&o.stdout), &String::from_utf8_lossy(&o.stderr)) {
+                let _ = proxy.lock().map(|p| p.send_event(UserEvent::Focus(session, token)));
             }
         });
     }
@@ -1938,9 +1940,14 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 return;
             }
-            UserEvent::Focus(session) => {
+            UserEvent::Focus(session, token) => {
                 if let Some(w) = self.window() {
-                    w.focus_window();
+                    w.focus_window(); // solo sirve en X11
+                    if let Some(t) = token
+                        && let Err(e) = crate::activate::activate(w, &t)
+                    {
+                        eprintln!("aviso: no se pudo activar la ventana: {e}");
+                    }
                 }
                 self.focus_session(&session);
                 return self.redraw();

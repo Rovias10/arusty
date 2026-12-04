@@ -1,5 +1,6 @@
 mod agent_map;
 mod accounts;
+mod activate;
 mod actions;
 mod agents;
 mod app;

@@ -632,6 +632,12 @@ pub fn should_notify(reason: &WaitReason, has_pane: bool, window_focused: bool, 
     has_pane && !recent && (matches!(reason, WaitReason::Permission(_)) || !window_focused)
 }
 
+/// Salida de `notify-send -A ir=Ir --activation-token-fd=2`: `None` si no se pulsó «Ir»; si se pulsó,
+/// el token de xdg-activation, que es la última línea no vacía de stderr (antes puede haber avisos).
+pub fn parse_notify(stdout: &str, stderr: &str) -> Option<Option<String>> {
+    (stdout.trim() == "ir").then(|| stderr.lines().map(str::trim).rfind(|l| !l.is_empty()).map(String::from))
+}
+
 /// «Claude needs your permission to use Bash» → «Bash». El hook `PermissionRequest` ya trae la herramienta.
 pub fn permission_label(detail: &str) -> &str {
     detail.rsplit_once(" to use ").map_or(detail, |(_, tool)| tool)
@@ -661,6 +667,13 @@ pub fn interrupted(tail: &str) -> bool {
 mod tests {
     use super::*;
     use stats::Agent;
+
+    #[test]
+    fn respuesta_de_notify_send() {
+        assert_eq!(parse_notify("", ""), None, "cerrada sin pulsar");
+        assert_eq!(parse_notify("ir\n", ""), Some(None), "pulsada sin token: solo foco interno");
+        assert_eq!(parse_notify("ir\n", "aviso de glib\ntoken-123\n"), Some(Some("token-123".into())));
+    }
 
     #[test]
     fn punto_de_pestana_resume_paneles() {
