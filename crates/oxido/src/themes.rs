@@ -128,7 +128,6 @@ fn luminance(c: Rgb) -> f64 {
 }
 
 /// Relación de contraste de WCAG 2, de 1 a 21.
-#[cfg(test)]
 fn contrast(a: Rgb, b: Rgb) -> f64 {
     let (la, lb) = (luminance(a), luminance(b));
     (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
@@ -145,6 +144,58 @@ pub fn mix(a: Rgb, b: Rgb, k: f32) -> Rgb {
 
 fn c32(c: Rgb) -> egui::Color32 {
     egui::Color32::from_rgb(c[0], c[1], c[2])
+}
+
+/// Naranja de Claude y verde de Codex: los colores de marca de cada agente.
+pub const CLAUDE: Rgb = [0xd9, 0x77, 0x57];
+pub const CODEX: Rgb = [0x50, 0xfa, 0x7b];
+
+/// Colores de la interfaz derivados del tema. Todos los textos llegan a 4,5:1 sobre `bar_bg`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Palette {
+    pub bar_bg: egui::Color32,
+    pub viewer_bg: egui::Color32,
+    pub border: egui::Color32,
+    pub selection: egui::Color32,
+    pub weak: egui::Color32,
+    pub alert: egui::Color32,
+    pub wait: egui::Color32,
+    pub ok: egui::Color32,
+    pub claude: egui::Color32,
+    pub codex: egui::Color32,
+}
+
+impl Palette {
+    pub fn agent(&self, a: stats::Agent) -> egui::Color32 {
+        match a {
+            stats::Agent::Claude => self.claude,
+            stats::Agent::Codex => self.codex,
+        }
+    }
+}
+
+/// `c` si ya llega a `min`:1 de contraste sobre `bg`; si no, `c` mezclado hacia `toward` en pasos de 0,05
+/// hasta el primero que llega. Si ninguno llega, `toward`.
+fn readable(c: Rgb, bg: Rgb, toward: Rgb, min: f64) -> Rgb {
+    (0..=20).map(|i| mix(c, toward, i as f32 * 0.05)).find(|&m| contrast(m, bg) >= min).unwrap_or(toward)
+}
+
+pub fn palette(t: &Theme) -> Palette {
+    let (bg, fg) = (t.background, t.foreground);
+    let bar = mix(bg, fg, 0.04);
+    let text = |c: Rgb| c32(readable(c, bar, fg, 4.5));
+    Palette {
+        bar_bg: c32(bar),
+        viewer_bg: c32(bg),
+        border: c32(mix(bg, fg, 0.18)),
+        selection: c32(t.selection_bg),
+        weak: text(mix(bg, fg, 0.55)),
+        alert: text(t.ansi[1]),
+        wait: text(t.ansi[3]),
+        ok: text(t.ansi[2]),
+        claude: text(CLAUDE),
+        codex: text(CODEX),
+    }
 }
 
 /// Escala única de la interfaz: espacios, radio y tamaños de letra. Ningún número suelto fuera de aquí.
@@ -172,18 +223,22 @@ pub fn apply_scale(style: &mut egui::Style) {
 /// Colores de egui (menús, barra lateral, botones) derivados del tema: oscuros o claros según el fondo.
 pub fn visuals(t: &Theme) -> egui::Visuals {
     let (bg, fg) = (t.background, t.foreground);
+    let p = palette(t);
     let mut v = if is_light(t) { egui::Visuals::light() } else { egui::Visuals::dark() };
-    v.panel_fill = c32(mix(bg, fg, 0.04));
+    v.panel_fill = p.bar_bg;
+    v.warn_fg_color = p.wait;
+    v.error_fg_color = p.alert;
+    v.weak_text_color = Some(p.weak);
     v.window_fill = c32(mix(bg, fg, 0.06));
     v.faint_bg_color = c32(mix(bg, fg, 0.03));
     v.extreme_bg_color = c32(mix(bg, fg, 0.08));
-    v.window_stroke.color = c32(mix(bg, fg, 0.2));
+    v.window_stroke.color = p.border;
     v.selection.bg_fill = c32(t.selection_bg);
     v.selection.stroke.color = c32(fg);
     v.hyperlink_color = c32(t.ansi[4]);
     let w = &mut v.widgets;
     w.noninteractive.fg_stroke.color = c32(fg);
-    w.noninteractive.bg_stroke.color = c32(mix(bg, fg, 0.15));
+    w.noninteractive.bg_stroke.color = p.border;
     for state in [&mut w.noninteractive, &mut w.inactive, &mut w.hovered, &mut w.active, &mut w.open] {
         state.corner_radius = egui::CornerRadius::same(scale::RADIUS as u8);
     }
@@ -239,6 +294,36 @@ mod tests {
         let v = visuals(&by_name("Nord").unwrap());
         assert_eq!(v.widgets.inactive.corner_radius, egui::CornerRadius::same(RADIUS as u8));
         assert_eq!(v.window_corner_radius, egui::CornerRadius::same(RADIUS as u8));
+    }
+
+    fn rgb_of(c: egui::Color32) -> Rgb {
+        [c.r(), c.g(), c.b()]
+    }
+
+    #[test]
+    fn colores_legibles_en_los_ocho_temas() {
+        for n in NAMES {
+            let p = palette(&by_name(n).unwrap());
+            for (que, c) in [("débil", p.weak), ("aviso", p.alert), ("espera", p.wait), ("ok", p.ok), ("claude", p.claude), ("codex", p.codex)] {
+                let r = contrast(rgb_of(c), rgb_of(p.bar_bg));
+                assert!(r >= 4.5, "{n}: {que} {r:.2}:1");
+            }
+        }
+        let t = Theme::default();
+        assert_eq!(palette(&t).wait, c32(t.ansi[3]), "un color que ya se lee no cambia");
+        let mut t = by_name("Catppuccin Latte").unwrap();
+        t.ansi[3] = t.background;
+        assert!(contrast(rgb_of(palette(&t).wait), mix(t.background, t.foreground, 0.04)) >= 4.5, "[theme] con el amarillo igual que el fondo");
+    }
+
+    #[test]
+    fn visuals_usan_la_paleta() {
+        let t = by_name("Nord").unwrap();
+        let (v, p) = (visuals(&t), palette(&t));
+        assert_eq!(v.warn_fg_color, p.wait);
+        assert_eq!(v.weak_text_color, Some(p.weak));
+        assert_eq!(v.panel_fill, p.bar_bg);
+        assert_eq!(v.widgets.noninteractive.bg_stroke.color, p.border);
     }
 
     #[test]

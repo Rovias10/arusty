@@ -5,8 +5,9 @@ use crate::sessions::{Discovery, Roots, Session};
 use crate::live::{LiveStates, Status, WaitReason};
 use crate::store::Store;
 use crate::themes::scale::{RADIUS, S1, S2, S3};
+use crate::themes::Palette;
 use crate::usage::PlanUsage;
-use egui::{Color32, RichText};
+use egui::RichText;
 use stats::Agent;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -260,7 +261,7 @@ impl Sidebar {
     }
 
     /// Pinta la barra. `open`: sesiones que ya tienen un panel en Óxido, con la del panel con foco primero.
-    pub fn ui(&mut self, ui: &mut egui::Ui, open: &[String], live: &LiveStates) -> Option<SidebarAction> {
+    pub fn ui(&mut self, ui: &mut egui::Ui, open: &[String], live: &LiveStates, pal: &Palette) -> Option<SidebarAction> {
         self.poll();
         if self.open != open {
             self.open = open.to_vec();
@@ -282,7 +283,7 @@ impl Sidebar {
             }
         }
         ui.add_space(S2);
-        let mut action = self.usage_ui(ui);
+        let mut action = self.usage_ui(ui, pal);
         ui.horizontal(|ui| {
             if ui.button("+ Nueva sesión").clicked() {
                 self.new_menu = !self.new_menu;
@@ -305,7 +306,7 @@ impl Sidebar {
         }
         ui.add_space(S1);
 
-        let footer = egui::Panel::bottom("pie-barra").exact_size(64.0).show(ui, |ui| self.footer_ui(ui));
+        let footer = egui::Panel::bottom("pie-barra").exact_size(64.0).show(ui, |ui| self.footer_ui(ui, pal));
         action = action.or(footer.inner);
 
         if self.choosing_projects {
@@ -361,7 +362,7 @@ impl Sidebar {
                     }
                     Item::Row(i) => {
                         let Some(s) = self.sessions.get(*i).cloned() else { continue };
-                        if let Some(a) = self.row_ui(ui, &s, self.open.contains(&s.id), now) {
+                        if let Some(a) = self.row_ui(ui, &s, self.open.contains(&s.id), now, pal) {
                             action = Some(a);
                         }
                     }
@@ -445,7 +446,7 @@ impl Sidebar {
 
     /// «Cuenta y uso»: con `cswap`, cada cuenta con sus límites y un menú para usarla; sin él, el uso de
     /// `~/.claude.json`. Después, Codex.
-    fn usage_ui(&mut self, ui: &mut egui::Ui) -> Option<SidebarAction> {
+    fn usage_ui(&mut self, ui: &mut egui::Ui, pal: &Palette) -> Option<SidebarAction> {
         let UsageData { claude, codex, accounts } = self.usage.clone();
         let accounts = accounts.filter(|a| !a.is_empty());
         if claude.is_none() && codex.is_none() && accounts.is_none() {
@@ -462,30 +463,30 @@ impl Sidebar {
         match &accounts {
             Some(list) => {
                 for a in list {
-                    if let Some(act) = self.account_ui(ui, a, now) {
+                    if let Some(act) = self.account_ui(ui, a, now, pal) {
                         action = Some(act);
                     }
                 }
             }
             None => {
                 if let Some(u) = &claude {
-                    plan_ui(ui, Agent::Claude, u, now);
+                    plan_ui(ui, Agent::Claude, u, now, pal);
                 }
             }
         }
         if let Some(u) = &codex {
-            plan_ui(ui, Agent::Codex, u, now);
+            plan_ui(ui, Agent::Codex, u, now, pal);
         }
         ui.separator();
         action
     }
 
     /// Una cuenta de `cswap`: nombre con su menú, plan, marcas y límites.
-    fn account_ui(&mut self, ui: &mut egui::Ui, a: &crate::accounts::Account, now: SystemTime) -> Option<SidebarAction> {
+    fn account_ui(&mut self, ui: &mut egui::Ui, a: &crate::accounts::Account, now: SystemTime, pal: &Palette) -> Option<SidebarAction> {
         let mut action = None;
         let for_new = self.default_account == Some(a.number) || (self.default_account.is_none() && a.active);
         ui.horizontal(|ui| {
-            let name = RichText::new(a.short()).color(agent_color(Agent::Claude)).strong();
+            let name = RichText::new(a.short()).color(pal.claude).strong();
             let menu = ui.menu_button(name, |ui| {
                 let cwd = self.selected_cwd.clone().filter(|p| p.is_dir()).unwrap_or_else(home);
                 if ui.button("Nueva sesión con esta cuenta").on_hover_text(format!("en {}", cwd.display())).clicked() {
@@ -532,7 +533,7 @@ impl Sidebar {
             ui.label(RichText::new("Sin datos recientes").small().weak());
         } else {
             for l in &a.limits {
-                limit_ui(ui, l, now);
+                limit_ui(ui, l, now, pal);
             }
         }
         ui.add_space(S1);
@@ -565,8 +566,8 @@ impl Sidebar {
         response
     }
 
-    fn row_ui(&mut self, ui: &mut egui::Ui, s: &Session, open: bool, now: SystemTime) -> Option<SidebarAction> {
-        let tint = agent_color(s.agent);
+    fn row_ui(&mut self, ui: &mut egui::Ui, s: &Session, open: bool, now: SystemTime, pal: &Palette) -> Option<SidebarAction> {
+        let tint = pal.agent(s.agent);
         let width = ui.available_width();
         let (rect, response) = ui.allocate_exact_size(egui::vec2(width, ROW_H), egui::Sense::click());
         // `response.hovered()` se apaga cuando el ratón pasa al botón de la propia fila, y el botón desaparecía
@@ -589,7 +590,7 @@ impl Sidebar {
                 ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
             }
             Status::Waiting(_) => {
-                ui.painter().circle_filled(dot, 4.5, WAIT);
+                ui.painter().circle_filled(dot, 4.5, pal.wait);
             }
             Status::Closed => {
                 ui.painter().circle_stroke(dot, 4.0, egui::Stroke::new(1.2, tint.gamma_multiply(0.6)));
@@ -627,10 +628,10 @@ impl Sidebar {
                     row.label(RichText::new(cut(action.as_deref().unwrap_or("corriendo"), 16)).small().color(tint));
                 }
                 Status::Waiting(WaitReason::Permission(d)) => {
-                    row.label(RichText::new(format!("permiso: {}", cut(crate::live::permission_label(d), 10))).small().color(WAIT));
+                    row.label(RichText::new(format!("permiso: {}", cut(crate::live::permission_label(d), 10))).small().color(pal.wait));
                 }
                 Status::Waiting(WaitReason::YourTurn) => {
-                    row.label(RichText::new("tu turno").small().color(WAIT));
+                    row.label(RichText::new("tu turno").small().color(pal.wait));
                 }
                 Status::Closed | Status::NoData => {
                     row.weak(ago(now, s.last_activity));
@@ -642,8 +643,8 @@ impl Sidebar {
             let (r, _) = row.allocate_exact_size(egui::vec2(10.0, ROW_H - 4.0), egui::Sense::hover());
             let c = r.center();
             match cache.remaining(now) {
-                Some(left) if left.as_secs() > 600 => row.painter().circle_filled(c, 3.0, Color32::from_rgb(0x50, 0xfa, 0x7b)),
-                Some(_) => row.painter().circle_filled(c, 3.0, Color32::from_rgb(0xf1, 0xfa, 0x8c)),
+                Some(left) if left.as_secs() > 600 => row.painter().circle_filled(c, 3.0, pal.ok),
+                Some(_) => row.painter().circle_filled(c, 3.0, pal.wait),
                 None => row.painter().circle_stroke(c, 3.0, egui::Stroke::new(1.0, row.visuals().weak_text_color())),
             };
         }
@@ -752,16 +753,16 @@ impl Sidebar {
         action
     }
 
-    fn footer_ui(&mut self, ui: &mut egui::Ui) -> Option<SidebarAction> {
+    fn footer_ui(&mut self, ui: &mut egui::Ui, pal: &Palette) -> Option<SidebarAction> {
         let cwd = self.selected_cwd.clone().filter(|p| p.is_dir()).unwrap_or_else(home);
         let mut action = None;
         ui.add_space(S1);
         ui.horizontal(|ui| {
             let hint = format!("en {}", cwd.display());
-            if ui.button(RichText::new("Claude").color(agent_color(Agent::Claude))).on_hover_text(&hint).clicked() {
+            if ui.button(RichText::new("Claude").color(pal.claude)).on_hover_text(&hint).clicked() {
                 action = Some(SidebarAction::New { cwd: cwd.clone(), agent: Agent::Claude, account: self.default_account });
             }
-            if ui.button(RichText::new("Codex").color(agent_color(Agent::Codex))).on_hover_text(&hint).clicked() {
+            if ui.button(RichText::new("Codex").color(pal.codex)).on_hover_text(&hint).clicked() {
                 action = Some(SidebarAction::New { cwd: cwd.clone(), agent: Agent::Codex, account: None });
             }
             if ui.button("fish").on_hover_text(&hint).clicked() {
@@ -818,9 +819,9 @@ fn expired(l: &crate::usage::Limit, now: SystemTime) -> bool {
 }
 
 /// Uso leído del propio agente (sin `cswap`): nombre, plan, antigüedad del dato y límites.
-fn plan_ui(ui: &mut egui::Ui, agent: Agent, u: &PlanUsage, now: SystemTime) {
+fn plan_ui(ui: &mut egui::Ui, agent: Agent, u: &PlanUsage, now: SystemTime, pal: &Palette) {
     ui.horizontal(|ui| {
-        ui.label(RichText::new(if agent == Agent::Claude { "Claude" } else { "Codex" }).color(agent_color(agent)).strong());
+        ui.label(RichText::new(if agent == Agent::Claude { "Claude" } else { "Codex" }).color(pal.agent(agent)).strong());
         if let Some(plan) = &u.plan {
             ui.weak(plan);
         }
@@ -830,7 +831,7 @@ fn plan_ui(ui: &mut egui::Ui, agent: Agent, u: &PlanUsage, now: SystemTime) {
         }
     });
     for l in &u.limits {
-        limit_ui(ui, l, now);
+        limit_ui(ui, l, now, pal);
     }
     ui.add_space(S1);
 }
@@ -850,7 +851,7 @@ fn limit_reset(l: &crate::usage::Limit, now: SystemTime) -> String {
 
 /// Un límite en dos líneas: nombre, hora de reinicio y porcentaje; debajo, la barra coloreada por gravedad.
 /// El texto completo del reinicio va en el tooltip.
-fn limit_ui(ui: &mut egui::Ui, l: &crate::usage::Limit, now: SystemTime) {
+fn limit_ui(ui: &mut egui::Ui, l: &crate::usage::Limit, now: SystemTime, pal: &Palette) {
     let row = ui
         .horizontal(|ui| {
             ui.label(&l.label);
@@ -864,9 +865,9 @@ fn limit_ui(ui: &mut egui::Ui, l: &crate::usage::Limit, now: SystemTime) {
     let p = ui.painter();
     p.rect_filled(rect, RADIUS / 2.0, ui.visuals().widgets.inactive.bg_fill);
     let fill = match l.percent {
-        x if x >= 85.0 => Color32::from_rgb(0xe0, 0x5a, 0x5a),
-        x if x >= 60.0 => Color32::from_rgb(0xe5, 0xb4, 0x3c),
-        _ => Color32::from_rgb(0x50, 0xc8, 0x78),
+        x if x >= 85.0 => pal.alert,
+        x if x >= 60.0 => pal.wait,
+        _ => pal.ok,
     };
     let w = rect.width() * (l.percent / 100.0).clamp(0.0, 1.0);
     if w > 0.0 && !expired(l, now) {
@@ -919,18 +920,8 @@ pub fn tokens(n: u64) -> String {
     }
 }
 
-/// Color de «Esperando»: ámbar, el mismo en la fila, la pestaña y la notificación.
-pub const WAIT: Color32 = Color32::from_rgb(0xe5, 0xb4, 0x3c);
-
 fn cut(text: &str, max: usize) -> String {
     if text.chars().count() <= max { text.to_string() } else { text.chars().take(max - 1).chain(['…']).collect() }
-}
-
-pub fn agent_color(agent: Agent) -> Color32 {
-    match agent {
-        Agent::Claude => Color32::from_rgb(0xd9, 0x77, 0x57),
-        Agent::Codex => Color32::from_rgb(0x50, 0xfa, 0x7b),
-    }
 }
 
 fn home() -> PathBuf {

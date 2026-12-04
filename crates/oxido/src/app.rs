@@ -103,6 +103,8 @@ pub struct App {
     tail_tx: Option<std::sync::mpsc::Sender<Vec<(String, PathBuf, u64)>>>,
     /// Última notificación de cada sesión, para no mandar más de una cada 30 s.
     notified: HashMap<String, Instant>,
+    /// Colores de la interfaz derivados del tema (incluye las claves `[theme]`). Se recalcula en `set_theme`.
+    palette: themes::Palette,
     /// Tiempos de la barra lateral, de los paneles y del mapa de agentes en el frame en curso, para el perfil.
     stage_ms: [f32; 3],
     /// Ajustes del menú «Apariencia» (tabla `settings`). `None` si la base de datos no se abrió.
@@ -169,6 +171,7 @@ pub fn run(mut config: Config, first_command: Vec<String>, db: PathBuf) -> Resul
         }
     }
     let event_loop = EventLoop::<UserEvent>::with_user_event().build().map_err(|e| e.to_string())?;
+    let palette = themes::palette(&config.theme);
     let mut app = App {
         font_pt: config.font_size,
         config,
@@ -206,6 +209,7 @@ pub fn run(mut config: Config, first_command: Vec<String>, db: PathBuf) -> Resul
         next_live_check: Instant::now(),
         tail_tx: None,
         notified: HashMap::new(),
+        palette,
         stage_ms: [0.0; 3],
         settings,
         font_families: vec![],
@@ -348,6 +352,7 @@ impl App {
         if let Some(g) = &self.gfx {
             g.egui.set_visuals(themes::visuals(&self.config.theme));
         }
+        self.palette = themes::palette(&self.config.theme);
         self.save_setting("theme", &self.config.theme_name.clone());
         self.redraw();
     }
@@ -839,8 +844,8 @@ impl App {
         let session = p.session_id.as_deref()?;
         let now = SystemTime::now();
         match self.live.status(session, now, now) {
-            Status::Running { .. } => Some(crate::sidebar::agent_color(stats::Agent::Claude)),
-            Status::Waiting(_) => Some(crate::sidebar::WAIT),
+            Status::Running { .. } => Some(self.palette.claude),
+            Status::Waiting(_) => Some(self.palette.wait),
             _ => None,
         }
     }
@@ -1044,14 +1049,14 @@ impl App {
         if self.sidebar_visible {
             let open: Vec<String> =
                 layout::pane_order(&self.tabs, self.active).iter().filter_map(|id| self.panes.get(id)?.session_id.clone()).collect();
-            let fill = ui.visuals().panel_fill;
+            let fill = self.palette.bar_bg;
             let mut action = None;
             let t = Instant::now();
             if let Some(sb) = self.sidebar.as_mut() {
                 egui::Panel::left("sesiones")
                     .exact_size(270.0)
                     .frame(egui::Frame::NONE.fill(fill).inner_margin(egui::Margin::symmetric(S2 as i8, S1 as i8)))
-                    .show(ui, |ui| action = sb.ui(ui, &open, &self.live));
+                    .show(ui, |ui| action = sb.ui(ui, &open, &self.live, &self.palette));
             }
             self.stage_ms[0] = crate::profile::ms(t);
             if let Some(a) = action {
@@ -1061,7 +1066,7 @@ impl App {
         if self.visor_visible {
             let cwd = self.focused_cwd();
             let width = ui.ctx().content_rect().width();
-            let fill = color(self.config.theme.background);
+            let fill = self.palette.viewer_bg;
             let mut action = None;
             if let Some(v) = self.viewer.as_mut() {
                 v.poll();
@@ -1114,7 +1119,7 @@ impl App {
         self.link_hover = None;
         self.pane_rects = rects.iter().map(|(id, r)| (*id, Rect::from_min_size(Pos2::new(r.x, r.y), Vec2::new(r.w, r.h)))).collect();
         let theme = &self.config.theme;
-        let separator = Stroke::new(1.0, color(themes::mix(theme.background, theme.foreground, 0.18)));
+        let separator = Stroke::new(1.0, self.palette.border);
         // Velo sobre los paneles sin foco: el fondo del tema al 22 %.
         let [vr, vg, vb] = theme.background;
         let veil = Color32::from_rgba_unmultiplied(vr, vg, vb, 56);
