@@ -14,10 +14,11 @@ use egui::{Color32, FontId, Label, Layout, RichText, ScrollArea, Sense, Stroke, 
 
 use crate::changes::{DiffLine, FileDiff, LineKind, Turn};
 use crate::config::{Rgb, Theme};
+use crate::conversation_view::{ConvAction, ConversationView};
 use crate::highlight::{self, Highlighter, Tok};
 use crate::links::Target;
 use crate::markdown::{self, Block, Span};
-use crate::themes::{mix, scale::{RADIUS, S2, S3}};
+use crate::themes::{Palette, mix, scale::{RADIUS, S2, S3}};
 
 /// Tramos coloreados de una línea.
 pub type Toks = Vec<(Range<usize>, Tok)>;
@@ -57,6 +58,10 @@ pub enum ViewerAction {
     OpenUrl(String),
     OpenFile(PathBuf, Option<u32>),
     ShowInFolder(PathBuf),
+    /// Desde la conversación: abre Cambios en el turno que contiene la edición con ese `tool_use_id`.
+    OpenChangesAt(String),
+    /// Desde la conversación: abre el mapa de agentes de la sesión.
+    AgentMap,
 }
 
 /// Hay un byte `0` en el principio del fichero.
@@ -275,6 +280,17 @@ fn percent_decode(s: &str) -> PathBuf {
     PathBuf::from(std::ffi::OsString::from_vec(out))
 }
 
+/// Índice del turno cuyo `edits` contiene la edición `tool_use_id`.
+fn turn_of(turns: &[(Turn, Vec<FileDiff>)], tool_use_id: &str) -> Option<usize> {
+    turns.iter().position(|(t, _)| t.edits.iter().any(|e| e.tool_use_id == tool_use_id))
+}
+
+/// Índice, dentro de los ficheros del turno, del fichero que cambió la edición `tool_use_id`.
+fn file_of(turn: &(Turn, Vec<FileDiff>), tool_use_id: &str) -> Option<usize> {
+    let path = &turn.0.edits.iter().find(|e| e.tool_use_id == tool_use_id)?.path;
+    turn.1.iter().position(|d| d.path() == path)
+}
+
 /// Identificador del visor en la memoria de egui: con el foco en él, el teclado va al visor.
 pub fn focus_id() -> egui::Id {
     egui::Id::unique("visor")
@@ -321,6 +337,10 @@ pub struct Viewer {
     back: Option<Content>,
     /// Llegó un `reload_changes` con una carga en marcha: se relee al terminar esa carga.
     reload_pending: bool,
+    /// Modo Conversación: la vista de una sesión. Si está, es lo que se pinta.
+    conversation: Option<ConversationView>,
+    /// `tool_use_id` de la edición que `open_changes_at` quiere ver al llegar los cambios.
+    pending_edit: Option<String>,
 }
 
 impl Viewer {
@@ -347,11 +367,14 @@ impl Viewer {
             changes: false,
             back: None,
             reload_pending: false,
+            conversation: None,
+            pending_edit: None,
         }
     }
 
     /// Enseña los cambios de `session`, con el último turno y su primer fichero elegidos.
     pub fn open_changes(&mut self, session: String, title: String) {
+        self.conversation = None;
         self.session = Some(session);
         self.title = title;
         self.session_cwd = PathBuf::new();
@@ -360,6 +383,28 @@ impl Viewer {
         self.reload_pending = false;
         self.content = Content::Loading;
         self.spawn_load(Duration::ZERO);
+    }
+
+    /// Como `open_changes`, y al llegar los cambios elige el turno y el fichero de la edición `tool_use_id`.
+    pub fn open_changes_at(&mut self, session: String, title: String, tool_use_id: String) {
+        self.open_changes(session, title);
+        self.pending_edit = Some(tool_use_id);
+    }
+
+    /// Enseña la conversación de `view`, que se queda en su sesión. Cierra el modo anterior.
+    pub fn open_conversation(&mut self, view: ConversationView) {
+        self.close();
+        self.conversation = Some(view);
+    }
+
+    /// Sesión de la conversación abierta.
+    pub fn conversation_session(&self) -> Option<&str> {
+        self.conversation.as_ref().map(ConversationView::session)
+    }
+
+    /// La conversación abierta, para completar su título y su agente o cerrar su turno.
+    pub fn conversation_mut(&mut self) -> Option<&mut ConversationView> {
+        self.conversation.as_mut()
     }
 
     /// Modo Cambios sin sesión, con un aviso en el cuerpo (un panel sin sesión, una sesión de Codex).
@@ -373,6 +418,8 @@ impl Viewer {
 
     /// Al cerrar el visor: olvida los cambios (y la flecha «←» hacia ellos) y tira la carga en marcha.
     pub fn close(&mut self) {
+        self.conversation = None;
+        self.pending_edit = None;
         self.changes = false;
         self.back = None;
         self.reload_pending = false;
@@ -407,6 +454,7 @@ impl Viewer {
     /// Enseña `path` y, con `line`, marca esa línea. Un Markdown con línea se abre como fuente.
     /// Si se abre desde el modo Cambios, la flecha «←» vuelve a ellos.
     pub fn open_file(&mut self, path: PathBuf, line: Option<u32>) {
+        self.conversation = None;
         let prev = std::mem::replace(&mut self.content, Content::Loading);
         // Con el aviso de `show_notice` (sin sesión) no hay cambios a los que volver.
         if std::mem::take(&mut self.changes) && self.session.is_some() {
@@ -459,6 +507,9 @@ impl Viewer {
     }
 
     pub fn poll(&mut self) {
+        if let Some(c) = self.conversation.as_mut() {
+            c.poll();
+        }
         // Una misma carga puede mandar dos mensajes (texto plano y luego resaltado): los dos se aceptan.
         // El desplazamiento se conserva porque el `ScrollArea` no cambia de id, y `jump` ya se gastó con el primero.
         while let Ok((generation, content, mtime, done)) = self.rx.try_recv() {
@@ -470,6 +521,12 @@ impl Viewer {
                     }
                     (content, _) => content,
                 };
+                if let Content::Changes { turns, turn, file, .. } = &mut self.content
+                    && let Some(id) = self.pending_edit.take()
+                    && let Some(t) = turn_of(turns, &id)
+                {
+                    (*turn, *file) = (t, file_of(&turns[t], &id).unwrap_or(0));
+                }
                 self.mtime = mtime;
                 self.md_heights.clear();
                 if !done {
@@ -487,7 +544,7 @@ impl Viewer {
     /// Con una carga en marcha no hace nada: una carga nueva tiraría la anterior, y un fichero que tarda
     /// más de 2 s en cargarse no se actualizaría nunca.
     pub fn check_file(&mut self) {
-        if self.changes || self.loaded != self.generation || self.path.as_os_str().is_empty() {
+        if self.conversation.is_some() || self.changes || self.loaded != self.generation || self.path.as_os_str().is_empty() {
             return;
         }
         if std::fs::metadata(&self.path).and_then(|m| m.modified()).ok() != self.mtime {
@@ -495,7 +552,7 @@ impl Viewer {
         }
     }
 
-    pub fn ui(&mut self, ui: &mut egui::Ui, theme: &Theme, font_pt: f32) -> Option<ViewerAction> {
+    pub fn ui(&mut self, ui: &mut egui::Ui, theme: &Theme, pal: &Palette, font_pt: f32) -> Option<ViewerAction> {
         let focused = take_focus(ui);
         let mut action = self.header(ui);
         ui.separator();
@@ -503,6 +560,14 @@ impl Viewer {
         let row_h = ui.fonts_mut(|f| f.row_height(&font));
         let page = (ui.available_height() - 2.0 * row_h).max(row_h);
         let keys = if focused { key_scroll(ui, row_h, page) } else { Vec2::ZERO };
+        if let Some(c) = self.conversation.as_mut() {
+            let from_conversation = c.ui(ui, theme, pal, keys).map(|a| match a {
+                ConvAction::OpenChanges { tool_use_id } => ViewerAction::OpenChangesAt(tool_use_id),
+                ConvAction::AgentMap => ViewerAction::AgentMap,
+                ConvAction::OpenUrl(url) => ViewerAction::OpenUrl(url),
+            });
+            return from_conversation.or(action);
+        }
         let jump = if matches!(self.content, Content::Loading) { None } else { self.jump.take() };
         match &mut self.content {
             Content::Loading => {
@@ -540,6 +605,18 @@ impl Viewer {
 
     fn header(&mut self, ui: &mut egui::Ui) -> Option<ViewerAction> {
         let mut action = None;
+        if let Some(c) = &self.conversation {
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("×").on_hover_text("Cerrar el visor").clicked() {
+                        action = Some(ViewerAction::Close);
+                    }
+                    let title = if c.title.is_empty() { "Conversación".to_string() } else { format!("Conversación · «{}»", c.title) };
+                    ui.add(Label::new(RichText::new(title).strong()).truncate());
+                });
+            });
+            return action;
+        }
         if self.changes {
             ui.horizontal(|ui| {
                 ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
@@ -787,7 +864,7 @@ fn scroll_by(ui: &egui::Ui, keys: Vec2) {
     }
 }
 
-fn rgb(c: Rgb) -> Color32 {
+pub(crate) fn rgb(c: Rgb) -> Color32 {
     Color32::from_rgb(c[0], c[1], c[2])
 }
 
@@ -899,14 +976,95 @@ fn estimate_height(block: &Block, size: f32, width: f32) -> f32 {
     h + size * 0.4
 }
 
+/// Un bloque de Markdown. `code` son las líneas preparadas de un `Block::Code`; sin ellas se pintan las del
+/// propio bloque, sin resaltar. Devuelve el enlace pulsado.
+pub(crate) fn block_ui(ui: &mut egui::Ui, i: usize, block: &Block, code: Option<&(Vec<String>, Vec<Toks>)>, size: f32, theme: &Theme) -> Option<String> {
+    let mono = FontId::monospace(size);
+    let (bg, fg) = (theme.background, theme.foreground);
+    match block {
+        Block::Heading(level, spans) => {
+            ui.add_space(size * 0.6);
+            let k = match level {
+                1 => 1.6,
+                2 => 1.35,
+                3 => 1.15,
+                _ => 1.0,
+            };
+            spans_ui(ui, spans, size * k, true, true, theme)
+        }
+        Block::Para(spans) => spans_ui(ui, spans, size, false, true, theme),
+        Block::Item { depth, marker, spans } => {
+            ui.horizontal(|ui| {
+                ui.add_space(*depth as f32 * size * 1.5);
+                // Las fuentes de egui no tienen `☐` ni `☑`: las tareas se pintan con una casilla.
+                match marker.as_str() {
+                    m @ ("☐" | "☑") => {
+                        ui.add_enabled(false, egui::Checkbox::without_text(&mut (m == "☑")));
+                    }
+                    m => {
+                        ui.label(RichText::new(format!("{m} ")).size(size));
+                    }
+                }
+                spans_ui(ui, spans, size, false, true, theme)
+            })
+            .inner
+        }
+        Block::Quote(spans) => {
+            let r = egui::Frame::NONE.inner_margin(egui::Margin { left: S3 as i8, ..Default::default() }).show(ui, |ui| spans_ui(ui, spans, size, false, true, theme));
+            ui.painter().vline(r.response.rect.left() + 2.0, r.response.rect.y_range(), Stroke::new(3.0, rgb(mix(bg, fg, 0.3))));
+            r.inner
+        }
+        Block::Code { text, .. } => {
+            egui::Frame::NONE.fill(rgb(mix(bg, fg, 0.06))).corner_radius(RADIUS).inner_margin(S2 as i8).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                let mut job = LayoutJob::default();
+                let plain;
+                let (lines, toks) = match code {
+                    Some((lines, toks)) => (lines, &toks[..]),
+                    None => {
+                        plain = text.lines().map(str::to_string).collect::<Vec<_>>();
+                        (&plain, &[][..])
+                    }
+                };
+                for (n, line) in lines.iter().enumerate() {
+                    if n > 0 {
+                        job.append("\n", 0.0, TextFormat::simple(mono.clone(), rgb(fg)));
+                    }
+                    append_line(&mut job, line, toks.get(n), &mono, theme);
+                }
+                ui.label(job);
+            });
+            None
+        }
+        Block::Table { header, rows } => {
+            let mut clicked = None;
+            // Las celdas no parten líneas: una tabla más ancha que el visor se desplaza en horizontal.
+            ScrollArea::horizontal().id_salt(("visor-tabla", i)).show(ui, |ui| {
+                egui::Grid::new(("visor-tabla", i)).striped(true).spacing(vec2(size, size * 0.3)).show(ui, |ui| {
+                    for (cells, strong) in std::iter::once((header, true)).chain(rows.iter().map(|r| (r, false))) {
+                        for cell in cells {
+                            clicked = spans_ui(ui, cell, size, strong, false, theme).or(clicked.take());
+                        }
+                        ui.end_row();
+                    }
+                });
+            });
+            clicked
+        }
+        Block::Rule => {
+            ui.separator();
+            None
+        }
+
+    }
+}
+
 /// Markdown formateado. Solo pinta los bloques que se ven: los demás ocupan su alto de `heights`
 /// (estimado con `estimate_height` hasta que se pintan y se mide). `doc` es la ruta del fichero,
 /// para resolver los enlaces relativos.
 #[allow(clippy::too_many_arguments)]
 fn markdown_ui(ui: &mut egui::Ui, blocks: &[Block], code: &[(Vec<String>, Vec<Toks>)], heights: &mut Vec<f32>, doc: &Path, top: bool, keys: Vec2, font_pt: f32, theme: &Theme) -> Option<ViewerAction> {
     let size = font_pt * 4.0 / 3.0;
-    let mono = FontId::monospace(size);
-    let (bg, fg) = (theme.background, theme.foreground);
     if heights.len() != blocks.len() {
         let width = ui.available_width();
         *heights = blocks.iter().map(|b| estimate_height(b, size, width)).collect();
@@ -926,75 +1084,7 @@ fn markdown_ui(ui: &mut egui::Ui, blocks: &[Block], code: &[(Vec<String>, Vec<To
                 continue;
             }
             let top = ui.cursor().min.y;
-            let clicked = match block {
-                Block::Heading(level, spans) => {
-                    ui.add_space(size * 0.6);
-                    let k = match level {
-                        1 => 1.6,
-                        2 => 1.35,
-                        3 => 1.15,
-                        _ => 1.0,
-                    };
-                    spans_ui(ui, spans, size * k, true, true, theme)
-                }
-                Block::Para(spans) => spans_ui(ui, spans, size, false, true, theme),
-                Block::Item { depth, marker, spans } => {
-                    ui.horizontal(|ui| {
-                        ui.add_space(*depth as f32 * size * 1.5);
-                        // Las fuentes de egui no tienen `☐` ni `☑`: las tareas se pintan con una casilla.
-                        match marker.as_str() {
-                            m @ ("☐" | "☑") => {
-                                ui.add_enabled(false, egui::Checkbox::without_text(&mut (m == "☑")));
-                            }
-                            m => {
-                                ui.label(RichText::new(format!("{m} ")).size(size));
-                            }
-                        }
-                        spans_ui(ui, spans, size, false, true, theme)
-                    })
-                    .inner
-                }
-                Block::Quote(spans) => {
-                    let r = egui::Frame::NONE.inner_margin(egui::Margin { left: S3 as i8, ..Default::default() }).show(ui, |ui| spans_ui(ui, spans, size, false, true, theme));
-                    ui.painter().vline(r.response.rect.left() + 2.0, r.response.rect.y_range(), Stroke::new(3.0, rgb(mix(bg, fg, 0.3))));
-                    r.inner
-                }
-                Block::Code { .. } => {
-                    egui::Frame::NONE.fill(rgb(mix(bg, fg, 0.06))).corner_radius(RADIUS).inner_margin(S2 as i8).show(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
-                        let mut job = LayoutJob::default();
-                        if let Some((lines, toks)) = code.get(i) {
-                            for (n, line) in lines.iter().enumerate() {
-                                if n > 0 {
-                                    job.append("\n", 0.0, TextFormat::simple(mono.clone(), rgb(fg)));
-                                }
-                                append_line(&mut job, line, toks.get(n), &mono, theme);
-                            }
-                        }
-                        ui.label(job);
-                    });
-                    None
-                }
-                Block::Table { header, rows } => {
-                    let mut clicked = None;
-                    // Las celdas no parten líneas: una tabla más ancha que el visor se desplaza en horizontal.
-                    ScrollArea::horizontal().id_salt(("visor-tabla", i)).show(ui, |ui| {
-                        egui::Grid::new(("visor-tabla", i)).striped(true).spacing(vec2(size, size * 0.3)).show(ui, |ui| {
-                            for (cells, strong) in std::iter::once((header, true)).chain(rows.iter().map(|r| (r, false))) {
-                                for cell in cells {
-                                    clicked = spans_ui(ui, cell, size, strong, false, theme).or(clicked.take());
-                                }
-                                ui.end_row();
-                            }
-                        });
-                    });
-                    clicked
-                }
-                Block::Rule => {
-                    ui.separator();
-                    None
-                }
-            };
+            let clicked = block_ui(ui, i, block, code.get(i), size, theme);
             if let Some(url) = clicked {
                 link = link_action(&url, doc);
             }
@@ -1125,6 +1215,18 @@ mod tests {
     fn turno(number: usize, paths: &[&str]) -> (Turn, Vec<FileDiff>) {
         let t = Turn { number, at_ms: 0, prompt: String::new(), edits: vec![] };
         (t, paths.iter().map(|p| FileDiff::Whole { path: PathBuf::from(p), added: 0, removed: 0, lines: vec![] }).collect())
+    }
+
+    #[test]
+    fn turno_de_cambios() {
+        let edit = |id: &str, path: &str| crate::changes::Edit { path: PathBuf::from(path), tool_use_id: id.into(), at_ms: 0, hunks: vec![], original: None, created: None };
+        let mut turns = vec![turno(1, &["a.rs"]), turno(2, &["b.rs", "c.rs"]), turno(3, &[])];
+        turns[0].0.edits = vec![edit("toolu_1", "a.rs")];
+        turns[1].0.edits = vec![edit("toolu_2", "b.rs"), edit("toolu_3", "c.rs")];
+        assert_eq!(turn_of(&turns, "toolu_2"), Some(1));
+        assert_eq!(turn_of(&turns, "toolu_1"), Some(0));
+        assert_eq!(turn_of(&turns, "toolu_9"), None);
+        assert_eq!(file_of(&turns[1], "toolu_3"), Some(1));
     }
 
     #[test]

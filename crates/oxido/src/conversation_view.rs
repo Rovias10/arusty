@@ -1,0 +1,480 @@
+//! Modo «Conversación» del visor: pinta los `Item` de una sesión (`conversation.rs`) con un estilo por parte.
+//! Solo se maquetan las filas visibles; la altura de cada una se mide al pintarla (antes, se estima) y las
+//! posiciones se recalculan solo cuando cambia alguna altura. Los textos en Markdown se parsean al pintar la
+//! fila por primera vez y se guardan.
+
+use std::collections::HashSet;
+use std::ops::Range;
+
+use egui::text::LayoutJob;
+use egui::{Align2, CursorIcon, FontId, Frame, Label, RichText, ScrollArea, Sense, Stroke, Vec2, vec2};
+
+use crate::config::Theme;
+use crate::conversation::{self, Feed, Item, ToolKind};
+use crate::markdown::{self, Block};
+use crate::themes::{Palette, mix, scale::{RADIUS, S1, S2, S3, SMALL, TEXT}};
+use crate::viewer::{block_ui, rgb};
+
+pub enum ConvAction {
+    /// Abre el modo Cambios en la edición con este `tool_use_id`.
+    OpenChanges { tool_use_id: String },
+    /// Abre el mapa de agentes de la sesión.
+    AgentMap,
+    /// Enlace `http` o `https` de un texto en Markdown.
+    OpenUrl(String),
+}
+
+/// Lo que la vista sabe de cada `Item`, en el mismo orden.
+struct Row {
+    /// Alto en puntos: el medido al pintar la fila o, hasta entonces, una estimación.
+    h: f32,
+    measured: bool,
+    /// Líneas y bytes del texto, para estimar el alto sin recorrerlo.
+    lines: usize,
+    len: usize,
+    /// Markdown ya parseado (`User` y `Reply`); `None` hasta pintar la fila.
+    blocks: Option<Vec<Block>>,
+}
+
+pub struct ConversationView {
+    session: String,
+    /// Título de la sesión; lo completa `App` si llega vacío.
+    pub title: String,
+    /// Agente de la sesión; lo completa `App` si llega sin él.
+    pub agent: Option<stats::Agent>,
+    feed: Feed,
+    items: Vec<Item>,
+    rows: Vec<Row>,
+    /// Dónde empieza cada fila (n + 1 valores); se recalcula con `dirty`.
+    offsets: Vec<f32>,
+    dirty: bool,
+    /// Filas desplegadas (herramientas con su resultado, razonamiento con texto).
+    open: HashSet<usize>,
+    /// La vista enseñaba el final en el último frame.
+    at_end: bool,
+    /// Llegó algo mientras la vista no estaba al final: se ofrece «↓ nuevo».
+    unseen: bool,
+    /// El próximo frame baja al final (clic en «↓ nuevo»).
+    to_end: bool,
+    width: f32,
+}
+
+/// Dónde empieza cada fila: n + 1 valores, de 0 al alto total.
+fn offsets(heights: &[f32]) -> Vec<f32> {
+    std::iter::once(0.0)
+        .chain(heights.iter().scan(0.0, |y, h| {
+            *y += h;
+            Some(*y)
+        }))
+        .collect()
+}
+
+/// La vista enseña el final: lo que queda por debajo de la ventana es menos de `S2`.
+fn follows(scroll_y: f32, content_h: f32, view_h: f32) -> bool {
+    scroll_y + view_h >= content_h - S2
+}
+
+/// Alto aproximado de una fila antes de pintarla, para `width` puntos de ancho.
+fn estimate(item: &Item, lines: usize, len: usize, width: f32) -> f32 {
+    let line = TEXT * 1.4;
+    let wrapped = lines.max((len as f32 * TEXT * 0.55 / width.max(50.0)).ceil() as usize).max(1) as f32;
+    match item {
+        Item::User { .. } | Item::Reply { .. } => line + wrapped * line + S2 * 3.0,
+        Item::Note { .. } => wrapped * line + S2,
+        Item::Tool { .. } | Item::Thinking { .. } => line + S2,
+    }
+}
+
+fn size_of(item: &Item) -> (usize, usize) {
+    let text = match item {
+        Item::User { text, .. } | Item::Reply { text, .. } | Item::Note { text, .. } | Item::Thinking { text } => text,
+        Item::Tool { .. } => return (1, 0),
+    };
+    (text.bytes().filter(|&b| b == b'\n').count() + 1, text.len())
+}
+
+fn new_row(item: &Item, width: f32) -> Row {
+    let (lines, len) = size_of(item);
+    Row { h: estimate(item, lines, len, width), measured: false, lines, len, blocks: None }
+}
+
+/// «HH:MM» en hora local; vacío sin fecha.
+fn clock(at_ms: u64) -> String {
+    match chrono::DateTime::from_timestamp_millis(at_ms as i64) {
+        Some(t) if at_ms > 0 => t.with_timezone(&chrono::Local).format("%H:%M").to_string(),
+        _ => String::new(),
+    }
+}
+
+impl ConversationView {
+    /// Abre la vista de `session` y lanza el hilo que lee su transcript. `wake` avisa a la interfaz.
+    pub fn new(session: String, title: String, agent: Option<stats::Agent>, wake: impl Fn() + Send + 'static) -> ConversationView {
+        let feed = conversation::watch(session.clone(), wake);
+        ConversationView {
+            session,
+            title,
+            agent,
+            feed,
+            items: vec![],
+            rows: vec![],
+            offsets: vec![0.0],
+            dirty: false,
+            open: HashSet::new(),
+            at_end: true,
+            unseen: false,
+            to_end: false,
+            width: 400.0,
+        }
+    }
+
+    pub fn session(&self) -> &str {
+        &self.session
+    }
+
+    /// Aplica lo que llegó del hilo lector. Devuelve si llegó algo.
+    pub fn poll(&mut self) -> bool {
+        let mut got = false;
+        while let Ok(update) = self.feed.rx.try_recv() {
+            got = true;
+            let before = self.items.len();
+            let changed: Vec<usize> = update.changed.iter().map(|(i, _)| *i).collect();
+            conversation::apply(&mut self.items, update);
+            // Un ítem que cambia vuelve a parsearse al pintarlo; su alto se vuelve a medir.
+            for i in changed {
+                if let Some(r) = self.rows.get_mut(i) {
+                    r.blocks = None;
+                    r.measured = false;
+                }
+            }
+            self.rows.extend(self.items[before..].iter().map(|i| new_row(i, self.width)));
+            self.dirty = true;
+        }
+        if got && !self.at_end {
+            self.unseen = true;
+        }
+        got
+    }
+
+    /// Pasa a respuesta el último comentario del turno (ver `conversation::close_turn`). Solo para Claude:
+    /// en Codex la respuesta sale de `phase`. Devuelve si cambió algo.
+    pub fn close_turn(&mut self) -> bool {
+        if self.agent != Some(stats::Agent::Claude) || !conversation::close_turn(&mut self.items) {
+            return false;
+        }
+        let from = self.items.iter().rposition(|i| matches!(i, Item::User { .. })).map_or(0, |p| p + 1);
+        for r in &mut self.rows[from..] {
+            r.blocks = None;
+            r.measured = false;
+        }
+        self.dirty = true;
+        true
+    }
+
+    /// `keys`: desplazamiento pedido con el teclado (lo calcula el visor).
+    pub fn ui(&mut self, ui: &mut egui::Ui, theme: &Theme, pal: &Palette, keys: Vec2) -> Option<ConvAction> {
+        let width = ui.available_width();
+        if (width - self.width).abs() > 1.0 {
+            self.width = width;
+            for (r, item) in self.rows.iter_mut().zip(&self.items) {
+                r.measured = false;
+                r.h = estimate(item, r.lines, r.len, width);
+            }
+            self.dirty = true;
+        }
+        if self.items.is_empty() {
+            ui.weak("Aún no hay mensajes en esta sesión");
+            return None;
+        }
+        self.refresh_offsets();
+        let mut area = ScrollArea::vertical().id_salt("visor-conversacion").auto_shrink(false).stick_to_bottom(true);
+        if std::mem::take(&mut self.to_end) {
+            area = area.vertical_scroll_offset((self.offsets[self.items.len()] - ui.available_height()).max(0.0));
+        }
+        let mut action = None;
+        let mut remeasured = false;
+        let agent = self.agent;
+        let Self { items, rows, offsets, open, .. } = self;
+        let out = area.show_viewport(ui, |ui, viewport| {
+            if keys != Vec2::ZERO {
+                ui.scroll_with_delta_animation(keys, egui::style::ScrollAnimation::none());
+            }
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let range: Range<usize> = crate::sidebar::visible(offsets, viewport.min.y, viewport.max.y);
+            ui.add_space(offsets[range.start]);
+            for i in range.clone() {
+                let top = ui.cursor().min.y;
+                let ctx = Ctx { theme, pal, agent };
+                if let Some(a) = paint_row(ui, &ctx, i, &items[i], &mut rows[i], open) {
+                    action = Some(a);
+                }
+                ui.add_space(S2);
+                let h = ui.cursor().min.y - top;
+                remeasured |= (h - rows[i].h).abs() > 0.5;
+                rows[i].h = h;
+                rows[i].measured = true;
+            }
+            ui.add_space(offsets[offsets.len() - 1] - offsets[range.end]);
+        });
+        if remeasured {
+            self.dirty = true;
+            ui.ctx().request_repaint();
+        }
+        self.at_end = follows(out.state.clamped_offset().y, out.content_size.y, out.inner_rect.height());
+        if self.at_end {
+            self.unseen = false;
+        } else if self.unseen {
+            let pos = out.inner_rect.right_bottom() - vec2(S3, S3);
+            let clicked = egui::Area::new(ui.scope_id().with("nuevo"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(pos)
+                .pivot(Align2::RIGHT_BOTTOM)
+                .show(ui.ctx(), |ui| ui.button("↓ nuevo").on_hover_cursor(CursorIcon::PointingHand).clicked())
+                .inner;
+            if clicked {
+                self.to_end = true;
+                self.unseen = false;
+                ui.ctx().request_repaint();
+            }
+        }
+        action
+    }
+
+    fn refresh_offsets(&mut self) {
+        if self.dirty {
+            self.offsets = offsets(&self.rows.iter().map(|r| r.h).collect::<Vec<_>>());
+            self.dirty = false;
+        }
+    }
+}
+
+struct Ctx<'a> {
+    theme: &'a Theme,
+    pal: &'a Palette,
+    agent: Option<stats::Agent>,
+}
+
+/// Cuerpo en Markdown de un `User` o un `Reply`; se parsea la primera vez.
+fn markdown_body(ui: &mut egui::Ui, ctx: &Ctx, i: usize, text: &str, row: &mut Row) -> Option<ConvAction> {
+    let blocks = row.blocks.get_or_insert_with(|| markdown::parse(text));
+    let mut link = None;
+    for (b, block) in blocks.iter().enumerate() {
+        // La separación entre bloques va dentro de `block_ui`; el identificador de las tablas no se repite entre filas.
+        if let Some(url) = block_ui(ui, i << 16 | b & 0xffff, block, None, TEXT, ctx.theme) {
+            link = Some(url);
+        }
+        ui.add_space(S1);
+    }
+    link.filter(|u| u.starts_with("http://") || u.starts_with("https://")).map(ConvAction::OpenUrl)
+}
+
+/// Icono dibujado con la fuente monoespaciada: es la única de egui con `●`, `┊`, `▸` y `▾`.
+fn glyph(c: &str, size: f32, color: egui::Color32) -> RichText {
+    RichText::new(c).font(FontId::monospace(size)).color(color)
+}
+
+fn paint_row(ui: &mut egui::Ui, ctx: &Ctx, i: usize, item: &Item, row: &mut Row, open: &mut HashSet<usize>) -> Option<ConvAction> {
+    let fg = ctx.theme.foreground;
+    let pal = ctx.pal;
+    match item {
+        Item::User { text, at_ms } => {
+            let r = Frame::NONE.fill(pal.bar_bg).corner_radius(RADIUS).inner_margin(S2 as i8).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                let at = clock(*at_ms);
+                let head = if at.is_empty() { "Tú".to_string() } else { format!("Tú · {at}") };
+                ui.add(Label::new(RichText::new(head).size(SMALL).strong().color(pal.weak)).selectable(false));
+                markdown_body(ui, ctx, i, text, row)
+            });
+            r.inner
+        }
+        Item::Reply { text, at_ms } => {
+            let color = ctx.agent.map_or(pal.weak, |a| pal.agent(a));
+            let name = match ctx.agent {
+                Some(stats::Agent::Claude) => "Claude",
+                Some(stats::Agent::Codex) => "Codex",
+                None => "Agente",
+            };
+            let r = Frame::NONE.inner_margin(egui::Margin { left: S3 as i8, ..Default::default() }).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = S1;
+                    ui.add(Label::new(glyph("●", SMALL, color)).selectable(false));
+                    ui.add(Label::new(RichText::new(name).size(SMALL).strong().color(color)).selectable(false));
+                    let at = clock(*at_ms);
+                    if !at.is_empty() {
+                        ui.add(Label::new(RichText::new(format!("· {at}")).size(SMALL).color(pal.weak)).selectable(false));
+                    }
+                });
+                markdown_body(ui, ctx, i, text, row)
+            });
+            let rect = r.response.rect;
+            ui.painter().vline(rect.left() + S1 / 2.0, rect.y_range(), Stroke::new(2.0, color));
+            r.inner
+        }
+        Item::Note { text, author, .. } => {
+            let shown = match author {
+                Some(a) => format!("{a} · {text}"),
+                None => text.clone(),
+            };
+            ui.add(Label::new(RichText::new(shown).size(TEXT).color(pal.weak)).wrap());
+            None
+        }
+        Item::Thinking { text } => {
+            let can_open = !text.is_empty();
+            let shown = open.contains(&i);
+            let clicked = line_row(ui, ctx, "┊", "pensó", "", None, can_open.then_some(shown), can_open, "");
+            if can_open && clicked {
+                toggle(open, i);
+            }
+            if shown && can_open {
+                ui.add(Label::new(RichText::new(text.as_str()).size(SMALL).italics().color(pal.weak)).wrap());
+            }
+            None
+        }
+        Item::Tool { id, name, summary, kind, result, error } => {
+            let shown = open.contains(&i);
+            let mark = match (result, error) {
+                (None, _) => (Mark::Pending, pal.weak),
+                (Some(_), false) => (Mark::Ok, pal.ok),
+                (Some(_), true) => (Mark::Err, pal.alert),
+            };
+            let (hint, expandable) = match kind {
+                ToolKind::Plain => ("", true),
+                ToolKind::Edit => ("Abrir los cambios de esta edición", false),
+                ToolKind::Subagent => ("Abrir el mapa de agentes", false),
+            };
+            let clicked = line_row(ui, ctx, "", name, summary, Some(mark), Some(shown && expandable), true, hint);
+            let mut action = None;
+            if clicked {
+                match kind {
+                    ToolKind::Plain => toggle(open, i),
+                    ToolKind::Edit => action = Some(ConvAction::OpenChanges { tool_use_id: id.clone() }),
+                    ToolKind::Subagent => action = Some(ConvAction::AgentMap),
+                }
+            }
+            if shown && expandable {
+                let body = match result.as_deref() {
+                    Some("") => "(sin salida)",
+                    Some(r) => r,
+                    None => "Sin resultado todavía",
+                };
+                Frame::NONE.fill(pal.bar_bg).corner_radius(RADIUS).inner_margin(S2 as i8).show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.add(Label::new(RichText::new(body).monospace().size(SMALL).color(rgb(fg))).wrap());
+                });
+            }
+            action
+        }
+    }
+}
+
+fn toggle(open: &mut HashSet<usize>, i: usize) {
+    if !open.remove(&i) {
+        open.insert(i);
+    }
+}
+
+/// Resultado de una herramienta. Las fuentes de egui no llegan a `✓` ni a `✗` y `✔` y `✖` salen como un
+/// cuadrado: se dibujan con líneas.
+#[derive(Clone, Copy)]
+enum Mark {
+    Pending,
+    Ok,
+    Err,
+}
+
+/// Una línea de una herramienta o del razonamiento: `icon name summary … mark chevron`. Devuelve si se pulsó.
+/// `chevron`: `Some(abierta)` dibuja `▸` o `▾`. `hover`: texto al pasar el ratón.
+#[allow(clippy::too_many_arguments)]
+fn line_row(ui: &mut egui::Ui, ctx: &Ctx, icon: &str, name: &str, summary: &str, mark: Option<(Mark, egui::Color32)>, chevron: Option<bool>, clickable: bool, hover: &str) -> bool {
+    let (bg, fg) = (ctx.theme.background, ctx.theme.foreground);
+    let pal = ctx.pal;
+    let h = TEXT * 1.5;
+    let sense = if clickable { Sense::click() } else { Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), h), sense);
+    if !ui.is_rect_visible(rect) {
+        return false;
+    }
+    let p = ui.painter();
+    if resp.hovered() && clickable {
+        p.rect_filled(rect, RADIUS, rgb(mix(bg, fg, 0.08)));
+    }
+    let mid = rect.left_center().y;
+    let mut x = rect.left() + S1;
+    let text = |p: &egui::Painter, s: &str, font: FontId, color: egui::Color32, x: &mut f32| {
+        let g = p.layout_no_wrap(s.to_string(), font, color);
+        p.galley(egui::pos2(*x, mid - g.size().y / 2.0), g.clone(), color);
+        *x += g.size().x;
+    };
+    if !icon.is_empty() {
+        text(p, icon, FontId::monospace(SMALL), pal.weak, &mut x);
+        x += S1;
+    }
+    let name_color = if icon == "┊" { pal.weak } else { rgb(fg) };
+    text(p, name, FontId::proportional(TEXT), name_color, &mut x);
+    // De derecha a izquierda: el chevron y la marca, y lo que sobra es para el resumen.
+    let mut right = rect.right() - S1;
+    if let Some(open) = chevron {
+        let g = p.layout_no_wrap(if open { "▾" } else { "▸" }.into(), FontId::monospace(TEXT), pal.weak);
+        right -= g.size().x;
+        p.galley(egui::pos2(right, mid - g.size().y / 2.0), g, pal.weak);
+        right -= S1;
+    }
+    if let Some((m, color)) = mark {
+        let stroke = Stroke::new(1.5, color);
+        let w = SMALL * 0.8;
+        right -= w;
+        let c = egui::pos2(right + w / 2.0, mid);
+        let h = w / 2.0;
+        match m {
+            Mark::Pending => {
+                for dx in [-h, 0.0, h] {
+                    p.circle_filled(c + vec2(dx, h * 0.6), 1.0, color);
+                }
+            }
+            Mark::Ok => {
+                p.add(egui::Shape::line(vec![c + vec2(-h, 0.0), c + vec2(-h * 0.3, h * 0.7), c + vec2(h, -h * 0.7)], stroke));
+            }
+            Mark::Err => {
+                p.line_segment([c + vec2(-h * 0.7, -h * 0.7), c + vec2(h * 0.7, h * 0.7)], stroke);
+                p.line_segment([c + vec2(-h * 0.7, h * 0.7), c + vec2(h * 0.7, -h * 0.7)], stroke);
+            }
+        };
+        right -= S1;
+    }
+    if !summary.is_empty() {
+        x += S2;
+        let mut job = LayoutJob::simple(summary.to_string(), FontId::monospace(SMALL), pal.weak, f32::INFINITY);
+        job.wrap.max_width = (right - x).max(0.0);
+        job.wrap.max_rows = 1;
+        job.wrap.break_anywhere = true;
+        let g = ui.fonts_mut(|f| f.layout_job(job));
+        p.galley(egui::pos2(x, mid - g.size().y / 2.0), g, pal.weak);
+    }
+    let resp = if clickable { resp.on_hover_cursor(CursorIcon::PointingHand) } else { resp };
+    if !hover.is_empty() {
+        resp.clone().on_hover_text(hover);
+    }
+    resp.clicked()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filas_visibles() {
+        let o = offsets(&[10.0, 50.0, 10.0, 30.0]);
+        assert_eq!(o, [0.0, 10.0, 60.0, 70.0, 100.0]);
+        assert_eq!(crate::sidebar::visible(&o, 20.0, 70.0), 1..3);
+    }
+
+    #[test]
+    fn pegado_al_final() {
+        use crate::themes::scale::S2;
+        assert!(follows(700.0, 1000.0, 300.0));
+        assert!(follows(1000.0 - 300.0 - S2, 1000.0, 300.0));
+        assert!(!follows(1000.0 - 300.0 - S2 - 1.0, 1000.0, 300.0));
+        // Contenido más corto que la vista: siempre se ve el final.
+        assert!(follows(0.0, 100.0, 300.0));
+    }
+}

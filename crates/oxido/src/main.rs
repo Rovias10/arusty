@@ -7,6 +7,7 @@ mod app;
 mod changes;
 mod config;
 mod conversation;
+mod conversation_view;
 mod grid;
 mod highlight;
 mod input;

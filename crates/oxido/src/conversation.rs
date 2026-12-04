@@ -1,9 +1,6 @@
 //! Conversación de una sesión: el transcript convertido en `Item`s (usuario, respuesta, comentarios,
 //! herramientas y razonamiento). Módulo puro: sin egui ni hilos.
 
-// La tarea 4 (el pintado en el visor) usa el módulo y quita este `allow`.
-#![allow(dead_code)]
-
 use crate::agents::{find_transcript, read_lines};
 use crate::sessions::Roots;
 use serde_json::Value;

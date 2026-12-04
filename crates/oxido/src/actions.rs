@@ -20,6 +20,7 @@ pub enum Action {
     Paste,
     ToggleSidebar,
     Changes,
+    Conversation,
     AgentMap,
     SearchSessions,
     FontBigger,
@@ -84,6 +85,7 @@ pub const ACTIONS: &[Entry] = &[
     e(Action::Paste, "Pegar", &[cs(ch("v"))]),
     e(Action::ToggleSidebar, "Mostrar u ocultar la barra lateral", &[cs(ch("b"))]),
     e(Action::Changes, "Cambios de la sesión", &[cs(ch("g"))]),
+    e(Action::Conversation, "Conversación de la sesión", &[cs(ch("o"))]),
     e(Action::AgentMap, "Mapa de agentes", &[cs(ch("m"))]),
     e(Action::SearchSessions, "Buscar sesiones", &[ctrl(ch("k"))]),
     e(Action::FontBigger, "Letra más grande", &[ctrl(ch("=")), ctrl(ch("+")), cs(ch("+"))]),
@@ -217,7 +219,7 @@ mod tests {
         use Action::*;
         let todas = [
             NewTab, ClosePane, SplitVertical, SplitHorizontal, FocusLeft, FocusRight, FocusUp, FocusDown, NextTab, PrevTab,
-            Copy, Paste, ToggleSidebar, Changes, AgentMap, SearchSessions, FontBigger, FontSmaller, FontReset, NextWaiting,
+            Copy, Paste, ToggleSidebar, Changes, Conversation, AgentMap, SearchSessions, FontBigger, FontSmaller, FontReset, NextWaiting,
             Palette, SearchHistory, Maximize,
         ];
         assert_eq!(ACTIONS.iter().map(|e| e.action).collect::<Vec<_>>(), todas);

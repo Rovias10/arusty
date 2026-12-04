@@ -59,6 +59,7 @@ pub enum SidebarAction {
     AgentMap(Session),
     /// Visor en modo Cambios con los cambios de la sesión (solo Claude).
     Changes(Session),
+    Conversation(Session),
 }
 
 pub struct Sidebar {
@@ -806,6 +807,10 @@ impl Sidebar {
             }
             if s.agent == Agent::Claude && ui.button("Ver cambios").clicked() {
                 action = Some(SidebarAction::Changes(s.clone()));
+                ui.close();
+            }
+            if ui.button("Conversación").clicked() {
+                action = Some(SidebarAction::Conversation(s.clone()));
                 ui.close();
             }
         });

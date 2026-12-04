@@ -632,6 +632,14 @@ impl App {
                     }
                 }
             }
+            // Con la conversación de esa sesión a la vista, la cierra; con otra, se abre sobre la sesión del panel.
+            Action::Conversation => match self.focused_pane().and_then(|p| p.session_id.clone()) {
+                Some(id) if self.visor_visible && self.viewer.as_ref().and_then(Viewer::conversation_session) == Some(id.as_str()) => {
+                    self.viewer_action(ViewerAction::Close);
+                }
+                Some(id) => self.open_conversation(id),
+                None => self.show_viewer().show_notice("Este panel no tiene una sesión"),
+            },
             Action::AgentMap => match self.agent_map.take() {
                 Some(_) => {}
                 None => {
@@ -1189,6 +1197,7 @@ impl App {
             }
             SidebarAction::AgentMap(s) => self.open_agent_map(s.id),
             SidebarAction::Changes(s) => self.open_changes(s.id),
+            SidebarAction::Conversation(s) => self.open_conversation(s.id),
         }
     }
 
@@ -1227,10 +1236,34 @@ impl App {
         self.sync_changes_session();
     }
 
-    /// Título y `cwd` de la sesión del modo Cambios, sacados de la barra lateral. Se llama al abrirlo y con
-    /// cada lista nueva de sesiones: con `OXIDO_VISOR_CAMBIOS` el visor se abre antes de que la barra los conozca.
+    /// Modo Conversación del visor para `session`: lee el transcript en un hilo y se actualiza solo.
+    fn open_conversation(&mut self, session: String) {
+        let (title, agent) = match self.sidebar.as_ref() {
+            Some(sb) => (sb.title_of(&session).unwrap_or_default().to_string(), sb.session(&session).map(|s| s.agent)),
+            None => (String::new(), None),
+        };
+        let proxy = Mutex::new(self.proxy.clone());
+        let view = crate::conversation_view::ConversationView::new(session, title, agent, move || {
+            let _ = proxy.lock().map(|p| p.send_event(UserEvent::Sessions));
+        });
+        self.show_viewer().open_conversation(view);
+        self.sync_changes_session();
+    }
+
+    /// Título y `cwd` de la sesión del modo Cambios, y título y agente de la del modo Conversación, sacados de la
+    /// barra lateral. Se llama al abrirlos y con cada lista nueva de sesiones: con `OXIDO_VISOR_CAMBIOS` y
+    /// `OXIDO_VISOR_CONVERSACION` el visor se abre antes de que la barra conozca la sesión.
     fn sync_changes_session(&mut self) {
         let (Some(v), Some(sb)) = (self.viewer.as_mut(), self.sidebar.as_ref()) else { return };
+        if let Some(c) = v.conversation_mut() {
+            if let Some(s) = sb.session(c.session()) {
+                c.agent = Some(s.agent);
+            }
+            if let Some(title) = sb.title_of(c.session()) {
+                c.title = title.to_string();
+            }
+            return;
+        }
         let Some(s) = v.changes_session().and_then(|id| sb.session(id)) else { return };
         v.title = sb.title_of(&s.id).unwrap_or_default().to_string();
         v.session_cwd = s.cwd.clone();
@@ -1252,6 +1285,18 @@ impl App {
             ViewerAction::OpenUrl(url) => links::open(links::Target::Url(url), None),
             ViewerAction::OpenFile(path, line) => self.open_viewer(path, line),
             ViewerAction::ShowInFolder(path) => links::show_in_folder(path),
+            ViewerAction::OpenChangesAt(tool_use_id) => {
+                if let Some(session) = self.viewer.as_ref().and_then(Viewer::conversation_session).map(String::from) {
+                    let title = self.sidebar.as_ref().and_then(|sb| sb.title_of(&session)).unwrap_or_default().to_string();
+                    self.show_viewer().open_changes_at(session, title, tool_use_id);
+                    self.sync_changes_session();
+                }
+            }
+            ViewerAction::AgentMap => {
+                if let Some(session) = self.viewer.as_ref().and_then(Viewer::conversation_session).map(String::from) {
+                    self.open_agent_map(session);
+                }
+            }
         }
     }
 
@@ -1388,7 +1433,7 @@ impl App {
                     .default_size(0.45 * width)
                     .min_size(240.0)
                     .frame(egui::Frame::NONE.fill(fill).inner_margin(egui::Margin::symmetric(S2 as i8, S1 as i8)))
-                    .show(ui, |ui| action = v.ui(ui, &self.config.theme, self.font_pt));
+                    .show(ui, |ui| action = v.ui(ui, &self.config.theme, &self.palette, self.font_pt));
             }
             if let Some(a) = action {
                 self.viewer_action(a);
@@ -1948,7 +1993,19 @@ impl App {
         {
             v.check_file();
         }
-        let changed = self.live.check_pids(|p| Path::new(&format!("/proc/{p}")).exists());
+        let mut changed = false;
+        // La respuesta de un turno de Claude se decide cuando la sesión deja de correr (ver `conversation::close_turn`).
+        // Esperando un permiso, el turno sigue abierto.
+        if self.visor_visible
+            && let Some(c) = self.viewer.as_mut().and_then(Viewer::conversation_mut)
+        {
+            use crate::live::{Status, WaitReason};
+            let now = SystemTime::now();
+            if !matches!(self.live.status(c.session(), now, now), Status::Running { .. } | Status::Waiting(WaitReason::Permission(_))) {
+                changed |= c.close_turn();
+            }
+        }
+        changed |= self.live.check_pids(|p| Path::new(&format!("/proc/{p}")).exists());
         let watched = self.live.watched();
         if !watched.is_empty()
             && let Some(tx) = &self.tail_tx
@@ -2194,6 +2251,10 @@ impl ApplicationHandler<UserEvent> for App {
         // Depuración: `OXIDO_VISOR_CAMBIOS=<id de sesión>` abre el visor en modo Cambios al arrancar.
         if let Ok(id) = std::env::var("OXIDO_VISOR_CAMBIOS") {
             self.open_changes(id);
+        }
+        // Depuración: `OXIDO_VISOR_CONVERSACION=<id de sesión>` abre el visor en modo Conversación al arrancar.
+        if let Ok(id) = std::env::var("OXIDO_VISOR_CONVERSACION") {
+            self.open_conversation(id);
         }
         // Depuración: `OXIDO_VISOR=<ruta>[:línea]` abre el visor al arrancar.
         if let Ok(spec) = std::env::var("OXIDO_VISOR") {
