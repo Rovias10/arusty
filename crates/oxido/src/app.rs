@@ -577,7 +577,12 @@ impl App {
             Action::NextWaiting => {}   // tarea de «siguiente sesión que espera»
             Action::Palette => {}       // tarea de la paleta de órdenes
             Action::SearchHistory => {} // tarea de la búsqueda en el historial
-            Action::Maximize => {}      // tarea de maximizar el panel
+            Action::Maximize => {
+                if let Some(t) = self.tabs.get_mut(self.active) {
+                    t.toggle_zoom();
+                    self.redraw();
+                }
+            }
         }
     }
 
@@ -834,9 +839,13 @@ impl App {
             None if p.title.is_empty() => p.label.clone(),
             None => p.title.clone(),
         };
-        match &p.account {
+        let title = match &p.account {
             Some(a) => format!("{title} · {a}"),
             None => title,
+        };
+        match tab.hidden() {
+            0 => title,
+            n => format!("{title} (+{n})"),
         }
     }
 

@@ -107,11 +107,13 @@ impl Node {
 pub struct Tab {
     root: Node,
     pub focus: PaneId,
+    /// El panel con foco ocupa toda la pestaña; el árbol no cambia.
+    zoomed: bool,
 }
 
 impl Tab {
     pub fn new(pane: PaneId) -> Tab {
-        Tab { root: Node::Leaf(pane), focus: pane }
+        Tab { root: Node::Leaf(pane), focus: pane, zoomed: false }
     }
 
     pub fn panes(&self) -> Vec<PaneId> {
@@ -121,13 +123,27 @@ impl Tab {
     }
 
     pub fn rects(&self, area: Rect) -> Vec<(PaneId, Rect)> {
+        if self.zoomed {
+            return vec![(self.focus, area)];
+        }
         let mut v = vec![];
         self.root.rects(area, &mut v);
         v
     }
 
+    /// Maximiza el panel con foco, o restaura el árbol si ya lo estaba. Con un solo panel no hace nada.
+    pub fn toggle_zoom(&mut self) {
+        self.zoomed = !self.zoomed && self.panes().len() > 1;
+    }
+
+    /// Paneles de la pestaña que no se ven por el maximizado.
+    pub fn hidden(&self) -> usize {
+        if self.zoomed { self.panes().len() - 1 } else { 0 }
+    }
+
     /// Divide el panel con foco al 50 %. El panel nuevo va a la derecha o debajo y recibe el foco.
     pub fn split(&mut self, dir: Dir, new: PaneId) {
+        self.zoomed = false;
         fn go(node: &mut Node, target: PaneId, dir: Dir, new: PaneId) -> bool {
             match node {
                 Node::Leaf(p) if *p == target => {
@@ -145,6 +161,7 @@ impl Tab {
 
     /// Quita el panel. Devuelve `true` si la pestaña se queda vacía.
     pub fn close(&mut self, pane: PaneId) -> bool {
+        self.zoomed = false;
         if matches!(self.root, Node::Leaf(p) if p == pane) {
             return true;
         }
@@ -176,7 +193,7 @@ impl Tab {
 
     /// Arrastra el separador que está bajo `from` hasta `to`. Devuelve `false` si no había separador.
     pub fn drag_separator(&mut self, area: Rect, from: (f32, f32), to: (f32, f32)) -> bool {
-        self.root.drag(area, from, to)
+        !self.zoomed && self.root.drag(area, from, to)
     }
 }
 
@@ -204,6 +221,29 @@ mod tests {
     use super::*;
 
     const AREA: Rect = Rect { x: 0.0, y: 0.0, w: 1000.0, h: 600.0 };
+
+    #[test]
+    fn maximizar_y_restaurar() {
+        let mut t = Tab::new(1);
+        t.toggle_zoom();
+        assert_eq!(t.hidden(), 0, "con un solo panel no se maximiza");
+        t.split(Dir::Vertical, 2);
+        t.split(Dir::Horizontal, 3);
+        t.toggle_zoom();
+        assert_eq!(t.rects(AREA), [(3, AREA)]);
+        assert_eq!(t.hidden(), 2);
+        assert!(!t.drag_separator(AREA, (501.0, 300.0), (700.0, 300.0)));
+        t.focus = 1;
+        assert_eq!(t.rects(AREA), [(1, AREA)], "el foco manda sobre qué panel se ve");
+        t.toggle_zoom();
+        assert_eq!(t.rects(AREA).len(), 3);
+        t.toggle_zoom();
+        t.split(Dir::Vertical, 4);
+        assert_eq!(t.hidden(), 0, "dividir quita el maximizado");
+        t.toggle_zoom();
+        assert!(!t.close(4));
+        assert_eq!(t.hidden(), 0, "cerrar un panel quita el maximizado");
+    }
 
     #[test]
     fn dividir_y_cerrar() {
