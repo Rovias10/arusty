@@ -71,6 +71,8 @@ pub struct App {
     sizes: HashMap<PaneId, (u16, u16)>,
     tabs: Vec<Tab>,
     active: usize,
+    /// Índice de la pestaña que se está arrastrando en la barra de pestañas.
+    tab_drag: Option<usize>,
     next_id: PaneId,
     mods: Mods,
     font_pt: f32,
@@ -213,6 +215,7 @@ pub fn run(mut config: Config, first_command: Vec<String>, db: PathBuf) -> Resul
         sizes: HashMap::new(),
         tabs: vec![],
         active: 0,
+        tab_drag: None,
         next_id: 1,
         mods: Mods::default(),
         cell_px: (8.0, 16.0),
@@ -1257,6 +1260,9 @@ impl App {
         let mut select = None;
         let mut close = None;
         let mut new_tab = false;
+        let mut drag = self.tab_drag;
+        let mut moved = None;
+        let mut rects = Vec::with_capacity(self.tabs.len());
         ui.horizontal_centered(|ui| {
             for (i, tab) in self.tabs.iter().enumerate() {
                 let (bg, fg) = if i == self.active {
@@ -1269,6 +1275,7 @@ impl App {
                 let r = egui::Button::new((egui::Atom::custom(dot_id, egui::vec2(S2, S2)), text))
                     .fill(color(bg))
                     .corner_radius(RADIUS)
+                    .sense(egui::Sense::click_and_drag())
                     .atom_ui(ui);
                 // Punto de estado de todos los paneles de la pestaña, dentro de ella a la izquierda del texto.
                 if let (Some(dot), Some(rect)) = (self.tab_dot(tab), r.rect(dot_id)) {
@@ -1286,25 +1293,57 @@ impl App {
                     }
                 }
                 let r = r.response;
+                rects.push(r.rect);
                 if r.clicked() {
                     select = Some(i);
                 }
                 if r.middle_clicked() {
                     close = Some(i);
                 }
-                r.on_hover_ui(|ui| {
-                    for id in tab.panes() {
-                        if let (Some(p), Some(u)) = (self.panes.get(&id), self.resources.get(&id)) {
-                            ui.label(format!("{}: {}", p.label, crate::resources::format(u)));
+                if r.dragged() {
+                    drag = Some(i);
+                }
+                if r.drag_stopped() {
+                    moved = Some(i);
+                }
+                if drag.is_none() {
+                    r.on_hover_ui(|ui| {
+                        for id in tab.panes() {
+                            if let (Some(p), Some(u)) = (self.panes.get(&id), self.resources.get(&id)) {
+                                ui.label(format!("{}: {}", p.label, crate::resources::format(u)));
+                            }
                         }
-                    }
-                    ui.label("Clic central: cerrar");
+                        ui.label("Clic central: cerrar");
+                    });
+                }
+            }
+            // Arrastre: el destino es la pestaña cuyo centro queda más cerca del puntero en x.
+            if let (Some(from), Some(p)) = (drag, ui.input(|i| i.pointer.latest_pos())) {
+                let to = (0..rects.len()).min_by(|&a, &b| {
+                    (rects[a].center().x - p.x).abs().total_cmp(&(rects[b].center().x - p.x).abs())
                 });
+                if let Some(to) = to {
+                    if moved.is_some() {
+                        moved = Some(to);
+                    } else {
+                        // La pestaña cae en el borde del destino por el que llegó: izquierdo si viene de la derecha, derecho si no.
+                        let r = rects[to];
+                        let x = if to < from { r.left() } else { r.right() };
+                        let w = S1 / 2.0;
+                        let line = egui::Rect::from_min_max(egui::pos2(x - w / 2.0, r.top()), egui::pos2(x + w / 2.0, r.bottom()));
+                        ui.painter().rect_filled(line, 0.0, self.palette.selection);
+                    }
+                }
             }
             new_tab = ui.add(egui::Button::new("+").frame(false)).on_hover_text("Ctrl+Shift+T").clicked();
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| self.appearance_menu(ui));
         });
-        if let Some(i) = select {
+        // Sin `moved` el arrastre sigue; con `moved` (al soltar) `moved` ya trae el destino.
+        self.tab_drag = if moved.is_some() { None } else { drag };
+        if let (Some(from), Some(to)) = (drag, moved) {
+            self.active = layout::move_tab(&mut self.tabs, self.active, from, to);
+            self.redraw();
+        } else if let Some(i) = select {
             self.active = i;
         }
         if let Some(i) = close {

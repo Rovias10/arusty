@@ -252,11 +252,45 @@ pub fn cells(rect: Rect, cell_w: f32, cell_h: f32) -> (u16, u16) {
     (cols, rows)
 }
 
+/// Mueve la pestaña `from` a la posición `to` y devuelve el índice nuevo de la pestaña que era `active`.
+/// Con `from` o `to` fuera de rango no hace nada.
+pub fn move_tab(tabs: &mut Vec<Tab>, active: usize, from: usize, to: usize) -> usize {
+    if from >= tabs.len() || to >= tabs.len() {
+        return active;
+    }
+    let tab = tabs.remove(from);
+    tabs.insert(to, tab);
+    if active == from {
+        return to;
+    }
+    // Las demás pestañas se desplazan: una menos si salió de su izquierda, una más si entró a su izquierda.
+    let a = if from < active { active - 1 } else { active };
+    if to <= a { a + 1 } else { a }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const AREA: Rect = Rect { x: 0.0, y: 0.0, w: 1000.0, h: 600.0 };
+
+    #[test]
+    fn mover_pestanas() {
+        let mk = || vec![Tab::new(1), Tab::new(2), Tab::new(3)];
+        let ids = |t: &Vec<Tab>| t.iter().map(|t| t.focus).collect::<Vec<_>>();
+        let mut t = mk();
+        assert_eq!(move_tab(&mut t, 0, 0, 2), 2, "la activa se movió con su pestaña");
+        assert_eq!(ids(&t), [2, 3, 1]);
+        let mut t = mk();
+        assert_eq!(move_tab(&mut t, 1, 0, 2), 0, "la activa (2) se desplaza a la izquierda");
+        let mut t = mk();
+        assert_eq!(move_tab(&mut t, 2, 2, 0), 0);
+        assert_eq!(ids(&t), [3, 1, 2]);
+        let mut t = mk();
+        assert_eq!(move_tab(&mut t, 1, 1, 1), 1);
+        assert_eq!(move_tab(&mut t, 1, 0, 9), 1, "fuera de rango no hace nada");
+        assert_eq!(ids(&t), [1, 2, 3]);
+    }
 
     #[test]
     fn maximizar_y_restaurar() {
