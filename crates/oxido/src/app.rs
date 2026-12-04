@@ -1052,6 +1052,7 @@ impl App {
         if self.sidebar_visible {
             let open: Vec<String> =
                 layout::pane_order(&self.tabs, self.active).iter().filter_map(|id| self.panes.get(id)?.session_id.clone()).collect();
+            let focused = self.focused_pane().and_then(|p| p.session_id.clone());
             let fill = self.palette.bar_bg;
             let mut action = None;
             let t = Instant::now();
@@ -1059,7 +1060,7 @@ impl App {
                 egui::Panel::left("sesiones")
                     .exact_size(270.0)
                     .frame(egui::Frame::NONE.fill(fill).inner_margin(egui::Margin::symmetric(S2 as i8, S1 as i8)))
-                    .show(ui, |ui| action = sb.ui(ui, &open, &self.live, &self.palette));
+                    .show(ui, |ui| action = sb.ui(ui, &open, focused.as_deref(), &self.live, &self.palette));
             }
             self.stage_ms[0] = crate::profile::ms(t);
             if let Some(a) = action {

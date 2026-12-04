@@ -21,8 +21,11 @@ const REFRESH: Duration = Duration::from_secs(2);
 const OPEN_GROUPS: usize = 6;
 /// «Archivar las de más de 5 días» en el menú de cada proyecto.
 const OLD_DAYS: u64 = 5;
-/// Alto de cada fila de la lista, sin el espacio entre filas. Todas miden igual para pintar solo las visibles.
-const ROW_H: f32 = 22.0;
+/// Alto de una fila de sesión (dos líneas) y de una cabecera. `offsets` los suma para pintar solo lo visible.
+const SESSION_H: f32 = 40.0;
+const HEADER_H: f32 = 24.0;
+/// Ancho de la barra del color del agente en la fila del panel con foco.
+const FOCUS_BAR: f32 = 3.0;
 
 /// Una fila de la lista plana: la cabecera de «Abiertas» (sesiones), la cabecera de un proyecto (nombre,
 /// sesiones, abierto), la cabecera de las archivadas (sesiones, abierta) o una sesión.
@@ -104,6 +107,8 @@ pub struct Sidebar {
     open: Vec<String>,
     /// Lista plana ya filtrada; se reconstruye solo cuando `dirty`.
     items: Vec<Item>,
+    /// `offsets(&items)`: se reconstruye junto a `items`.
+    offsets: Vec<f32>,
     dirty: bool,
 }
 
@@ -202,6 +207,7 @@ impl Sidebar {
             expanded: None,
             open: vec![],
             items: vec![],
+            offsets: vec![0.0],
             dirty: true,
         }
     }
@@ -266,7 +272,8 @@ impl Sidebar {
     }
 
     /// Pinta la barra. `open`: sesiones que ya tienen un panel en Óxido, con la del panel con foco primero.
-    pub fn ui(&mut self, ui: &mut egui::Ui, open: &[String], live: &LiveStates, pal: &Palette) -> Option<SidebarAction> {
+    /// `focused`: sesión del panel con foco; su fila lleva la barra del color del agente.
+    pub fn ui(&mut self, ui: &mut egui::Ui, open: &[String], focused: Option<&str>, live: &LiveStates, pal: &Palette) -> Option<SidebarAction> {
         self.poll();
         if self.open != open {
             self.open = open.to_vec();
@@ -323,17 +330,22 @@ impl Sidebar {
             let expanded = self.expanded.as_ref().unwrap_or(&none);
             self.items =
                 build_items(&self.sessions, &self.archived, &self.query, expanded, &self.shown, &self.aliases, &self.waiting, self.archived_open, &self.open);
+            self.offsets = offsets(&self.items);
             self.dirty = false;
         }
         let now = SystemTime::now();
         let items = std::mem::take(&mut self.items);
+        let offsets = std::mem::take(&mut self.offsets);
         if items.is_empty() {
             ui.weak(if self.sessions.is_empty() { "Leyendo sesiones…" } else { "Ninguna sesión coincide" });
         }
-        // Solo se maquetan las filas visibles: con cientos de sesiones, pintar todas costaba ~3,5 ms por frame.
-        egui::ScrollArea::vertical().auto_shrink(false).show_rows(ui, ROW_H, items.len(), |ui, range| {
-            for item in &items[range] {
-                match item {
+        // Solo se maquetan los elementos visibles: con cientos de sesiones, pintar todos costaba ~3,5 ms por frame.
+        egui::ScrollArea::vertical().auto_shrink(false).show_viewport(ui, |ui, vp| {
+            ui.set_height(offsets[offsets.len() - 1]);
+            let (top, x) = (ui.max_rect().top(), ui.max_rect().x_range());
+            for i in visible(&offsets, vp.min.y, vp.max.y) {
+                let rect = egui::Rect::from_x_y_ranges(x, top + offsets[i]..=top + offsets[i + 1]);
+                ui.scope_builder(egui::UiBuilder::new().max_rect(rect).id_salt(i), |ui| match &items[i] {
                     Item::Open(n) => {
                         self.header_ui(ui, "Abiertas", *n, true);
                     }
@@ -366,16 +378,17 @@ impl Sidebar {
                         }
                     }
                     Item::Row(i) => {
-                        let Some(s) = self.sessions.get(*i).cloned() else { continue };
-                        if let Some(a) = self.row_ui(ui, &s, self.open.contains(&s.id), now, pal) {
+                        let Some(s) = self.sessions.get(*i).cloned() else { return };
+                        if let Some(a) = self.row_ui(ui, &s, self.open.contains(&s.id), focused == Some(s.id.as_str()), now, pal) {
                             action = Some(a);
                         }
                     }
-                }
+                });
             }
         });
         if !self.dirty {
             self.items = items;
+            self.offsets = offsets;
         }
         // La cuenta atrás de la caché avanza aunque no llegue nada nuevo.
         if self.sessions.iter().any(|s| s.cache.as_ref().is_some_and(|c| c.remaining(now).is_some())) {
@@ -547,7 +560,7 @@ impl Sidebar {
 
     /// Cabecera de un proyecto. Clic: plegar o desplegar. Clic derecho: ocultar el proyecto.
     fn header_ui(&self, ui: &mut egui::Ui, project: &str, n: usize, open: bool) -> egui::Response {
-        let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW_H), egui::Sense::click());
+        let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), HEADER_H), egui::Sense::click());
         let color = ui.visuals().text_color();
         let c = egui::pos2(rect.min.x + S2, rect.center().y);
         let points = if open {
@@ -571,10 +584,12 @@ impl Sidebar {
         response
     }
 
-    fn row_ui(&mut self, ui: &mut egui::Ui, s: &Session, open: bool, now: SystemTime, pal: &Palette) -> Option<SidebarAction> {
+    /// Fila de sesión de dos líneas: punto de estado, título y tiempo; debajo, el estado y la caché en texto.
+    /// `focused`: la sesión del panel con foco; lleva una barra del color del agente a la izquierda.
+    fn row_ui(&mut self, ui: &mut egui::Ui, s: &Session, open: bool, focused: bool, now: SystemTime, pal: &Palette) -> Option<SidebarAction> {
         let tint = pal.agent(s.agent);
         let width = ui.available_width();
-        let (rect, response) = ui.allocate_exact_size(egui::vec2(width, ROW_H), egui::Sense::click());
+        let (rect, response) = ui.allocate_exact_size(egui::vec2(width, SESSION_H), egui::Sense::click());
         // `response.hovered()` se apaga cuando el ratón pasa al botón de la propia fila, y el botón desaparecía
         // antes de recibir el clic. El rectángulo sigue conteniendo el puntero.
         let pointer_in = ui.rect_contains_pointer(rect);
@@ -583,14 +598,22 @@ impl Sidebar {
             let fill = if open { ui.visuals().selection.bg_fill.gamma_multiply(0.35) } else { ui.visuals().widgets.hovered.bg_fill };
             ui.painter().rect_filled(rect, RADIUS, fill);
         }
+        if focused {
+            let bar = egui::Rect::from_min_size(rect.min, egui::vec2(FOCUS_BAR, rect.height()));
+            let radius = egui::CornerRadius { nw: RADIUS as u8, sw: RADIUS as u8, ..Default::default() };
+            ui.painter().rect_filled(bar, radius, tint);
+        }
+        // Primera línea: 20 px desde arriba; la segunda, el resto. Las dos con margen de `S1 / 2`.
+        let inner = rect.shrink2(egui::vec2(0.0, S1 / 2.0));
+        let first = egui::Rect::from_min_max(egui::pos2(rect.min.x + S2 * 3.0, inner.min.y), egui::pos2(rect.max.x - S1 / 2.0, inner.min.y + 20.0));
+        let second = egui::Rect::from_min_max(egui::pos2(first.min.x, first.max.y), egui::pos2(first.max.x, inner.max.y));
         // Punto de estado (las fuentes de egui no traen ✻ ni ◎): corriendo, relleno del color del agente que late;
         // esperando, ámbar; cerrada, círculo hueco; sin datos, relleno del color del agente como antes.
         let status = self.status.get(&s.id).cloned().unwrap_or(Status::NoData);
-        let dot = egui::pos2(rect.min.x + S3, rect.center().y);
+        let dot = egui::pos2(rect.min.x + S3, first.center().y);
         match &status {
             Status::Running { .. } => {
-                let t = ui.input(|i| i.time);
-                let pulse = 0.55 + 0.45 * (t * std::f64::consts::TAU / 1.6).sin().abs() as f32;
+                let pulse = crate::themes::pulse(ui.input(|i| i.time));
                 ui.painter().circle_filled(dot, 4.5, tint.gamma_multiply(pulse));
                 ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
             }
@@ -604,11 +627,7 @@ impl Sidebar {
                 ui.painter().circle_filled(dot, 4.5, tint);
             }
         }
-        let mut row = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(egui::Rect::from_min_max(egui::pos2(rect.min.x + S2 * 3.0, rect.min.y), rect.max).shrink2(egui::vec2(S1 / 2.0, S1 / 2.0)))
-                .layout(egui::Layout::right_to_left(egui::Align::Center)),
-        );
+        let mut row = ui.new_child(egui::UiBuilder::new().max_rect(first).layout(egui::Layout::right_to_left(egui::Align::Center)));
         if let Some((_, text)) = self.renaming.as_mut().filter(|(id, _)| *id == s.id) {
             let edit = row.add(egui::TextEdit::singleline(text).hint_text(&s.title).desired_width(f32::INFINITY));
             if std::mem::take(&mut self.rename_focus) {
@@ -628,36 +647,32 @@ impl Sidebar {
         if pointer_in {
             archive_clicked = row.small_button(if archived { "Recuperar" } else { "Archivar" }).clicked();
         } else {
-            match &status {
-                Status::Running { action } => {
-                    row.label(RichText::new(cut(action.as_deref().unwrap_or("corriendo"), 16)).small().color(tint));
-                }
-                Status::Waiting(WaitReason::Permission(d)) => {
-                    row.label(RichText::new(format!("permiso: {}", cut(crate::live::permission_label(d), 10))).small().color(pal.wait));
-                }
-                Status::Waiting(WaitReason::YourTurn) => {
-                    row.label(RichText::new("tu turno").small().color(pal.wait));
-                }
-                Status::Closed | Status::NoData => {
-                    row.weak(ago(now, s.last_activity));
-                }
-            }
-        }
-        if let Some(cache) = &s.cache {
-            // Punto de caché: verde con más de 10 min, ámbar con menos, círculo gris si caducó.
-            let (r, _) = row.allocate_exact_size(egui::vec2(10.0, ROW_H - 4.0), egui::Sense::hover());
-            let c = r.center();
-            match cache.remaining(now) {
-                Some(left) if left.as_secs() > 600 => row.painter().circle_filled(c, 3.0, pal.ok),
-                Some(_) => row.painter().circle_filled(c, 3.0, pal.wait),
-                None => row.painter().circle_stroke(c, 3.0, egui::Stroke::new(1.0, row.visuals().weak_text_color())),
-            };
+            row.label(RichText::new(ago(now, s.last_activity)).color(pal.weak));
         }
         row.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
             let title = RichText::new(shown_title(s, &self.aliases));
             let title = if open { title.strong() } else if archived { title.weak() } else { title };
             ui.add(egui::Label::new(title).truncate().selectable(false));
         });
+        // Segunda línea: el estado en su color y, si la caché sigue viva, «caché N min».
+        let (text, tone) = status_line(&status);
+        let cache = cache_line(s.cache.as_ref().and_then(|c| c.remaining(now)));
+        if !text.is_empty() || cache.is_some() {
+            let font = egui::TextStyle::Small.resolve(ui.style());
+            let color = match tone {
+                Tone::Agent => tint,
+                Tone::Wait => pal.wait,
+                Tone::Weak => pal.weak,
+            };
+            let mut job = egui::text::LayoutJob::default();
+            job.append(&text, 0.0, egui::TextFormat::simple(font.clone(), color));
+            if let Some(cache) = cache {
+                let sep = if text.is_empty() { "" } else { " · " };
+                job.append(&format!("{sep}{cache}"), 0.0, egui::TextFormat::simple(font, pal.weak));
+            }
+            let mut line = ui.new_child(egui::UiBuilder::new().max_rect(second).layout(egui::Layout::left_to_right(egui::Align::Center)));
+            line.add(egui::Label::new(job).truncate().selectable(false));
+        }
         let mut action = None;
         if archive_clicked {
             self.set_archived(&s.id, !archived);
@@ -673,7 +688,11 @@ impl Sidebar {
         let tooltip = |ui: &mut egui::Ui| {
             ui.set_max_width(420.0);
             let cache_line = s.cache.as_ref().map_or_else(String::new, |c| match c.remaining(now) {
-                Some(left) => format!("\nCaché activa: quedan {} min · contexto {} tokens", left.as_secs().div_ceil(60), tokens(c.context)),
+                Some(left) => format!(
+                    "\nCaché de prompts: quedan {} min. Si reanudas antes, Claude no vuelve a procesar los ~{} tokens del contexto.",
+                    left.as_secs().div_ceil(60),
+                    tokens(c.context)
+                ),
                 None => format!(
                     "\nCaché caducada ({}): reanudarla reescribe ~{} tokens",
                     ago(now, c.last_request + c.ttl),
@@ -925,10 +944,6 @@ pub fn tokens(n: u64) -> String {
     }
 }
 
-fn cut(text: &str, max: usize) -> String {
-    if text.chars().count() <= max { text.to_string() } else { text.chars().take(max - 1).chain(['…']).collect() }
-}
-
 fn home() -> PathBuf {
     PathBuf::from(std::env::var_os("HOME").unwrap_or_else(|| "/".into()))
 }
@@ -950,6 +965,55 @@ pub fn ago(now: SystemTime, t: SystemTime) -> String {
         86400..172800 => "ayer".into(),
         _ => chrono::DateTime::<chrono::Local>::from(t).format("%d/%m").to_string(),
     }
+}
+
+fn item_height(item: &Item) -> f32 {
+    match item {
+        Item::Row(_) => SESSION_H,
+        Item::Open(_) | Item::Header(..) | Item::Archived(..) => HEADER_H,
+    }
+}
+
+/// Dónde empieza cada elemento de la lista: n + 1 valores, de 0 al alto total.
+pub fn offsets(items: &[Item]) -> Vec<f32> {
+    std::iter::once(0.0)
+        .chain(items.iter().scan(0.0, |y, item| {
+            *y += item_height(item);
+            Some(*y)
+        }))
+        .collect()
+}
+
+/// Los elementos que se ven entre `top` y `bottom`: los `i` con `offsets[i + 1] > top` y `offsets[i] < bottom`.
+pub fn visible(offsets: &[f32], top: f32, bottom: f32) -> std::ops::Range<usize> {
+    let n = offsets.len().saturating_sub(1);
+    let start = offsets[1.min(offsets.len())..].partition_point(|&end| end <= top).min(n);
+    let end = offsets[..n].partition_point(|&begin| begin < bottom).max(start);
+    start..end
+}
+
+/// Color de la segunda línea de una fila: el del agente, el de espera o el débil.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tone {
+    Agent,
+    Wait,
+    Weak,
+}
+
+/// Texto de la segunda línea de una fila según el estado en vivo, y su color.
+pub fn status_line(status: &Status) -> (String, Tone) {
+    match status {
+        Status::Running { action } => (action.clone().unwrap_or_else(|| "corriendo".into()), Tone::Agent),
+        Status::Waiting(WaitReason::Permission(d)) => (format!("esperando permiso: {}", crate::live::permission_label(d)), Tone::Wait),
+        Status::Waiting(WaitReason::YourTurn) => ("tu turno".into(), Tone::Wait),
+        Status::Closed => ("cerrada".into(), Tone::Weak),
+        Status::NoData => (String::new(), Tone::Weak),
+    }
+}
+
+/// «caché N min» con los minutos que le quedan a la caché de prompts, redondeados hacia arriba.
+pub fn cache_line(left: Option<Duration>) -> Option<String> {
+    left.map(|d| format!("caché {} min", d.as_secs().div_ceil(60)))
 }
 
 /// Lista plana: los proyectos con sus sesiones activas y, al final, la sección «Archivadas» con las archivadas
@@ -1075,6 +1139,44 @@ mod tests {
 
     fn named(id: &str, title: &str, project: &str) -> Session {
         Session { id: id.into(), ..session(title, project) }
+    }
+
+    #[test]
+    fn alturas_y_rango_visible() {
+        let items = [Item::Open(1), Item::Row(0), Item::Header("a".into(), 1, true), Item::Row(1), Item::Row(2)];
+        let o = offsets(&items);
+        assert_eq!(o, [0.0, 24.0, 64.0, 88.0, 128.0, 168.0]);
+        assert_eq!(visible(&o, 30.0, 90.0), 1..4);
+        assert_eq!(visible(&o, 0.0, 24.0), 0..1);
+    }
+
+    #[test]
+    fn rango_visible_en_los_bordes() {
+        let o = offsets(&[Item::Row(0), Item::Row(1)]);
+        assert_eq!(visible(&o, 500.0, 600.0).len(), 0, "desplazada más allá del final");
+        assert_eq!(visible(&offsets(&[]), 0.0, 100.0), 0..0, "lista vacía");
+        assert_eq!(visible(&o, -10.0, 1.0), 0..1);
+    }
+
+    #[test]
+    fn segunda_linea_de_la_fila() {
+        use crate::live::WaitReason;
+        assert_eq!(status_line(&Status::Running { action: Some("Edit viewer.rs".into()) }), ("Edit viewer.rs".into(), Tone::Agent));
+        assert_eq!(status_line(&Status::Running { action: None }), ("corriendo".into(), Tone::Agent));
+        assert_eq!(
+            status_line(&Status::Waiting(WaitReason::Permission("Claude needs your permission to use Bash".into()))),
+            ("esperando permiso: Bash".into(), Tone::Wait)
+        );
+        assert_eq!(status_line(&Status::Waiting(WaitReason::YourTurn)), ("tu turno".into(), Tone::Wait));
+        assert_eq!(status_line(&Status::Closed), ("cerrada".into(), Tone::Weak));
+        assert_eq!(status_line(&Status::NoData), (String::new(), Tone::Weak));
+    }
+
+    #[test]
+    fn texto_de_cache() {
+        assert_eq!(cache_line(Some(Duration::from_secs(42 * 60))).as_deref(), Some("caché 42 min"));
+        assert_eq!(cache_line(Some(Duration::from_secs(59))).as_deref(), Some("caché 1 min"));
+        assert_eq!(cache_line(None), None);
     }
 
     #[test]

@@ -213,6 +213,11 @@ pub mod scale {
     pub const FIGURE: f32 = 20.0;
 }
 
+/// Opacidad del punto de una sesión que corre en el instante `t` (s): va de 0,55 a 1 y vuelve cada 0,8 s.
+pub fn pulse(t: f64) -> f32 {
+    0.55 + 0.45 * (t * std::f64::consts::TAU / 1.6).sin().abs() as f32
+}
+
 /// Tamaños de letra y espacios de egui según `scale`. Los radios van en `visuals`.
 pub fn apply_scale(style: &mut egui::Style) {
     use scale::*;
