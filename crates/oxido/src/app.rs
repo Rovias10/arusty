@@ -12,7 +12,7 @@ use crate::search::{self, Search};
 use crate::sessions::{self, Session};
 use crate::sidebar::{self, Sidebar, SidebarAction};
 use crate::store::Store;
-use crate::themes::{self, scale::{RADIUS, S1, S2, SMALL}};
+use crate::themes::{self, scale::{RADIUS, S1, S2, S3, SMALL, TEXT}};
 use crate::viewer::{Viewer, ViewerAction};
 use stats::Agent;
 use alacritty_terminal::grid::Scroll;
@@ -132,12 +132,18 @@ pub struct App {
     /// Depuración: `OXIDO_BUSCAR=<texto>` abre la búsqueda con ese texto 1,5 s después de arrancar
     /// (cuando el panel ya tiene salida).
     debug_search: Option<(Instant, String)>,
+    /// Paleta de órdenes (`Ctrl+Shift+P`): texto escrito y fila elegida. `None` con la paleta cerrada.
+    palette_open: Option<(String, usize)>,
+    /// Acción elegida en la paleta: se ejecuta al acabar el frame, con la ventana ya devuelta a `gfx`.
+    palette_run: Option<Action>,
     /// Esta instancia creó `oxido.sock` (ver `listen_hooks`) y lo borra al cerrarse.
     hook_socket: bool,
 }
 
 /// Margen interior de cada panel, en puntos: el texto no toca los bordes.
 const PANE_PAD: f32 = S2;
+/// Ancho de la paleta de órdenes.
+const PALETTE_W: f32 = 420.0;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Drag {
@@ -218,6 +224,8 @@ pub fn run(mut config: Config, first_command: Vec<String>, db: PathBuf) -> Resul
         },
         search: None,
         debug_search: None,
+        palette_open: None,
+        palette_run: None,
         next_live_check: Instant::now(),
         tail_tx: None,
         notified: HashMap::new(),
@@ -589,7 +597,7 @@ impl App {
             Action::FontReset => self.set_font_pt(self.config.font_size),
             // Las rellenan las tareas siguientes de la fase 3; mientras tanto consumen la tecla.
             Action::NextWaiting => self.focus_next_waiting(),
-            Action::Palette => {}       // tarea de la paleta de órdenes
+            Action::Palette => self.toggle_palette(),
             Action::SearchHistory => {
                 if let Some(id) = self.focused_id() {
                     match self.search.as_mut().filter(|s| s.pane == id) {
@@ -1190,6 +1198,88 @@ impl App {
         }
         self.stage_ms[2] = crate::profile::ms(t);
         self.search_bar(ui.ctx());
+        self.palette_bar(ui.ctx());
+    }
+
+    /// Abre la paleta de órdenes o, si está abierta, la cierra.
+    fn toggle_palette(&mut self) {
+        if self.palette_open.is_some() {
+            self.palette_open = None;
+            if let Some(g) = self.gfx.as_ref() {
+                g.egui.memory_mut(|m| m.surrender_focus(palette_id()));
+            }
+        } else {
+            self.palette_open = Some((String::new(), 0));
+        }
+    }
+
+    /// Paleta de órdenes: campo de texto y, debajo, las acciones que lo cumplen con su atajo.
+    fn palette_bar(&mut self, ctx: &egui::Context) {
+        let Some((query, sel)) = self.palette_open.as_mut() else { return };
+        let id = palette_id();
+        // Las flechas y Enter se consumen antes del campo: así no mueven su cursor.
+        let (down, up, enter) = ctx.input_mut(|i| {
+            let none = egui::Modifiers::NONE;
+            (i.consume_key(none, egui::Key::ArrowDown), i.consume_key(none, egui::Key::ArrowUp), i.consume_key(none, egui::Key::Enter))
+        });
+        let mut entries = actions::filter(query);
+        if down {
+            *sel += 1;
+        }
+        if up {
+            *sel = sel.saturating_sub(1);
+        }
+        *sel = (*sel).min(entries.len().saturating_sub(1));
+        let moved = down || up;
+        let mut chosen = if enter { entries.get(*sel).map(|e| e.action) } else { None };
+        let pal = &self.palette;
+        let area = egui::Area::new(egui::Id::unique("paleta-ventana"))
+            .order(egui::Order::Foreground)
+            .pivot(egui::Align2::CENTER_TOP)
+            .fixed_pos(Pos2::new(self.term_area.center().x, self.term_area.min.y + S3))
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(pal.bar_bg)
+                    .stroke(Stroke::new(1.0, pal.border))
+                    .corner_radius(RADIUS)
+                    .inner_margin(egui::Margin::same(S1 as i8))
+                    .show(ui, |ui| {
+                        ui.set_width(PALETTE_W);
+                        let edit = ui.add(
+                            egui::TextEdit::singleline(query).id(id).hint_text("Buscar una orden").desired_width(f32::INFINITY),
+                        );
+                        edit.request_focus();
+                        if edit.changed() {
+                            entries = actions::filter(query);
+                            *sel = 0;
+                        }
+                        let row_h = TEXT + 2.0 * S1;
+                        egui::ScrollArea::vertical().max_height(row_h * 10.0).auto_shrink([false, true]).show(ui, |ui| {
+                            for (i, en) in entries.iter().enumerate() {
+                                let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), row_h), egui::Sense::click());
+                                if i == *sel {
+                                    ui.painter().rect_filled(rect, RADIUS, ui.visuals().selection.bg_fill);
+                                    if moved {
+                                        ui.scroll_to_rect(rect, None);
+                                    }
+                                }
+                                let font = egui::FontId::proportional(TEXT);
+                                ui.painter().text(rect.left_center() + Vec2::new(S2, 0.0), egui::Align2::LEFT_CENTER, en.label, font.clone(), ui.visuals().text_color());
+                                ui.painter().text(rect.right_center() - Vec2::new(S2, 0.0), egui::Align2::RIGHT_CENTER, actions::chord_text(&en.chords[0]), font, pal.weak);
+                                if resp.clicked() {
+                                    chosen = Some(en.action);
+                                }
+                            }
+                        });
+                    });
+            });
+        // Un clic fuera de la paleta la cierra (el clic sigue su camino).
+        let outside = ctx.input(|i| i.pointer.any_pressed()) && ctx.pointer_interact_pos().is_some_and(|p| !area.response.rect.contains(p));
+        if chosen.is_some() || outside {
+            self.palette_run = chosen;
+            self.palette_open = None;
+            ctx.memory_mut(|m| m.surrender_focus(id));
+        }
     }
 
     fn paint_tab(&mut self, ui: &mut egui::Ui, area: Rect) {
@@ -1499,6 +1589,11 @@ impl App {
             _ => {}
         }
         self.gfx = Some(g);
+        // La acción elegida en la paleta corre con la paleta cerrada y el foco soltado.
+        if let Some(a) = self.palette_run.take() {
+            self.run_action(a);
+            self.redraw();
+        }
     }
 
     /// Escucha el socket de los hooks en un hilo y manda cada evento al bucle principal.
@@ -1796,6 +1891,10 @@ impl ApplicationHandler<UserEvent> for App {
             };
             self.open_viewer(cwd.join(path), line);
         }
+        // Depuración: `OXIDO_PALETA=<texto>` abre la paleta de órdenes con ese texto.
+        if let Ok(q) = std::env::var("OXIDO_PALETA") {
+            self.palette_open = Some((q, 0));
+        }
         // Depuración: `OXIDO_BUSCAR=<texto>` abre la búsqueda con ese texto en el panel con foco.
         if let Ok(q) = std::env::var("OXIDO_BUSCAR") {
             let at = Instant::now() + Duration::from_millis(1500);
@@ -1888,7 +1987,11 @@ impl ApplicationHandler<UserEvent> for App {
             let esc = matches!(key, Key::Named(NamedKey::Escape));
             if esc || !input::overlay_keeps(key, self.mods) {
                 g.egui.memory_mut(|m| m.surrender_focus(id));
-                self.search = None; // la paleta (tarea 5) cierra la suya aquí
+                if id == palette_id() {
+                    self.palette_open = None;
+                } else {
+                    self.search = None;
+                }
                 g.window.request_redraw();
                 if esc {
                     return;
@@ -1970,9 +2073,14 @@ impl ApplicationHandler<UserEvent> for App {
     }
 }
 
-/// Campos de texto de las superposiciones sobre los paneles: la barra de búsqueda y, después, la paleta.
+/// Campos de texto de las superposiciones sobre los paneles: la barra de búsqueda y la paleta.
 fn overlay_ids() -> Vec<egui::Id> {
-    vec![search::focus_id()]
+    vec![search::focus_id(), palette_id()]
+}
+
+/// Identificador del campo de texto de la paleta en la memoria de egui.
+fn palette_id() -> egui::Id {
+    egui::Id::unique("paleta")
 }
 
 /// Copia una textura de la ventana a un PPM (RGB sin comprimir). Solo para `OXIDO_SCREENSHOT`.

@@ -46,8 +46,6 @@ pub struct Chord {
     pub key: K,
 }
 
-// `label`, `chord_text` y `filter` los usa la paleta (tarea 5); hasta entonces solo los tests.
-#[allow(dead_code)]
 pub struct Entry {
     pub action: Action,
     pub label: &'static str,
@@ -122,7 +120,6 @@ pub fn from_key(key: &Key, mods: Mods) -> Option<Action> {
     })
 }
 
-#[allow(dead_code)]
 /// «Ctrl+Shift+T», «Ctrl+Tab», «Ctrl+Shift+flecha izquierda».
 pub fn chord_text(c: &Chord) -> String {
     let mut s = String::from("Ctrl+");
@@ -142,7 +139,6 @@ pub fn chord_text(c: &Chord) -> String {
     s
 }
 
-#[allow(dead_code)]
 /// Entradas cuya etiqueta contiene `query` (sin mayúsculas). La paleta no se lista a sí misma.
 pub fn filter(query: &str) -> Vec<&'static Entry> {
     let q = query.to_lowercase();
@@ -208,6 +204,17 @@ mod tests {
             chord_text(&ACTIONS.iter().find(|e| e.action == Action::NextWaiting).unwrap().chords[0]),
             "Ctrl+Shift+Espacio"
         );
+    }
+
+    #[test]
+    fn una_entrada_por_accion_en_el_orden_del_enum() {
+        use Action::*;
+        let todas = [
+            NewTab, ClosePane, SplitVertical, SplitHorizontal, FocusLeft, FocusRight, FocusUp, FocusDown, NextTab, PrevTab,
+            Copy, Paste, ToggleSidebar, Changes, AgentMap, SearchSessions, FontBigger, FontSmaller, FontReset, NextWaiting,
+            Palette, SearchHistory, Maximize,
+        ];
+        assert_eq!(ACTIONS.iter().map(|e| e.action).collect::<Vec<_>>(), todas);
     }
 
     #[test]
