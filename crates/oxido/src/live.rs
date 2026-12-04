@@ -347,6 +347,15 @@ pub fn now_ms() -> u64 {
     SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
 
+/// «Tu turno» solo cuenta para `waiting_order` durante estas horas (ms).
+const YOUR_TURN_WINDOW: u64 = 2 * 3600 * 1000;
+
+/// El que sigue a `current` en `order`, dando la vuelta. Si `current` no está o es `None`, el primero.
+pub fn next_in<'a>(order: &'a [String], current: Option<&str>) -> Option<&'a String> {
+    let i = current.and_then(|c| order.iter().position(|s| s == c)).map_or(0, |i| (i + 1) % order.len().max(1));
+    order.get(i)
+}
+
 /// Una sesión sin eventos y sin actividad desde hace más de esto se da por cerrada.
 const STALE: Duration = Duration::from_secs(3600);
 
@@ -468,6 +477,28 @@ impl LiveStates {
     /// Agente de `session` según sus hooks. `None` si no ha llegado ninguno.
     pub fn agent(&self, session: &str) -> Option<Agent> {
         self.sessions.get(session).map(|e| e.agent)
+    }
+
+    /// Milisegundos Unix del último cambio de estado de `session`.
+    #[allow(dead_code)] // la usa la tarea 8 de la fase 3
+    pub fn since(&self, session: &str) -> Option<u64> {
+        self.sessions.get(session).map(|e| e.since)
+    }
+
+    /// Sesiones que esperan al usuario: primero las que piden permiso y después las de «tu turno» de hace
+    /// `YOUR_TURN_WINDOW` o menos. En cada grupo, de la más antigua a la más reciente; el empate lo decide el id.
+    pub fn waiting_order(&self, now_ms: u64) -> Vec<String> {
+        let mut found: Vec<(bool, u64, &String)> = self
+            .sessions
+            .iter()
+            .filter_map(|(id, e)| match &e.status {
+                Status::Waiting(WaitReason::Permission(_)) => Some((false, e.since, id)),
+                Status::Waiting(WaitReason::YourTurn) if now_ms.saturating_sub(e.since) <= YOUR_TURN_WINDOW => Some((true, e.since, id)),
+                _ => None,
+            })
+            .collect();
+        found.sort();
+        found.into_iter().map(|(_, _, id)| id.clone()).collect()
     }
 
     pub fn status(&self, session: &str, last_activity: SystemTime, now: SystemTime) -> Status {
@@ -625,6 +656,34 @@ mod tests {
         assert_eq!(tab_dot(&[(Codex, run()), (Claude, run())]), Some(TabDot::Running(Codex)), "el primero que corre");
         assert_eq!(tab_dot(&[(Claude, run()), (Claude, Status::Waiting(WaitReason::Permission("Bash".into())))]), Some(TabDot::Waiting));
         assert_eq!(tab_dot(&[(Claude, Status::Waiting(WaitReason::YourTurn))]), Some(TabDot::Waiting));
+    }
+
+    /// Evento de Claude sin `agent_id` ni PID: con el mismo PID, `apply` cerraría la sesión anterior como un `/clear`.
+    fn evento(session: &str, kind: Kind, at: u64) -> HookEvent {
+        HookEvent { agent: Agent::Claude, session: session.into(), kind, detail: Some("Bash".into()), cwd: "/r".into(), pid: None, at, transcript: None, agent_id: None }
+    }
+
+    #[test]
+    fn orden_de_las_que_esperan() {
+        let mut l = LiveStates::default();
+        let now = 10 * 3600 * 1000;
+        l.apply(&evento("turno-viejo", Kind::Stop, now - 3 * 3600 * 1000)); // fuera de las 2 h
+        l.apply(&evento("turno-a", Kind::Stop, now - 600_000));
+        l.apply(&evento("turno-b", Kind::Stop, now - 900_000));
+        l.apply(&evento("permiso-a", Kind::Permission, now - 60_000));
+        l.apply(&evento("permiso-b", Kind::Permission, now - 120_000));
+        l.apply(&evento("corriendo", Kind::Prompt, now - 5_000));
+        assert_eq!(l.waiting_order(now), ["permiso-b", "permiso-a", "turno-b", "turno-a"]);
+    }
+
+    #[test]
+    fn siguiente_da_la_vuelta() {
+        let order: Vec<String> = ["a", "b", "c"].map(String::from).to_vec();
+        assert_eq!(next_in(&order, None).map(String::as_str), Some("a"));
+        assert_eq!(next_in(&order, Some("a")).map(String::as_str), Some("b"));
+        assert_eq!(next_in(&order, Some("c")).map(String::as_str), Some("a"));
+        assert_eq!(next_in(&order, Some("x")).map(String::as_str), Some("a"));
+        assert_eq!(next_in(&[], Some("a")), None);
     }
 
     fn ev(agent: Agent, json: &str) -> Option<HookEvent> {

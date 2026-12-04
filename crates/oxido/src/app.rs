@@ -574,7 +574,7 @@ impl App {
             Action::FontSmaller => self.set_font_pt(self.font_pt - 1.0),
             Action::FontReset => self.set_font_pt(self.config.font_size),
             // Las rellenan las tareas siguientes de la fase 3; mientras tanto consumen la tecla.
-            Action::NextWaiting => {}   // tarea de «siguiente sesión que espera»
+            Action::NextWaiting => self.focus_next_waiting(),
             Action::Palette => {}       // tarea de la paleta de órdenes
             Action::SearchHistory => {} // tarea de la búsqueda en el historial
             Action::Maximize => {
@@ -861,6 +861,29 @@ impl App {
             })
             .collect();
         crate::live::tab_dot(&panes)
+    }
+
+    /// Ctrl+Shift+Espacio: da el foco a la siguiente sesión que espera (permisos primero). Si no tiene panel,
+    /// la reanuda, o muestra la confirmación en la barra lateral.
+    fn focus_next_waiting(&mut self) {
+        let known = |id: &String| {
+            self.sidebar.as_ref().is_some_and(|sb| sb.session(id).is_some()) || self.panes.values().any(|p| p.session_id.as_deref() == Some(id))
+        };
+        let order: Vec<String> = self.live.waiting_order(crate::live::now_ms()).into_iter().filter(known).collect();
+        let current = self.focused_pane().and_then(|p| p.session_id.clone());
+        let Some(next) = crate::live::next_in(&order, current.as_deref()).cloned() else { return };
+        if self.focus_session(&next) {
+            self.redraw();
+            return;
+        }
+        let now = SystemTime::now();
+        let Some(s) = self.sidebar.as_ref().and_then(|sb| sb.session(&next)).cloned() else { return };
+        let status = self.live.status(&s.id, s.last_activity, now);
+        self.sidebar_visible = true;
+        if let Some(action) = self.sidebar.as_mut().and_then(|sb| sb.request_open(&s, &status, now)) {
+            self.sidebar_action(action);
+        }
+        self.redraw();
     }
 
     /// Da el foco al panel que ejecuta la sesión `id`. Devuelve `false` si no hay ninguno.

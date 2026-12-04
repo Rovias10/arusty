@@ -238,6 +238,17 @@ impl Sidebar {
         }
     }
 
+    /// Lo que hace el clic en una fila sin panel: `Open` si no hace falta confirmar; si hace falta, guarda
+    /// la confirmación y devuelve `None`.
+    pub fn request_open(&mut self, s: &Session, status: &Status, now: SystemTime) -> Option<SidebarAction> {
+        if needs_confirm(now, s.last_activity, status) {
+            self.confirm = Some(s.clone());
+            None
+        } else {
+            Some(SidebarAction::Open(s.clone()))
+        }
+    }
+
     pub fn session(&self, id: &str) -> Option<&Session> {
         self.sessions.iter().find(|s| s.id == id)
     }
@@ -720,11 +731,7 @@ impl Sidebar {
             self.set_archived(&s.id, !archived);
         } else if response.clicked() {
             self.selected_cwd = Some(s.cwd.clone());
-            if open || !needs_confirm(now, s.last_activity, &status) {
-                action = Some(SidebarAction::Open(s.clone()));
-            } else {
-                self.confirm = Some(s.clone());
-            }
+            action = if open { Some(SidebarAction::Open(s.clone())) } else { self.request_open(s, &status, now) };
         }
         // El tooltip solo se construye al pasar el ratón.
         let tooltip = |ui: &mut egui::Ui| {
