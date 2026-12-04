@@ -147,6 +147,28 @@ fn c32(c: Rgb) -> egui::Color32 {
     egui::Color32::from_rgb(c[0], c[1], c[2])
 }
 
+/// Escala única de la interfaz: espacios, radio y tamaños de letra. Ningún número suelto fuera de aquí.
+pub mod scale {
+    pub const S1: f32 = 4.0;
+    pub const S2: f32 = 8.0;
+    pub const S3: f32 = 12.0;
+    pub const RADIUS: f32 = 4.0;
+    pub const TEXT: f32 = 13.0;
+    pub const SMALL: f32 = 11.0;
+    /// Título y cifras grandes del mapa de agentes (`agent_map.rs`). No se usa en otro sitio.
+    pub const FIGURE: f32 = 20.0;
+}
+
+/// Tamaños de letra y espacios de egui según `scale`. Los radios van en `visuals`.
+pub fn apply_scale(style: &mut egui::Style) {
+    use scale::*;
+    style.text_styles.get_mut(&egui::TextStyle::Body).unwrap().size = TEXT;
+    style.text_styles.get_mut(&egui::TextStyle::Button).unwrap().size = TEXT;
+    style.text_styles.get_mut(&egui::TextStyle::Small).unwrap().size = SMALL;
+    style.spacing.item_spacing = egui::vec2(S2, S1);
+    style.spacing.button_padding = egui::vec2(S2, S1);
+}
+
 /// Colores de egui (menús, barra lateral, botones) derivados del tema: oscuros o claros según el fondo.
 pub fn visuals(t: &Theme) -> egui::Visuals {
     let (bg, fg) = (t.background, t.foreground);
@@ -162,6 +184,12 @@ pub fn visuals(t: &Theme) -> egui::Visuals {
     let w = &mut v.widgets;
     w.noninteractive.fg_stroke.color = c32(fg);
     w.noninteractive.bg_stroke.color = c32(mix(bg, fg, 0.15));
+    for state in [&mut w.noninteractive, &mut w.inactive, &mut w.hovered, &mut w.active, &mut w.open] {
+        state.corner_radius = egui::CornerRadius::same(scale::RADIUS as u8);
+    }
+    v.window_corner_radius = egui::CornerRadius::same(scale::RADIUS as u8);
+    v.menu_corner_radius = egui::CornerRadius::same(scale::RADIUS as u8);
+    let w = &mut v.widgets;
     for (state, k) in [(&mut w.inactive, 0.10), (&mut w.hovered, 0.18), (&mut w.active, 0.26), (&mut w.open, 0.14)] {
         state.bg_fill = c32(mix(bg, fg, k));
         state.weak_bg_fill = c32(mix(bg, fg, k));
@@ -198,6 +226,19 @@ mod tests {
                 assert!(r >= min, "{n}: {que} {r:.2}:1");
             }
         }
+    }
+
+    #[test]
+    fn escala_en_el_estilo_y_en_los_radios() {
+        use scale::*;
+        let mut s = egui::Style::default();
+        apply_scale(&mut s);
+        assert_eq!(s.text_styles[&egui::TextStyle::Body].size, TEXT);
+        assert_eq!(s.text_styles[&egui::TextStyle::Small].size, SMALL);
+        assert_eq!(s.spacing.item_spacing, egui::vec2(S2, S1));
+        let v = visuals(&by_name("Nord").unwrap());
+        assert_eq!(v.widgets.inactive.corner_radius, egui::CornerRadius::same(RADIUS as u8));
+        assert_eq!(v.window_corner_radius, egui::CornerRadius::same(RADIUS as u8));
     }
 
     #[test]

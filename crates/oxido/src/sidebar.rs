@@ -4,6 +4,7 @@
 use crate::sessions::{Discovery, Roots, Session};
 use crate::live::{LiveStates, Status, WaitReason};
 use crate::store::Store;
+use crate::themes::scale::{RADIUS, S1, S2, S3};
 use crate::usage::PlanUsage;
 use egui::{Color32, RichText};
 use stats::Agent;
@@ -280,7 +281,7 @@ impl Sidebar {
                 self.dirty = true;
             }
         }
-        ui.add_space(6.0);
+        ui.add_space(S2);
         let mut action = self.usage_ui(ui);
         ui.horizontal(|ui| {
             if ui.button("+ Nueva sesión").clicked() {
@@ -302,7 +303,7 @@ impl Sidebar {
             self.dirty = true;
             search.surrender_focus();
         }
-        ui.add_space(4.0);
+        ui.add_space(S1);
 
         let footer = egui::Panel::bottom("pie-barra").exact_size(64.0).show(ui, |ui| self.footer_ui(ui));
         action = action.or(footer.inner);
@@ -534,7 +535,7 @@ impl Sidebar {
                 limit_ui(ui, l, now);
             }
         }
-        ui.add_space(4.0);
+        ui.add_space(S1);
         action
     }
 
@@ -542,7 +543,7 @@ impl Sidebar {
     fn header_ui(&self, ui: &mut egui::Ui, project: &str, n: usize, open: bool) -> egui::Response {
         let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW_H), egui::Sense::click());
         let color = ui.visuals().text_color();
-        let c = egui::pos2(rect.min.x + 6.0, rect.center().y);
+        let c = egui::pos2(rect.min.x + S2, rect.center().y);
         let points = if open {
             vec![c + egui::vec2(-4.0, -2.0), c + egui::vec2(4.0, -2.0), c + egui::vec2(0.0, 3.0)]
         } else {
@@ -551,11 +552,11 @@ impl Sidebar {
         ui.painter().add(egui::Shape::convex_polygon(points, color, egui::Stroke::NONE));
         let font = egui::TextStyle::Body.resolve(ui.style());
         let galley = ui.painter().layout_no_wrap(project.to_string(), font.clone(), color);
-        let text_pos = egui::pos2(rect.min.x + 16.0, rect.center().y - galley.size().y / 2.0);
+        let text_pos = egui::pos2(rect.min.x + S2 * 2.0, rect.center().y - galley.size().y / 2.0);
         let width = galley.size().x;
         ui.painter().galley(text_pos, galley, color);
         ui.painter().text(
-            egui::pos2(text_pos.x + width + 6.0, rect.center().y),
+            egui::pos2(text_pos.x + width + S1, rect.center().y),
             egui::Align2::LEFT_CENTER,
             if n == 0 { String::new() } else { n.to_string() },
             font,
@@ -574,12 +575,12 @@ impl Sidebar {
         let archived = self.archived.contains(&s.id);
         if pointer_in || open {
             let fill = if open { ui.visuals().selection.bg_fill.gamma_multiply(0.35) } else { ui.visuals().widgets.hovered.bg_fill };
-            ui.painter().rect_filled(rect, 4.0, fill);
+            ui.painter().rect_filled(rect, RADIUS, fill);
         }
         // Punto de estado (las fuentes de egui no traen ✻ ni ◎): corriendo, relleno del color del agente que late;
         // esperando, ámbar; cerrada, círculo hueco; sin datos, relleno del color del agente como antes.
         let status = self.status.get(&s.id).cloned().unwrap_or(Status::NoData);
-        let dot = egui::pos2(rect.min.x + 10.0, rect.center().y);
+        let dot = egui::pos2(rect.min.x + S3, rect.center().y);
         match &status {
             Status::Running { .. } => {
                 let t = ui.input(|i| i.time);
@@ -599,7 +600,7 @@ impl Sidebar {
         }
         let mut row = ui.new_child(
             egui::UiBuilder::new()
-                .max_rect(egui::Rect::from_min_max(egui::pos2(rect.min.x + 20.0, rect.min.y), rect.max).shrink2(egui::vec2(2.0, 2.0)))
+                .max_rect(egui::Rect::from_min_max(egui::pos2(rect.min.x + S2 * 3.0, rect.min.y), rect.max).shrink2(egui::vec2(S1 / 2.0, S1 / 2.0)))
                 .layout(egui::Layout::right_to_left(egui::Align::Center)),
         );
         if let Some((_, text)) = self.renaming.as_mut().filter(|(id, _)| *id == s.id) {
@@ -754,7 +755,7 @@ impl Sidebar {
     fn footer_ui(&mut self, ui: &mut egui::Ui) -> Option<SidebarAction> {
         let cwd = self.selected_cwd.clone().filter(|p| p.is_dir()).unwrap_or_else(home);
         let mut action = None;
-        ui.add_space(4.0);
+        ui.add_space(S1);
         ui.horizontal(|ui| {
             let hint = format!("en {}", cwd.display());
             if ui.button(RichText::new("Claude").color(agent_color(Agent::Claude))).on_hover_text(&hint).clicked() {
@@ -794,7 +795,7 @@ impl Sidebar {
                 s.title,
                 ago(SystemTime::now(), s.last_activity)
             ));
-            ui.add_space(8.0);
+            ui.add_space(S2);
             ui.horizontal(|ui| {
                 if ui.button("Abrir igualmente").clicked() {
                     action = Some(SidebarAction::Open(s.clone()));
@@ -831,7 +832,7 @@ fn plan_ui(ui: &mut egui::Ui, agent: Agent, u: &PlanUsage, now: SystemTime) {
     for l in &u.limits {
         limit_ui(ui, l, now);
     }
-    ui.add_space(4.0);
+    ui.add_space(S1);
 }
 
 /// Porcentaje redondeado hacia arriba, como en VS Code. «—» si la ventana ya se reinició: el dato es viejo.
@@ -861,7 +862,7 @@ fn limit_ui(ui: &mut egui::Ui, l: &crate::usage::Limit, now: SystemTime) {
         .response;
     let (rect, bar) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 5.0), egui::Sense::hover());
     let p = ui.painter();
-    p.rect_filled(rect, 2.5, ui.visuals().widgets.inactive.bg_fill);
+    p.rect_filled(rect, RADIUS / 2.0, ui.visuals().widgets.inactive.bg_fill);
     let fill = match l.percent {
         x if x >= 85.0 => Color32::from_rgb(0xe0, 0x5a, 0x5a),
         x if x >= 60.0 => Color32::from_rgb(0xe5, 0xb4, 0x3c),
@@ -869,14 +870,14 @@ fn limit_ui(ui: &mut egui::Ui, l: &crate::usage::Limit, now: SystemTime) {
     };
     let w = rect.width() * (l.percent / 100.0).clamp(0.0, 1.0);
     if w > 0.0 && !expired(l, now) {
-        p.rect_filled(egui::Rect::from_min_size(rect.min, egui::vec2(w.max(5.0), rect.height())), 2.5, fill);
+        p.rect_filled(egui::Rect::from_min_size(rect.min, egui::vec2(w.max(5.0), rect.height())), RADIUS / 2.0, fill);
     }
     let reset = limit_reset(l, now);
     if !reset.is_empty() {
         row.on_hover_text(&reset);
         bar.on_hover_text(reset);
     }
-    ui.add_space(2.0);
+    ui.add_space(S1);
 }
 
 /// Reinicio en corto para la línea del límite: «13:50», «mañana 09:00» o «sáb 5».

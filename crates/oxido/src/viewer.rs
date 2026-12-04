@@ -17,7 +17,7 @@ use crate::config::{Rgb, Theme};
 use crate::highlight::{self, Highlighter, Tok};
 use crate::links::Target;
 use crate::markdown::{self, Block, Span};
-use crate::themes::mix;
+use crate::themes::{mix, scale::{RADIUS, S2, S3}};
 
 /// Tramos coloreados de una línea.
 pub type Toks = Vec<(Range<usize>, Tok)>;
@@ -892,7 +892,7 @@ fn estimate_height(block: &Block, size: f32, width: f32) -> f32 {
     let h = match block {
         Block::Heading(..) => row * 2.0,
         Block::Para(s) | Block::Quote(s) | Block::Item { spans: s, .. } => row * wrapped(chars(s)),
-        Block::Code { text, .. } => row * text.lines().count() as f32 + 16.0,
+        Block::Code { text, .. } => row * text.lines().count() as f32 + S2 * 2.0,
         Block::Table { rows, .. } => row * (rows.len() + 1) as f32,
         Block::Rule => row,
     };
@@ -955,12 +955,12 @@ fn markdown_ui(ui: &mut egui::Ui, blocks: &[Block], code: &[(Vec<String>, Vec<To
                     .inner
                 }
                 Block::Quote(spans) => {
-                    let r = egui::Frame::NONE.inner_margin(egui::Margin { left: 12, ..Default::default() }).show(ui, |ui| spans_ui(ui, spans, size, false, true, theme));
+                    let r = egui::Frame::NONE.inner_margin(egui::Margin { left: S3 as i8, ..Default::default() }).show(ui, |ui| spans_ui(ui, spans, size, false, true, theme));
                     ui.painter().vline(r.response.rect.left() + 2.0, r.response.rect.y_range(), Stroke::new(3.0, rgb(mix(bg, fg, 0.3))));
                     r.inner
                 }
                 Block::Code { .. } => {
-                    egui::Frame::NONE.fill(rgb(mix(bg, fg, 0.06))).corner_radius(4.0).inner_margin(8).show(ui, |ui| {
+                    egui::Frame::NONE.fill(rgb(mix(bg, fg, 0.06))).corner_radius(RADIUS).inner_margin(S2 as i8).show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
                         let mut job = LayoutJob::default();
                         if let Some((lines, toks)) = code.get(i) {

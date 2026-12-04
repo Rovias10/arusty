@@ -10,7 +10,7 @@ use crate::render::{TermCallback, TermResources};
 use crate::sessions::{self, Session};
 use crate::sidebar::{self, Sidebar, SidebarAction};
 use crate::store::Store;
-use crate::themes;
+use crate::themes::{self, scale::{RADIUS, S1, S2}};
 use crate::viewer::{Viewer, ViewerAction};
 use stats::Agent;
 use alacritty_terminal::grid::Scroll;
@@ -126,7 +126,7 @@ pub struct App {
 }
 
 /// Margen interior de cada panel, en puntos: el texto no toca los bordes.
-const PANE_PAD: f32 = 10.0;
+const PANE_PAD: f32 = S2;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Drag {
@@ -378,9 +378,9 @@ impl App {
                     let (r, _) = ui.allocate_exact_size(Vec2::new(8.0 * 11.0, 12.0), egui::Sense::hover());
                     for (i, c) in swatch.into_iter().enumerate() {
                         let sq = Rect::from_min_size(Pos2::new(r.min.x + i as f32 * 11.0, r.min.y), Vec2::splat(10.0));
-                        ui.painter().rect_filled(sq, 2.0, color(c));
+                        ui.painter().rect_filled(sq, RADIUS / 2.0, color(c));
                     }
-                    ui.painter().rect_stroke(r.expand(1.0), 2.0, ui.visuals().widgets.noninteractive.bg_stroke, StrokeKind::Outside);
+                    ui.painter().rect_stroke(r.expand(1.0), RADIUS / 2.0, ui.visuals().widgets.noninteractive.bg_stroke, StrokeKind::Outside);
                     if ui.selectable_label(self.config.theme_name == name, name).clicked() {
                         theme = Some(name);
                     }
@@ -1011,7 +1011,7 @@ impl App {
                     (theme.inactive_tab_bg, theme.inactive_tab_fg)
                 };
                 let text = egui::RichText::new(cut(&self.tab_title(tab), 28)).color(color(fg));
-                let r = ui.add(egui::Button::new(text).fill(color(bg)).corner_radius(4.0));
+                let r = ui.add(egui::Button::new(text).fill(color(bg)).corner_radius(RADIUS));
                 // Punto de estado de la sesión del panel con foco, dentro de la pestaña a la izquierda.
                 if let Some(dot) = self.tab_status_color(tab) {
                     ui.painter().circle_filled(egui::pos2(r.rect.min.x + 1.0, r.rect.min.y + 1.0), 3.5, dot);
@@ -1050,7 +1050,7 @@ impl App {
             if let Some(sb) = self.sidebar.as_mut() {
                 egui::Panel::left("sesiones")
                     .exact_size(270.0)
-                    .frame(egui::Frame::NONE.fill(fill).inner_margin(egui::Margin::symmetric(8, 4)))
+                    .frame(egui::Frame::NONE.fill(fill).inner_margin(egui::Margin::symmetric(S2 as i8, S1 as i8)))
                     .show(ui, |ui| action = sb.ui(ui, &open, &self.live));
             }
             self.stage_ms[0] = crate::profile::ms(t);
@@ -1070,7 +1070,7 @@ impl App {
                     .resizable(true)
                     .default_size(0.45 * width)
                     .min_size(240.0)
-                    .frame(egui::Frame::NONE.fill(fill).inner_margin(egui::Margin::symmetric(8, 4)))
+                    .frame(egui::Frame::NONE.fill(fill).inner_margin(egui::Margin::symmetric(S2 as i8, S1 as i8)))
                     .show(ui, |ui| action = v.ui(ui, &self.config.theme, self.font_pt));
             }
             if let Some(a) = action {
@@ -1081,7 +1081,7 @@ impl App {
         // la barra lateral y el visor llegan hasta arriba.
         egui::Panel::top("pestanas")
             .exact_size(30.0)
-            .frame(egui::Frame::NONE.fill(color(self.config.theme.inactive_tab_bg).gamma_multiply(0.6)).inner_margin(egui::Margin::symmetric(6, 2)))
+            .frame(egui::Frame::NONE.fill(color(self.config.theme.inactive_tab_bg).gamma_multiply(0.6)).inner_margin(egui::Margin::symmetric(S2 as i8, S1 as i8)))
             .show(ui, |ui| self.tab_bar(ui));
         egui::CentralPanel::default().frame(egui::Frame::NONE.fill(bg)).show(ui, |ui| {
             let area = ui.max_rect();
@@ -1517,6 +1517,7 @@ impl App {
 
         let egui = egui::Context::default();
         egui.set_visuals(themes::visuals(&self.config.theme));
+        egui.all_styles_mut(themes::apply_scale);
         let egui_state = egui_winit::State::new(
             egui.clone(),
             egui::ViewportId::ROOT,

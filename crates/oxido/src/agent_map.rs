@@ -4,6 +4,7 @@
 use crate::agents::{self, Feed, Run, Status};
 use crate::config::{Rgb, Theme};
 use crate::sidebar::tokens;
+use crate::themes::scale::{FIGURE, RADIUS, S1, S2, S3, SMALL, TEXT};
 use egui::{Align2, Color32, CornerRadius, FontId, Rect, RichText, Sense, Stroke, StrokeKind, pos2, vec2};
 use std::time::Duration;
 
@@ -67,8 +68,8 @@ impl AgentMap {
                 egui::Frame::window(&ctx.global_style())
                     .fill(mix(bg, fg, 0.03))
                     .stroke(Stroke::new(1.0, mix(bg, fg, 0.14)))
-                    .corner_radius(12.0)
-                    .inner_margin(egui::Margin::symmetric(22, 16)),
+                    .corner_radius(RADIUS * 2.0)
+                    .inner_margin(egui::Margin::symmetric((S3 * 2.0) as i8, (S2 * 2.0) as i8)),
             )
             .show(ctx, |ui| {
                 ui.visuals_mut().override_text_color = Some(fg);
@@ -86,15 +87,15 @@ impl AgentMap {
     fn header(&self, ui: &mut egui::Ui, fg: Color32) -> bool {
         let mut open = true;
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Mapa de agentes").size(15.0).strong().color(fg));
+            ui.label(RichText::new("Mapa de agentes").size(FIGURE).strong().color(fg));
             if !self.title.is_empty() {
-                ui.label(RichText::new(format!("·  {}", self.title)).size(15.0).color(fg.gamma_multiply(0.6)));
+                ui.label(RichText::new(format!("·  {}", self.title)).size(FIGURE).color(fg.gamma_multiply(0.6)));
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 // Una cruz dibujada: las fuentes de egui no garantizan el glifo.
                 let (rect, r) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::click());
                 if r.hovered() {
-                    ui.painter().rect_filled(rect, 6.0, fg.gamma_multiply(0.1));
+                    ui.painter().rect_filled(rect, RADIUS, fg.gamma_multiply(0.1));
                 }
                 let c = rect.center();
                 let stroke = Stroke::new(1.5, fg.gamma_multiply(if r.hovered() { 0.9 } else { 0.5 }));
@@ -104,7 +105,7 @@ impl AgentMap {
                 open = !r.on_hover_text("Cerrar (Ctrl+Shift+M)").clicked();
             });
         });
-        ui.add_space(10.0);
+        ui.add_space(S3);
         open
     }
 
@@ -113,32 +114,32 @@ impl AgentMap {
         let weak = fg.gamma_multiply(0.55);
         if self.runs.is_empty() {
             let text = if self.loaded { "No hay transcripts de esta sesión." } else { "Leyendo los transcripts…" };
-            ui.centered_and_justified(|ui| ui.label(RichText::new(text).color(weak).size(14.0)));
+            ui.centered_and_justified(|ui| ui.label(RichText::new(text).color(weak).size(TEXT)));
             return;
         }
         let s = &self.summary;
-        ui.add_space(6.0);
+        ui.add_space(S2);
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 40.0;
+            ui.spacing_mut().item_spacing.x = S3 * 3.0;
             stat(ui, &s.agents.to_string(), if s.agents == 1 { "subagente" } else { "subagentes" }, fg, weak);
             stat(ui, &tokens(s.tokens), "tokens", fg, weak);
             stat(ui, &duration_text(s.span_ms), "duración", fg, weak);
             stat(ui, &s.max_concurrent.to_string(), "a la vez como máximo", fg, weak);
         });
-        ui.add_space(10.0);
+        ui.add_space(S3);
         ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 16.0;
+            ui.spacing_mut().item_spacing.x = S2 * 2.0;
             for (kind, n) in &s.kinds {
                 let (r, _) = ui.allocate_exact_size(vec2(10.0, 14.0), Sense::hover());
                 ui.painter().circle_filled(r.center(), 4.5, kind_color(theme, kind));
-                ui.add_space(-12.0);
-                ui.label(RichText::new(format!("{kind}  {n}")).size(12.0).color(weak));
+                ui.add_space(-S3);
+                ui.label(RichText::new(format!("{kind}  {n}")).size(SMALL).color(weak));
             }
         });
-        ui.add_space(12.0);
+        ui.add_space(S3);
         let line = ui.available_rect_before_wrap();
         ui.painter().hline(line.x_range(), line.top(), Stroke::new(1.0, fg.gamma_multiply(0.1)));
-        ui.add_space(8.0);
+        ui.add_space(S2);
         self.timeline(ui, theme);
     }
 
@@ -161,7 +162,7 @@ impl AgentMap {
         let fmt = if t1 - t0 > 86_400_000 { "%d/%m %H:%M" } else if step < 60_000 { "%H:%M:%S" } else { "%H:%M" };
         for &t in &marks {
             let label = chrono::DateTime::from_timestamp_millis(t).map(|d| d.with_timezone(&chrono::Local).format(fmt).to_string());
-            ui.painter().text(pos2(x_of(t), axis.center().y), Align2::CENTER_CENTER, label.unwrap_or_default(), FontId::proportional(11.0), fg.gamma_multiply(0.5));
+            ui.painter().text(pos2(x_of(t), axis.center().y), Align2::CENTER_CENTER, label.unwrap_or_default(), FontId::proportional(SMALL), fg.gamma_multiply(0.5));
         }
 
         let breath = if self.summary.working { 0.5 + 0.5 * (ui.input(|i| i.time) * std::f64::consts::PI).sin() as f32 } else { 0.0 };
@@ -194,9 +195,9 @@ impl AgentMap {
                 let response = ui.interact(lane(i), ui.scope_id().with(("agente", i)), Sense::hover());
                 let hovered = response.hovered();
                 if hovered {
-                    painter.rect_filled(lane(i), 6.0, fg.gamma_multiply(0.04));
+                    painter.rect_filled(lane(i), RADIUS, fg.gamma_multiply(0.04));
                 }
-                let round = CornerRadius::same(7);
+                let round = CornerRadius::same((RADIUS * 2.0) as u8);
                 let text_on_bar = match r.status {
                     Status::Idle if r.parent.is_some() => {
                         painter.rect_filled(rect, round, c.gamma_multiply(0.22));
@@ -210,7 +211,7 @@ impl AgentMap {
                 };
                 if r.status == Status::Working {
                     let ring = Stroke::new(2.0, c.gamma_multiply(0.25 + 0.75 * breath));
-                    painter.rect_stroke(rect.expand(3.0), CornerRadius::same(10), ring, StrokeKind::Inside);
+                    painter.rect_stroke(rect.expand(3.0), CornerRadius::same((RADIUS * 3.0) as u8), ring, StrokeKind::Inside);
                 }
                 label(&painter, rect, &lane_text(r, &self.title), text_on_bar, fg, area.right());
                 if let Some(p) = response.hover_pos() {
@@ -227,8 +228,8 @@ impl AgentMap {
                             egui::Frame::new()
                                 .fill(mix(bg, fg, 0.07))
                                 .stroke(Stroke::new(1.0, mix(bg, fg, 0.18)))
-                                .corner_radius(10.0)
-                                .inner_margin(14.0)
+                                .corner_radius(RADIUS * 2.0)
+                                .inner_margin(S3 as i8)
                                 .shadow(ui.visuals().popup_shadow)
                                 .show(ui, |ui| card(ui, r, c, theme));
                         });
@@ -295,9 +296,9 @@ fn lane_text(r: &Run, title: &str) -> String {
 
 /// Etiqueta dentro de la barra si cabe; si no, a su derecha, o a su izquierda cerca del borde.
 fn label(painter: &egui::Painter, bar: Rect, text: &str, on_bar: Color32, outside: Color32, right_edge: f32) {
-    let font = FontId::proportional(12.5);
+    let font = FontId::proportional(SMALL);
     let full = painter.layout_no_wrap(text.to_string(), font.clone(), on_bar);
-    let pad = 10.0;
+    let pad = S2;
     if full.size().x + 2.0 * pad <= bar.width() {
         painter.galley(pos2(bar.min.x + pad, bar.center().y - full.size().y / 2.0), full, on_bar);
         return;
@@ -314,15 +315,15 @@ fn label(painter: &egui::Painter, bar: Rect, text: &str, on_bar: Color32, outsid
     }
     let g = painter.layout_no_wrap(text.to_string(), font, outside.gamma_multiply(0.85));
     let y = bar.center().y - g.size().y / 2.0;
-    let x = if bar.max.x + 8.0 + g.size().x <= right_edge { bar.max.x + 8.0 } else { bar.min.x - 8.0 - g.size().x };
+    let x = if bar.max.x + S2 + g.size().x <= right_edge { bar.max.x + S2 } else { bar.min.x - S2 - g.size().x };
     painter.galley(pos2(x, y), g, outside);
 }
 
 fn stat(ui: &mut egui::Ui, value: &str, label: &str, fg: Color32, weak: Color32) {
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
-        ui.label(RichText::new(value).size(24.0).strong().color(fg));
-        ui.label(RichText::new(label).size(11.5).color(weak));
+        ui.label(RichText::new(value).size(FIGURE).strong().color(fg));
+        ui.label(RichText::new(label).size(SMALL).color(weak));
     });
 }
 
@@ -350,25 +351,25 @@ fn card(ui: &mut egui::Ui, r: &Run, color: Color32, theme: &Theme) {
                 Status::Done => weak,
                 Status::Idle => rgb(theme.ansi[3]),
             };
-            ui.label(RichText::new(status_text(r.status)).size(11.5).color(c));
+            ui.label(RichText::new(status_text(r.status)).size(SMALL).color(c));
         });
     });
     if !r.description.is_empty() {
-        ui.label(RichText::new(&r.description).size(13.0).color(fg));
+        ui.label(RichText::new(&r.description).size(TEXT).color(fg));
     }
     if !r.task.is_empty() {
-        ui.add_space(6.0);
-        ui.label(RichText::new("ENCARGO").size(10.0).color(weak));
+        ui.add_space(S2);
+        ui.label(RichText::new("ENCARGO").size(SMALL).color(weak));
         let task: String = r.task.chars().take(320).collect();
         let more = if r.task.chars().count() > 320 { "…" } else { "" };
-        ui.label(RichText::new(format!("{}{more}", task.trim())).size(12.0).color(fg.gamma_multiply(0.85)));
+        ui.label(RichText::new(format!("{}{more}", task.trim())).size(SMALL).color(fg.gamma_multiply(0.85)));
     }
-    ui.add_space(8.0);
+    ui.add_space(S2);
     let local = |t: i64| chrono::DateTime::from_timestamp_millis(t).map_or_else(String::new, |d| d.with_timezone(&chrono::Local).format("%H:%M").to_string());
-    egui::Grid::new(("tarjeta", &r.id)).num_columns(2).spacing([16.0, 3.0]).show(ui, |ui| {
+    egui::Grid::new(("tarjeta", &r.id)).num_columns(2).spacing([S2 * 2.0, S1]).show(ui, |ui| {
         let mut row = |k: &str, v: String| {
-            ui.label(RichText::new(k).size(12.0).color(weak));
-            ui.label(RichText::new(v).size(12.0).color(fg));
+            ui.label(RichText::new(k).size(SMALL).color(weak));
+            ui.label(RichText::new(v).size(SMALL).color(fg));
             ui.end_row();
         };
         if !r.model.is_empty() {
