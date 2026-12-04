@@ -844,7 +844,10 @@ impl App {
         let session = p.session_id.as_deref()?;
         let now = SystemTime::now();
         match self.live.status(session, now, now) {
-            Status::Running { .. } => Some(self.palette.claude),
+            Status::Running { .. } => {
+                let agent = self.sidebar.as_ref().and_then(|sb| sb.agent_of(session)).unwrap_or(stats::Agent::Claude);
+                Some(self.palette.agent(agent))
+            }
             Status::Waiting(_) => Some(self.palette.wait),
             _ => None,
         }

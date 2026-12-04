@@ -183,13 +183,16 @@ fn readable(c: Rgb, bg: Rgb, toward: Rgb, min: f64) -> Rgb {
 pub fn palette(t: &Theme) -> Palette {
     let (bg, fg) = (t.background, t.foreground);
     let bar = mix(bg, fg, 0.04);
-    let text = |c: Rgb| c32(readable(c, bar, fg, 4.5));
+    // Los acentos se oscurecen hacia negro en los temas claros y se aclaran hacia el texto en los oscuros:
+    // así conservan el tono. Mezclar hacia el texto gris de un tema claro dejaba todos los colores iguales.
+    let toward = if is_light(t) { [0, 0, 0] } else { fg };
+    let text = |c: Rgb| c32(readable(c, bar, toward, 4.5));
     Palette {
         bar_bg: c32(bar),
         viewer_bg: c32(bg),
         border: c32(mix(bg, fg, 0.18)),
         selection: c32(t.selection_bg),
-        weak: text(mix(bg, fg, 0.55)),
+        weak: c32(readable(mix(bg, fg, 0.55), bar, fg, 4.5)),
         alert: text(t.ansi[1]),
         wait: text(t.ansi[3]),
         ok: text(t.ansi[2]),
@@ -233,7 +236,7 @@ pub fn visuals(t: &Theme) -> egui::Visuals {
     v.faint_bg_color = c32(mix(bg, fg, 0.03));
     v.extreme_bg_color = c32(mix(bg, fg, 0.08));
     v.window_stroke.color = p.border;
-    v.selection.bg_fill = c32(t.selection_bg);
+    v.selection.bg_fill = p.selection;
     v.selection.stroke.color = c32(fg);
     v.hyperlink_color = c32(t.ansi[4]);
     let w = &mut v.widgets;
@@ -296,6 +299,10 @@ mod tests {
         assert_eq!(v.window_corner_radius, egui::CornerRadius::same(RADIUS as u8));
     }
 
+    /// Distancia euclidiana mínima en RGB (0 a 441) entre dos colores de estado. Con 30 todavía se distinguen
+    /// a primera vista (el par más cercano de los ocho temas, `espera`-`ok` en Solarized Light, mide 38).
+    const MIN_DIST: f64 = 30.0;
+
     fn rgb_of(c: egui::Color32) -> Rgb {
         [c.r(), c.g(), c.b()]
     }
@@ -314,6 +321,25 @@ mod tests {
         let mut t = by_name("Catppuccin Latte").unwrap();
         t.ansi[3] = t.background;
         assert!(contrast(rgb_of(palette(&t).wait), mix(t.background, t.foreground, 0.04)) >= 4.5, "[theme] con el amarillo igual que el fondo");
+    }
+
+    #[test]
+    fn colores_de_estado_distinguibles_en_los_ocho_temas() {
+        for n in NAMES {
+            let p = palette(&by_name(n).unwrap());
+            let all = [("espera", p.wait), ("ok", p.ok), ("aviso", p.alert), ("claude", p.claude), ("codex", p.codex)];
+            for (i, (a, ca)) in all.iter().enumerate() {
+                for (b, cb) in &all[i + 1..] {
+                    // Verde con verde y rojo con naranja son parecidos por diseño: `ok` y `codex` son verdes,
+                    // `aviso` y `claude` son rojo y naranja. Nunca aparecen juntos como único dato de un estado.
+                    if matches!((*a, *b), ("ok", "codex") | ("aviso", "claude")) {
+                        continue;
+                    }
+                    let d = ((0..3).map(|k| (rgb_of(*ca)[k] as f64 - rgb_of(*cb)[k] as f64).powi(2)).sum::<f64>()).sqrt();
+                    assert!(d >= MIN_DIST, "{n}: {a} y {b} se parecen ({d:.0})");
+                }
+            }
+        }
     }
 
     #[test]

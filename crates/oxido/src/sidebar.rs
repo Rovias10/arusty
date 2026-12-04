@@ -237,6 +237,11 @@ impl Sidebar {
         self.sessions.iter().find(|s| s.id == id).map(|s| shown_title(s, &self.aliases))
     }
 
+    /// Agente de la sesión `id`, si la barra la conoce.
+    pub fn agent_of(&self, id: &str) -> Option<Agent> {
+        self.sessions.iter().find(|s| s.id == id).map(|s| s.agent)
+    }
+
     fn set_alias(&mut self, id: &str, alias: &str) {
         if let Some(store) = &self.store {
             store.set_alias(id, alias);
