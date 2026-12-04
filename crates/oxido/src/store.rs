@@ -86,7 +86,7 @@ impl Store {
         self.exec("DELETE FROM shown_projects", []);
     }
 
-    /// Ajuste guardado con el menú «Apariencia»: `theme`, `font_family` o `font_size`.
+    /// Ajuste guardado: `theme`, `font_family` y `font_size` (menú «Apariencia»), `account` y `usage_open` (barra lateral).
     pub fn get_setting(&self, key: &str) -> Option<String> {
         self.db.query_row("SELECT value FROM settings WHERE key = ?1", params![key], |r| r.get(0)).optional().ok().flatten()
     }
@@ -120,6 +120,15 @@ impl Store {
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn ajustes_sobreviven_al_reabrir() {
+        let path = std::env::temp_dir().join(format!("oxido-ajustes-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        Store::open(&path).unwrap().set_setting("usage_open", "1");
+        assert_eq!(Store::open(&path).unwrap().get_setting("usage_open").as_deref(), Some("1"));
+        let _ = std::fs::remove_file(&path);
+    }
 
     #[test]
     fn store_archiva_y_desarchiva() {

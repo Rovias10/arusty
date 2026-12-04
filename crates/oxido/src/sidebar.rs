@@ -177,6 +177,7 @@ impl Sidebar {
         });
         let store = Store::open(&db).map_err(|e| eprintln!("aviso: no se podrá archivar: {e}")).ok();
         let default_account = store.as_ref().and_then(|st| st.get_setting("account")).and_then(|v| v.parse().ok());
+        let usage_open = store.as_ref().and_then(|st| st.get_setting("usage_open")).as_deref() == Some("1");
         let archived = store.as_ref().map(Store::archived).unwrap_or_default();
         let shown = store.as_ref().map(Store::shown_projects).unwrap_or_default();
         let aliases = store.as_ref().map(Store::aliases).unwrap_or_default();
@@ -201,7 +202,7 @@ impl Sidebar {
             usage_rx,
             usage_ctl,
             default_account,
-            usage_open: true,
+            usage_open,
             new_menu: false,
             folder: String::new(),
             selected_cwd: None,
@@ -482,13 +483,17 @@ impl Sidebar {
         if claude.is_none() && codex.is_none() && accounts.is_none() {
             return None;
         }
-        if self.header_ui(ui, "Cuenta y uso", 0, self.usage_open, pal).clicked() {
+        let now = SystemTime::now();
+        let header = if self.usage_open { self.header_ui(ui, "Cuenta y uso", 0, true, pal) } else { self.usage_line(ui, now, pal) };
+        if header.clicked() {
             self.usage_open = !self.usage_open;
+            if let Some(store) = &self.store {
+                store.set_setting("usage_open", if self.usage_open { "1" } else { "0" });
+            }
         }
         if !self.usage_open {
             return None;
         }
-        let now = SystemTime::now();
         let mut action = None;
         match &accounts {
             Some(list) => {
@@ -509,6 +514,45 @@ impl Sidebar {
         }
         ui.separator();
         action
+    }
+
+    /// «Cuenta y uso» plegado: una línea de `HEADER_H` con la flecha, el nombre y dos barras (5 h y semanal)
+    /// con su porcentaje. Entera responde al clic.
+    fn usage_line(&self, ui: &mut egui::Ui, now: SystemTime, pal: &Palette) -> egui::Response {
+        let account = self.usage.accounts.as_deref().filter(|a| !a.is_empty()).and_then(|list| {
+            let for_new = list.iter().find(|a| self.default_account == Some(a.number));
+            for_new.or_else(|| list.iter().find(|a| a.active)).or(list.first())
+        });
+        let (name, color, limits): (&str, _, &[crate::usage::Limit]) = match (account, &self.usage.claude, &self.usage.codex) {
+            (Some(a), _, _) => (a.short(), pal.agent(Agent::Claude), &a.limits),
+            (None, Some(u), _) => ("Claude", pal.agent(Agent::Claude), &u.limits),
+            (None, None, Some(u)) => ("Codex", pal.agent(Agent::Codex), &u.limits),
+            (None, None, None) => ("", pal.weak, &[]),
+        };
+        let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), HEADER_H), egui::Sense::click());
+        arrow(ui, egui::pos2(rect.min.x + S2, rect.center().y), false);
+        let font = egui::FontId::proportional(SMALL);
+        let mut job = egui::text::LayoutJob::simple_singleline(name.to_string(), font.clone(), color);
+        job.wrap = egui::text::TextWrapping { max_width: rect.width() * 0.3, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+        let galley = ui.painter().layout_job(job);
+        let x = rect.min.x + S2 * 2.0;
+        let name_end = x + galley.size().x;
+        ui.painter().galley(egui::pos2(x, rect.center().y - galley.size().y / 2.0), galley, color);
+        // El resto del ancho se reparte entre las dos barras; cada una lleva su porcentaje a la derecha.
+        let pct_w = ui.painter().layout_no_wrap("100 %".into(), font.clone(), pal.weak).size().x;
+        let (five, week) = crate::usage::summary_limits(limits);
+        let slot = (rect.max.x - S1 - name_end - S2) / 2.0;
+        for (i, l) in [five, week].into_iter().enumerate() {
+            let left = name_end + S2 + slot * i as f32;
+            let Some(l) = l else { continue };
+            let bar_rect = egui::Rect::from_center_size(
+                egui::pos2(left + (slot - S1 - pct_w) / 2.0, rect.center().y),
+                egui::vec2(slot - S1 - pct_w, S1),
+            );
+            paint_bar(ui.painter(), bar_rect, l, now, pal, ui.visuals().widgets.inactive.bg_fill);
+            ui.painter().text(egui::pos2(left + slot - S1, rect.center().y), egui::Align2::RIGHT_CENTER, limit_percent(l, now), font.clone(), pal.weak);
+        }
+        response
     }
 
     /// Una cuenta de `cswap`: nombre con su menú, plan, marcas y límites.
@@ -574,13 +618,7 @@ impl Sidebar {
     /// Clic: plegar o desplegar. egui no tiene versalitas; mayúsculas en letra pequeña es la aproximación.
     fn header_ui(&self, ui: &mut egui::Ui, label: &str, n: usize, open: bool, pal: &Palette) -> egui::Response {
         let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), HEADER_H), egui::Sense::click());
-        let c = egui::pos2(rect.min.x + S2, rect.center().y);
-        let points = if open {
-            vec![c + egui::vec2(-4.0, -2.0), c + egui::vec2(4.0, -2.0), c + egui::vec2(0.0, 3.0)]
-        } else {
-            vec![c + egui::vec2(-2.0, -4.0), c + egui::vec2(3.0, 0.0), c + egui::vec2(-2.0, 4.0)]
-        };
-        ui.painter().add(egui::Shape::convex_polygon(points, ui.visuals().text_color(), egui::Stroke::NONE));
+        arrow(ui, egui::pos2(rect.min.x + S2, rect.center().y), open);
         let font = egui::FontId::proportional(SMALL);
         let galley = ui.painter().layout_no_wrap(label.to_uppercase(), font.clone(), pal.weak);
         let text_pos = egui::pos2(rect.min.x + S2 * 2.0, rect.center().y - galley.size().y / 2.0);
@@ -846,6 +884,34 @@ impl Sidebar {
     }
 }
 
+/// Flecha de plegado centrada en `c`: hacia abajo si `open`, hacia la derecha si no.
+fn arrow(ui: &egui::Ui, c: egui::Pos2, open: bool) {
+    let points = if open {
+        vec![c + egui::vec2(-4.0, -2.0), c + egui::vec2(4.0, -2.0), c + egui::vec2(0.0, 3.0)]
+    } else {
+        vec![c + egui::vec2(-2.0, -4.0), c + egui::vec2(3.0, 0.0), c + egui::vec2(-2.0, 4.0)]
+    };
+    ui.painter().add(egui::Shape::convex_polygon(points, ui.visuals().text_color(), egui::Stroke::NONE));
+}
+
+/// Color de un límite según su porcentaje: rojo desde 85, ámbar desde 60 y verde por debajo.
+fn gravity(percent: f32, pal: &Palette) -> egui::Color32 {
+    match percent {
+        x if x >= 85.0 => pal.alert,
+        x if x >= 60.0 => pal.wait,
+        _ => pal.ok,
+    }
+}
+
+/// Barra de un límite en `rect`: fondo `track` y relleno por gravedad. Sin relleno si la ventana ya se reinició.
+fn paint_bar(p: &egui::Painter, rect: egui::Rect, l: &crate::usage::Limit, now: SystemTime, pal: &Palette, track: egui::Color32) {
+    p.rect_filled(rect, RADIUS / 2.0, track);
+    let w = rect.width() * (l.percent / 100.0).clamp(0.0, 1.0);
+    if w > 0.0 && !expired(l, now) {
+        p.rect_filled(egui::Rect::from_min_size(rect.min, egui::vec2(w.min(rect.width()).max(rect.height()), rect.height())), RADIUS / 2.0, gravity(l.percent, pal));
+    }
+}
+
 fn expired(l: &crate::usage::Limit, now: SystemTime) -> bool {
     l.resets_at.is_some_and(|t| t <= now)
 }
@@ -894,17 +960,7 @@ fn limit_ui(ui: &mut egui::Ui, l: &crate::usage::Limit, now: SystemTime, pal: &P
         })
         .response;
     let (rect, bar) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 5.0), egui::Sense::hover());
-    let p = ui.painter();
-    p.rect_filled(rect, RADIUS / 2.0, ui.visuals().widgets.inactive.bg_fill);
-    let fill = match l.percent {
-        x if x >= 85.0 => pal.alert,
-        x if x >= 60.0 => pal.wait,
-        _ => pal.ok,
-    };
-    let w = rect.width() * (l.percent / 100.0).clamp(0.0, 1.0);
-    if w > 0.0 && !expired(l, now) {
-        p.rect_filled(egui::Rect::from_min_size(rect.min, egui::vec2(w.max(5.0), rect.height())), RADIUS / 2.0, fill);
-    }
+    paint_bar(ui.painter(), rect, l, now, pal, ui.visuals().widgets.inactive.bg_fill);
     let reset = limit_reset(l, now);
     if !reset.is_empty() {
         row.on_hover_text(&reset);
@@ -1153,6 +1209,14 @@ mod tests {
 
     fn named(id: &str, title: &str, project: &str) -> Session {
         Session { id: id.into(), ..session(title, project) }
+    }
+
+    #[test]
+    fn color_por_gravedad() {
+        let p = crate::themes::palette(&crate::config::Theme::default());
+        assert_eq!(gravity(85.0, &p), p.alert);
+        assert_eq!(gravity(60.0, &p), p.wait);
+        assert_eq!(gravity(59.9, &p), p.ok);
     }
 
     #[test]

@@ -38,10 +38,10 @@ fn limits(usage: &Value) -> Vec<Limit> {
     let limit = |label: String, w: &Value| Limit { label, percent: w["pct"].as_f64().unwrap_or(0.0) as f32, resets_at: time(&w["resetsAt"]) };
     let mut out = vec![];
     if usage["fiveHour"].is_object() {
-        out.push(limit("Sesión (5 h)".into(), &usage["fiveHour"]));
+        out.push(limit(crate::usage::SESSION_5H.into(), &usage["fiveHour"]));
     }
     if usage["sevenDay"].is_object() {
-        out.push(limit("Semanal (7 días)".into(), &usage["sevenDay"]));
+        out.push(limit(crate::usage::WEEKLY.into(), &usage["sevenDay"]));
     }
     for s in usage["scoped"].as_array().into_iter().flatten() {
         out.push(limit(format!("{} (7 días)", s["name"].as_str().unwrap_or("?")), s));

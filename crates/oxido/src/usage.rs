@@ -5,6 +5,9 @@ use serde_json::Value;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
+pub const SESSION_5H: &str = "Sesión (5 h)";
+pub const WEEKLY: &str = "Semanal (7 días)";
+
 /// Un límite del plan: «Sesión (5 h)», «Semanal (7 días)», «Fable (7 días)»…
 #[derive(Clone, Debug, PartialEq)]
 pub struct Limit {
@@ -48,8 +51,8 @@ pub fn parse_claude(json: &str) -> Option<PlanUsage> {
             .iter()
             .map(|l| {
                 let label = match l["kind"].as_str().unwrap_or("") {
-                    "session" => "Sesión (5 h)".to_string(),
-                    "weekly_all" => "Semanal (7 días)".to_string(),
+                    "session" => SESSION_5H.to_string(),
+                    "weekly_all" => WEEKLY.to_string(),
                     kind => match l["scope"]["model"]["display_name"].as_str() {
                         Some(model) => format!("{model} (7 días)"),
                         None => kind.replace('_', " "),
@@ -59,7 +62,7 @@ pub fn parse_claude(json: &str) -> Option<PlanUsage> {
             })
             .collect(),
         // Versiones anteriores de Claude Code solo traen `five_hour` y `seven_day`.
-        None => [("five_hour", "Sesión (5 h)"), ("seven_day", "Semanal (7 días)")]
+        None => [("five_hour", SESSION_5H), ("seven_day", WEEKLY)]
             .into_iter()
             .filter(|(k, _)| u[*k].is_object())
             .map(|(k, label)| Limit {
@@ -86,8 +89,8 @@ pub fn read_claude(path: &Path) -> Option<PlanUsage> {
 pub fn from_codex(rl: &stats::RateLimits) -> PlanUsage {
     let window = |w: &stats::Window| Limit {
         label: match w.window_minutes {
-            300 => "Sesión (5 h)".into(),
-            10080 => "Semanal (7 días)".into(),
+            300 => SESSION_5H.into(),
+            10080 => WEEKLY.into(),
             m => format!("{m} min"),
         },
         percent: w.used_percent as f32,
@@ -99,6 +102,11 @@ pub fn from_codex(rl: &stats::RateLimits) -> PlanUsage {
         email: None,
         limits: [&rl.primary, &rl.secondary].into_iter().flatten().map(window).collect(),
     }
+}
+
+/// Los límites que enseña «Cuenta y uso» plegado: el de 5 h y el semanal, en ese orden.
+pub fn summary_limits(limits: &[Limit]) -> (Option<&Limit>, Option<&Limit>) {
+    (limits.iter().find(|l| l.label == SESSION_5H), limits.iter().find(|l| l.label == WEEKLY))
 }
 
 /// Límites de Codex del rollout más reciente que los tenga. Los de subagentes no traen `rate_limits`,
@@ -137,6 +145,15 @@ mod tests {
         }
       }
     }"#;
+
+    #[test]
+    fn limites_del_resumen() {
+        let l = |label: &str, percent| Limit { label: label.into(), percent, resets_at: None };
+        let list = [l("Fable (7 días)", 1.0), l(WEEKLY, 71.0), l(SESSION_5H, 36.0)];
+        let (five, week) = summary_limits(&list);
+        assert_eq!((five.map(|x| x.percent), week.map(|x| x.percent)), (Some(36.0), Some(71.0)));
+        assert_eq!(summary_limits(&[]), (None, None));
+    }
 
     #[test]
     fn lee_limites_de_claude() {
