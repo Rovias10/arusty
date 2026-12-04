@@ -837,20 +837,18 @@ impl App {
         }
     }
 
-    /// Color del punto de estado de una pestaña: corriendo (color del agente), esperando (ámbar) o nada.
-    fn tab_status_color(&self, tab: &Tab) -> Option<Color32> {
-        use crate::live::Status;
-        let p = self.panes.get(&tab.focus)?;
-        let session = p.session_id.as_deref()?;
+    /// Resumen del estado de los paneles de una pestaña con sesión, el del foco primero (`live::tab_dot`).
+    fn tab_dot(&self, tab: &Tab) -> Option<crate::live::TabDot> {
         let now = SystemTime::now();
-        match self.live.status(session, now, now) {
-            Status::Running { .. } => {
-                let agent = self.sidebar.as_ref().and_then(|sb| sb.agent_of(session)).unwrap_or(stats::Agent::Claude);
-                Some(self.palette.agent(agent))
-            }
-            Status::Waiting(_) => Some(self.palette.wait),
-            _ => None,
-        }
+        let panes: Vec<_> = std::iter::once(tab.focus)
+            .chain(tab.panes().into_iter().filter(|p| *p != tab.focus))
+            .filter_map(|id| {
+                let session = self.panes.get(&id)?.session_id.as_deref()?;
+                let agent = self.sidebar.as_ref().and_then(|sb| sb.agent_of(session)).unwrap_or(Agent::Claude);
+                Some((agent, self.live.status(session, now, now)))
+            })
+            .collect();
+        crate::live::tab_dot(&panes)
     }
 
     /// Da el foco al panel que ejecuta la sesión `id`. Devuelve `false` si no hay ninguno.
@@ -1019,11 +1017,23 @@ impl App {
                     (theme.inactive_tab_bg, theme.inactive_tab_fg)
                 };
                 let text = egui::RichText::new(cut(&self.tab_title(tab), 28)).color(color(fg));
-                let r = ui.add(egui::Button::new(text).fill(color(bg)).corner_radius(RADIUS));
-                // Punto de estado de la sesión del panel con foco, dentro de la pestaña a la izquierda.
-                if let Some(dot) = self.tab_status_color(tab) {
-                    ui.painter().circle_filled(egui::pos2(r.rect.min.x + 1.0, r.rect.min.y + 1.0), 3.5, dot);
+                let dot_id = egui::IdSalt::new("punto");
+                let r = egui::Button::new((egui::Atom::custom(dot_id, egui::vec2(S2, S2)), text))
+                    .fill(color(bg))
+                    .corner_radius(RADIUS)
+                    .atom_ui(ui);
+                // Punto de estado de todos los paneles de la pestaña, dentro de ella a la izquierda del texto.
+                if let (Some(dot), Some(rect)) = (self.tab_dot(tab), r.rect(dot_id)) {
+                    let c = match dot {
+                        crate::live::TabDot::Waiting => self.palette.wait,
+                        crate::live::TabDot::Running(a) => {
+                            ui.ctx().request_repaint_after(Duration::from_millis(500));
+                            self.palette.agent(a).gamma_multiply(themes::pulse(ui.input(|i| i.time)))
+                        }
+                    };
+                    ui.painter().circle_filled(rect.center(), S2 / 2.0, c);
                 }
+                let r = r.response;
                 if r.clicked() {
                     select = Some(i);
                 }

@@ -287,6 +287,22 @@ pub enum Status {
     NoData,
 }
 
+/// Punto de una pestaña: resume el estado de todos sus paneles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TabDot {
+    Waiting,
+    Running(Agent),
+}
+
+/// Estado de una pestaña a partir de sus paneles con sesión (el del foco primero).
+/// Si alguno espera, `Waiting`; si no, `Running` con el agente del primero que corre; si no, nada.
+pub fn tab_dot(panes: &[(Agent, Status)]) -> Option<TabDot> {
+    if panes.iter().any(|(_, s)| matches!(s, Status::Waiting(_))) {
+        return Some(TabDot::Waiting);
+    }
+    panes.iter().find(|(_, s)| matches!(s, Status::Running { .. })).map(|(a, _)| TabDot::Running(*a))
+}
+
 /// Texto corto del estado para el registro de `OXIDO_DEBUG_LIVE` y para las pruebas.
 pub fn label(s: &Status) -> String {
     match s {
@@ -587,6 +603,17 @@ pub fn interrupted(tail: &str) -> bool {
 mod tests {
     use super::*;
     use stats::Agent;
+
+    #[test]
+    fn punto_de_pestana_resume_paneles() {
+        use stats::Agent::{Claude, Codex};
+        let run = || Status::Running { action: None };
+        assert_eq!(tab_dot(&[]), None);
+        assert_eq!(tab_dot(&[(Claude, Status::Closed), (Codex, Status::NoData)]), None);
+        assert_eq!(tab_dot(&[(Codex, run()), (Claude, run())]), Some(TabDot::Running(Codex)), "el primero que corre");
+        assert_eq!(tab_dot(&[(Claude, run()), (Claude, Status::Waiting(WaitReason::Permission("Bash".into())))]), Some(TabDot::Waiting));
+        assert_eq!(tab_dot(&[(Claude, Status::Waiting(WaitReason::YourTurn))]), Some(TabDot::Waiting));
+    }
 
     fn ev(agent: Agent, json: &str) -> Option<HookEvent> {
         parse_hook(agent, json, Some(42), 1_000)
