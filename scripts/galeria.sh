@@ -127,7 +127,7 @@ captura() {
     sleep 0.1
   done
   if [ -S "$RT/oxido.sock" ]; then
-    falso g-permiso '"PreToolUse","tool_name":"Bash"' '"Notification","notification_type":"permission_prompt","message":"Claude needs your permission"'
+    falso g-permiso '"PreToolUse","tool_name":"Bash"' '"Notification","notification_type":"permission_prompt","message":"Claude needs your permission to use Bash"'
     falso g-turno '"Stop"'
     sleep 0.5
   else
