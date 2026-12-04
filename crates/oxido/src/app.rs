@@ -8,10 +8,11 @@ use crate::layout::{self, Dir, PaneId, Tab};
 use crate::links;
 use crate::pane::{Pane, PaneEvent};
 use crate::render::{TermCallback, TermResources};
+use crate::search::{self, Search};
 use crate::sessions::{self, Session};
 use crate::sidebar::{self, Sidebar, SidebarAction};
 use crate::store::Store;
-use crate::themes::{self, scale::{RADIUS, S1, S2}};
+use crate::themes::{self, scale::{RADIUS, S1, S2, SMALL}};
 use crate::viewer::{Viewer, ViewerAction};
 use stats::Agent;
 use alacritty_terminal::grid::Scroll;
@@ -126,6 +127,11 @@ pub struct App {
     /// así no se vuelven a cargar las sintaxis.
     viewer: Option<Viewer>,
     visor_visible: bool,
+    /// Búsqueda en el historial de un panel (`Ctrl+Shift+F`); `None` con la barra cerrada, y entonces no cuesta nada.
+    search: Option<Search>,
+    /// Depuración: `OXIDO_BUSCAR=<texto>` abre la búsqueda con ese texto 1,5 s después de arrancar
+    /// (cuando el panel ya tiene salida).
+    debug_search: Option<(Instant, String)>,
     /// Esta instancia creó `oxido.sock` (ver `listen_hooks`) y lo borra al cerrarse.
     hook_socket: bool,
 }
@@ -210,6 +216,8 @@ pub fn run(mut config: Config, first_command: Vec<String>, db: PathBuf) -> Resul
             live.debug = std::env::var_os("OXIDO_DEBUG_LIVE").is_some();
             live
         },
+        search: None,
+        debug_search: None,
         next_live_check: Instant::now(),
         tail_tx: None,
         notified: HashMap::new(),
@@ -316,6 +324,9 @@ impl App {
             return;
         }
         self.sizes.remove(&id);
+        if self.search.as_ref().is_some_and(|s| s.pane == id) {
+            self.search = None;
+        }
         if let Some(i) = self.tabs.iter().position(|t| t.panes().contains(&id))
             && self.tabs[i].close(id)
         {
@@ -579,7 +590,14 @@ impl App {
             // Las rellenan las tareas siguientes de la fase 3; mientras tanto consumen la tecla.
             Action::NextWaiting => self.focus_next_waiting(),
             Action::Palette => {}       // tarea de la paleta de órdenes
-            Action::SearchHistory => {} // tarea de la búsqueda en el historial
+            Action::SearchHistory => {
+                if let Some(id) = self.focused_id() {
+                    match self.search.as_mut().filter(|s| s.pane == id) {
+                        Some(s) => s.want_focus = true,
+                        None => self.search = Some(Search::new(id)),
+                    }
+                }
+            }
             Action::Maximize => {
                 if let Some(t) = self.tabs.get_mut(self.active) {
                     t.toggle_zoom();
@@ -592,6 +610,9 @@ impl App {
     /// Quita un panel ya soltado de su pestaña, y la pestaña si queda vacía.
     fn forget_pane(&mut self, id: PaneId) {
         self.sizes.remove(&id);
+        if self.search.as_ref().is_some_and(|s| s.pane == id) {
+            self.search = None;
+        }
         if let Some(i) = self.tabs.iter().position(|t| t.panes().contains(&id))
             && self.tabs[i].close(id)
         {
@@ -1168,6 +1189,7 @@ impl App {
             }
         }
         self.stage_ms[2] = crate::profile::ms(t);
+        self.search_bar(ui.ctx());
     }
 
     fn paint_tab(&mut self, ui: &mut egui::Ui, area: Rect) {
@@ -1193,7 +1215,12 @@ impl App {
             }
             let snap = Arc::new(grid::snapshot(&pane.term.lock(), &self.config.theme));
             let painter = ui.painter_at(rect);
+            // Solo con la barra abierta: coincidencias de las filas visibles de este panel.
+            let hits = self.search.as_mut().filter(|s| s.pane == *id).map(|s| s.visible(&pane.term.lock()));
             self.paint_cells(&painter, rect, &snap, (cw, ch));
+            if let Some((all, current)) = &hits {
+                self.paint_hits(&painter, rect, all, *current, (cw, ch));
+            }
             painter.add(egui_wgpu::Callback::new_paint_callback(
                 rect,
                 TermCallback {
@@ -1262,6 +1289,92 @@ impl App {
                 let r = cell_rect(row as u16, c.col, if c.wide { 2 } else { 1 });
                 painter.hline(r.x_range(), r.max.y - 1.0, Stroke::new(1.0, color(c.fg)));
             }
+        }
+    }
+
+    /// Coincidencias de la búsqueda: relleno con el color de la selección y, en la actual, un borde de 1 px.
+    fn paint_hits(&self, painter: &egui::Painter, rect: Rect, all: &[search::Span], current: Option<search::Span>, (cw, ch): (f32, f32)) {
+        let span = |(row, first, last): search::Span| {
+            Rect::from_min_size(
+                Pos2::new(rect.min.x + first as f32 * cw, rect.min.y + row as f32 * ch),
+                Vec2::new((last - first + 1) as f32 * cw, ch),
+            )
+        };
+        for &s in all {
+            painter.rect_filled(span(s), 0.0, color(self.config.theme.selection_bg));
+        }
+        if let Some(s) = current {
+            painter.rect_stroke(span(s), 0.0, Stroke::new(1.0, self.palette.wait), StrokeKind::Inside);
+        }
+    }
+
+    /// Barra de búsqueda arriba a la derecha del panel que se busca.
+    fn search_bar(&mut self, ctx: &egui::Context) {
+        let Some(search) = self.search.as_mut() else { return };
+        let Some(pane) = self.panes.get(&search.pane) else {
+            self.search = None;
+            return;
+        };
+        // El panel está en otra pestaña: la barra espera sin pintarse.
+        let Some(&(_, rect)) = self.pane_rects.iter().find(|(id, _)| *id == search.pane) else { return };
+        let id = search::focus_id();
+        // `Esc` con el foco en el campo cierra la barra y no llega al programa (egui se quedó con la tecla).
+        if ctx.memory(|m| m.has_focus(id)) && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            ctx.memory_mut(|m| m.surrender_focus(id));
+            self.search = None;
+            return;
+        }
+        let pal = &self.palette;
+        let (mut changed, mut step) = (false, None);
+        egui::Area::new(egui::Id::unique("busqueda-barra"))
+            .order(egui::Order::Foreground)
+            .pivot(egui::Align2::RIGHT_TOP)
+            .fixed_pos(Pos2::new(rect.max.x - PANE_PAD - S2, rect.min.y + PANE_PAD + S2))
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(pal.bar_bg)
+                    .stroke(Stroke::new(1.0, pal.border))
+                    .corner_radius(RADIUS)
+                    .inner_margin(egui::Margin::same(S1 as i8))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let edit = ui.add(
+                                egui::TextEdit::singleline(&mut search.query)
+                                    .id(id)
+                                    .hint_text("Buscar en el historial")
+                                    .desired_width(220.0),
+                            );
+                            if search.want_focus {
+                                edit.request_focus();
+                                search.want_focus = false;
+                            }
+                            changed = edit.changed();
+                            // Enter quita el foco al campo: se le devuelve para seguir saltando.
+                            if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                step = Some(!ui.input(|i| i.modifiers.shift));
+                                edit.request_focus();
+                            }
+                            let note = if search.error {
+                                Some(("expresión no válida", pal.wait))
+                            } else if !search.query.is_empty() && !search.found() {
+                                Some(("sin resultados", pal.weak))
+                            } else {
+                                None
+                            };
+                            if let Some((text, c)) = note {
+                                ui.label(egui::RichText::new(text).size(SMALL).color(c));
+                            }
+                        });
+                    });
+            });
+        if changed {
+            let query = search.query.clone();
+            search.set_query(&mut pane.term.lock(), &query);
+        } else if let Some(older) = step {
+            search.step(&mut pane.term.lock(), older);
+        }
+        if changed || step.is_some() {
+            ctx.request_repaint();
         }
     }
 
@@ -1618,6 +1731,18 @@ impl ApplicationHandler<UserEvent> for App {
                 self.redraw();
             }
         }
+        if self.debug_search.as_ref().is_some_and(|(at, _)| *at <= now)
+            && let Some((_, query)) = self.debug_search.take()
+            && let Some(id) = self.focused_id()
+        {
+            let mut search = Search::new(id);
+            if let Some(pane) = self.panes.get(&id) {
+                search.set_query(&mut pane.term.lock(), &query);
+            }
+            search.query = query;
+            self.search = Some(search);
+            self.redraw();
+        }
         if self.next_repaint.is_some_and(|t| t <= now) {
             self.next_repaint = None;
             self.redraw();
@@ -1676,6 +1801,12 @@ impl ApplicationHandler<UserEvent> for App {
                 _ => (spec.as_str(), None),
             };
             self.open_viewer(cwd.join(path), line);
+        }
+        // Depuración: `OXIDO_BUSCAR=<texto>` abre la búsqueda con ese texto en el panel con foco.
+        if let Ok(q) = std::env::var("OXIDO_BUSCAR") {
+            let at = Instant::now() + Duration::from_millis(1500);
+            self.debug_search = Some((at, q));
+            self.next_repaint = Some(at);
         }
         // Medición: `OXIDO_BENCH_PANES=n` abre `n` paneles en total, repartidos en dos pestañas.
         let bench: usize = std::env::var("OXIDO_BENCH_PANES").ok().and_then(|n| n.parse().ok()).unwrap_or(0);
@@ -1752,6 +1883,17 @@ impl ApplicationHandler<UserEvent> for App {
             g.egui.memory_mut(|m| m.surrender_focus(crate::viewer::focus_id()));
             g.window.request_redraw();
         }
+        // Con el foco en la barra de búsqueda (o la paleta), `Ctrl+C` la cierra y llega al programa en este
+        // mismo evento (`input::overlay_keeps`).
+        if let WindowEvent::KeyboardInput { event, .. } = &event
+            && event.state == ElementState::Pressed
+            && let Some(id) = overlay_ids().into_iter().find(|id| g.egui.memory(|m| m.has_focus(*id)))
+            && !input::overlay_keeps(&event.logical_key, self.mods)
+        {
+            g.egui.memory_mut(|m| m.surrender_focus(id));
+            self.search = None; // la paleta (tarea 5) cierra la suya aquí
+            g.window.request_redraw();
+        }
         if keyboard && !g.egui.egui_wants_keyboard_input() {
             if let WindowEvent::KeyboardInput { event, .. } = &event
                 && event.state == ElementState::Pressed
@@ -1823,6 +1965,11 @@ impl ApplicationHandler<UserEvent> for App {
             _ => {}
         }
     }
+}
+
+/// Campos de texto de las superposiciones sobre los paneles: la barra de búsqueda y, después, la paleta.
+fn overlay_ids() -> Vec<egui::Id> {
+    vec![search::focus_id()]
 }
 
 /// Copia una textura de la ventana a un PPM (RGB sin comprimir). Solo para `OXIDO_SCREENSHOT`.

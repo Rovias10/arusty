@@ -160,6 +160,14 @@ pub fn viewer_keeps(key: &Key, mods: Mods, selection: bool) -> bool {
     }
 }
 
+/// Con la barra de búsqueda o la paleta enfocadas, las teclas que se quedan en ellas: todas menos
+/// `Ctrl+C` sin `Shift`, que las cierra y llega al programa del panel en el mismo evento (el programa
+/// sigue pudiendo parar con `Ctrl+C`). `Esc` lo trata la barra o la paleta: la cierra y no llega.
+pub fn overlay_keeps(key: &Key, mods: Mods) -> bool {
+    let ctrl_c = mods.ctrl && !mods.shift && !mods.alt && matches!(key, Key::Character(c) if c.eq_ignore_ascii_case("c"));
+    !ctrl_c
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -304,5 +312,13 @@ mod tests {
         assert!(!viewer_keeps(&ch("c"), NONE, true), "una letra va al panel");
         assert!(!viewer_keeps(&ch("d"), CTRL, true));
         assert!(!viewer_keeps(&ch("c"), Mods { alt: true, ..CTRL }, true));
+    }
+
+    #[test]
+    fn ctrl_c_sale_de_la_barra() {
+        assert!(!overlay_keeps(&ch("c"), CTRL), "Ctrl+C va al programa");
+        assert!(overlay_keeps(&ch("c"), Mods { ctrl: true, shift: true, alt: false }));
+        assert!(overlay_keeps(&Key::Named(NamedKey::Escape), NONE), "Esc lo trata la barra: la cierra");
+        assert!(overlay_keeps(&ch("a"), NONE));
     }
 }
