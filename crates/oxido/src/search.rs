@@ -4,7 +4,7 @@
 use crate::layout::PaneId;
 use alacritty_terminal::event::EventListener;
 use alacritty_terminal::grid::Dimensions;
-use alacritty_terminal::index::{Column, Direction, Line, Point};
+use alacritty_terminal::index::{Boundary, Column, Direction, Line, Point};
 use alacritty_terminal::term::Term;
 use alacritty_terminal::term::search::{Match, RegexIter, RegexSearch};
 
@@ -42,6 +42,28 @@ fn anchors(query: &str) -> String {
         out.push(c);
     }
     out
+}
+
+/// Filas que se buscan de una vez al subir por el historial.
+const WINDOW: i32 = 64;
+
+/// Última coincidencia que empieza antes de `before` (sin `before`, la última del historial). Busca por
+/// ventanas de `WINDOW` filas que suben desde ahí y se para en la primera que tiene alguna.
+/// ponytail: una coincidencia de filas partidas que cruza el borde de una ventana puede salir cortada.
+fn last_before<T>(term: &Term<T>, regex: &mut RegexSearch, before: Option<Point>) -> Option<Match> {
+    let (top, last) = (term.topmost_line(), term.last_column());
+    let mut bottom = before.map_or(term.bottommost_line(), |p| p.line);
+    loop {
+        let first = Line((bottom.0 - WINDOW + 1).max(top.0));
+        let window = RegexIter::new(Point::new(first, Column(0)), Point::new(bottom, last), Direction::Right, term, regex);
+        if let Some(m) = window.filter(|m| before.is_none_or(|b| *m.start() < b)).last() {
+            return Some(m);
+        }
+        if first <= top {
+            return None;
+        }
+        bottom = first - 1;
+    }
 }
 
 pub struct Search {
@@ -92,19 +114,23 @@ impl Search {
     /// Lleva la vista a la coincidencia anterior (`older`) o siguiente a `from`; sin `from`, a la última
     /// del historial. Da la vuelta al llegar a un extremo.
     ///
-    /// Recorre todas las coincidencias hacia abajo en vez de usar `search_next` hacia arriba: la búsqueda
-    /// hacia la izquierda de alacritty no casa con `$` y devuelve rangos distintos de `RegexIter`
-    /// (la actual no se reconocería al resaltar). ponytail: O(historial) por salto; basta para 10 000 líneas.
+    /// Solo busca hacia abajo con `RegexIter`, no con `search_next` hacia arriba: la búsqueda hacia la
+    /// izquierda de alacritty no casa con `$` y devuelve rangos distintos de `RegexIter` (la actual no se
+    /// reconocería al resaltar). El coste depende de la distancia a la coincidencia, no del historial.
     fn jump<T: EventListener>(&mut self, term: &mut Term<T>, from: Option<Match>, older: bool) {
         let Some(regex) = self.regex.as_mut() else { return };
-        let (start, end) = (Point::new(term.topmost_line(), Column(0)), Point::new(term.bottommost_line(), term.last_column()));
-        let all: Vec<Match> = RegexIter::new(start, end, Direction::Right, term, regex).collect();
-        let pick = match from {
-            None => all.last(),
-            Some(f) if older => all.iter().rev().find(|m| m.start() < f.start()).or(all.last()),
-            Some(f) => all.iter().find(|m| m.start() > f.start()).or(all.first()),
+        let end = Point::new(term.bottommost_line(), term.last_column());
+        let found = match from {
+            None => last_before(term, regex, None),
+            Some(f) if older => last_before(term, regex, Some(*f.start())).or_else(|| last_before(term, regex, None)),
+            Some(f) => {
+                let after = (*f.end() < end).then(|| f.end().add(term, Boundary::None, 1));
+                after.and_then(|p| RegexIter::new(p, end, Direction::Right, term, regex).next()).or_else(|| {
+                    RegexIter::new(Point::new(term.topmost_line(), Column(0)), end, Direction::Right, term, regex).next()
+                })
+            }
         };
-        self.current = pick.cloned();
+        self.current = found;
         if let Some(m) = &self.current {
             term.scroll_to_point(*m.start());
         }
@@ -195,6 +221,37 @@ mod tests {
         assert_eq!(linea_actual(&term, &s), "línea 7", "`^` casa en una fila que no es la primera");
         let (all, current) = s.visible(&term);
         assert_eq!((all.len(), current.map(|c| (c.1, c.2))), (1, Some((0, 6))), "sin el relleno de la fila");
+    }
+
+    #[test]
+    fn da_la_vuelta_arriba_y_abajo() {
+        let mut term = term_con_lineas(500);
+        let mut s = Search::new(1);
+        s.set_query(&mut term, "línea [01]$");
+        assert_eq!(linea_actual(&term, &s), "línea 1");
+        s.step(&mut term, true);
+        assert_eq!(linea_actual(&term, &s), "línea 0");
+        s.step(&mut term, true);
+        assert_eq!(linea_actual(&term, &s), "línea 1", "pasada la más antigua vuelve a la más reciente");
+        s.step(&mut term, false);
+        assert_eq!(linea_actual(&term, &s), "línea 0", "pasada la más reciente vuelve a la más antigua");
+        s.set_query(&mut term, "línea 49[89]$");
+        assert_eq!(linea_actual(&term, &s), "línea 499");
+        s.step(&mut term, false);
+        assert_eq!(linea_actual(&term, &s), "línea 498", "la siguiente de la última da la vuelta");
+        s.step(&mut term, true);
+        assert_eq!(linea_actual(&term, &s), "línea 499");
+    }
+
+    #[test]
+    fn encuentra_una_coincidencia_lejos_en_el_historial() {
+        let mut term = term_con_lineas(500);
+        let mut s = Search::new(1);
+        s.set_query(&mut term, "línea 3$");
+        assert_eq!(linea_actual(&term, &s), "línea 3", "está a casi 500 filas, más de una ventana");
+        assert!(term.grid().display_offset() > 400);
+        s.set_query(&mut term, "no existe");
+        assert!(!s.found());
     }
 
     #[test]

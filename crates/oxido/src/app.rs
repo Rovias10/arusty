@@ -1318,12 +1318,6 @@ impl App {
         // El panel está en otra pestaña: la barra espera sin pintarse.
         let Some(&(_, rect)) = self.pane_rects.iter().find(|(id, _)| *id == search.pane) else { return };
         let id = search::focus_id();
-        // `Esc` con el foco en el campo cierra la barra y no llega al programa (egui se quedó con la tecla).
-        if ctx.memory(|m| m.has_focus(id)) && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            ctx.memory_mut(|m| m.surrender_focus(id));
-            self.search = None;
-            return;
-        }
         let pal = &self.palette;
         let (mut changed, mut step) = (false, None);
         egui::Area::new(egui::Id::unique("busqueda-barra"))
@@ -1883,16 +1877,25 @@ impl ApplicationHandler<UserEvent> for App {
             g.egui.memory_mut(|m| m.surrender_focus(crate::viewer::focus_id()));
             g.window.request_redraw();
         }
-        // Con el foco en la barra de búsqueda (o la paleta), `Ctrl+C` la cierra y llega al programa en este
-        // mismo evento (`input::overlay_keeps`).
+        // Con el foco en la barra de búsqueda (o la paleta): `Ctrl+C` la cierra y llega al programa en este
+        // mismo evento (`input::overlay_keeps`); `Esc` la cierra y no llega (egui borra el foco al recibir
+        // `Esc`, así que solo aquí se sabe que lo tenía); `Tab` no hace nada (no debe sacar el foco del campo).
         if let WindowEvent::KeyboardInput { event, .. } = &event
             && event.state == ElementState::Pressed
             && let Some(id) = overlay_ids().into_iter().find(|id| g.egui.memory(|m| m.has_focus(*id)))
-            && !input::overlay_keeps(&event.logical_key, self.mods)
         {
-            g.egui.memory_mut(|m| m.surrender_focus(id));
-            self.search = None; // la paleta (tarea 5) cierra la suya aquí
-            g.window.request_redraw();
+            let key = &event.logical_key;
+            let esc = matches!(key, Key::Named(NamedKey::Escape));
+            if esc || !input::overlay_keeps(key, self.mods) {
+                g.egui.memory_mut(|m| m.surrender_focus(id));
+                self.search = None; // la paleta (tarea 5) cierra la suya aquí
+                g.window.request_redraw();
+                if esc {
+                    return;
+                }
+            } else if matches!(key, Key::Named(NamedKey::Tab)) && !self.mods.ctrl && !self.mods.alt {
+                return;
+            }
         }
         if keyboard && !g.egui.egui_wants_keyboard_input() {
             if let WindowEvent::KeyboardInput { event, .. } = &event
