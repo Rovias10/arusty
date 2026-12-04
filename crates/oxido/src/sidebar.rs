@@ -4,7 +4,7 @@
 use crate::sessions::{Discovery, Roots, Session};
 use crate::live::{LiveStates, Status, WaitReason};
 use crate::store::Store;
-use crate::themes::scale::{RADIUS, S1, S2, S3};
+use crate::themes::scale::{RADIUS, S1, S2, S3, SMALL};
 use crate::themes::Palette;
 use crate::usage::PlanUsage;
 use egui::RichText;
@@ -28,7 +28,7 @@ const HEADER_H: f32 = 24.0;
 const FOCUS_BAR: f32 = 3.0;
 
 /// Una fila de la lista plana: la cabecera de «Abiertas» (sesiones), la cabecera de un proyecto (nombre,
-/// sesiones, abierto), la cabecera de las archivadas (sesiones, abierta) o una sesión.
+/// sesiones activas, abierto), la cabecera de las archivadas (sesiones, abierta) o una sesión.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Item {
     Open(usize),
@@ -81,6 +81,8 @@ pub struct Sidebar {
     archived_open: bool,
     /// Sesiones que esperan al usuario: van primero en su grupo. Cambiar este conjunto reconstruye la lista.
     waiting: HashSet<String>,
+    /// Sesiones corriendo o esperando (`is_active`): su número va en la cabecera del proyecto. Cambiar este conjunto reconstruye la lista.
+    active: HashSet<String>,
     /// Estado en vivo de cada sesión en este frame (pieza 3).
     status: HashMap<String, Status>,
     /// Con qué se calculó `status`: versión de `LiveStates`, lista de sesiones y tramo de 30 s.
@@ -191,6 +193,7 @@ impl Sidebar {
             query: String::new(),
             archived_open: true,
             waiting: HashSet::new(),
+            active: HashSet::new(),
             status: HashMap::new(),
             status_key: (u64::MAX, 0, 0),
             sessions_version: 0,
@@ -289,8 +292,10 @@ impl Sidebar {
             self.status = self.sessions.iter().map(|s| (s.id.clone(), live.status(&s.id, s.last_activity, now_live))).collect();
             let waiting: HashSet<String> =
                 self.status.iter().filter(|(_, st)| matches!(st, Status::Waiting(_))).map(|(id, _)| id.clone()).collect();
-            if waiting != self.waiting {
+            let active: HashSet<String> = self.status.iter().filter(|(_, st)| is_active(st)).map(|(id, _)| id.clone()).collect();
+            if waiting != self.waiting || active != self.active {
                 self.waiting = waiting;
+                self.active = active;
                 self.dirty = true;
             }
         }
@@ -329,7 +334,7 @@ impl Sidebar {
             let none = HashSet::new();
             let expanded = self.expanded.as_ref().unwrap_or(&none);
             self.items =
-                build_items(&self.sessions, &self.archived, &self.query, expanded, &self.shown, &self.aliases, &self.waiting, self.archived_open, &self.open);
+                build_items(&self.sessions, &self.archived, &self.query, expanded, &self.shown, &self.aliases, &self.status, self.archived_open, &self.open);
             self.offsets = offsets(&self.items);
             self.dirty = false;
         }
@@ -345,12 +350,19 @@ impl Sidebar {
             let (top, x) = (ui.max_rect().top(), ui.max_rect().x_range());
             for i in visible(&offsets, vp.min.y, vp.max.y) {
                 let rect = egui::Rect::from_x_y_ranges(x, top + offsets[i]..=top + offsets[i + 1]);
-                ui.scope_builder(egui::UiBuilder::new().max_rect(rect).id_salt(i), |ui| match &items[i] {
+                // La sesión (o el nombre de la cabecera) da el id de la fila, no su posición: una fila nueva no mueve el `TextEdit` del renombrado.
+                let salt = match &items[i] {
+                    Item::Row(r) => self.sessions.get(*r).map(|s| s.id.clone()).unwrap_or_default(),
+                    Item::Header(project, ..) => format!("proyecto:{project}"),
+                    Item::Open(_) => "abiertas".into(),
+                    Item::Archived(..) => "archivadas".into(),
+                };
+                ui.scope_builder(egui::UiBuilder::new().max_rect(rect).id_salt(salt), |ui| match &items[i] {
                     Item::Open(n) => {
-                        self.header_ui(ui, "Abiertas", *n, true);
+                        self.header_ui(ui, "Abiertas", *n, true, pal);
                     }
                     Item::Header(project, n, open) => {
-                        let response = self.header_ui(ui, project, *n, *open);
+                        let response = self.header_ui(ui, project, *n, *open, pal);
                         if response.clicked() {
                             let expanded = self.expanded.get_or_insert_with(HashSet::new);
                             if !expanded.remove(project) {
@@ -372,7 +384,7 @@ impl Sidebar {
                         });
                     }
                     Item::Archived(n, open) => {
-                        if self.header_ui(ui, "Archivadas", *n, *open).on_hover_text("Clic derecho en una fila: Recuperar").clicked() {
+                        if self.header_ui(ui, "Archivadas", *n, *open, pal).on_hover_text("Clic derecho en una fila: Recuperar").clicked() {
                             self.archived_open = !self.archived_open;
                             self.dirty = true;
                         }
@@ -470,7 +482,7 @@ impl Sidebar {
         if claude.is_none() && codex.is_none() && accounts.is_none() {
             return None;
         }
-        if self.header_ui(ui, "Cuenta y uso", 0, self.usage_open).clicked() {
+        if self.header_ui(ui, "Cuenta y uso", 0, self.usage_open, pal).clicked() {
             self.usage_open = !self.usage_open;
         }
         if !self.usage_open {
@@ -558,29 +570,25 @@ impl Sidebar {
         action
     }
 
-    /// Cabecera de un proyecto. Clic: plegar o desplegar. Clic derecho: ocultar el proyecto.
-    fn header_ui(&self, ui: &mut egui::Ui, project: &str, n: usize, open: bool) -> egui::Response {
+    /// Cabecera de un proyecto: flecha, nombre en mayúsculas pequeñas y, si `n > 0`, ese número en texto débil.
+    /// Clic: plegar o desplegar. egui no tiene versalitas; mayúsculas en letra pequeña es la aproximación.
+    fn header_ui(&self, ui: &mut egui::Ui, label: &str, n: usize, open: bool, pal: &Palette) -> egui::Response {
         let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), HEADER_H), egui::Sense::click());
-        let color = ui.visuals().text_color();
         let c = egui::pos2(rect.min.x + S2, rect.center().y);
         let points = if open {
             vec![c + egui::vec2(-4.0, -2.0), c + egui::vec2(4.0, -2.0), c + egui::vec2(0.0, 3.0)]
         } else {
             vec![c + egui::vec2(-2.0, -4.0), c + egui::vec2(3.0, 0.0), c + egui::vec2(-2.0, 4.0)]
         };
-        ui.painter().add(egui::Shape::convex_polygon(points, color, egui::Stroke::NONE));
-        let font = egui::TextStyle::Body.resolve(ui.style());
-        let galley = ui.painter().layout_no_wrap(project.to_string(), font.clone(), color);
+        ui.painter().add(egui::Shape::convex_polygon(points, ui.visuals().text_color(), egui::Stroke::NONE));
+        let font = egui::FontId::proportional(SMALL);
+        let galley = ui.painter().layout_no_wrap(label.to_uppercase(), font.clone(), pal.weak);
         let text_pos = egui::pos2(rect.min.x + S2 * 2.0, rect.center().y - galley.size().y / 2.0);
         let width = galley.size().x;
-        ui.painter().galley(text_pos, galley, color);
-        ui.painter().text(
-            egui::pos2(text_pos.x + width + S1, rect.center().y),
-            egui::Align2::LEFT_CENTER,
-            if n == 0 { String::new() } else { n.to_string() },
-            font,
-            ui.visuals().weak_text_color(),
-        );
+        ui.painter().galley(text_pos, galley, pal.weak);
+        if n > 0 {
+            ui.painter().text(egui::pos2(text_pos.x + width + S1, rect.center().y), egui::Align2::LEFT_CENTER, n.to_string(), font, pal.weak);
+        }
         response
     }
 
@@ -1016,6 +1024,11 @@ pub fn cache_line(left: Option<Duration>) -> Option<String> {
     left.map(|d| format!("caché {} min", d.as_secs().div_ceil(60)))
 }
 
+/// Una sesión cuenta en la cabecera de su proyecto si corre o espera al usuario («permiso» o «tu turno»).
+pub fn is_active(s: &Status) -> bool {
+    matches!(s, Status::Running { .. } | Status::Waiting(_))
+}
+
 /// Lista plana: los proyectos con sus sesiones activas y, al final, la sección «Archivadas» con las archivadas
 /// de los proyectos elegidos, de la más reciente a la más antigua. Con búsqueda, todos los grupos van abiertos.
 /// `shown`: proyectos elegidos; vacío, todos. `archived_open`: sección de archivadas desplegada.
@@ -1029,7 +1042,7 @@ pub fn build_items(
     expanded: &HashSet<String>,
     shown: &HashSet<String>,
     aliases: &HashMap<String, String>,
-    waiting: &HashSet<String>,
+    status: &HashMap<String, Status>,
     archived_open: bool,
     open: &[String],
 ) -> Vec<Item> {
@@ -1069,9 +1082,10 @@ pub fn build_items(
     }
     for (project, mut rows) in groups {
         // Las sesiones que esperan al usuario van primero dentro de su grupo; el resto mantiene su orden.
-        rows.sort_by_key(|i| !waiting.contains(&sessions[*i].id));
+        rows.sort_by_key(|i| !matches!(status.get(&sessions[*i].id), Some(Status::Waiting(_))));
         let open = searching || expanded.contains(project);
-        items.push(Item::Header(project.to_string(), rows.len(), open));
+        let active = rows.iter().filter(|i| status.get(&sessions[**i].id).is_some_and(is_active)).count();
+        items.push(Item::Header(project.to_string(), active, open));
         if open {
             items.extend(rows.into_iter().map(Item::Row));
         }
@@ -1184,8 +1198,8 @@ mod tests {
         let all = vec![named("a1", "uno", "a"), named("b1", "dos", "b"), named("a2", "tres", "a")];
         let none = HashSet::new();
         let expanded: HashSet<String> = ["a".to_string()].into();
-        let items = build_items(&all, &none, "", &expanded, &none, &HashMap::new(), &HashSet::new(), true, &[]);
-        assert_eq!(items, [Item::Header("a".into(), 2, true), Item::Row(0), Item::Row(2), Item::Header("b".into(), 1, false)]);
+        let items = build_items(&all, &none, "", &expanded, &none, &HashMap::new(), &HashMap::new(), true, &[]);
+        assert_eq!(items, [Item::Header("a".into(), 0, true), Item::Row(0), Item::Row(2), Item::Header("b".into(), 0, false)]);
     }
 
     #[test]
@@ -1194,14 +1208,14 @@ mod tests {
         let archived: HashSet<String> = ["a1".to_string()].into();
         let none = HashSet::new();
         assert_eq!(
-            build_items(&all, &archived, "", &none, &none, &HashMap::new(), &HashSet::new(), true, &[]),
-            [Item::Header("b".into(), 1, false), Item::Header("a".into(), 1, false), Item::Archived(1, true), Item::Row(0)],
+            build_items(&all, &archived, "", &none, &none, &HashMap::new(), &HashMap::new(), true, &[]),
+            [Item::Header("b".into(), 0, false), Item::Header("a".into(), 0, false), Item::Archived(1, true), Item::Row(0)],
             "el grupo con la sesión visible más reciente va primero; las archivadas, al final y desplegadas"
         );
-        assert_eq!(build_items(&all, &archived, "tres", &none, &none, &HashMap::new(), &HashSet::new(), true, &[]), [Item::Header("a".into(), 1, true), Item::Row(2)]);
+        assert_eq!(build_items(&all, &archived, "tres", &none, &none, &HashMap::new(), &HashMap::new(), true, &[]), [Item::Header("a".into(), 0, true), Item::Row(2)]);
         assert_eq!(
-            build_items(&all, &archived, "", &none, &none, &HashMap::new(), &HashSet::new(), false, &[]),
-            [Item::Header("b".into(), 1, false), Item::Header("a".into(), 1, false), Item::Archived(1, false)],
+            build_items(&all, &archived, "", &none, &none, &HashMap::new(), &HashMap::new(), false, &[]),
+            [Item::Header("b".into(), 0, false), Item::Header("a".into(), 0, false), Item::Archived(1, false)],
             "la sección de archivadas se puede plegar"
         );
     }
@@ -1213,8 +1227,8 @@ mod tests {
         let expanded: HashSet<String> = ["a".to_string(), "b".to_string()].into();
         let open = ["b1".to_string(), "a2".to_string(), "b1".to_string(), "fuera".to_string()];
         assert_eq!(
-            build_items(&all, &none, "", &expanded, &none, &HashMap::new(), &HashSet::new(), true, &open),
-            [Item::Open(2), Item::Row(2), Item::Row(1), Item::Header("a".into(), 1, true), Item::Row(0)],
+            build_items(&all, &none, "", &expanded, &none, &HashMap::new(), &HashMap::new(), true, &open),
+            [Item::Open(2), Item::Row(2), Item::Row(1), Item::Header("a".into(), 0, true), Item::Row(0)],
             "b se queda sin filas y no pinta cabecera; «fuera» no está en la lista y se ignora"
         );
     }
@@ -1225,7 +1239,7 @@ mod tests {
         let none = HashSet::new();
         let open = ["a1".to_string(), "b1".to_string()];
         assert_eq!(
-            build_items(&all, &none, "tres", &none, &none, &HashMap::new(), &HashSet::new(), true, &open),
+            build_items(&all, &none, "tres", &none, &none, &HashMap::new(), &HashMap::new(), true, &open),
             [Item::Open(1), Item::Row(2)]
         );
     }
@@ -1238,8 +1252,8 @@ mod tests {
         let none = HashSet::new();
         let open = ["a1".to_string()];
         assert_eq!(
-            build_items(&all, &archived, "", &none, &shown, &HashMap::new(), &HashSet::new(), true, &open),
-            [Item::Open(1), Item::Row(0), Item::Header("b".into(), 1, false)],
+            build_items(&all, &archived, "", &none, &shown, &HashMap::new(), &HashMap::new(), true, &open),
+            [Item::Open(1), Item::Row(0), Item::Header("b".into(), 0, false)],
             "a1 solo sale en «Abiertas»: ni «Archivadas» ni el proyecto oculto la repiten"
         );
     }
@@ -1249,9 +1263,9 @@ mod tests {
         let all = vec![named("a1", "uno", "a"), named("b1", "dos", "b"), named("c1", "tres", "c")];
         let none = HashSet::new();
         let shown: HashSet<String> = ["a".to_string(), "c".to_string()].into();
-        let items = build_items(&all, &none, "", &none, &shown, &HashMap::new(), &HashSet::new(), true, &[]);
-        assert_eq!(items, [Item::Header("a".into(), 1, false), Item::Header("c".into(), 1, false)]);
-        let items = build_items(&all, &none, "dos", &none, &shown, &HashMap::new(), &HashSet::new(), true, &[]);
+        let items = build_items(&all, &none, "", &none, &shown, &HashMap::new(), &HashMap::new(), true, &[]);
+        assert_eq!(items, [Item::Header("a".into(), 0, false), Item::Header("c".into(), 0, false)]);
+        let items = build_items(&all, &none, "dos", &none, &shown, &HashMap::new(), &HashMap::new(), true, &[]);
         assert!(items.is_empty(), "la búsqueda tampoco enseña proyectos ocultos");
     }
 
@@ -1262,11 +1276,11 @@ mod tests {
         let shown: HashSet<String> = ["a".to_string()].into();
         let none = HashSet::new();
         assert_eq!(
-            build_items(&all, &archived, "", &none, &shown, &HashMap::new(), &HashSet::new(), true, &[]),
-            [Item::Header("a".into(), 1, false), Item::Archived(1, true), Item::Row(0)],
+            build_items(&all, &archived, "", &none, &shown, &HashMap::new(), &HashMap::new(), true, &[]),
+            [Item::Header("a".into(), 0, false), Item::Archived(1, true), Item::Row(0)],
             "una archivada de un proyecto oculto no sale"
         );
-        assert_eq!(build_items(&all, &archived, "dos", &none, &none, &HashMap::new(), &HashSet::new(), true, &[]), [Item::Archived(1, true), Item::Row(1)]);
+        assert_eq!(build_items(&all, &archived, "dos", &none, &none, &HashMap::new(), &HashMap::new(), true, &[]), [Item::Archived(1, true), Item::Row(1)]);
     }
 
     #[test]
@@ -1287,9 +1301,24 @@ mod tests {
         let all = vec![named("a1", "uno", "a"), named("a2", "dos", "a"), named("a3", "tres", "a")];
         let none = HashSet::new();
         let expanded: HashSet<String> = ["a".to_string()].into();
-        let waiting: HashSet<String> = ["a3".to_string()].into();
+        let waiting: HashMap<String, Status> = [("a3".to_string(), Status::Waiting(WaitReason::YourTurn))].into();
         let items = build_items(&all, &none, "", &expanded, &none, &HashMap::new(), &waiting, true, &[]);
-        assert_eq!(items, [Item::Header("a".into(), 3, true), Item::Row(2), Item::Row(0), Item::Row(1)]);
+        assert_eq!(items, [Item::Header("a".into(), 1, true), Item::Row(2), Item::Row(0), Item::Row(1)]);
+    }
+
+    #[test]
+    fn cabecera_cuenta_activas() {
+        let all = vec![named("a1", "uno", "a"), named("a2", "dos", "a"), named("a3", "tres", "a"), named("b1", "cuatro", "b")];
+        let status: HashMap<String, Status> = [
+            ("a1".to_string(), Status::Running { action: None }),
+            ("a2".to_string(), Status::Waiting(WaitReason::YourTurn)),
+            ("a3".to_string(), Status::Closed),
+            ("b1".to_string(), Status::NoData),
+        ]
+        .into();
+        let none = HashSet::new();
+        let items = build_items(&all, &none, "", &none, &none, &HashMap::new(), &status, true, &[]);
+        assert_eq!(items, [Item::Header("a".into(), 2, false), Item::Header("b".into(), 0, false)], "plegados, y cuentan igual");
     }
 
     #[test]
@@ -1325,7 +1354,7 @@ mod tests {
         assert!(!matches_query(&s, None, "alias"));
         let all = vec![s, named("b1", "otra", "p")];
         let none = HashSet::new();
-        assert_eq!(build_items(&all, &none, "mi alias", &none, &none, &aliases, &HashSet::new(), true, &[]), [Item::Header("p".into(), 1, true), Item::Row(0)]);
+        assert_eq!(build_items(&all, &none, "mi alias", &none, &none, &aliases, &HashMap::new(), true, &[]), [Item::Header("p".into(), 0, true), Item::Row(0)]);
     }
 
     #[test]
