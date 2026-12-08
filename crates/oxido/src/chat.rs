@@ -1,0 +1,388 @@
+//! Motor del modo chat: Claude Code sin consola, hablando en JSON por stdin y stdout (`stream-json`), como la
+//! extensión de VS Code. `Protocol` traduce cada línea de salida en `Event` (puro); `Chat` lleva el proceso.
+//! Diseño y protocolo capturado: `docs/superpowers/specs/2026-12-08-modo-chat-design.md`.
+
+use crate::conversation::{Reader, Update};
+use serde_json::{Value, json};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::path::Path;
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::{Arc, Mutex, mpsc};
+
+/// Bytes finales de stderr que se guardan para explicar una salida inesperada.
+const STDERR_TAIL: usize = 4096;
+
+/// Flags de Claude Code para hablar en `stream-json`; con `resume`, reanuda esa sesión.
+pub fn args(resume: Option<&str>) -> Vec<String> {
+    let mut v: Vec<String> = [
+        "--output-format",
+        "stream-json",
+        "--input-format",
+        "stream-json",
+        "--verbose",
+        "--include-partial-messages",
+        "--permission-prompt-tool=stdio",
+        "--replay-user-messages",
+    ]
+    .map(String::from)
+    .into();
+    if let Some(id) = resume {
+        v.extend(["--resume".to_string(), id.to_string()]);
+    }
+    v
+}
+
+/// Claude pide permiso para usar una herramienta. `AskUserQuestion` también llega así: se contesta
+/// `Answer::Allow` con `answers` (pregunta → etiqueta elegida) añadido a `input`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Permission {
+    pub id: String,
+    pub tool: String,
+    pub input: Value,
+    /// Texto corto de Claude Code sobre lo que hará (`description`), si lo trae.
+    pub description: Option<String>,
+    /// Reglas que Claude Code propone para no volver a preguntar (`permission_suggestions`).
+    pub suggestions: Value,
+    pub tool_use_id: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Answer {
+    /// `permissions`: las `suggestions` aceptadas, para no volver a preguntar.
+    Allow { input: Value, permissions: Option<Value> },
+    Deny { message: String },
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Event {
+    /// Empieza un turno (`system/init`): la sesión, el modelo y el modo de permisos con que corre.
+    Init { session: String, model: String, mode: String },
+    /// Mensajes completos de la conversación. El texto parcial de `Delta` acumulado hasta aquí sobra.
+    Items(Update),
+    /// Un trozo del texto que el modelo está escribiendo.
+    Delta(String),
+    Permission(Permission),
+    /// Respuesta a una petición nuestra (`interrupt`, `set_model`…); `error` si falló.
+    Control { id: String, error: Option<String> },
+    /// Fin del turno (`result`). `error` es falso si acabó bien; `reason` es `terminal_reason`.
+    TurnEnd { error: bool, reason: String, cost_usd: f64 },
+    /// Petición de Claude que Óxido no atiende. `Chat` la contesta con error y no la reenvía.
+    Unsupported(String),
+    /// El proceso cerró su salida. `stderr` lleva el final de lo que escribió.
+    Exited { stderr: String },
+}
+
+/// Traduce la salida de `claude` en `Event`. Los mensajes de subagentes (`parent_tool_use_id`) se ignoran:
+/// van en el mapa de agentes, no en la conversación principal.
+pub struct Protocol {
+    reader: Reader,
+}
+
+impl Default for Protocol {
+    fn default() -> Protocol {
+        Protocol { reader: Reader::new(stats::Agent::Claude) }
+    }
+}
+
+impl Protocol {
+    pub fn feed(&mut self, line: &str) -> Option<Event> {
+        let v: Value = serde_json::from_str(line).ok()?;
+        let top = v["parent_tool_use_id"].is_null();
+        match v["type"].as_str()? {
+            "system" if v["subtype"] == "init" => Some(Event::Init {
+                session: v["session_id"].as_str()?.to_string(),
+                model: v["model"].as_str().unwrap_or_default().to_string(),
+                mode: v["permissionMode"].as_str().unwrap_or_default().to_string(),
+            }),
+            "user" | "assistant" if top => Some(self.reader.feed(line)).filter(|u| !u.is_empty()).map(Event::Items),
+            "stream_event" if top => {
+                let d = &v["event"]["delta"];
+                (v["event"]["type"] == "content_block_delta" && d["type"] == "text_delta")
+                    .then(|| Event::Delta(d["text"].as_str().unwrap_or_default().to_string()))
+            }
+            "control_request" => {
+                let (id, r) = (v["request_id"].as_str()?.to_string(), &v["request"]);
+                if r["subtype"] != "can_use_tool" {
+                    return Some(Event::Unsupported(id));
+                }
+                Some(Event::Permission(Permission {
+                    id,
+                    tool: r["tool_name"].as_str().unwrap_or_default().to_string(),
+                    input: r["input"].clone(),
+                    description: r["description"].as_str().map(String::from),
+                    suggestions: r["permission_suggestions"].clone(),
+                    tool_use_id: r["tool_use_id"].as_str().map(String::from),
+                }))
+            }
+            "control_response" => {
+                let r = &v["response"];
+                Some(Event::Control {
+                    id: r["request_id"].as_str()?.to_string(),
+                    error: (r["subtype"] != "success").then(|| r["error"].as_str().unwrap_or("error").to_string()),
+                })
+            }
+            "result" => Some(Event::TurnEnd {
+                error: v["subtype"] != "success" || v["is_error"].as_bool().unwrap_or(false),
+                reason: v["terminal_reason"].as_str().unwrap_or_default().to_string(),
+                cost_usd: v["total_cost_usd"].as_f64().unwrap_or(0.0),
+            }),
+            _ => None,
+        }
+    }
+}
+
+/// Línea de un mensaje del usuario.
+pub fn user_line(text: &str) -> String {
+    json!({"type": "user", "message": {"role": "user", "content": text}, "parent_tool_use_id": null, "session_id": ""})
+        .to_string()
+}
+
+/// Línea que contesta el permiso `id`.
+pub fn answer_line(id: &str, answer: &Answer) -> String {
+    let response = match answer {
+        Answer::Allow { input, permissions: None } => json!({"behavior": "allow", "updatedInput": input}),
+        Answer::Allow { input, permissions: Some(p) } => {
+            json!({"behavior": "allow", "updatedInput": input, "updatedPermissions": p})
+        }
+        Answer::Deny { message } => json!({"behavior": "deny", "message": message}),
+    };
+    json!({"type": "control_response", "response": {"subtype": "success", "request_id": id, "response": response}})
+        .to_string()
+}
+
+/// Línea que rechaza una petición de Claude que Óxido no atiende.
+pub fn unsupported_line(id: &str) -> String {
+    json!({"type": "control_response", "response": {"subtype": "error", "request_id": id, "error": "Óxido no atiende esta petición"}})
+        .to_string()
+}
+
+/// Línea de una petición nuestra: `request` lleva `subtype` (`interrupt`, `set_model` con `model`…).
+pub fn control_line(id: &str, request: &Value) -> String {
+    json!({"type": "control_request", "request_id": id, "request": request}).to_string()
+}
+
+fn write_line(stdin: &Mutex<ChildStdin>, line: &str) -> io::Result<()> {
+    let mut w = stdin.lock().unwrap_or_else(|e| e.into_inner());
+    w.write_all(line.as_bytes())?;
+    w.write_all(b"\n")?;
+    w.flush()
+}
+
+/// Un proceso `claude` en modo `stream-json`. Los `Event` llegan por `rx`; tras cada uno se llama a `wake`.
+/// Al soltarlo, el proceso se mata.
+pub struct Chat {
+    child: Child,
+    stdin: Arc<Mutex<ChildStdin>>,
+    pub rx: mpsc::Receiver<Event>,
+    next_id: u64,
+}
+
+impl Chat {
+    /// Arranca `program` con `argv` (que ya llevan `args`: `claude …` o `cswap run N -- …`) en `cwd`.
+    pub fn spawn(program: &str, argv: &[String], cwd: &Path, wake: impl Fn() + Send + 'static) -> io::Result<Chat> {
+        let mut child = Command::new(program)
+            .args(argv)
+            .current_dir(cwd)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let stdin = Arc::new(Mutex::new(child.stdin.take().expect("stdin con pipe")));
+        let (stdout, mut stderr) = (child.stdout.take().expect("stdout con pipe"), child.stderr.take().expect("stderr con pipe"));
+        let errors = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stderr.read_to_end(&mut buf);
+            let start = buf.len().saturating_sub(STDERR_TAIL);
+            String::from_utf8_lossy(&buf[start..]).into_owned()
+        });
+        let (tx, rx) = mpsc::channel();
+        let writer = stdin.clone();
+        std::thread::spawn(move || {
+            let mut protocol = Protocol::default();
+            for line in BufReader::new(stdout).lines() {
+                let Ok(line) = line else { break };
+                match protocol.feed(&line) {
+                    Some(Event::Unsupported(id)) => {
+                        let _ = write_line(&writer, &unsupported_line(&id));
+                    }
+                    Some(event) => {
+                        if tx.send(event).is_err() {
+                            return;
+                        }
+                        wake();
+                    }
+                    None => {}
+                }
+            }
+            let stderr = errors.join().unwrap_or_default();
+            let _ = tx.send(Event::Exited { stderr });
+            wake();
+        });
+        Ok(Chat { child, stdin, rx, next_id: 0 })
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    pub fn send(&self, text: &str) -> io::Result<()> {
+        write_line(&self.stdin, &user_line(text))
+    }
+
+    pub fn answer(&self, id: &str, answer: &Answer) -> io::Result<()> {
+        write_line(&self.stdin, &answer_line(id, answer))
+    }
+
+    /// Envía una petición nuestra y devuelve su id; la respuesta llega como `Event::Control`.
+    pub fn control(&mut self, request: Value) -> io::Result<String> {
+        self.next_id += 1;
+        let id = format!("oxido-{}", self.next_id);
+        write_line(&self.stdin, &control_line(&id, &request))?;
+        Ok(id)
+    }
+
+    /// Corta el turno en curso. Claude contesta con `Event::Control` y acaba el turno con un `TurnEnd` de error.
+    pub fn interrupt(&mut self) -> io::Result<String> {
+        self.control(json!({"subtype": "interrupt"}))
+    }
+
+    /// Código de salida si el proceso ya terminó.
+    pub fn exit_code(&mut self) -> Option<i32> {
+        self.child.try_wait().ok().flatten().map(|s| s.code().unwrap_or(-1))
+    }
+}
+
+impl Drop for Chat {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::conversation::Item;
+
+    // Líneas recortadas de una sesión real de Claude Code 2.1.337 en `stream-json`.
+    const INIT: &str = r#"{"type":"system","subtype":"init","cwd":"/w","session_id":"s1","tools":["Bash"],"model":"claude-haiku-5-5","permissionMode":"default","uuid":"x"}"#;
+    const REPLAY: &str = r#"{"type":"user","message":{"role":"user","content":"Responde solo: hola"},"session_id":"s1","parent_tool_use_id":null,"uuid":"u1","timestamp":"2026-12-08T20:00:00.000Z","isReplay":true}"#;
+    const DELTA: &str = r#"{"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Hola."}},"session_id":"s1","parent_tool_use_id":null,"uuid":"x"}"#;
+    const THINKING_DELTA: &str = r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"","estimated_tokens":50}},"session_id":"s1","parent_tool_use_id":null}"#;
+    const TEXT: &str = r#"{"type":"assistant","message":{"model":"claude-haiku-5-5","id":"m1","type":"message","role":"assistant","content":[{"type":"text","text":"Hola."}]},"parent_tool_use_id":null,"session_id":"s1","uuid":"a1","timestamp":"2026-12-08T20:00:01.000Z"}"#;
+    const ASK: &str = r#"{"type":"control_request","request_id":"r1","request":{"subtype":"can_use_tool","tool_name":"Write","display_name":"Write","input":{"file_path":"/w/prueba.txt","content":"x"},"description":"prueba.txt","permission_suggestions":[{"type":"setMode","mode":"acceptEdits","destination":"session"}],"tool_use_id":"t1"}}"#;
+    const RESULT_OK: &str = r#"{"type":"result","subtype":"success","is_error":false,"duration_api_ms":1044,"stop_reason":"end_turn","session_id":"s1","total_cost_usd":0.005,"terminal_reason":"completed"}"#;
+    const RESULT_CUT: &str = r#"{"type":"result","subtype":"error_during_execution","is_error":true,"session_id":"s1","total_cost_usd":0.008,"terminal_reason":"aborted_streaming"}"#;
+
+    fn items(e: Option<Event>) -> Vec<Item> {
+        match e {
+            Some(Event::Items(u)) => u.appended,
+            other => panic!("se esperaba Items, llegó {other:?}"),
+        }
+    }
+
+    #[test]
+    fn un_turno_entero() {
+        let mut p = Protocol::default();
+        assert_eq!(
+            p.feed(INIT),
+            Some(Event::Init { session: "s1".into(), model: "claude-haiku-5-5".into(), mode: "default".into() })
+        );
+        assert!(matches!(&items(p.feed(REPLAY))[..], [Item::User { text, .. }] if text == "Responde solo: hola"));
+        assert_eq!(p.feed(THINKING_DELTA), None, "el razonamiento llega vacío y no se enseña");
+        assert_eq!(p.feed(DELTA), Some(Event::Delta("Hola.".into())));
+        assert!(matches!(&items(p.feed(TEXT))[..], [Item::Note { text, .. }] if text == "Hola."));
+        assert_eq!(p.feed(RESULT_OK), Some(Event::TurnEnd { error: false, reason: "completed".into(), cost_usd: 0.005 }));
+        assert_eq!(p.feed(r#"{"type":"rate_limit_event"}"#), None);
+        assert_eq!(p.feed("no es json"), None);
+    }
+
+    #[test]
+    fn una_interrupcion_acaba_el_turno_con_error() {
+        let mut p = Protocol::default();
+        let cut = r#"{"type":"user","message":{"role":"user","content":[{"type":"text","text":"[Request interrupted by user]"}]},"parent_tool_use_id":null,"session_id":"s1","uuid":"u2","timestamp":"2026-12-08T20:00:02.000Z"}"#;
+        assert_eq!(items(p.feed(cut)), [Item::Interrupted]);
+        assert!(matches!(p.feed(RESULT_CUT), Some(Event::TurnEnd { error: true, .. })));
+        let ack = r#"{"type":"control_response","response":{"subtype":"success","request_id":"oxido-1","response":{"still_queued":[]}}}"#;
+        assert_eq!(p.feed(ack), Some(Event::Control { id: "oxido-1".into(), error: None }));
+    }
+
+    #[test]
+    fn un_permiso_y_su_respuesta() {
+        let mut p = Protocol::default();
+        let Some(Event::Permission(perm)) = p.feed(ASK) else { panic!("se esperaba un permiso") };
+        assert_eq!((perm.id.as_str(), perm.tool.as_str()), ("r1", "Write"));
+        assert_eq!(perm.description.as_deref(), Some("prueba.txt"));
+        assert_eq!(perm.tool_use_id.as_deref(), Some("t1"));
+        assert_eq!(perm.suggestions[0]["mode"], "acceptEdits");
+        let line: Value = serde_json::from_str(&answer_line("r1", &Answer::Allow { input: perm.input.clone(), permissions: None })).unwrap();
+        assert_eq!(line["response"]["request_id"], "r1");
+        assert_eq!(line["response"]["response"]["behavior"], "allow");
+        assert_eq!(line["response"]["response"]["updatedInput"]["content"], "x");
+        let deny: Value = serde_json::from_str(&answer_line("r1", &Answer::Deny { message: "no".into() })).unwrap();
+        assert_eq!(deny["response"]["response"], json!({"behavior": "deny", "message": "no"}));
+    }
+
+    #[test]
+    fn una_peticion_desconocida_se_rechaza() {
+        let mut p = Protocol::default();
+        let dialog = r#"{"type":"control_request","request_id":"r9","request":{"subtype":"request_user_dialog"}}"#;
+        assert_eq!(p.feed(dialog), Some(Event::Unsupported("r9".into())));
+        let line: Value = serde_json::from_str(&unsupported_line("r9")).unwrap();
+        assert_eq!((line["response"]["subtype"].as_str(), line["response"]["request_id"].as_str()), (Some("error"), Some("r9")));
+    }
+
+    #[test]
+    fn los_subagentes_no_entran_en_la_conversacion() {
+        let mut p = Protocol::default();
+        let sub = TEXT.replace(r#""parent_tool_use_id":null"#, r#""parent_tool_use_id":"t7""#);
+        assert_eq!(p.feed(&sub), None);
+        let sub_delta = DELTA.replace(r#""parent_tool_use_id":null"#, r#""parent_tool_use_id":"t7""#);
+        assert_eq!(p.feed(&sub_delta), None);
+    }
+
+    #[test]
+    fn flags_y_lineas_de_entrada() {
+        assert_eq!(args(Some("abc")).last().map(String::as_str), Some("abc"));
+        assert!(args(None).contains(&"--permission-prompt-tool=stdio".to_string()));
+        let u: Value = serde_json::from_str(&user_line("hola")).unwrap();
+        assert_eq!((u["type"].as_str(), u["message"]["content"].as_str()), (Some("user"), Some("hola")));
+        let c: Value = serde_json::from_str(&control_line("oxido-1", &json!({"subtype": "interrupt"}))).unwrap();
+        assert_eq!(c["request"]["subtype"], "interrupt");
+    }
+
+    /// Turno real contra `claude` con Haiku: `cargo test -p oxido chat::tests::turno_real -- --ignored`.
+    /// Gasta unos céntimos de la cuenta activa.
+    #[test]
+    #[ignore]
+    fn turno_real() {
+        let dir = std::env::temp_dir().join(format!("oxido-chat-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut argv = args(None);
+        argv.extend(["--model".into(), "haiku".into()]);
+        let chat = Chat::spawn("claude", &argv, &dir, || {}).unwrap();
+        chat.send("Crea el fichero a.txt con el texto x usando Write. Nada más.").unwrap();
+        let (mut asked, mut session) = (false, None);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+        loop {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            match chat.rx.recv_timeout(left).expect("sin respuesta de claude") {
+                Event::Init { session: s, .. } => session = Some(s),
+                Event::Permission(p) => {
+                    asked = true;
+                    chat.answer(&p.id, &Answer::Allow { input: p.input, permissions: None }).unwrap();
+                }
+                Event::TurnEnd { error, .. } => {
+                    assert!(!error);
+                    break;
+                }
+                Event::Exited { stderr } => panic!("claude salió: {stderr}"),
+                _ => {}
+            }
+        }
+        assert!(session.is_some() && asked, "init y permiso");
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap().trim(), "x");
+        drop(chat);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
