@@ -8,6 +8,7 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
 
 /// Bytes finales de stderr que se guardan para explicar una salida inesperada.
 const STDERR_TAIL: usize = 4096;
@@ -94,7 +95,7 @@ impl Protocol {
                 model: v["model"].as_str().unwrap_or_default().to_string(),
                 mode: v["permissionMode"].as_str().unwrap_or_default().to_string(),
             }),
-            "user" | "assistant" if top => Some(self.reader.feed(line)).filter(|u| !u.is_empty()).map(Event::Items),
+            "user" | "assistant" if top => Some(self.reader.feed_value(&v)).filter(|u| !u.is_empty()).map(Event::Items),
             "stream_event" if top => {
                 let d = &v["event"]["delta"];
                 (v["event"]["type"] == "content_block_delta" && d["type"] == "text_delta")
@@ -161,18 +162,42 @@ pub fn control_line(id: &str, request: &Value) -> String {
     json!({"type": "control_request", "request_id": id, "request": request}).to_string()
 }
 
-fn write_line(stdin: &Mutex<ChildStdin>, line: &str) -> io::Result<()> {
-    let mut w = stdin.lock().unwrap_or_else(|e| e.into_inner());
+/// Entrada del proceso. `None` tras cerrarla: escribir da `BrokenPipe`.
+type Stdin = Arc<Mutex<Option<ChildStdin>>>;
+
+fn write_line(stdin: &Stdin, line: &str) -> io::Result<()> {
+    let mut guard = stdin.lock().unwrap_or_else(|e| e.into_inner());
+    let w = guard.as_mut().ok_or(io::ErrorKind::BrokenPipe)?;
     w.write_all(line.as_bytes())?;
     w.write_all(b"\n")?;
     w.flush()
 }
 
+/// Lee `stderr` hasta el final y devuelve sus últimos `STDERR_TAIL` bytes, sin guardar el resto.
+fn stderr_tail(mut stderr: impl Read) -> String {
+    let (mut tail, mut chunk) = (Vec::new(), [0u8; 8192]);
+    while let Ok(n @ 1..) = stderr.read(&mut chunk) {
+        tail.extend_from_slice(&chunk[..n]);
+        if tail.len() > 2 * STDERR_TAIL {
+            tail.drain(..tail.len() - STDERR_TAIL);
+        }
+    }
+    let start = tail.len().saturating_sub(STDERR_TAIL);
+    String::from_utf8_lossy(&tail[start..]).into_owned()
+}
+
+/// Espera máxima a que `claude` salga solo al soltar `Chat`; después se mata.
+const EXIT_GRACE: Duration = Duration::from_secs(5);
+/// Espera máxima al final de stderr tras cerrarse stdout: un nieto puede heredarlo y no cerrarlo nunca.
+const STDERR_WAIT: Duration = Duration::from_secs(1);
+
 /// Un proceso `claude` en modo `stream-json`. Los `Event` llegan por `rx`; tras cada uno se llama a `wake`.
-/// Al soltarlo, el proceso se mata.
+/// Al soltarlo, se corta el turno y se cierra la entrada: Claude sale solo (~1 s) y cierra lo que lanzó.
+/// Si tarda más de `EXIT_GRACE`, un hilo lo mata.
 pub struct Chat {
-    child: Child,
-    stdin: Arc<Mutex<ChildStdin>>,
+    /// Siempre `Some` salvo dentro de `drop`.
+    child: Option<Child>,
+    stdin: Stdin,
     pub rx: mpsc::Receiver<Event>,
     next_id: u64,
 }
@@ -187,21 +212,19 @@ impl Chat {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()?;
-        let stdin = Arc::new(Mutex::new(child.stdin.take().expect("stdin con pipe")));
-        let (stdout, mut stderr) = (child.stdout.take().expect("stdout con pipe"), child.stderr.take().expect("stderr con pipe"));
-        let errors = std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = stderr.read_to_end(&mut buf);
-            let start = buf.len().saturating_sub(STDERR_TAIL);
-            String::from_utf8_lossy(&buf[start..]).into_owned()
+        let stdin: Stdin = Arc::new(Mutex::new(child.stdin.take()));
+        let (stdout, stderr) = (child.stdout.take().expect("stdout con pipe"), child.stderr.take().expect("stderr con pipe"));
+        let (err_tx, err_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = err_tx.send(stderr_tail(stderr));
         });
         let (tx, rx) = mpsc::channel();
         let writer = stdin.clone();
         std::thread::spawn(move || {
-            let mut protocol = Protocol::default();
-            for line in BufReader::new(stdout).lines() {
-                let Ok(line) = line else { break };
-                match protocol.feed(&line) {
+            let (mut protocol, mut out, mut line) = (Protocol::default(), BufReader::new(stdout), Vec::new());
+            // `read_until` y no `lines`: un byte no UTF-8 cortaría la lectura con el proceso vivo.
+            while out.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
+                match protocol.feed(&String::from_utf8_lossy(&line)) {
                     Some(Event::Unsupported(id)) => {
                         let _ = write_line(&writer, &unsupported_line(&id));
                     }
@@ -213,16 +236,17 @@ impl Chat {
                     }
                     None => {}
                 }
+                line.clear();
             }
-            let stderr = errors.join().unwrap_or_default();
+            let stderr = err_rx.recv_timeout(STDERR_WAIT).unwrap_or_default();
             let _ = tx.send(Event::Exited { stderr });
             wake();
         });
-        Ok(Chat { child, stdin, rx, next_id: 0 })
+        Ok(Chat { child: Some(child), stdin, rx, next_id: 0 })
     }
 
     pub fn pid(&self) -> u32 {
-        self.child.id()
+        self.child.as_ref().map_or(0, Child::id)
     }
 
     pub fn send(&self, text: &str) -> io::Result<()> {
@@ -248,14 +272,27 @@ impl Chat {
 
     /// Código de salida si el proceso ya terminó.
     pub fn exit_code(&mut self) -> Option<i32> {
-        self.child.try_wait().ok().flatten().map(|s| s.code().unwrap_or(-1))
+        self.child.as_mut()?.try_wait().ok().flatten().map(|s| s.code().unwrap_or(-1))
     }
 }
 
 impl Drop for Chat {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        // Sin `interrupt`, Claude acaba el turno entero antes de salir (20 s en una prueba).
+        let _ = self.interrupt();
+        self.stdin.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let Some(mut child) = self.child.take() else { return };
+        std::thread::spawn(move || {
+            let deadline = Instant::now() + EXIT_GRACE;
+            while Instant::now() < deadline {
+                if !matches!(child.try_wait(), Ok(None)) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        });
     }
 }
 
@@ -351,6 +388,15 @@ mod tests {
         assert_eq!(c["request"]["subtype"], "interrupt");
     }
 
+    #[test]
+    fn stderr_guarda_solo_el_final() {
+        let big: Vec<u8> = (0..10 * STDERR_TAIL).map(|i| b'a' + (i % 26) as u8).chain(*b"FIN").collect();
+        let tail = stderr_tail(&big[..]);
+        assert_eq!(tail.len(), STDERR_TAIL);
+        assert!(tail.ends_with("FIN"));
+        assert_eq!(stderr_tail(&b"corto"[..]), "corto");
+    }
+
     /// Turno real contra `claude` con Haiku: `cargo test -p oxido chat::tests::turno_real -- --ignored`.
     /// Gasta unos céntimos de la cuenta activa.
     #[test]
@@ -359,7 +405,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("oxido-chat-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let mut argv = args(None);
-        argv.extend(["--model".into(), "haiku".into()]);
+        // Sin hooks: la sesión de prueba no debe llegar al Óxido del usuario ni notificar.
+        argv.extend(["--model".into(), "haiku".into(), "--settings".into(), r#"{"disableAllHooks":true}"#.into()]);
         let chat = Chat::spawn("claude", &argv, &dir, || {}).unwrap();
         chat.send("Crea el fichero a.txt con el texto x usando Write. Nada más.").unwrap();
         let (mut asked, mut session) = (false, None);
@@ -382,7 +429,13 @@ mod tests {
         }
         assert!(session.is_some() && asked, "init y permiso");
         assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap().trim(), "x");
+        let (pid, started) = (chat.pid(), Instant::now());
         drop(chat);
+        while std::path::Path::new(&format!("/proc/{pid}")).exists() && started.elapsed() < EXIT_GRACE {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        // El hilo de `drop` espera al proceso; sin él quedaría zombi y `/proc/<pid>` seguiría existiendo.
+        assert!(started.elapsed() < Duration::from_secs(3), "claude tardó {:?} en salir", started.elapsed());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

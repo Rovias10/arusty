@@ -213,15 +213,19 @@ impl Reader {
 
     /// Procesa una línea completa del transcript. Una línea que no es JSON se ignora.
     pub fn feed(&mut self, line: &str) -> Update {
+        serde_json::from_str::<Value>(line).map_or_else(|_| Update::default(), |v| self.feed_value(&v))
+    }
+
+    /// Como `feed`, con la línea ya convertida en JSON (el chat la lee antes para decidir a quién va).
+    pub fn feed_value(&mut self, v: &Value) -> Update {
         let mut u = Update::default();
-        let Ok(v) = serde_json::from_str::<Value>(line) else { return u };
         if matches!(self.agent, stats::Agent::Codex) {
-            self.codex(&v, &mut u);
+            self.codex(v, &mut u);
             return u;
         }
         match v["type"].as_str() {
-            Some("user") => self.user(&v, &mut u),
-            Some("assistant") => self.assistant(&v, &mut u),
+            Some("user") => self.user(v, &mut u),
+            Some("assistant") => self.assistant(v, &mut u),
             _ => {}
         }
         u
