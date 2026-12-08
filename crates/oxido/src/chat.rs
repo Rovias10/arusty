@@ -192,7 +192,7 @@ const EXIT_GRACE: Duration = Duration::from_secs(5);
 const STDERR_WAIT: Duration = Duration::from_secs(1);
 
 /// Un proceso `claude` en modo `stream-json`. Los `Event` llegan por `rx`; tras cada uno se llama a `wake`.
-/// Al soltarlo, se corta el turno y se cierra la entrada: Claude sale solo (~1 s) y cierra lo que lanzó.
+/// Al soltarlo, se corta el turno y se cierra la entrada: Claude sale solo (~1 s).
 /// Si tarda más de `EXIT_GRACE`, un hilo lo mata.
 pub struct Chat {
     /// Siempre `Some` salvo dentro de `drop`.
