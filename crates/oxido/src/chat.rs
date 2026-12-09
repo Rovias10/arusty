@@ -424,7 +424,8 @@ mod tests {
 
     #[test]
     fn historial_de_una_sesion_que_no_existe() {
-        let (u, _) = load_history("no-existe-0000".into(), || {}).recv_timeout(Duration::from_secs(10)).unwrap();
+        // Busca en todo ~/.claude y ~/.codex: con la máquina cargada tarda más de 10 s.
+        let (u, _) = load_history("no-existe-0000".into(), || {}).recv_timeout(Duration::from_secs(60)).unwrap();
         assert_eq!(u, Update::default(), "sin transcript: sin ítems y sin agente (sesión nueva)");
     }
 

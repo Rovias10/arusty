@@ -18,7 +18,7 @@ use crate::conversation_view::{ConvAction, ConversationView};
 use crate::highlight::{self, Highlighter, Tok};
 use crate::links::Target;
 use crate::markdown::{self, Block, Span};
-use crate::themes::{Palette, mix, scale::{RADIUS, S2, S3}};
+use crate::themes::{Palette, mix, scale::{RADIUS, S1, S2, S3}};
 
 /// Tramos coloreados de una línea.
 pub type Toks = Vec<(Range<usize>, Tok)>;
@@ -1027,6 +1027,35 @@ fn estimate_height(block: &Block, size: f32, width: f32) -> f32 {
 /// Un bloque de Markdown. `code` son las líneas preparadas de un `Block::Code`; sin ellas se pintan las del
 /// propio bloque, sin resaltar. Con `wrap`, un bloque de código parte las líneas largas al ancho de la vista
 /// (la conversación no tiene desplazamiento horizontal). Devuelve el enlace pulsado.
+/// Segundos que «Copiar» dice «Copiado» tras el clic.
+const COPIED_SECS: f64 = 1.5;
+
+/// Texto del botón de copiar: «Copiado» durante `COPIED_SECS` desde el clic (`clicked_at`, segundos de egui).
+fn copy_label(clicked_at: Option<f64>, now: f64) -> &'static str {
+    if clicked_at.is_some_and(|t| now - t < COPIED_SECS) { "Copiado" } else { "Copiar" }
+}
+
+/// «Copiar» como texto con clic, sin marco: no cambia de tamaño al pasar el ratón (un botón sí, y la fila temblaba).
+/// Tras el clic copia `text` y dice «Copiado» un rato. `id` tiene que ser estable para ese mensaje o bloque.
+pub(crate) fn copy_button(ui: &mut egui::Ui, id: egui::Id, text: &str, size: f32, color: Color32) -> egui::Response {
+    let now = ui.input(|i| i.time);
+    let at = ui.ctx().data(|d| d.get_temp::<f64>(id));
+    let label = copy_label(at, now);
+    let r = ui
+        .add(Label::new(RichText::new(label).size(size).color(color)).sense(egui::Sense::click()).selectable(false))
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text("Copiar al portapapeles");
+    if r.clicked() {
+        ui.ctx().copy_text(text.to_string());
+        ui.ctx().data_mut(|d| d.insert_temp(id, now));
+        ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(COPIED_SECS));
+    } else if let Some(t) = at.filter(|t| now - t < COPIED_SECS) {
+        // Un solo repintado más, al acabar el aviso.
+        ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(COPIED_SECS - (now - t)));
+    }
+    r
+}
+
 pub(crate) fn block_ui(ui: &mut egui::Ui, i: usize, block: &Block, code: Option<&(Vec<String>, Vec<Toks>)>, size: f32, theme: &Theme, wrap: bool) -> Option<String> {
     let mono = FontId::monospace(size);
     let (bg, fg) = (theme.background, theme.foreground);
@@ -1089,13 +1118,13 @@ pub(crate) fn block_ui(ui: &mut egui::Ui, i: usize, block: &Block, code: Option<
                 }
             });
             // «Copiar» en la esquina de arriba a la derecha, solo con el ratón encima del bloque: así no tapa código.
-            if ui.rect_contains_pointer(frame.response.rect) {
-                let corner = egui::Rect::from_min_size(frame.response.rect.right_top() + vec2(-(size * 4.5), 0.0), vec2(size * 4.5, size * 1.6));
+            let id = ui.scope_id().with(("copiar-bloque", i));
+            let recent = ui.ctx().data(|d| d.get_temp::<f64>(id)).is_some();
+            if ui.rect_contains_pointer(frame.response.rect) || recent {
+                let corner = egui::Rect::from_min_size(frame.response.rect.right_top() + vec2(-(size * 5.0), S1), vec2(size * 5.0 - S2, size * 1.4));
+                let weak = ui.visuals().weak_text_color();
                 // `place` y no `put`: `put` mueve el cursor y lo que va debajo del bloque se montaría encima.
-                let copy = ui.place(corner, egui::Button::new(RichText::new("Copiar").size(size * 0.85))).on_hover_text("Copiar el bloque");
-                if copy.clicked() {
-                    ui.ctx().copy_text(text.clone());
-                }
+                ui.place(corner, |ui: &mut egui::Ui| copy_button(ui, id, text, size * 0.85, weak));
             }
             None
         }
@@ -1162,6 +1191,13 @@ fn markdown_ui(ui: &mut egui::Ui, blocks: &[Block], code: &[(Vec<String>, Vec<To
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copiar_avisa_un_rato() {
+        assert_eq!(copy_label(None, 10.0), "Copiar");
+        assert_eq!(copy_label(Some(10.0), 10.5), "Copiado");
+        assert_eq!(copy_label(Some(10.0), 10.0 + COPIED_SECS), "Copiar");
+    }
 
     fn tmp(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("oxido-visor-{}", std::process::id()));

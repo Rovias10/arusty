@@ -22,9 +22,9 @@ pub enum ConvAction {
     AgentMap,
     /// Enlace `http` o `https` de un texto en Markdown.
     OpenUrl(String),
-    /// Clic en una ruta de un mensaje: su carpeta, con el fichero seleccionado.
+    /// `Shift+clic` en una ruta de un mensaje: su carpeta, con el fichero seleccionado.
     ShowInFolder(std::path::PathBuf),
-    /// `Shift+clic` en una ruta: el fichero en el visor.
+    /// Clic o `Ctrl+clic` en una ruta: el fichero en el visor, en la línea si la trae.
     OpenFile(std::path::PathBuf, Option<u32>),
 }
 
@@ -461,18 +461,23 @@ fn markdown_body(ui: &mut egui::Ui, ctx: &Ctx, i: usize, text: &str, row: &mut R
     });
     let mut link = None;
     for (b, block) in blocks.iter().enumerate() {
+        // Un bloque de código lleva aire arriba y abajo: si no, el párrafo siguiente se pega a su fondo.
+        let code = matches!(block, Block::Code { .. });
+        if code {
+            ui.add_space(S1);
+        }
         // La separación entre bloques va dentro de `block_ui`; el identificador de las tablas no se repite entre filas.
         if let Some(url) = block_ui(ui, i << 16 | b & 0xffff, block, None, TEXT, ctx.theme, true) {
             link = Some(url);
         }
-        ui.add_space(S1);
+        ui.add_space(if code { S2 } else { S1 });
     }
     link_action(&link?, ui.input(|i| i.modifiers.shift))
 }
 
 /// Qué hace un clic en un enlace de un mensaje. Las URLs `http(s)` van al navegador. Lo demás solo se acepta como
-/// ruta (las de `link_paths`: absoluta, que existe, con `:línea` opcional): clic abre su carpeta y `Shift+clic` el
-/// visor. Un enlace de Markdown que escribe el modelo (`-rf`, `smb://…`, `javascript:…`) no hace nada.
+/// ruta (las de `link_paths`: absoluta, que existe, con `:línea` opcional): clic o `Ctrl+clic` la abre en el visor,
+/// como en la terminal, y `Shift+clic` abre su carpeta con el fichero seleccionado. Un enlace de Markdown que escribe el modelo (`-rf`, `smb://…`, `javascript:…`) no hace nada.
 fn link_action(url: &str, shift: bool) -> Option<ConvAction> {
     if url.starts_with("http://") || url.starts_with("https://") {
         return Some(ConvAction::OpenUrl(url.to_string()));
@@ -486,7 +491,7 @@ fn link_action(url: &str, shift: bool) -> Option<ConvAction> {
         return None;
     }
     let path = path.to_path_buf();
-    Some(if shift { ConvAction::OpenFile(path, line) } else { ConvAction::ShowInFolder(path) })
+    Some(if shift { ConvAction::ShowInFolder(path) } else { ConvAction::OpenFile(path, line) })
 }
 
 /// Convierte en enlaces las rutas de fichero que existen (`links::paths_in`): el enlace es la ruta absoluta, con
@@ -527,11 +532,9 @@ fn link_paths(blocks: &mut [Block], cwd: &std::path::Path) {
     }
 }
 
-/// Botón pequeño «Copiar»: copia `text` al portapapeles.
-fn copy_button(ui: &mut egui::Ui, pal: &Palette, text: &str) {
-    if ui.add(egui::Button::new(RichText::new("Copiar").size(SMALL).color(pal.weak)).frame(false)).on_hover_text("Copiar el mensaje").clicked() {
-        ui.ctx().copy_text(text.to_string());
-    }
+/// «Copiar» de la cabecera del mensaje `i` (`viewer::copy_button`).
+fn copy_button(ui: &mut egui::Ui, pal: &Palette, i: usize, text: &str) {
+    crate::viewer::copy_button(ui, ui.scope_id().with(("copiar-mensaje", i)), text, SMALL, pal.weak);
 }
 
 /// Mensaje del usuario ya enviado que Claude aún no ha devuelto: burbuja como la de `User`, sin Markdown y con
@@ -584,7 +587,7 @@ fn paint_row(ui: &mut egui::Ui, ctx: &Ctx, i: usize, item: &Item, row: &mut Row,
                             if !at.is_empty() {
                                 ui.add(Label::new(RichText::new(at).size(SMALL).color(pal.weak)).selectable(false));
                             }
-                            copy_button(ui, pal, text);
+                            copy_button(ui, pal, i, text);
                         });
                         markdown_body(ui, ctx, i, text, row)
                     })
@@ -622,7 +625,7 @@ fn paint_row(ui: &mut egui::Ui, ctx: &Ctx, i: usize, item: &Item, row: &mut Row,
                         ui.add(Label::new(RichText::new(format!("· {at}")).size(SMALL).color(pal.weak)).selectable(false));
                     }
                     if ctx.bubbles {
-                        copy_button(ui, pal, text);
+                        copy_button(ui, pal, i, text);
                     }
                 });
                 markdown_body(ui, ctx, i, text, row)
@@ -843,8 +846,8 @@ mod tests {
         let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).canonicalize().unwrap();
         let file = repo.join("Cargo.toml").display().to_string();
         assert!(matches!(link_action("https://example.com", false), Some(ConvAction::OpenUrl(_))));
-        assert!(matches!(link_action(&file, false), Some(ConvAction::ShowInFolder(_))));
-        assert!(matches!(link_action(&format!("{file}:3"), true), Some(ConvAction::OpenFile(_, Some(3)))));
+        assert!(matches!(link_action(&format!("{file}:3"), false), Some(ConvAction::OpenFile(_, Some(3)))), "clic o Ctrl+clic: el visor");
+        assert!(matches!(link_action(&file, true), Some(ConvAction::ShowInFolder(_))), "Shift+clic: su carpeta");
         // Enlaces de Markdown que escribe el modelo: nunca llegan a `xdg-open` ni al gestor de ficheros.
         for bad in ["-rf", "javascript:alert(1)", "smb://servidor/x", "file:///etc/passwd", "relativo/Cargo.toml", "/no/existe/nada.rs"] {
             assert!(link_action(bad, false).is_none(), "{bad}");
@@ -895,6 +898,38 @@ mod tests {
         (v.first_visible, v.scroll_top) = (0, 0.0);
         v.jump_user(false);
         assert_eq!(v.jump_to.take(), Some(2), "no se salta el siguiente");
+    }
+
+    /// Pinta la vista en un egui sin ventana de 400×300 puntos y devuelve el desplazamiento.
+    fn frame(ctx: &egui::Context, v: &mut ConversationView) -> f32 {
+        let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 300.0))), ..Default::default() };
+        let theme = Theme::default();
+        let pal = crate::themes::palette(&theme);
+        let mut out = ctx.run_ui(input, |ui| {
+            v.ui(ui, &theme, &pal, Vec2::ZERO);
+        });
+        out.textures_delta.clear();
+        v.scroll_top
+    }
+
+    #[test]
+    fn saltar_desde_el_final_sube_de_verdad() {
+        let ctx = egui::Context::default();
+        let mut v = ConversationView::detached("s".into(), String::new());
+        v.bubbles = true;
+        let long = "línea\n".repeat(30);
+        let items: Vec<Item> = (0..6).map(|k| if k % 2 == 0 { Item::User { text: format!("pregunta {k}"), at_ms: 0 } } else { Item::Reply { text: long.clone(), at_ms: 0 } }).collect();
+        v.push(Update { appended: items, ..Default::default() });
+        // Unos frames para medir las filas y quedar pegada al final.
+        for _ in 0..6 {
+            frame(&ctx, &mut v);
+        }
+        let bottom = v.scroll_top;
+        assert!(bottom > 0.0 && v.at_end, "la vista empieza al final");
+        v.jump_to = Some(2);
+        frame(&ctx, &mut v);
+        frame(&ctx, &mut v);
+        assert!((v.scroll_top - v.offsets[2]).abs() < 1.0, "sube al mensaje 2 ({}) y no vuelve al final ({bottom}): {}", v.offsets[2], v.scroll_top);
     }
 
     #[test]
