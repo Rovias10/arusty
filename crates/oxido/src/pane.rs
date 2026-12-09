@@ -1,4 +1,5 @@
-//! Un panel: un `Term` de `alacritty_terminal` con su proceso en un PTY y su hilo de E/S.
+//! Un panel: su sesión, su proceso y su cuerpo. El cuerpo es un terminal (`TermPane`: un `Term` de
+//! `alacritty_terminal` con su proceso en un PTY y su hilo de E/S) o un chat (`chat_view::ChatPane`).
 
 use crate::config::{Rgb, Theme};
 use crate::layout::PaneId;
@@ -86,8 +87,23 @@ impl Dimensions for Size {
     }
 }
 
-pub struct Pane {
+/// Terminal de un panel: la rejilla, el canal al hilo del PTY y la paleta para OSC 4/10/11/12.
+pub struct TermPane {
     pub term: Arc<FairMutex<Term<Listener>>>,
+    pty: EventLoopSender,
+    /// La misma paleta que tiene el `Listener`.
+    colors: Arc<RwLock<Vec<Rgb>>>,
+}
+
+pub enum Body {
+    Term(TermPane),
+    // Sin construir hasta que `app.rs` abra chats (tarea 6 del plan del chat).
+    #[allow(dead_code)]
+    Chat(Box<crate::chat_view::ChatPane>),
+}
+
+pub struct Pane {
+    pub body: Body,
     /// Sesión de agente que ejecuta este panel, para enlazarlo con la barra lateral.
     pub session_id: Option<String>,
     /// Título que puso el proceso con OSC 0/2. Vacío si no puso ninguno.
@@ -110,9 +126,6 @@ pub struct Pane {
     pub started: u64,
     /// Directorio donde se lanzó. Las pestañas y divisiones nuevas arrancan aquí.
     pub cwd: PathBuf,
-    pty: EventLoopSender,
-    /// La misma paleta que tiene el `Listener`.
-    colors: Arc<RwLock<Vec<Rgb>>>,
 }
 
 /// 256 colores de la paleta (16 del tema + cubo 6×6×6 + grises) y luego texto, fondo y cursor.
@@ -190,9 +203,56 @@ impl Pane {
         let _ = listener.pty.set(tx.clone());
         event_loop.spawn();
         let colors = listener.colors.clone();
-        Ok(Pane { child_pid, term, session_id: None, title: String::new(), label, account: None, account_number: None, session_cwd: None, pending_session: None, started: crate::live::now_ms(), cwd: cwd.to_path_buf(), pty: tx, colors })
+        Ok(Pane::with_body(Body::Term(TermPane { term, pty: tx, colors }), cwd, child_pid, label))
     }
 
+    /// Panel de chat. `child_pid` es el del proceso `claude` (0 mientras no ha arrancado).
+    #[allow(dead_code)]
+    pub fn from_chat(chat: crate::chat_view::ChatPane, cwd: &Path, child_pid: u32) -> Pane {
+        Pane::with_body(Body::Chat(Box::new(chat)), cwd, child_pid, "chat".into())
+    }
+
+    fn with_body(body: Body, cwd: &Path, child_pid: u32, label: String) -> Pane {
+        Pane {
+            body,
+            child_pid,
+            session_id: None,
+            title: String::new(),
+            label,
+            account: None,
+            account_number: None,
+            session_cwd: None,
+            pending_session: None,
+            started: crate::live::now_ms(),
+            cwd: cwd.to_path_buf(),
+        }
+    }
+
+    pub fn term(&self) -> Option<&TermPane> {
+        match &self.body {
+            Body::Term(t) => Some(t),
+            Body::Chat(_) => None,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn chat(&self) -> Option<&crate::chat_view::ChatPane> {
+        match &self.body {
+            Body::Chat(c) => Some(c),
+            Body::Term(_) => None,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn chat_mut(&mut self) -> Option<&mut crate::chat_view::ChatPane> {
+        match &mut self.body {
+            Body::Chat(c) => Some(c),
+            Body::Term(_) => None,
+        }
+    }
+}
+
+impl TermPane {
     /// Cambia los colores con los que el panel responde a OSC 10/11/12 y a OSC 4.
     pub fn set_theme(&self, theme: &Theme) {
         if let Ok(mut c) = self.colors.write() {
@@ -233,7 +293,7 @@ impl Pane {
     }
 }
 
-impl Drop for Pane {
+impl Drop for TermPane {
     fn drop(&mut self) {
         let _ = self.pty.send(Msg::Shutdown);
     }
@@ -245,6 +305,10 @@ mod tests {
     use crate::config::Theme;
     use std::sync::mpsc;
     use std::time::Duration;
+
+    fn t(p: &Pane) -> &TermPane {
+        p.term().expect("panel de terminal")
+    }
 
     fn spawn(argv: &[&str]) -> (Pane, mpsc::Receiver<PaneEvent>) {
         let (tx, rx) = mpsc::channel();
@@ -281,7 +345,7 @@ mod tests {
     fn panel_ejecuta_y_muestra_salida() {
         let (p, rx) = spawn(&["sh", "-c", "printf hola"]);
         wait_exit(&rx);
-        assert!(p.visible_text().contains("hola"), "{:?}", p.visible_text());
+        assert!(t(&p).visible_text().contains("hola"), "{:?}", t(&p).visible_text());
     }
 
     #[test]
@@ -293,9 +357,9 @@ mod tests {
     #[test]
     fn panel_recibe_entrada() {
         let (p, rx) = spawn(&["sh", "-c", "read x; printf \"<$x>\""]);
-        p.write(b"abc\r".to_vec());
+        t(&p).write(b"abc\r".to_vec());
         wait_exit(&rx);
-        assert!(p.visible_text().contains("<abc>"), "{:?}", p.visible_text());
+        assert!(t(&p).visible_text().contains("<abc>"), "{:?}", t(&p).visible_text());
     }
 
     #[test]
@@ -303,23 +367,23 @@ mod tests {
         // OSC 11 pregunta el color de fondo; la respuesta llega al proceso por el PTY.
         let (p, rx) = spawn(&["sh", "-c", "stty raw -echo; printf '\\033]11;?\\007'; dd bs=1 count=24 2>/dev/null | od -c | head -2"]);
         wait_exit(&rx);
-        assert!(p.visible_text().contains("2   8   2   8"), "{:?}", p.visible_text());
+        assert!(t(&p).visible_text().contains("2   8   2   8"), "{:?}", t(&p).visible_text());
     }
 
     #[test]
     fn panel_abierto_responde_con_el_tema_nuevo() {
         // El tema cambia antes de que el proceso pregunte: la respuesta trae el fondo de Nord (#2e3440).
         let (p, rx) = spawn(&["sh", "-c", "stty raw -echo; sleep 0.5; printf '\\033]11;?\\007'; dd bs=1 count=24 2>/dev/null | od -c | head -2"]);
-        p.set_theme(&crate::themes::by_name("Nord").unwrap());
+        t(&p).set_theme(&crate::themes::by_name("Nord").unwrap());
         wait_exit(&rx);
-        assert!(p.visible_text().contains("2   e   2   e"), "{:?}", p.visible_text());
+        assert!(t(&p).visible_text().contains("2   e   2   e"), "{:?}", t(&p).visible_text());
     }
 
     #[test]
     fn panel_resize_no_falla() {
         let (p, _rx) = spawn(&["sleep", "1"]);
-        p.resize(2, 1, (8.0, 16.0));
-        p.resize(300, 100, (8.0, 16.0));
-        assert_eq!(p.term.lock().columns(), 300);
+        t(&p).resize(2, 1, (8.0, 16.0));
+        t(&p).resize(300, 100, (8.0, 16.0));
+        assert_eq!(t(&p).term.lock().columns(), 300);
     }
 }

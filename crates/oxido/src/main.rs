@@ -8,6 +8,7 @@ mod changes;
 // Sin uso hasta que exista la vista del chat (docs/superpowers/specs/2026-12-08-modo-chat-design.md).
 #[allow(dead_code)]
 mod chat;
+mod chat_view;
 mod config;
 mod conversation;
 mod conversation_view;

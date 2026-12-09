@@ -413,8 +413,8 @@ impl App {
     /// Aplica el tema `name` a la rejilla, a egui y a las respuestas OSC de los paneles abiertos, y lo guarda.
     fn set_theme(&mut self, name: &str) {
         self.config.set_theme(name);
-        for p in self.panes.values() {
-            p.set_theme(&self.config.theme);
+        for t in self.panes.values().filter_map(Pane::term) {
+            t.set_theme(&self.config.theme);
         }
         if let Some(g) = &self.gfx {
             g.egui.set_visuals(themes::visuals(&self.config.theme));
@@ -544,7 +544,7 @@ impl App {
     }
 
     fn paste_into(&self, id: PaneId, text: &str) {
-        let Some(pane) = self.panes.get(&id) else { return };
+        let Some(pane) = self.panes.get(&id).and_then(Pane::term) else { return };
         let bracketed = pane.mode().contains(TermMode::BRACKETED_PASTE);
         pane.term.lock().scroll_display(Scroll::Bottom);
         pane.write(input::paste_bytes(text, bracketed));
@@ -600,7 +600,7 @@ impl App {
                 {
                     g.egui_state.egui_input_mut().events.push(egui::Event::Copy);
                 } else {
-                    let text = self.focused_pane().and_then(|p| p.term.lock().selection_to_string());
+                    let text = self.focused_pane().and_then(Pane::term).and_then(|t| t.term.lock().selection_to_string());
                     if let Some(text) = text {
                         self.copy(text, false);
                     }
@@ -705,7 +705,7 @@ impl App {
 
     /// Celda bajo `pos` en un panel: punto de alacritty (con el historial desplazado), lado, columna y fila.
     fn cell_at(&self, id: PaneId, rect: Rect, pos: Pos2) -> Option<(Point, Side, u16, u16)> {
-        let pane = self.panes.get(&id)?;
+        let pane = self.panes.get(&id)?.term()?;
         let (cols, rows) = *self.sizes.get(&id)?;
         let (cw, ch) = self.cell_pt();
         let rect = rect.shrink(PANE_PAD);
@@ -757,7 +757,7 @@ impl App {
                     });
                 }
                 let Some((point, side, col, row)) = self.cell_at(id, rect, pos) else { return };
-                let pane = &self.panes[&id];
+                let Some(pane) = self.panes.get(&id).and_then(Pane::term) else { return };
                 let mode = pane.mode();
                 // Con el informe de ratón activo, el clic es del programa (Shift lo fuerza a seleccionar).
                 if mode.intersects(TermMode::MOUSE_MODE) && !self.mods.shift {
@@ -779,7 +779,7 @@ impl App {
             }
             (MouseButton::Left, ElementState::Released) => {
                 if let Drag::Select(id) = self.drag
-                    && let Some(pane) = self.panes.get(&id)
+                    && let Some(pane) = self.panes.get(&id).and_then(Pane::term)
                 {
                     let text = pane.term.lock().selection_to_string().filter(|t| !t.is_empty());
                     match text {
@@ -791,8 +791,8 @@ impl App {
                     && over_term
                     && let Some((id, rect)) = self.pane_at(pos)
                     && let Some((_, _, col, row)) = self.cell_at(id, rect, pos)
+                    && let Some(pane) = self.panes.get(&id).and_then(Pane::term)
                 {
-                    let pane = &self.panes[&id];
                     let mode = pane.mode();
                     if mode.intersects(TermMode::MOUSE_MODE) && mode.contains(TermMode::SGR_MOUSE) && !self.mods.shift {
                         pane.write(input::sgr_mouse(0, col, row, false));
@@ -827,7 +827,8 @@ impl App {
             Drag::Select(id) => {
                 let Some(rect) = self.pane_rects.iter().find(|(p, _)| *p == id).map(|(_, r)| *r) else { return };
                 let Some((point, side, _, _)) = self.cell_at(id, rect, pos) else { return };
-                if let Some(sel) = self.panes[&id].term.lock().selection.as_mut() {
+                let Some(pane) = self.panes.get(&id).and_then(Pane::term) else { return };
+                if let Some(sel) = pane.term.lock().selection.as_mut() {
                     sel.update(point, side);
                 }
             }
@@ -886,7 +887,7 @@ impl App {
             return;
         }
         let (col, row) = self.cell_at(id, rect, self.cursor).map_or((0, 0), |c| (c.2, c.3));
-        let pane = &self.panes[&id];
+        let Some(pane) = self.panes.get(&id).and_then(Pane::term) else { return };
         let mode = pane.mode();
         if mode.intersects(TermMode::MOUSE_MODE) && mode.contains(TermMode::SGR_MOUSE) {
             let button = if steps > 0 { input::WHEEL_UP } else { input::WHEEL_DOWN };
@@ -910,15 +911,16 @@ impl App {
 
     fn key_to_pane(&mut self, event: &KeyEvent) {
         let Some(pane) = self.focused_pane() else { return };
-        let app_cursor = pane.mode().contains(TermMode::APP_CURSOR);
+        let Some(term) = pane.term() else { return };
+        let app_cursor = term.mode().contains(TermMode::APP_CURSOR);
         let bytes = match &event.logical_key {
             // Texto normal: lo que produjo el teclado (incluye teclas muertas: `´` + `e` = `é`).
             Key::Character(_) if !self.mods.ctrl && !self.mods.alt => event.text.as_ref().map(|t| t.as_bytes().to_vec()),
             key => input::encode_key(key, self.mods, app_cursor),
         };
         if let Some(bytes) = bytes {
-            pane.term.lock().scroll_display(Scroll::Bottom);
-            pane.write(bytes);
+            term.term.lock().scroll_display(Scroll::Bottom);
+            term.write(bytes);
             // `Ctrl+C` en la pregunta de la restauración abre la shell: el panel ya no guarda esa sesión.
             if pane.pending_session.is_some()
                 && input::is_ctrl_c(&event.logical_key, self.mods)
@@ -1583,7 +1585,7 @@ impl App {
             let outer = Rect::from_min_size(Pos2::new(r.x, r.y), Vec2::new(r.w, r.h));
             let rect = outer.shrink(PANE_PAD);
             let size = layout::cells(layout_rect(rect), cw, ch);
-            let Some(pane) = self.panes.get(id) else { continue };
+            let Some(pane) = self.panes.get(id).and_then(Pane::term) else { continue };
             if self.sizes.get(id) != Some(&size) {
                 pane.resize(size.0, size.1, (cw * ppp, ch * ppp));
                 self.sizes.insert(*id, size);
@@ -1686,7 +1688,7 @@ impl App {
     /// Barra de búsqueda arriba a la derecha del panel que se busca.
     fn search_bar(&mut self, ctx: &egui::Context) {
         let Some(search) = self.search.as_mut() else { return };
-        let Some(pane) = self.panes.get(&search.pane) else {
+        let Some(pane) = self.panes.get(&search.pane).and_then(Pane::term) else {
             self.search = None;
             return;
         };
@@ -2179,7 +2181,7 @@ impl ApplicationHandler<UserEvent> for App {
             && let Some(id) = self.focused_id()
         {
             let mut search = Search::new(id);
-            if let Some(pane) = self.panes.get(&id) {
+            if let Some(pane) = self.panes.get(&id).and_then(Pane::term) {
                 search.set_query(&mut pane.term.lock(), &query);
             }
             search.query = query;
@@ -2463,7 +2465,7 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::MouseWheel { delta, .. } if self.over_term() => self.mouse_wheel(delta),
             WindowEvent::DroppedFile(path) => {
                 let id = self.pane_at(self.cursor).map(|(id, _)| id).or(self.focused_id());
-                if let Some(pane) = id.and_then(|id| self.panes.get(&id)) {
+                if let Some(pane) = id.and_then(|id| self.panes.get(&id)).and_then(Pane::term) {
                     pane.write(input::dropped_path(&path).into_bytes());
                 }
             }
