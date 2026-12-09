@@ -28,6 +28,14 @@ pub enum Effect {
     Draft,
 }
 
+/// Modos de permisos en el orden en que los recorre `Shift+Tab`.
+pub const MODES: [&str; 4] = ["auto", "default", "acceptEdits", "plan"];
+
+/// El modo que sigue a `mode` (`Shift+Tab` o clic en su pastilla). Uno desconocido pasa a «auto».
+pub fn next_mode(mode: &str) -> &'static str {
+    MODES.iter().position(|m| *m == mode).map_or(MODES[0], |i| MODES[(i + 1) % MODES.len()])
+}
+
 #[derive(Debug, Default)]
 pub struct ChatState {
     pub session: String,
@@ -310,6 +318,15 @@ mod tests {
         s.on_event(user_items(&["a"]));
         assert_eq!(s.history_prev(""), Some("a".to_string()));
         assert_eq!(s.history_prev("a"), None);
+    }
+
+    #[test]
+    fn el_modo_siguiente() {
+        assert_eq!(next_mode("auto"), "default");
+        assert_eq!(next_mode("default"), "acceptEdits");
+        assert_eq!(next_mode("acceptEdits"), "plan");
+        assert_eq!(next_mode("plan"), "auto");
+        assert_eq!(next_mode("raro"), "auto");
     }
 
     #[test]

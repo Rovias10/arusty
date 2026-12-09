@@ -3,7 +3,7 @@
 
 use crate::accounts;
 use crate::chat::{self, Answer, Chat, Event, Permission};
-use crate::chat_state::{ChatState, Effect, Outgoing};
+use crate::chat_state::{ChatState, Effect, Outgoing, next_mode};
 use crate::config::Theme;
 use crate::conversation::{self, Reader, Update};
 use crate::conversation_view::{ConvAction, ConversationView};
@@ -71,6 +71,9 @@ pub struct ChatPane {
     reader: Option<Reader>,
     /// Mensajes que esperan a que arranque el motor.
     outbox: Vec<Outgoing>,
+    /// Modo y modelo elegidos antes de que arranque `claude`: se aplican al arrancar.
+    pending_mode: Option<String>,
+    pending_model: Option<String>,
     view: ConversationView,
     input: String,
     /// Texto de «Qué hacer en su lugar» de la tarjeta de permiso.
@@ -82,6 +85,17 @@ pub struct ChatPane {
     started: bool,
     wake: Arc<dyn Fn() + Send + Sync>,
 }
+
+/// Lo que el panel enseña bajo el cuadro de escribir y no sale de `claude`: la cuenta (`Pane.account`) y el contexto de
+/// la última petición (`CacheInfo.context` de la barra lateral).
+#[derive(Default)]
+pub struct ChatInfo<'a> {
+    pub account: Option<&'a str>,
+    pub context: Option<u64>,
+}
+
+/// Modelos del menú de la pastilla del modelo (los alias que acepta `set_model`).
+const MODELS: &[&str] = &["sonnet", "opus", "haiku", "fable", "default"];
 
 /// Lado del botón de enviar o detener, dentro del cuadro de escribir.
 const SEND_BUTTON: f32 = 22.0;
@@ -134,6 +148,8 @@ impl ChatPane {
             engine: None,
             reader: None,
             outbox: vec![],
+            pending_mode: None,
+            pending_model: None,
             input: String::new(),
             deny: String::new(),
             launch,
@@ -146,6 +162,31 @@ impl ChatPane {
     /// La sesión tiene transcript (o `claude` ya arrancó con ella): se puede reanudar con `--resume`.
     pub fn session_exists(&self) -> bool {
         !self.fresh || self.started
+    }
+
+    /// Cambia el modo de permisos. Con `claude` vivo, Claude lo confirma con `Event::Mode`; sin él, se aplica al
+    /// arrancar.
+    pub fn set_mode(&mut self, mode: &str) {
+        match self.engine.as_mut() {
+            Some(e) => {
+                let _ = e.set_mode(mode);
+            }
+            None => {
+                self.pending_mode = Some(mode.to_string());
+                self.state.mode = mode.to_string();
+            }
+        }
+    }
+
+    pub fn set_model(&mut self, model: &str) {
+        match self.engine.as_mut() {
+            Some(e) => {
+                let _ = e.set_model(model);
+            }
+            None => self.pending_model = Some(model.to_string()),
+        }
+        // `set_model` no se confirma con un evento: la pastilla cambia ya y el `init` del turno siguiente trae el nombre completo.
+        self.state.model = model.to_string();
     }
 
     /// Cierra el proceso `claude`; el canal avisa cuando ha salido. `None` si no había ninguno.
@@ -248,6 +289,12 @@ impl ChatPane {
                 (self.notice, self.started) = (None, true);
                 out.push(ChatAction::Started(engine.pid()));
                 self.engine = Some(engine);
+                if let Some(m) = self.pending_mode.take() {
+                    self.set_mode(&m);
+                }
+                if let Some(m) = self.pending_model.take() {
+                    self.set_model(&m);
+                }
                 for o in std::mem::take(&mut self.outbox) {
                     self.deliver(o, out);
                 }
@@ -291,13 +338,13 @@ impl ChatPane {
     }
 
     /// Pinta el panel. `focused`: es el panel con foco (el cuadro de escribir toma el teclado).
-    pub fn ui(&mut self, ui: &mut egui::Ui, pane: PaneId, theme: &Theme, pal: &Palette, focused: bool) -> Vec<ChatAction> {
+    pub fn ui(&mut self, ui: &mut egui::Ui, pane: PaneId, theme: &Theme, pal: &Palette, focused: bool, info: &ChatInfo) -> Vec<ChatAction> {
         let mut out = vec![];
         let max_input = ui.available_height() / 3.0;
         egui::Panel::bottom(("chat-abajo", pane))
             .resizable(false)
             .frame(Frame::NONE.inner_margin(Margin::symmetric(S3 as i8, S2 as i8)))
-            .show(ui, |ui| self.composer(ui, pane, theme, pal, focused, max_input, &mut out));
+            .show(ui, |ui| self.composer(ui, pane, (theme, pal), focused, max_input, info, &mut out));
         egui::CentralPanel::default().frame(Frame::NONE.inner_margin(Margin::symmetric(S3 as i8, S2 as i8))).show(ui, |ui| {
             self.view.bubbles = true;
             if let Some(a) = self.view.ui(ui, theme, pal, Vec2::ZERO) {
@@ -308,7 +355,7 @@ impl ChatPane {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn composer(&mut self, ui: &mut egui::Ui, pane: PaneId, theme: &Theme, pal: &Palette, focused: bool, max_input: f32, out: &mut Vec<ChatAction>) {
+    fn composer(&mut self, ui: &mut egui::Ui, pane: PaneId, (theme, pal): (&Theme, &Palette), focused: bool, max_input: f32, info: &ChatInfo, out: &mut Vec<ChatAction>) {
         let fg = rgb(theme.foreground);
         if let Some(stderr) = &self.state.exited {
             let tail: String = stderr.lines().rev().take(6).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
@@ -341,6 +388,10 @@ impl ChatPane {
         }
         let id = input_id(pane);
         let has_focus = ui.memory(|m| m.has_focus(id));
+        // `Shift+Tab` cambia el modo de permisos, como en la consola.
+        if has_focus && ui.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::Tab)) {
+            self.set_mode(next_mode(&self.state.mode));
+        }
         // `Alt+↑` y `Alt+↓` saltan entre los mensajes del usuario de la lista.
         for (key, up) in [(Key::ArrowUp, true), (Key::ArrowDown, false)] {
             if has_focus && ui.input_mut(|i| i.consume_key(Modifiers::ALT, key)) {
@@ -413,11 +464,37 @@ impl ChatPane {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = S2;
             let small = |t: &str| RichText::new(t).size(SMALL).color(pal.weak);
-            if !self.state.model.is_empty() {
-                ui.label(small(&self.state.model));
+            // Pastillas: modelo (clic: elegir otro), modo (clic o Shift+Tab: el siguiente), cuenta y contexto usado.
+            let model = if self.state.model.is_empty() { "modelo" } else { self.state.model.as_str() };
+            let mut chosen = None;
+            ui.menu_button(small(model), |ui| {
+                for m in MODELS {
+                    if ui.button(*m).clicked() {
+                        chosen = Some(*m);
+                        ui.close();
+                    }
+                }
+            })
+            .response
+            .on_hover_text("Cambiar el modelo");
+            if let Some(m) = chosen {
+                self.set_model(m);
             }
-            if !self.state.mode.is_empty() {
-                ui.label(small(&format!("modo {}", self.state.mode)));
+            // Hasta el primer `init` el modo no se sabe: una sesión reanudada conserva el suyo, que puede no ser «auto».
+            let mode = self.state.mode.clone();
+            let (label, color) = match mode.as_str() {
+                "" => ("modo".to_string(), pal.weak),
+                "auto" => ("modo auto".to_string(), pal.ok),
+                m => (format!("modo {m}"), pal.wait),
+            };
+            if ui.add(egui::Button::new(RichText::new(label).size(SMALL).color(color)).small()).on_hover_text("Cambiar el modo de permisos (Shift+Tab)").clicked() {
+                self.set_mode(next_mode(&mode));
+            }
+            if let Some(a) = info.account {
+                ui.label(small(a));
+            }
+            if let Some(c) = info.context {
+                ui.label(small(&format!("{} k de contexto", c / 1000)));
             }
             if self.history.is_some() {
                 ui.label(small("cargando…"));

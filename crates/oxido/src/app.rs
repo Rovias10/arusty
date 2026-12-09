@@ -8,7 +8,7 @@ use crate::layout::{self, Dir, PaneId, Tab};
 use crate::links;
 use crate::chat_view::{ChatAction, ChatPane, Launch};
 use crate::conversation_view::ConvAction;
-use crate::pane::{Pane, PaneEvent};
+use crate::pane::{Body, Pane, PaneEvent};
 use crate::render::{TermCallback, TermResources};
 use crate::restore::{self, SavedPane};
 use crate::search::{self, Search};
@@ -1843,9 +1843,13 @@ impl App {
             let outer = Rect::from_min_size(Pos2::new(r.x, r.y), Vec2::new(r.w, r.h));
             let rect = outer.shrink(PANE_PAD);
             let size = layout::cells(layout_rect(rect), cw, ch);
-            if let Some(chat) = self.panes.get_mut(id).and_then(Pane::chat_mut) {
+            if let Some(pane) = self.panes.get_mut(id)
+                && let Body::Chat(chat) = &mut pane.body
+            {
                 let (theme, pal) = (&self.config.theme, &self.palette);
-                let actions = ui.scope_builder(egui::UiBuilder::new().id_salt(("chat", *id)).max_rect(rect), |ui| chat.ui(ui, *id, theme, pal, *id == focus)).inner;
+                let context = pane.session_id.as_deref().and_then(|s| self.sidebar.as_ref()?.session(s)?.cache.as_ref()).map(|c| c.context);
+                let info = crate::chat_view::ChatInfo { account: pane.account.as_deref(), context };
+                let actions = ui.scope_builder(egui::UiBuilder::new().id_salt(("chat", *id)).max_rect(rect), |ui| chat.ui(ui, *id, theme, pal, *id == focus, &info)).inner;
                 chat_actions.push((*id, actions));
                 self.pane_frame(ui, outer, area, *id != focus && rects.len() > 1);
                 continue;

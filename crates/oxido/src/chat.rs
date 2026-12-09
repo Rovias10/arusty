@@ -314,13 +314,11 @@ impl Chat {
         write_line(&self.stdin, &blocks_line(content))
     }
 
-    #[allow(dead_code)] // lo usa el plan del chat (tareas 8 y 13)
     /// Cambia el modo de permisos; el nuevo llega como `Event::Mode`.
     pub fn set_mode(&mut self, mode: &str) -> io::Result<String> {
         self.control(json!({"subtype": "set_permission_mode", "mode": mode}))
     }
 
-    #[allow(dead_code)] // lo usa el plan del chat (tareas 8 y 13)
     pub fn set_model(&mut self, model: &str) -> io::Result<String> {
         self.control(json!({"subtype": "set_model", "model": model}))
     }
