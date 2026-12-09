@@ -21,6 +21,9 @@ pub struct SavedPane {
     pub agent: Agent,
     pub account: Option<u32>,
     pub account_name: Option<String>,
+    /// El panel era un chat. Falta en los estados guardados antes del chat: entonces es un terminal.
+    #[serde(default)]
+    pub chat: bool,
 }
 
 /// Todo lo que Óxido guarda al cerrar: las pestañas con su árbol, la activa y los datos de cada panel.
@@ -107,7 +110,25 @@ mod tests {
     use stats::Agent;
 
     fn pane(id: u64, session: Option<&str>) -> SavedPane {
-        SavedPane { id, cwd: "/tmp".into(), session: session.map(String::from), agent: Agent::Claude, account: None, account_name: None }
+        SavedPane { id, cwd: "/tmp".into(), session: session.map(String::from), agent: Agent::Claude, account: None, account_name: None, chat: false }
+    }
+
+    #[test]
+    fn chat_ida_y_vuelta() {
+        let mut t = Tab::new(1);
+        t.split(Dir::Vertical, 2);
+        let chat = SavedPane { chat: true, ..pane(2, Some("s1")) };
+        let saved = Saved { version: VERSION, tabs: vec![t], active: 0, panes: vec![pane(1, None), chat.clone()] };
+        let back = parse(&serde_json::to_string(&saved).unwrap()).unwrap();
+        assert_eq!(back.panes[1], chat);
+        assert!(!back.panes[0].chat);
+    }
+
+    #[test]
+    fn sin_campo_chat_es_terminal() {
+        let json = r#"{"version":1,"tabs":[{"root":{"Leaf":1},"focus":1}],"active":0,
+            "panes":[{"id":1,"cwd":"/tmp","session":"s1","agent":"claude","account":null,"account_name":null}]}"#;
+        assert!(!parse(json).expect("estado guardado antes del chat").panes[0].chat);
     }
 
     #[test]

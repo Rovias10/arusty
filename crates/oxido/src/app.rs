@@ -1098,8 +1098,12 @@ impl App {
                 let s = p.session_id.as_deref().or(p.pending_session.as_deref());
                 let known = s.and_then(|s| self.sidebar.as_ref()?.session(s));
                 // Una sesión pendiente se guarda aunque se cierre en otra parte: su panel aún no la ha reanudado.
-                let closed_since =
-                    p.session_id.as_deref().filter(|s| self.live.status(s, now, now) == Status::Closed).and_then(|s| self.live.since(s));
+                // Un chat sigue siendo de su sesión aunque su `claude` haya salido: se reanuda al escribir.
+                let closed_since = p
+                    .session_id
+                    .as_deref()
+                    .filter(|s| p.chat().is_none() && self.live.status(s, now, now) == Status::Closed)
+                    .and_then(|s| self.live.since(s));
                 let session_cwd = known.map(|k| k.cwd.as_path()).or(p.session_cwd.as_deref());
                 let (session, cwd) = restore::pane_session(s, closed_since, p.started, &p.cwd, session_cwd);
                 let agent = s.and_then(|s| self.live.agent(s)).or(known.map(|k| k.agent));
@@ -1110,6 +1114,7 @@ impl App {
                     agent: agent.unwrap_or(Agent::Claude),
                     account: p.account_number,
                     account_name: p.account.clone(),
+                    chat: p.chat().is_some(),
                 })
             })
             .collect();
@@ -1176,7 +1181,7 @@ impl App {
     /// Lanza un panel guardado. Una sesión que puede seguir abierta en otra parte pregunta antes de reanudarse
     /// (`restore::confirm`). Si su directorio ya no existe, abre la shell con el aviso.
     fn restore_pane(&mut self, saved: Option<SavedPane>, now: SystemTime) -> Option<PaneId> {
-        let p = saved.unwrap_or_else(|| SavedPane { id: 0, cwd: home(), session: None, agent: Agent::Claude, account: None, account_name: None });
+        let p = saved.unwrap_or_else(|| SavedPane { id: 0, cwd: home(), session: None, agent: Agent::Claude, account: None, account_name: None, chat: false });
         let (cwd, notice) = restore::pane_cwd(&p);
         if let Some(msg) = notice {
             return self.spawn_pane(&cwd, &notice_argv(&msg));
@@ -1185,6 +1190,23 @@ impl App {
             let last = SystemTime::UNIX_EPOCH + Duration::from_millis(self.live.since(s).unwrap_or(0));
             restore::confirm(now, last, &self.live.status(s, last, now))
         });
+        // Un chat vuelve como chat. No pregunta en la consola: su `claude` no arranca hasta que se escribe.
+        if p.chat
+            && p.agent == Agent::Claude
+            && let Some(session) = p.session.clone()
+        {
+            let id = self.new_chat_pane(&cwd, session, p.account)?;
+            if let Some(pane) = self.panes.get_mut(&id) {
+                pane.account = p.account_name;
+                if confirm && let Some(chat) = pane.chat_mut() {
+                    chat.notice = Some(
+                        "Esta sesión tuvo actividad hace menos de 2 minutos y puede seguir abierta en otra parte. Escribir aquí la reanuda."
+                            .into(),
+                    );
+                }
+            }
+            return Some(id);
+        }
         let id = self.spawn_pane(&cwd, &restore::pane_argv(&p, confirm))?;
         if let Some(pane) = self.panes.get_mut(&id) {
             pane.session_cwd = p.session.is_some().then_some(cwd);
@@ -1209,6 +1231,21 @@ impl App {
             eprintln!("aviso: sin id para la sesión nueva (/proc/sys/kernel/random/uuid)");
             return None;
         }
+        let id = self.new_chat_pane(cwd, session, account)?;
+        match self.tabs.get_mut(self.active) {
+            Some(tab) if split => tab.split(Dir::Vertical, id),
+            _ => {
+                self.tabs.push(Tab::new(id));
+                self.active = self.tabs.len() - 1;
+            }
+        }
+        self.tag_account(Some(id), account);
+        self.redraw();
+        Some(id)
+    }
+
+    /// Crea el panel de chat de `session` en `cwd`, fuera de las pestañas: lo coloca quien lo llama.
+    fn new_chat_pane(&mut self, cwd: &Path, session: String, account: Option<u32>) -> Option<PaneId> {
         let title = self.sidebar.as_ref().and_then(|sb| sb.title_of(&session)).unwrap_or("Chat nuevo").to_string();
         let id = self.next_id;
         self.next_id += 1;
@@ -1225,16 +1262,8 @@ impl App {
         let mut pane = Pane::from_chat(chat, cwd, 0);
         pane.session_id = Some(session);
         pane.session_cwd = Some(cwd.to_path_buf());
+        pane.account_number = account;
         self.panes.insert(id, pane);
-        match self.tabs.get_mut(self.active) {
-            Some(tab) if split => tab.split(Dir::Vertical, id),
-            _ => {
-                self.tabs.push(Tab::new(id));
-                self.active = self.tabs.len() - 1;
-            }
-        }
-        self.tag_account(Some(id), account);
-        self.redraw();
         Some(id)
     }
 
