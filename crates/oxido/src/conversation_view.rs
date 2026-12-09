@@ -634,6 +634,10 @@ fn paint_row(ui: &mut egui::Ui, ctx: &Ctx, i: usize, item: &Item, row: &mut Row,
             ui.painter().vline(rect.left() + S1 / 2.0, rect.y_range(), Stroke::new(2.0, color));
             r.inner
         }
+        // En el chat, el texto de Claude entre herramientas también lleva formato, como en el plugin.
+        Item::Note { text, author: None, .. } if ctx.bubbles => {
+            Frame::NONE.inner_margin(egui::Margin { left: S3 as i8, ..Default::default() }).show(ui, |ui| markdown_body(ui, ctx, i, text, row)).inner
+        }
         Item::Note { text, author, .. } => {
             let shown = match author {
                 Some(a) => format!("{a} · {text}"),

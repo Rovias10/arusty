@@ -218,6 +218,8 @@ impl ChatPane {
             self.fresh = update.agent.is_none();
             self.state.load_history(&update);
             self.view.push(update);
+            // El historial es de turnos ya acabados: su último texto es la respuesta, como al llegar `TurnEnd`.
+            self.view.close_turn();
             self.reader = Some(reader);
             if !self.outbox.is_empty() {
                 self.start(&mut out);
@@ -699,6 +701,18 @@ mod tests {
 
     fn launch(account: Option<u32>, scope: bool) -> Launch {
         Launch { program: "claude-falso".into(), account, scope, cwd: "/tmp".into() }
+    }
+
+    #[test]
+    fn el_ultimo_texto_del_historial_es_respuesta() {
+        use crate::conversation::{Item, Reader, Update};
+        let mut pane = ChatPane::new("no-existe-0001".into(), String::new(), launch(None, false), || {});
+        let (tx, rx) = std::sync::mpsc::channel();
+        pane.history = Some(rx);
+        let items = vec![Item::User { text: "hola".into(), at_ms: 0 }, Item::Note { text: "**Hola**".into(), author: None, at_ms: 0 }];
+        tx.send((Update { appended: items, agent: Some(stats::Agent::Claude), ..Default::default() }, Reader::new(stats::Agent::Claude))).unwrap();
+        pane.poll();
+        assert!(matches!(pane.view.items().last(), Some(Item::Reply { .. })), "{:?}", pane.view.items());
     }
 
     #[test]
