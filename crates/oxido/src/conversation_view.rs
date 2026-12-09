@@ -74,6 +74,10 @@ pub struct ConversationView {
     dirty: bool,
     /// Filas desplegadas (herramientas con su resultado, razonamiento con texto).
     open: HashSet<usize>,
+    /// Tramos de lecturas seguidas (`conversation::explored`); en el chat se pintan como una línea «Exploró».
+    /// Se recalculan al llegar ítems. `open_groups` guarda el primer índice de los desplegados.
+    groups: Vec<Range<usize>>,
+    open_groups: HashSet<usize>,
     /// La vista enseñaba el final en el último frame.
     at_end: bool,
     /// Llegó algo mientras la vista no estaba al final: se ofrece «↓ nuevo».
@@ -174,6 +178,8 @@ impl ConversationView {
             offsets: vec![0.0],
             dirty: false,
             open: HashSet::new(),
+            groups: vec![],
+            open_groups: HashSet::new(),
             at_end: true,
             unseen: false,
             to_end: false,
@@ -222,6 +228,7 @@ impl ConversationView {
             }
         }
         self.rows.extend(self.items[before..].iter().map(|i| new_row(i, self.width)));
+        self.groups = conversation::explored(&self.items);
         self.dirty = true;
         if !self.at_end {
             self.unseen = true;
@@ -233,6 +240,8 @@ impl ConversationView {
         self.items.clear();
         self.rows.clear();
         self.open.clear();
+        self.groups.clear();
+        self.open_groups.clear();
         self.offsets = vec![0.0];
         self.draft.clear();
         self.dirty = false;
@@ -283,7 +292,8 @@ impl ConversationView {
         let mut action = None;
         let mut remeasured = false;
         let (agent, bubbles, cwd) = (self.agent, self.bubbles, self.cwd.as_deref());
-        let Self { items, rows, offsets, open, draft, pending, draft_h, first_visible, .. } = self;
+        let Self { items, rows, offsets, open, draft, pending, draft_h, first_visible, groups, open_groups, .. } = self;
+        let mut toggled = None;
         let out = area.show_viewport(ui, |ui, viewport| {
             if keys != Vec2::ZERO {
                 ui.scroll_with_delta_animation(keys, egui::style::ScrollAnimation::none());
@@ -295,10 +305,23 @@ impl ConversationView {
             for i in range.clone() {
                 let top = ui.cursor().min.y;
                 let ctx = Ctx { theme, pal, agent, bubbles, cwd };
-                if let Some(a) = paint_row(ui, &ctx, i, &items[i], &mut rows[i], open) {
-                    action = Some(a);
+                // En el chat, un tramo de lecturas es una línea «Exploró»: la primera fila la pinta y, plegado, las
+                // demás no ocupan nada.
+                let group = bubbles.then(|| groups.get(groups.partition_point(|g| g.start <= i).checked_sub(1)?).filter(|g| g.contains(&i))).flatten();
+                let folded = group.is_some_and(|g| !open_groups.contains(&g.start));
+                if let Some(g) = group.filter(|g| g.start == i) {
+                    let label = format!("{} lecturas y búsquedas", g.len());
+                    if line_row(ui, &ctx, "", "Exploró", &label, None, Some(!folded), true, "") != Click::None {
+                        toggled = Some(g.clone());
+                    }
+                    ui.add_space(S2);
                 }
-                ui.add_space(S2);
+                if !folded {
+                    if let Some(a) = paint_row(ui, &ctx, i, &items[i], &mut rows[i], open) {
+                        action = Some(a);
+                    }
+                    ui.add_space(S2);
+                }
                 let h = ui.cursor().min.y - top;
                 remeasured |= (h - rows[i].h).abs() > 0.5;
                 rows[i].h = h;
@@ -323,6 +346,15 @@ impl ConversationView {
                 ui.add_space(*draft_h);
             }
         });
+        if let Some(g) = toggled {
+            if !self.open_groups.remove(&g.start) {
+                self.open_groups.insert(g.start);
+            }
+            for r in &mut self.rows[g] {
+                r.measured = false;
+            }
+            remeasured = true;
+        }
         if remeasured {
             self.dirty = true;
             ui.ctx().request_repaint();
@@ -616,8 +648,14 @@ fn paint_row(ui: &mut egui::Ui, ctx: &Ctx, i: usize, item: &Item, row: &mut Row,
             ui.add(Label::new(RichText::new("Interrumpido por el usuario").size(SMALL).italics().color(pal.weak)).selectable(false));
             None
         }
-        Item::Tool { id, name, summary, kind, result, error, .. } => {
+        Item::Tool { id, name, summary, kind, result, error, edit } => {
             let shown = open.contains(&i);
+            // Una edición enseña cuántas líneas añade y quita.
+            let summary = match edit {
+                Some(e) => format!("{summary}  +{} −{}", e.added, e.removed),
+                None => summary.clone(),
+            };
+            let summary = summary.as_str();
             let mark = match (result, error) {
                 (None, _) => (Mark::Pending, pal.weak),
                 (Some(_), false) => (Mark::Ok, pal.ok),
@@ -638,7 +676,25 @@ fn paint_row(ui: &mut egui::Ui, ctx: &Ctx, i: usize, item: &Item, row: &mut Row,
                 (Click::Row, ToolKind::Edit) => action = Some(ConvAction::OpenChanges { tool_use_id: id.clone() }),
                 (Click::Row, ToolKind::Subagent) => action = Some(ConvAction::AgentMap),
             }
-            if shown {
+            if shown && let Some(e) = edit.as_deref().filter(|_| !*error) {
+                // Desplegada, una edición enseña su cambio.
+                Frame::NONE.fill(pal.bar_bg).corner_radius(RADIUS).inner_margin(S2 as i8).show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    let mono = FontId::monospace(SMALL);
+                    let mut job = LayoutJob::default();
+                    for line in e.diff.lines() {
+                        let color = match line.as_bytes().first() {
+                            Some(b'+') => pal.ok,
+                            Some(b'-') => pal.alert,
+                            _ => pal.weak,
+                        };
+                        job.append(line, 0.0, egui::TextFormat::simple(mono.clone(), color));
+                        job.append("\n", 0.0, egui::TextFormat::simple(mono.clone(), color));
+                    }
+                    job.wrap.break_anywhere = true;
+                    ui.add(Label::new(job).wrap());
+                });
+            } else if shown {
                 let body = match result.as_deref() {
                     Some("") => "(sin salida)",
                     Some(r) => r,
