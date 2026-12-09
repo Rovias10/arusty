@@ -16,6 +16,7 @@ use crate::themes::scale::{RADIUS, S1, S2, S3, SMALL, TEXT};
 use crate::viewer::rgb;
 use egui::{Frame, Key, Label, Margin, Modifiers, RichText, ScrollArea, Stroke, TextEdit, Vec2, vec2};
 use std::path::PathBuf;
+use std::collections::HashMap;
 use std::sync::{Arc, mpsc};
 
 /// Cómo lanzar `claude` para este chat. El argv se construye en cada arranque (`launch_argv`).
@@ -93,6 +94,10 @@ pub struct ChatPane {
     /// Ficheros del proyecto para `@` (`attach::project_files`), leídos en un hilo la primera vez.
     files: Option<Vec<String>>,
     files_rx: Option<mpsc::Receiver<Vec<String>>>,
+    /// Ventana de `/usage`, `/config` o `/mcp`, si está abierta.
+    modal: Option<LocalModal>,
+    /// Índice desde el que los ítems que llegan son la salida de una orden de la ventana: no se pintan en la lista.
+    silent_from: Option<usize>,
     /// Comandos `!` lanzados desde este chat; `bool`: si un `!-comando` ya se envió a Claude.
     runs: Vec<(bang::Run, bool)>,
     /// Imágenes y ficheros que irán con el próximo mensaje.
@@ -121,6 +126,25 @@ pub struct ChatInfo<'a> {
 
 /// Modelos del menú de la pastilla del modelo (los alias que acepta `set_model`).
 const MODELS: &[&str] = &["sonnet", "opus", "haiku", "fable", "default"];
+
+/// Ajustes de Claude Code: clave → valor.
+type Settings = HashMap<String, String>;
+
+/// Ventana de una orden que el chat resuelve sin la consola: `/usage`, `/config` o `/mcp`.
+struct LocalModal {
+    kind: &'static str,
+    /// Lo que contestó Claude Code a la última orden de la ventana.
+    text: String,
+    /// Esperando la respuesta de Claude Code.
+    waiting: bool,
+    /// `/mcp`: la salida de `claude mcp list` (`Err` mientras se ejecuta).
+    mcp: Option<Result<String, mpsc::Receiver<String>>>,
+    /// `/config`: las claves con sus valores posibles (`chat_state::config_options`), lo elegido para cada una y los
+    /// valores actuales que hay en `~/.claude/settings.json` (`Err` mientras se lee).
+    options: Vec<(String, Vec<String>)>,
+    choice: HashMap<String, String>,
+    current: Option<Result<Settings, mpsc::Receiver<Settings>>>,
+}
 
 /// Menú sobre el cuadro de escribir: la palabra que lo abrió (`@` o `/`, su tramo en bytes), lo que se puede elegir y
 /// la fila elegida.
@@ -211,6 +235,8 @@ impl ChatPane {
             popup: None,
             popup_dismissed: None,
             runs: vec![],
+            modal: None,
+            silent_from: None,
             files: None,
             files_rx: None,
             attachments: vec![],
@@ -300,6 +326,25 @@ impl ChatPane {
         if ended {
             self.view.close_turn();
         }
+        // La salida de una orden de la ventana no se pinta en la lista: va a la ventana.
+        if let Some(from) = self.silent_from {
+            let text: Vec<String> = (from..self.view.item_count()).filter_map(|i| self.view.item_text(i).map(String::from)).collect();
+            for i in from..self.view.item_count() {
+                self.view.hide(i);
+            }
+            if let Some(m) = self.modal.as_mut() {
+                m.text = text.join("\n\n");
+            }
+            if ended {
+                self.silent_from = None;
+                if let Some(m) = self.modal.as_mut() {
+                    m.waiting = false;
+                    if m.kind == "config" && m.options.is_empty() {
+                        m.options = chat_state::config_options(&m.text);
+                    }
+                }
+            }
+        }
         // Un `!-comando` que acaba se envía a Claude con su salida (a la cola si trabaja), como el `!` de la consola.
         let finished: Vec<serde_json::Value> = self
             .runs
@@ -335,6 +380,7 @@ impl ChatPane {
             Effect::SetModel(m) => self.set_model(&m),
             Effect::SetMode(m) => self.set_mode(&m),
             Effect::Usage(limits) => out.push(ChatAction::Usage(limits)),
+            Effect::OpenModal(kind) => self.open_modal(kind, out),
         }
     }
 
@@ -418,11 +464,145 @@ impl ChatPane {
         }
     }
 
+    /// Abre la ventana de `/usage`, `/config` o `/mcp` y pide a Claude Code su contenido sin enseñarlo en la lista.
+    fn open_modal(&mut self, kind: &'static str, out: &mut Vec<ChatAction>) {
+        let mut m = LocalModal { kind, text: String::new(), waiting: true, mcp: None, options: vec![], choice: HashMap::new(), current: None };
+        if kind == "config" {
+            let (tx, rx) = mpsc::channel();
+            let wake = self.wake.clone();
+            std::thread::spawn(move || {
+                let path = std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".claude/settings.json"));
+                let _ = tx.send(path.and_then(|p| std::fs::read_to_string(p).ok()).map(|t| chat_state::current_config(&t)).unwrap_or_default());
+                wake();
+            });
+            m.current = Some(Err(rx));
+        }
+        if self.state.busy {
+            m.waiting = false;
+            m.text = "Claude está trabajando: abre la ventana cuando acabe el turno.".into();
+        } else {
+            self.send_silent(&format!("/{kind}"), out);
+        }
+        if kind == "mcp" {
+            // `claude mcp list` comprueba cada servidor: tarda. Con la cuenta del chat y en su carpeta.
+            let (tx, rx) = mpsc::channel();
+            let argv = accounts::claude_argv(self.launch.account, &["mcp", "list"]);
+            let (cwd, wake) = (self.launch.cwd.clone(), self.wake.clone());
+            std::thread::spawn(move || {
+                let out = std::process::Command::new(&argv[0]).args(&argv[1..]).current_dir(cwd).stdin(std::process::Stdio::null()).output();
+                let text = match out {
+                    Ok(o) => format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)),
+                    Err(e) => format!("No se pudo ejecutar claude mcp list: {e}"),
+                };
+                let _ = tx.send(text);
+                wake();
+            });
+            m.mcp = Some(Err(rx));
+        }
+        self.modal = Some(m);
+    }
+
+    /// Envía una orden a Claude Code cuya salida va a la ventana y no a la lista.
+    fn send_silent(&mut self, cmd: &str, out: &mut Vec<ChatAction>) {
+        self.silent_from = Some(self.view.item_count());
+        if let Some(e) = self.state.submit_silent(cmd) {
+            self.apply(e, out);
+        }
+    }
+
+    /// La ventana de `/usage`, `/config` o `/mcp` sobre el chat. Esc o «Cerrar» la cierran.
+    fn modal_ui(&mut self, ui: &mut egui::Ui, theme: &Theme, pal: &Palette, out: &mut Vec<ChatAction>) {
+        let Some(m) = self.modal.as_mut() else { return };
+        if let Some(Err(rx)) = &m.current
+            && let Ok(values) = rx.try_recv()
+        {
+            m.current = Some(Ok(values));
+        }
+        if let Some(Err(rx)) = &m.mcp
+            && let Ok(text) = rx.try_recv()
+        {
+            m.mcp = Some(Ok(text));
+        }
+        let title = match m.kind {
+            "usage" => "Uso del plan",
+            "config" => "Ajustes de Claude Code",
+            _ => "Servidores MCP",
+        };
+        let max_h = ui.ctx().content_rect().height() * 0.7;
+        let mut apply = None;
+        let mut close = false;
+        let r = egui::Modal::new(egui::Id::unique(("ventana-chat", self.state.session.as_str()))).show(ui.ctx(), |ui| {
+            ui.set_width(ui.ctx().content_rect().width().min(640.0) * 0.9);
+            ui.label(RichText::new(title).strong().size(TEXT));
+            ui.add_space(S1);
+            ScrollArea::vertical().max_height(max_h).show(ui, |ui| {
+                if m.waiting && m.text.is_empty() {
+                    ui.label(RichText::new("Preguntando a Claude Code…").size(SMALL).color(pal.weak));
+                }
+                if m.kind == "config" && !m.options.is_empty() {
+                    egui::Grid::new("ajustes-claude").num_columns(3).spacing(vec2(S2, S1)).show(ui, |ui| {
+                        for (key, values) in &m.options {
+                            ui.label(RichText::new(key).monospace().size(SMALL));
+                            let choice = m.choice.entry(key.clone()).or_default();
+                            if values.is_empty() {
+                                ui.add(TextEdit::singleline(choice).desired_width(160.0));
+                            } else {
+                                let now = match &m.current {
+                                    Some(Ok(values)) => values.get(key).map_or("por defecto", String::as_str),
+                                    _ => "…",
+                                };
+                                egui::ComboBox::from_id_salt(("ajuste", key)).selected_text(if choice.is_empty() { now } else { choice.as_str() }).show_ui(ui, |ui| {
+                                    for v in values {
+                                        ui.selectable_value(choice, v.clone(), v);
+                                    }
+                                });
+                            }
+                            if ui.add_enabled(!choice.trim().is_empty() && !m.waiting, egui::Button::new("Aplicar")).clicked() {
+                                apply = Some(format!("/config {key}={}", choice.trim()));
+                            }
+                            ui.end_row();
+                        }
+                    });
+                    // Tras «Aplicar», la respuesta de Claude Code (la lista de opciones empieza por «Usage:»).
+                    if !m.text.is_empty() && !m.text.starts_with("Usage:") {
+                        ui.add_space(S1);
+                        ui.label(RichText::new(m.text.as_str()).size(SMALL).color(pal.weak));
+                    }
+                } else if !m.text.is_empty() {
+                    // Tal cual, con sus saltos de línea: es texto de consola, no Markdown.
+                    ui.add(Label::new(RichText::new(m.text.as_str()).size(SMALL).color(rgb(theme.foreground))).wrap());
+                }
+                match &m.mcp {
+                    Some(Err(_)) => {
+                        ui.add_space(S1);
+                        ui.label(RichText::new("Comprobando los servidores (claude mcp list)…").size(SMALL).color(pal.weak));
+                    }
+                    Some(Ok(list)) => {
+                        ui.add_space(S1);
+                        ui.add(Label::new(RichText::new(list.trim_end()).monospace().size(SMALL)).wrap());
+                    }
+                    None => {}
+                }
+            });
+            ui.add_space(S1);
+            close = ui.button("Cerrar").clicked();
+        });
+        if close || r.should_close() {
+            self.modal = None;
+        }
+        if let Some(cmd) = apply {
+            if let Some(m) = self.modal.as_mut() {
+                m.waiting = true;
+            }
+            self.send_silent(&cmd, out);
+        }
+    }
+
     /// `Esc` con el cuadro de escribir enfocado: cierra el menú `@` o `/` si está abierto; si no, corta el último
     /// comando `!` que siga en marcha; si no, corta el turno. Devuelve `true` si cortó el turno.
     pub fn escape(&mut self) -> bool {
-        // La imagen ampliada se cierra con Esc, como dice su ayuda.
-        if self.zoom.take().is_some() {
+        // La imagen ampliada y la ventana de una orden se cierran con Esc.
+        if self.zoom.take().is_some() || self.modal.take().is_some() {
             return false;
         }
         if let Some(p) = self.popup.take() {
@@ -512,7 +692,7 @@ impl ChatPane {
             .iter()
             .map(|i| match (kind, chat_state::slash(&format!("/{i}"))) {
                 ('/', Some(chat_state::Slash::Console)) => "consola",
-                ('/', Some(chat_state::Slash::Model(_) | chat_state::Slash::Plan)) => "chat",
+                ('/', Some(chat_state::Slash::Model(_) | chat_state::Slash::Plan | chat_state::Slash::Modal(_))) => "chat",
                 _ => "",
             })
             .collect();
@@ -711,6 +891,7 @@ impl ChatPane {
             .resizable(false)
             .frame(Frame::NONE.inner_margin(Margin::symmetric(S3 as i8, S2 as i8)))
             .show(ui, |ui| self.composer(ui, pane, (theme, pal), focused, max_input, info, &mut out));
+        self.modal_ui(ui, theme, pal, &mut out);
         egui::CentralPanel::default().frame(Frame::NONE.inner_margin(Margin::symmetric(S3 as i8, S2 as i8))).show(ui, |ui| {
             self.view.bubbles = true;
             self.view.look = Some(*look);

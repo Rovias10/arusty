@@ -64,6 +64,8 @@ pub struct ConversationView {
     draft_h: f32,
     /// Chat: mensajes del usuario en burbuja a la derecha (skin «Óxido moderno») y el del turno fijo arriba al bajar.
     pub bubbles: bool,
+    /// Filas que no se pintan: la salida de una orden que el chat enseña en su ventana (`/usage`, `/config`…).
+    hidden: HashSet<usize>,
     /// Miniaturas de las imágenes de los mensajes (chat).
     pub images: std::cell::RefCell<ImageCache>,
     /// Skin del chat (`skins::look`): colores y forma de los mensajes del usuario. Solo con `bubbles`.
@@ -181,6 +183,7 @@ impl ConversationView {
             draft_h: 0.0,
             bubbles: false,
             images: Default::default(),
+            hidden: HashSet::new(),
             look: None,
             cwd: None,
             scroll_top: 0.0,
@@ -207,6 +210,25 @@ impl ConversationView {
     /// Ítems de la conversación: el índice delante del que va un comando `!` que se lanza ahora.
     pub fn item_count(&self) -> usize {
         self.items.len()
+    }
+
+    /// No pinta la fila `i` (ocupa 0): su contenido sale en una ventana del chat. No se quita para no descuadrar
+    /// los índices de `Update::changed`.
+    pub fn hide(&mut self, i: usize) {
+        if self.hidden.insert(i)
+            && let Some(r) = self.rows.get_mut(i)
+        {
+            r.measured = false;
+            self.dirty = true;
+        }
+    }
+
+    /// Texto de un mensaje del usuario o de Claude.
+    pub fn item_text(&self, i: usize) -> Option<&str> {
+        match self.items.get(i)? {
+            Item::User { text, .. } | Item::Reply { text, .. } | Item::Note { text, .. } => Some(text),
+            _ => None,
+        }
     }
 
     pub fn set_session(&mut self, session: String) {
@@ -261,6 +283,7 @@ impl ConversationView {
         self.groups.clear();
         self.open_groups.clear();
         self.runs.clear();
+        self.hidden.clear();
         self.offsets = vec![0.0];
         (self.first_visible, self.scroll_top, self.jump_to) = (0, 0.0, None);
         self.draft.clear();
@@ -313,7 +336,7 @@ impl ConversationView {
         let mut remeasured = false;
         let (agent, bubbles, cwd, look) = (self.agent, self.bubbles, self.cwd.as_deref(), self.look);
         let images = bubbles.then_some(&self.images);
-        let Self { items, rows, offsets, open, draft, pending, runs, draft_h, first_visible, groups, open_groups, .. } = self;
+        let Self { items, rows, offsets, open, draft, pending, runs, draft_h, first_visible, groups, open_groups, hidden, .. } = self;
         let mut toggled = None;
         let out = area.show_viewport(ui, |ui, viewport| {
             if keys != Vec2::ZERO {
@@ -333,8 +356,8 @@ impl ConversationView {
                 // En el chat, un tramo de lecturas es una línea «Exploró»: la primera fila la pinta y, plegado, las
                 // demás no ocupan nada.
                 let group = bubbles.then(|| groups.get(groups.partition_point(|g| g.start <= i).checked_sub(1)?).filter(|g| g.contains(&i))).flatten();
-                let folded = group.is_some_and(|g| !open_groups.contains(&g.start));
-                if let Some(g) = group.filter(|g| g.start == i) {
+                let folded = group.is_some_and(|g| !open_groups.contains(&g.start)) || hidden.contains(&i);
+                if let Some(g) = group.filter(|g| g.start == i && !hidden.contains(&i)) {
                     let label = format!("{} lecturas y búsquedas", g.len());
                     if line_row(ui, &ctx, "", "Exploró", &label, None, Some(!folded), true, "") != Click::None {
                         toggled = Some(g.clone());

@@ -33,6 +33,8 @@ pub enum Effect {
     SetMode(String),
     /// Uso del plan de la cuenta, al día (`rate_limit_event`).
     Usage(Vec<crate::usage::Limit>),
+    /// `/usage`, `/config` o `/mcp`: abrir la ventana de esa orden.
+    OpenModal(&'static str),
 }
 
 /// El `input` de `AskUserQuestion` con `answers` (pregunta → etiqueta elegida o texto libre) añadido: así se contesta
@@ -69,8 +71,48 @@ pub enum Slash {
     Model(Option<String>),
     /// `/plan`: el chat pasa al modo «plan».
     Plan,
+    /// `/usage`, `/config` (o `/settings`) y `/mcp` sin argumentos: el chat abre su propia ventana, como el plugin.
+    Modal(&'static str),
     /// Cualquier otra (`/compact`, `/clear`, las del usuario, las skills): va a Claude Code.
     Claude,
+}
+
+/// Opciones de `/config` a partir del texto con que Claude Code contesta a `/config` sin argumentos: cada línea
+/// `clave=a|b|c` da la clave y sus valores; `clave=<value>`, la clave sin valores fijos (se escribe).
+pub fn config_options(text: &str) -> Vec<(String, Vec<String>)> {
+    text.lines()
+        .filter_map(|l| {
+            let (key, values) = l.trim().split_once('=')?;
+            if key.is_empty() || key.contains(char::is_whitespace) || key.starts_with('/') {
+                return None;
+            }
+            let values = if values.starts_with('<') { vec![] } else { values.split('|').map(String::from).collect() };
+            Some((key.to_string(), values))
+        })
+        .collect()
+}
+
+/// Valores de `~/.claude/settings.json` que puede enseñar la ventana de `/config`: las claves con texto, número o
+/// booleano. Claude Code solo guarda ahí las que se cambiaron; las demás valen lo de por defecto.
+pub fn current_config(json: &str) -> std::collections::HashMap<String, String> {
+    let Ok(serde_json::Value::Object(root)) = serde_json::from_str(json) else { return Default::default() };
+    root.into_iter()
+        .filter_map(|(k, v)| match v {
+            serde_json::Value::String(s) => Some((k, s)),
+            serde_json::Value::Bool(_) | serde_json::Value::Number(_) => Some((k, v.to_string())),
+            _ => None,
+        })
+        .collect()
+}
+
+impl ChatState {
+    /// Envía `text` a Claude Code sin pasar por las órdenes `/` del chat ni enseñarlo como mensaje pendiente: las
+    /// órdenes de las ventanas (`/usage`, `/config clave=valor`…) que resuelve Claude Code sin el modelo.
+    pub fn submit_silent(&mut self, text: &str) -> Option<Effect> {
+        let e = self.enqueue(Outgoing::Text(text.to_string()));
+        self.pending.retain(|p| p != text);
+        e
+    }
 }
 
 /// La orden `/` de un mensaje; `None` si no empieza por `/`.
@@ -78,6 +120,10 @@ pub fn slash(text: &str) -> Option<Slash> {
     let rest = text.trim().strip_prefix('/')?;
     let (name, arg) = rest.split_once(char::is_whitespace).map_or((rest, ""), |(n, a)| (n, a.trim()));
     Some(match name {
+        "usage" | "cost" if arg.is_empty() => Slash::Modal("usage"),
+        "config" | "settings" if arg.is_empty() => Slash::Modal("config"),
+        "mcp" if arg.is_empty() => Slash::Modal("mcp"),
+        "config" | "settings" => Slash::Claude,
         n if CONSOLE_ONLY.contains(&n) => Slash::Console,
         "model" => Slash::Model((!arg.is_empty()).then(|| arg.to_string())),
         "plan" => Slash::Plan,
@@ -87,7 +133,7 @@ pub fn slash(text: &str) -> Option<Slash> {
 
 /// El mensaje es una orden que resuelve el chat o la consola (no va a Claude): con adjuntos también.
 pub fn is_local_command(text: &str) -> bool {
-    matches!(slash(text), Some(Slash::Console | Slash::Model(Some(_)) | Slash::Plan))
+    matches!(slash(text), Some(Slash::Console | Slash::Model(Some(_)) | Slash::Plan | Slash::Modal(_)))
 }
 
 /// Modos de permisos en el orden en que los recorre `Shift+Tab`.
@@ -255,6 +301,7 @@ impl ChatState {
             Some(Slash::Console) => return Some(Effect::ToConsole),
             Some(Slash::Model(Some(m))) => return Some(Effect::SetModel(m)),
             Some(Slash::Plan) => return Some(Effect::SetMode("plan".into())),
+            Some(Slash::Modal(kind)) => return Some(Effect::OpenModal(kind)),
             _ => {}
         }
         self.enqueue(Outgoing::Text(text.to_string()))
@@ -486,12 +533,12 @@ mod tests {
 
     #[test]
     fn ordenes_de_la_barra() {
-        assert_eq!(slash("/config"), Some(Slash::Console));
+        assert_eq!(slash("/hooks"), Some(Slash::Console));
         assert_eq!(slash("/model opus"), Some(Slash::Model(Some("opus".into()))));
         assert_eq!(slash("/model"), Some(Slash::Model(None)));
         assert_eq!(slash("/plan"), Some(Slash::Plan));
         assert_eq!(slash("/compact"), Some(Slash::Claude));
-        assert_eq!(slash("  /mcp  "), Some(Slash::Console));
+        assert_eq!(slash("  /memory  "), Some(Slash::Console));
         assert_eq!(slash("hola /config"), None);
         assert_eq!(slash("/"), Some(Slash::Claude), "una barra sola va a Claude, que la ignora o contesta");
     }
@@ -499,7 +546,7 @@ mod tests {
     #[test]
     fn una_orden_de_consola_no_va_a_claude() {
         let mut s = ChatState::new("s".into());
-        assert_eq!(s.submit("/mcp"), Some(Effect::ToConsole));
+        assert_eq!(s.submit("/hooks"), Some(Effect::ToConsole));
         assert!(!s.busy && s.queue.is_empty());
         assert_eq!(s.submit("/model haiku"), Some(Effect::SetModel("haiku".into())));
         assert_eq!(s.submit("/plan"), Some(Effect::SetMode("plan".into())));
@@ -514,6 +561,36 @@ mod tests {
         assert!(is_local_command("/plan"));
         assert!(!is_local_command("/compact"), "va a Claude");
         assert!(!is_local_command("mira esto"));
+    }
+
+    #[test]
+    fn ordenes_con_ventana_propia() {
+        assert_eq!(slash("/usage"), Some(Slash::Modal("usage")));
+        assert_eq!(slash("/config"), Some(Slash::Modal("config")));
+        assert_eq!(slash("/settings"), Some(Slash::Modal("config")));
+        assert_eq!(slash("/mcp"), Some(Slash::Modal("mcp")));
+        assert_eq!(slash("/config autoCompact=false"), Some(Slash::Claude), "con valor va a Claude Code, que la aplica");
+        let mut s = ChatState::new("s".into());
+        assert_eq!(s.submit("/usage"), Some(Effect::OpenModal("usage")));
+        assert!(!s.busy);
+    }
+
+    #[test]
+    fn opciones_de_config() {
+        let text = "Usage: /config key=value [key=value ...]\n  autoCompact=true|false\n  editor=normal|vim\n  language=<value>\n";
+        assert_eq!(
+            config_options(text),
+            [("autoCompact".to_string(), vec!["true".to_string(), "false".to_string()]), ("editor".into(), vec!["normal".into(), "vim".into()]), ("language".into(), vec![])]
+        );
+    }
+
+    #[test]
+    fn valores_actuales_de_config() {
+        let v = current_config(r#"{"model": "opus[1m]", "outputStyle": "Concise", "verbose": false, "hooks": {}}"#);
+        assert_eq!(v.get("model").map(String::as_str), Some("opus[1m]"));
+        assert_eq!(v.get("verbose").map(String::as_str), Some("false"));
+        assert!(!v.contains_key("hooks"), "solo valores sencillos");
+        assert!(current_config("no es json").is_empty());
     }
 
     #[test]
