@@ -18,10 +18,86 @@ pub fn fit_within(w: u32, h: u32, max: u32) -> (u32, u32) {
     if w >= h { (max, ((h64 * m) / w64).max(1) as u32) } else { (((w64 * m) / h64).max(1) as u32, max) }
 }
 
-/// Una imagen pegada, ya codificada: el PNG que se envía y su miniatura.
+/// Una imagen adjunta, ya codificada: los bytes que se envían, su tipo (`image/png`, `image/jpeg`) y su miniatura.
 pub struct Pasted {
-    pub png: Vec<u8>,
+    pub data: Vec<u8>,
+    pub media_type: &'static str,
     pub thumb: egui::ColorImage,
+}
+
+/// Rutas de ficheros que existen si todo `text` son ficheros, uno por línea: URIs `file://` (lo que pega Dolphin al
+/// copiar ficheros) o rutas absolutas. Si alguna línea no lo es, `text` es texto normal y no hay rutas.
+pub fn pasted_paths(text: &str) -> Vec<PathBuf> {
+    let mut paths = vec![];
+    for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let path = match line.strip_prefix("file://") {
+            Some(uri) => {
+                use std::os::unix::ffi::OsStringExt;
+                PathBuf::from(std::ffi::OsString::from_vec(percent_decode(uri)))
+            }
+            None if line.starts_with('/') => PathBuf::from(line),
+            None => return vec![],
+        };
+        if !path.exists() {
+            return vec![];
+        }
+        paths.push(path);
+    }
+    paths
+}
+
+/// `%20` y demás escapes de una URI, a bytes.
+fn percent_decode(s: &str) -> Vec<u8> {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let hex = b.get(i + 1..i + 3).and_then(|h| std::str::from_utf8(h).ok()).and_then(|h| u8::from_str_radix(h, 16).ok());
+        match (b[i], hex) {
+            (b'%', Some(v)) => {
+                out.push(v);
+                i += 3;
+            }
+            (c, _) => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+/// El tipo de imagen que se envía tal cual a Claude según la extensión: PNG o JPEG. Otro fichero va como `@ruta`.
+pub fn image_media(path: &std::path::Path) -> Option<&'static str> {
+    match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        _ => None,
+    }
+}
+
+/// Una imagen PNG o JPEG desde un fichero, con su miniatura. `None` si no se lee o no es una de esas. Lee disco: va
+/// en un hilo.
+pub fn load_image_file(path: &std::path::Path) -> Option<Pasted> {
+    let media_type = image_media(path)?;
+    // Una imagen de más de `IMAGE_FILE_MAX` no se carga: no cabría en un mensaje y ocuparía memoria.
+    if std::fs::metadata(path).ok()?.len() > IMAGE_FILE_MAX {
+        return None;
+    }
+    let data = std::fs::read(path).ok()?;
+    let thumb = thumbnail(&image::load_from_memory(&data).ok()?.to_rgba8());
+    Some(Pasted { data, media_type, thumb })
+}
+
+/// Tamaño máximo de una imagen adjunta desde un fichero.
+const IMAGE_FILE_MAX: u64 = 30 * 1024 * 1024;
+
+/// Miniatura de una imagen: cabe en `THUMB_W_MAX`×`THUMB_H` (una captura muy ancha y baja también se reduce).
+fn thumbnail(rgba: &image::RgbaImage) -> egui::ColorImage {
+    let (w, h) = (rgba.width(), rgba.height());
+    let scale = (THUMB_W_MAX as f32 / w.max(1) as f32).min(THUMB_H as f32 / h.max(1) as f32).min(1.0);
+    let small = image::imageops::thumbnail(rgba, ((w as f32 * scale) as u32).max(1), ((h as f32 * scale) as u32).max(1));
+    egui::ColorImage::from_rgba_unmultiplied([small.width() as usize, small.height() as usize], small.as_raw())
 }
 
 /// Codifica en PNG una imagen del portapapeles y hace su miniatura (`THUMB_H` de alto como mucho). Tarda: va en un hilo.
@@ -31,26 +107,21 @@ pub fn encode(img: &egui::ColorImage) -> Option<Pasted> {
     let rgba = image::RgbaImage::from_raw(w as u32, h as u32, img.as_raw().to_vec())?;
     let mut png = Vec::new();
     rgba.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).ok()?;
-    // Cabe en `THUMB_W_MAX`×`THUMB_H`: una captura muy ancha y baja también se reduce.
-    let scale = (THUMB_W_MAX as f32 / w.max(1) as f32).min(THUMB_H as f32 / h.max(1) as f32).min(1.0);
-    let (tw, th) = (((w as f32 * scale) as u32).max(1), ((h as f32 * scale) as u32).max(1));
-    let small = if scale < 1.0 { image::imageops::thumbnail(&rgba, tw, th) } else { rgba };
-    let thumb = egui::ColorImage::from_rgba_unmultiplied([small.width() as usize, small.height() as usize], small.as_raw());
-    Some(Pasted { png, thumb })
+    Some(Pasted { thumb: thumbnail(&rgba), data: png, media_type: "image/png" })
 }
 
 /// Contenido de un mensaje con adjuntos: primero el texto, con una línea `@ruta` por fichero delante, y después un
 /// bloque `image` en base64 por imagen.
-pub fn blocks(text: &str, images: &[Vec<u8>], files: &[PathBuf]) -> Value {
+pub fn blocks(text: &str, images: &[(Vec<u8>, &str)], files: &[PathBuf]) -> Value {
     use base64::Engine;
     let mut lines: Vec<String> = files.iter().map(|f| format!("@{}", f.display())).collect();
     if !text.trim().is_empty() {
         lines.push(text.to_string());
     }
     let mut out = vec![json!({"type": "text", "text": lines.join("\n")})];
-    for png in images {
-        let data = base64::engine::general_purpose::STANDARD.encode(png);
-        out.push(json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": data}}));
+    for (bytes, media_type) in images {
+        let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+        out.push(json!({"type": "image", "source": {"type": "base64", "media_type": media_type, "data": data}}));
     }
     Value::Array(out)
 }
@@ -182,8 +253,38 @@ mod tests {
     }
 
     #[test]
+    fn ficheros_copiados_y_pegados() {
+        let dir = std::env::temp_dir().join(format!("oxido-pegar-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b) = (dir.join("a b.txt"), dir.join("c.png"));
+        std::fs::write(&a, "x").unwrap();
+        std::fs::write(&b, "x").unwrap();
+        let uris = format!("file://{}\r\nfile://{}\n", a.display().to_string().replace(' ', "%20"), b.display());
+        assert_eq!(pasted_paths(&uris), [a.clone(), b.clone()], "lo que pega Dolphin: URIs con %20");
+        assert_eq!(pasted_paths(&a.display().to_string()), std::slice::from_ref(&a), "una ruta absoluta también");
+        assert!(pasted_paths("hola").is_empty());
+        assert!(pasted_paths(&format!("file://{}\nhola", b.display())).is_empty(), "si una línea no es un fichero, es texto");
+        assert!(pasted_paths("file:///no/existe.txt").is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn una_imagen_desde_un_fichero() {
+        let dir = std::env::temp_dir().join(format!("oxido-img-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("x.jpg");
+        image::RgbImage::new(300, 200).save(&p).unwrap();
+        let img = load_image_file(&p).unwrap();
+        assert_eq!(img.media_type, "image/jpeg");
+        assert_eq!(img.data, std::fs::read(&p).unwrap(), "se envía el fichero tal cual");
+        assert!(img.thumb.resolution()[1] as u32 <= THUMB_H);
+        assert!(load_image_file(&dir.join("no-existe.png")).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn bloques_de_un_mensaje_con_adjuntos() {
-        let b = blocks("hola", &[vec![1, 2]], &[]);
+        let b = blocks("hola", &[(vec![1, 2], "image/png")], &[]);
         assert_eq!(b.as_array().unwrap().len(), 2);
         assert_eq!(b[1], json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AQI="}}));
         assert_eq!(blocks("x", &[], &["/a/b.rs".into()])[0]["text"], "@/a/b.rs\nx");
@@ -194,7 +295,8 @@ mod tests {
     fn imagen_pegada_a_png_y_miniatura() {
         let img = egui::ColorImage::new([400, 300], vec![egui::Color32::RED; 400 * 300]);
         let p = encode(&img).unwrap();
-        let back = image::load_from_memory(&p.png).unwrap();
+        let back = image::load_from_memory(&p.data).unwrap();
+        assert_eq!(p.media_type, "image/png");
         assert_eq!((back.width(), back.height()), (400, 300));
         assert!(p.thumb.resolution()[1] as u32 <= THUMB_H && p.thumb.resolution()[0] > 0, "{:?}", p.thumb.resolution());
     }

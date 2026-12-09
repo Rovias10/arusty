@@ -141,7 +141,7 @@ const PROJECT_FILES_MAX: usize = 20_000;
 
 /// Un adjunto del próximo mensaje: una imagen pegada (su PNG y la miniatura) o un fichero arrastrado.
 enum Attachment {
-    Image { png: Vec<u8>, thumb: egui::TextureHandle },
+    Image { data: Vec<u8>, media_type: &'static str, thumb: egui::TextureHandle },
     File(PathBuf),
 }
 
@@ -398,7 +398,7 @@ impl ChatPane {
             let (mut images, mut files) = (vec![], vec![]);
             for a in std::mem::take(&mut self.attachments) {
                 match a {
-                    Attachment::Image { png, .. } => images.push(png),
+                    Attachment::Image { data, media_type, .. } => images.push((data, media_type)),
                     Attachment::File(f) => files.push(f),
                 }
             }
@@ -556,21 +556,41 @@ impl ChatPane {
         }
     }
 
-    /// Recoge las imágenes pegadas de este frame (`Event::PasteImage`, egui-winit las da si el portapapeles no tiene
-    /// texto) y las codifica en un hilo; añade como adjuntos las que ya están codificadas.
+    /// Recoge lo pegado en este frame que va como adjunto: imágenes (`Event::PasteImage`, egui-winit las da si el
+    /// portapapeles no tiene texto) y ficheros copiados en el gestor de ficheros (`Event::Paste` con sus URIs,
+    /// `attach::pasted_paths`). Las imágenes se codifican o se leen en un hilo; añade las que ya están listas.
     fn take_pasted(&mut self, ui: &mut egui::Ui, has_focus: bool) {
         if has_focus {
-            let images = ui.input_mut(|i| {
-                let mut images = vec![];
+            let (images, paths) = ui.input_mut(|i| {
+                let (mut images, mut paths) = (vec![], vec![]);
                 i.events.retain(|e| match e {
                     egui::Event::PasteImage(img) => {
                         images.push(img.clone());
                         false
                     }
+                    egui::Event::Paste(text) => {
+                        let found = attach::pasted_paths(text);
+                        let keep = found.is_empty();
+                        paths.extend(found);
+                        keep
+                    }
                     _ => true,
                 });
-                images
+                (images, paths)
             });
+            for path in paths {
+                if attach::image_media(&path).is_some() {
+                    let (tx, wake) = (self.pasted.0.clone(), self.wake.clone());
+                    std::thread::spawn(move || {
+                        if let Some(p) = attach::load_image_file(&path) {
+                            let _ = tx.send(p);
+                            wake();
+                        }
+                    });
+                } else {
+                    self.attach_file(path);
+                }
+            }
             for img in images {
                 let (tx, wake) = (self.pasted.0.clone(), self.wake.clone());
                 std::thread::spawn(move || {
@@ -583,7 +603,7 @@ impl ChatPane {
         }
         while let Ok(p) = self.pasted.1.try_recv() {
             let thumb = ui.ctx().load_texture("adjunto", p.thumb, egui::TextureOptions::LINEAR);
-            self.attachments.push(Attachment::Image { png: p.png, thumb });
+            self.attachments.push(Attachment::Image { data: p.data, media_type: p.media_type, thumb });
         }
     }
 
@@ -618,8 +638,8 @@ impl ChatPane {
             self.zoom = None;
         }
         if let Some(k) = zoom
-            && let Some(Attachment::Image { png, .. }) = self.attachments.get(k)
-            && let Ok(img) = image::load_from_memory(png)
+            && let Some(Attachment::Image { data, .. }) = self.attachments.get(k)
+            && let Ok(img) = image::load_from_memory(data)
         {
             // A tamaño real, salvo que pase del lado máximo de una textura: wgpu haría panic y cerraría Óxido.
             let max = ui.input(|i| i.max_texture_side) as u32;
