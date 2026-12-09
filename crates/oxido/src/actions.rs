@@ -31,6 +31,7 @@ pub enum Action {
     SearchHistory,
     Maximize,
     NewChat,
+    ToggleChat,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -97,6 +98,7 @@ pub const ACTIONS: &[Entry] = &[
     e(Action::SearchHistory, "Buscar en el historial", &[cs(ch("f"))]),
     e(Action::Maximize, "Maximizar el panel", &[cs(ch("z"))]),
     e(Action::NewChat, "Chat nuevo con Claude", &[cs(ch("n"))]),
+    e(Action::ToggleChat, "Cambiar el panel entre chat y consola", &[cs(ch("j"))]),
 ];
 
 /// La acción de una tecla con sus modificadores. `Alt` la descarta; `Ctrl` y `Shift` tienen que coincidir.
@@ -185,6 +187,7 @@ mod tests {
     fn chat_nuevo() {
         let cs = Mods { ctrl: true, shift: true, alt: false };
         assert_eq!(from_key(&ch("N"), cs), Some(Action::NewChat));
+        assert_eq!(from_key(&ch("J"), cs), Some(Action::ToggleChat));
     }
 
     #[test]
@@ -228,7 +231,7 @@ mod tests {
         let todas = [
             NewTab, ClosePane, SplitVertical, SplitHorizontal, FocusLeft, FocusRight, FocusUp, FocusDown, NextTab, PrevTab,
             Copy, Paste, ToggleSidebar, Changes, Conversation, AgentMap, SearchSessions, FontBigger, FontSmaller, FontReset, NextWaiting,
-            Palette, SearchHistory, Maximize, NewChat,
+            Palette, SearchHistory, Maximize, NewChat, ToggleChat,
         ];
         assert_eq!(ACTIONS.iter().map(|e| e.action).collect::<Vec<_>>(), todas);
     }

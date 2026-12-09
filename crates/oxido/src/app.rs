@@ -50,6 +50,8 @@ pub enum UserEvent {
     Resources(Vec<(PaneId, crate::resources::Usage)>),
     /// Un chat tiene algo nuevo (historial o eventos de su `claude`).
     Chat(PaneId),
+    /// El proceso anterior de un panel entre chat y consola ya salió: se lanza el nuevo.
+    Switch(PaneId),
 }
 
 struct Gfx {
@@ -158,6 +160,17 @@ pub struct App {
     resources: HashMap<PaneId, crate::resources::Usage>,
     /// Paneles hacia el hilo que lee sus cgroups (solo con `scope`).
     res_tx: Option<std::sync::mpsc::Sender<Vec<(PaneId, u32)>>>,
+    /// Panel que espera la confirmación de `Ctrl+Shift+J` (Claude trabaja: cambiar corta el turno).
+    confirm_switch: Option<PaneId>,
+    /// Paneles entre chat y consola: a qué pasan cuando salga el proceso anterior (`UserEvent::Switch`).
+    switching: HashMap<PaneId, Switch>,
+}
+
+/// A qué pasa un panel con `Ctrl+Shift+J`.
+#[derive(Clone, Copy, PartialEq)]
+enum Switch {
+    Chat,
+    Console,
 }
 
 /// Mensaje al hilo de guardado: JSON de `App::saved` y `(panel, child_pid)` de los paneles sin sesión.
@@ -275,6 +288,8 @@ pub fn run(mut config: Config, first_command: Vec<String>, db: PathBuf) -> Resul
         scope: false,
         resources: HashMap::new(),
         res_tx: None,
+        confirm_switch: None,
+        switching: HashMap::new(),
     };
     if let Some((x, y)) = std::env::var("OXIDO_DEBUG_LINK").ok().as_deref().and_then(|v| v.split_once(','))
         && let (Ok(x), Ok(y)) = (x.parse(), y.parse())
@@ -682,6 +697,11 @@ impl App {
                 if let Some(t) = self.tabs.get_mut(self.active) {
                     t.toggle_zoom();
                     self.redraw();
+                }
+            }
+            Action::ToggleChat => {
+                if let Some(id) = self.focused_id() {
+                    self.toggle_chat(id, false);
                 }
             }
             Action::NewChat => {
@@ -1246,9 +1266,100 @@ impl App {
 
     /// Crea el panel de chat de `session` en `cwd`, fuera de las pestañas: lo coloca quien lo llama.
     fn new_chat_pane(&mut self, cwd: &Path, session: String, account: Option<u32>) -> Option<PaneId> {
-        let title = self.sidebar.as_ref().and_then(|sb| sb.title_of(&session)).unwrap_or("Chat nuevo").to_string();
         let id = self.next_id;
         self.next_id += 1;
+        let chat = self.chat_pane(id, cwd, &session, account);
+        let mut pane = Pane::from_chat(chat, cwd, 0);
+        pane.session_id = Some(session);
+        pane.session_cwd = Some(cwd.to_path_buf());
+        pane.account_number = account;
+        self.panes.insert(id, pane);
+        Some(id)
+    }
+
+    /// `Ctrl+Shift+J`: cambia el panel `id` entre chat y consola de la misma sesión, en el mismo sitio. Primero cierra
+    /// el `claude` actual y espera a que salga (`UserEvent::Switch`): nunca hay dos sobre la misma sesión. Si Claude
+    /// trabaja o espera un permiso, pregunta antes (salvo con `confirmed`).
+    fn toggle_chat(&mut self, id: PaneId, confirmed: bool) {
+        use crate::live::{Status, WaitReason};
+        let Some(pane) = self.panes.get(&id) else { return };
+        let session = pane.session_id.clone().filter(|s| self.live.agent(s) != Some(Agent::Codex));
+        let Some(session) = session else {
+            self.show_viewer().show_notice("Este panel no tiene una sesión de Claude");
+            return;
+        };
+        let now = SystemTime::now();
+        if !confirmed && matches!(self.live.status(&session, now, now), Status::Running { .. } | Status::Waiting(WaitReason::Permission(_))) {
+            self.confirm_switch = Some(id);
+            return self.redraw();
+        }
+        let Some(pane) = self.panes.get_mut(&id) else { return };
+        let (to, done) = match std::mem::replace(&mut pane.body, crate::pane::Body::Switching) {
+            crate::pane::Body::Chat(chat) => (Switch::Console, chat.close()),
+            // Soltar el terminal cierra el PTY: su proceso recibe SIGHUP. Se espera a que desaparezca su PID.
+            crate::pane::Body::Term(term) => {
+                drop(term);
+                let (tx, rx) = std::sync::mpsc::channel();
+                let pid = pane.child_pid;
+                std::thread::spawn(move || {
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while Path::new(&format!("/proc/{pid}")).exists() && Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                    let _ = tx.send(());
+                });
+                (Switch::Chat, Some(rx))
+            }
+            crate::pane::Body::Switching => return,
+        };
+        self.switching.insert(id, to);
+        let proxy = Mutex::new(self.proxy.clone());
+        std::thread::spawn(move || {
+            if let Some(rx) = done {
+                let _ = rx.recv();
+            }
+            let _ = proxy.lock().map(|p| p.send_event(UserEvent::Switch(id)));
+        });
+        self.redraw();
+    }
+
+    /// El proceso anterior del panel `id` salió: lanza el chat o la consola de la sesión en el mismo panel.
+    fn finish_switch(&mut self, id: PaneId) {
+        let Some(to) = self.switching.remove(&id) else { return };
+        let Some(pane) = self.panes.get(&id) else { return };
+        let (Some(session), account) = (pane.session_id.clone(), pane.account_number) else { return };
+        let cwd = pane.session_cwd.clone().unwrap_or_else(|| pane.cwd.clone());
+        self.sizes.remove(&id);
+        match to {
+            Switch::Chat => {
+                let chat = self.chat_pane(id, &cwd, &session, account);
+                if let Some(pane) = self.panes.get_mut(&id) {
+                    (pane.body, pane.child_pid, pane.label) = (crate::pane::Body::Chat(Box::new(chat)), 0, "chat".into());
+                }
+            }
+            Switch::Console => {
+                let argv = crate::accounts::claude_argv(account, &["--resume", &session]);
+                let proxy = Mutex::new(self.proxy.clone());
+                let notify = move |e: PaneEvent| {
+                    let _ = proxy.lock().map(|p| p.send_event(UserEvent::Pane(e)));
+                };
+                match Pane::spawn(id, &cwd, &argv, (80, 24), self.cell_px, self.config.scrollback, &self.config.theme, self.scope, notify) {
+                    Ok(new) => {
+                        if let Some(pane) = self.panes.get_mut(&id) {
+                            (pane.child_pid, pane.label, pane.started) = (new.child_pid, new.label.clone(), new.started);
+                            pane.body = new.body;
+                        }
+                    }
+                    Err(e) => eprintln!("aviso: no se pudo abrir la consola de {session}: {e}"),
+                }
+            }
+        }
+        self.redraw();
+    }
+
+    /// El chat de `session` para el panel `id`; su `claude` arranca con el primer mensaje.
+    fn chat_pane(&self, id: PaneId, cwd: &Path, session: &str, account: Option<u32>) -> ChatPane {
+        let title = self.sidebar.as_ref().and_then(|sb| sb.title_of(session)).unwrap_or("Chat nuevo").to_string();
         let launch = Launch {
             program: std::env::var("OXIDO_CLAUDE").unwrap_or_else(|_| "claude".into()),
             account,
@@ -1256,15 +1367,9 @@ impl App {
             cwd: cwd.to_path_buf(),
         };
         let proxy = Mutex::new(self.proxy.clone());
-        let chat = ChatPane::new(session.clone(), title, launch, move || {
+        ChatPane::new(session.to_string(), title, launch, move || {
             let _ = proxy.lock().map(|p| p.send_event(UserEvent::Chat(id)));
-        });
-        let mut pane = Pane::from_chat(chat, cwd, 0);
-        pane.session_id = Some(session);
-        pane.session_cwd = Some(cwd.to_path_buf());
-        pane.account_number = account;
-        self.panes.insert(id, pane);
-        Some(id)
+        })
     }
 
     /// Lo que pide un chat: estado en vivo, enlace con su sesión, abrir Cambios o el mapa.
@@ -1595,6 +1700,34 @@ impl App {
         self.stage_ms[2] = crate::profile::ms(t);
         self.search_bar(ui.ctx());
         self.palette_bar(ui.ctx());
+        self.confirm_switch_modal(ui.ctx());
+    }
+
+    /// Pregunta antes de cambiar entre chat y consola un panel cuyo Claude trabaja.
+    fn confirm_switch_modal(&mut self, ctx: &egui::Context) {
+        let Some(id) = self.confirm_switch else { return };
+        let mut answer = None;
+        let modal = egui::Modal::new(egui::Id::unique("cambiar-chat-consola")).show(ctx, |ui| {
+            ui.label("Claude está trabajando. Cambiar entre chat y consola corta el turno en curso.");
+            ui.add_space(S2);
+            ui.horizontal(|ui| {
+                if ui.button("Cambiar").clicked() {
+                    answer = Some(true);
+                }
+                if ui.button("Cancelar").clicked() {
+                    answer = Some(false);
+                }
+            });
+        });
+        if modal.should_close() && answer.is_none() {
+            answer = Some(false);
+        }
+        if let Some(yes) = answer {
+            self.confirm_switch = None;
+            if yes {
+                self.toggle_chat(id, true);
+            }
+        }
     }
 
     /// Abre la paleta de órdenes o, si está abierta, la cierra.
@@ -1710,7 +1843,11 @@ impl App {
                 self.pane_frame(ui, outer, area, *id != focus && rects.len() > 1);
                 continue;
             }
-            let Some(pane) = self.panes.get(id).and_then(Pane::term) else { continue };
+            let Some(pane) = self.panes.get(id).and_then(Pane::term) else {
+                ui.painter_at(rect).text(rect.min, egui::Align2::LEFT_TOP, "Cambiando…", egui::FontId::proportional(themes::scale::TEXT), self.palette.weak);
+                self.pane_frame(ui, outer, area, rects.len() > 1 && *id != focus);
+                continue;
+            };
             if self.sizes.get(id) != Some(&size) {
                 pane.resize(size.0, size.1, (cw * ppp, ch * ppp));
                 self.sizes.insert(*id, size);
@@ -2443,6 +2580,7 @@ impl ApplicationHandler<UserEvent> for App {
                 return self.redraw();
             }
             UserEvent::Hook(e) => return self.on_hook(*e),
+            UserEvent::Switch(id) => return self.finish_switch(id),
             UserEvent::Chat(id) => {
                 let actions = self.panes.get_mut(&id).and_then(Pane::chat_mut).map(ChatPane::poll).unwrap_or_default();
                 return self.chat_actions(id, actions);
@@ -2499,6 +2637,8 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 self.redraw();
             }
+            // Tras `Ctrl+Shift+J` el terminal anterior también avisa al salir: el panel sigue, ahora con otro cuerpo.
+            PaneEvent::Exit(id) if self.panes.get(&id).is_some_and(|p| p.term().is_none()) => {}
             PaneEvent::Exit(id) => self.close_pane(id, el),
             PaneEvent::ClipboardStore(id, text) => {
                 if input::accept_osc52(id, self.focused_id(), self.focused, text.len()) {

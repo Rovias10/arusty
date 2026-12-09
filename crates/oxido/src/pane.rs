@@ -98,6 +98,8 @@ pub struct TermPane {
 pub enum Body {
     Term(TermPane),
     Chat(Box<crate::chat_view::ChatPane>),
+    /// Entre chat y consola (`Ctrl+Shift+J`): el proceso anterior aún no ha salido.
+    Switching,
 }
 
 pub struct Pane {
@@ -228,21 +230,21 @@ impl Pane {
     pub fn term(&self) -> Option<&TermPane> {
         match &self.body {
             Body::Term(t) => Some(t),
-            Body::Chat(_) => None,
+            _ => None,
         }
     }
 
     pub fn chat(&self) -> Option<&crate::chat_view::ChatPane> {
         match &self.body {
             Body::Chat(c) => Some(c),
-            Body::Term(_) => None,
+            _ => None,
         }
     }
 
     pub fn chat_mut(&mut self) -> Option<&mut crate::chat_view::ChatPane> {
         match &mut self.body {
             Body::Chat(c) => Some(c),
-            Body::Term(_) => None,
+            _ => None,
         }
     }
 }

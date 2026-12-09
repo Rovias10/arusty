@@ -100,6 +100,11 @@ impl ChatPane {
         }
     }
 
+    /// Cierra el proceso `claude`; el canal avisa cuando ha salido. `None` si no había ninguno.
+    pub fn close(self) -> Option<mpsc::Receiver<()>> {
+        self.engine.map(Chat::close)
+    }
+
     /// Corta el turno en curso. `false` si no había ninguno.
     pub fn interrupt(&mut self) -> bool {
         match self.engine.as_mut() {

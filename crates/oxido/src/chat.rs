@@ -340,7 +340,6 @@ impl Chat {
 }
 
 impl Chat {
-    #[allow(dead_code)] // lo usa el plan del chat (tareas 8 y 13)
     /// Como soltarlo, pero avisa por el canal cuando el proceso ha salido (o se mató tras `EXIT_GRACE`).
     /// Antes de lanzar otro `claude` sobre la misma sesión hay que esperar ese aviso.
     pub fn close(mut self) -> mpsc::Receiver<()> {
