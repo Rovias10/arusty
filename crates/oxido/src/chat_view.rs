@@ -216,7 +216,7 @@ impl ChatPane {
         {
             self.history = None;
             self.fresh = update.agent.is_none();
-            self.state.remember(&update);
+            self.state.load_history(&update);
             self.view.push(update);
             self.reader = Some(reader);
             if !self.outbox.is_empty() {
@@ -441,7 +441,7 @@ impl ChatPane {
             }
         }
         // Enter envía y Shift+Enter salta de línea: Enter se quita de la entrada antes de que lo vea el campo.
-        if has_focus && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
+        if has_focus && ui.input_mut(take_plain_enter) {
             self.send_input(out);
         }
         let mut action = None;
@@ -638,7 +638,10 @@ impl Question {
         Question { id: id.into(), picks: vec![vec![]; questions.len()], other: vec![String::new(); questions.len()], previews }
     }
 
+    /// Elige la opción `n` de la pregunta `k` (o la quita, con varias). Borra la otra respuesta escrita: si no, se
+    /// enviaría ese texto y no la opción pulsada.
     fn pick(&mut self, k: usize, n: usize, multi: bool) {
+        self.other[k].clear();
         let p = &mut self.picks[k];
         match (multi, p.iter().position(|&x| x == n)) {
             (true, Some(i)) => {
@@ -661,6 +664,13 @@ impl Question {
             })
             .collect()
     }
+}
+
+/// Quita de la entrada un Enter sin modificadores y dice si lo había. `consume_key(NONE, Enter)` sola también quita
+/// `Shift+Enter`: egui compara los modificadores de forma lógica y no cuenta un Shift de más.
+fn take_plain_enter(i: &mut egui::InputState) -> bool {
+    let plain = i.events.iter().any(|e| matches!(e, egui::Event::Key { key: Key::Enter, pressed: true, modifiers, .. } if modifiers.is_none()));
+    plain && i.consume_key(Modifiers::NONE, Key::Enter)
 }
 
 /// Quita de la entrada de este frame un número del 1 al 9 tecleado y lo devuelve.
@@ -689,6 +699,28 @@ mod tests {
 
     fn launch(account: Option<u32>, scope: bool) -> Launch {
         Launch { program: "claude-falso".into(), account, scope, cwd: "/tmp".into() }
+    }
+
+    #[test]
+    fn shift_enter_no_envia() {
+        let enter = |modifiers| {
+            let mut i = egui::InputState::default();
+            i.modifiers = modifiers;
+            i.events.push(egui::Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers });
+            take_plain_enter(&mut i)
+        };
+        assert!(enter(Modifiers::NONE));
+        assert!(!enter(Modifiers::SHIFT), "Shift+Enter salta de línea");
+        assert!(!enter(Modifiers::ALT));
+    }
+
+    #[test]
+    fn elegir_una_opcion_borra_la_otra_respuesta() {
+        let questions = [serde_json::json!({"question": "¿Color?", "options": [{"label": "Rojo"}]})];
+        let mut q = Question::new("p", &questions);
+        q.other[0] = "azul".into();
+        q.pick(0, 0, false);
+        assert_eq!(q.answers(&questions), [("¿Color?".to_string(), "Rojo".to_string())]);
     }
 
     #[test]

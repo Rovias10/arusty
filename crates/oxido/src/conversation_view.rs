@@ -90,7 +90,9 @@ pub struct ConversationView {
 /// Índice del último mensaje del usuario que ha quedado entero por encima de `scroll_top`: el del turno que se está
 /// leyendo, que se fija arriba. `None` si se ve (aunque sea una parte) o si no hay ninguno arriba.
 pub fn pinned(items: &[Item], offsets: &[f32], scroll_top: f32) -> Option<usize> {
-    let i = (0..items.len()).rev().find(|&i| matches!(items[i], Item::User { .. }) && offsets[i] < scroll_top)?;
+    // Desde la última fila que empieza arriba, no desde el final: no recorre todo el historial en cada frame.
+    let top = offsets.partition_point(|&o| o <= scroll_top).min(items.len());
+    let i = (0..top).rev().find(|&i| matches!(items[i], Item::User { .. }))?;
     (offsets[i + 1] <= scroll_top).then_some(i)
 }
 
@@ -243,6 +245,7 @@ impl ConversationView {
         self.groups.clear();
         self.open_groups.clear();
         self.offsets = vec![0.0];
+        (self.first_visible, self.scroll_top, self.jump_to) = (0, 0.0, None);
         self.draft.clear();
         self.dirty = false;
     }
@@ -387,7 +390,11 @@ impl ConversationView {
 
     /// `Alt+↑` y `Alt+↓`: sube o baja al mensaje del usuario anterior o siguiente al primero que se ve.
     pub fn jump_user(&mut self, up: bool) {
-        if let Some(i) = user_jump(&self.items, self.first_visible + usize::from(!up && self.scroll_top <= self.offsets[self.first_visible]), up) {
+        let first = self.first_visible.min(self.items.len());
+        // Hacia arriba, un mensaje cortado arriba cuenta: se sube a su principio.
+        let cut = self.offsets.get(first).is_some_and(|&o| o < self.scroll_top);
+        let from = if up && cut { first + 1 } else { first };
+        if let Some(i) = user_jump(&self.items, from, up) {
             self.jump_to = Some(i);
         }
     }
@@ -868,6 +875,38 @@ mod tests {
         assert_eq!(pinned(&items, &o, 50.0), None, "aún se ve una parte");
         assert_eq!(pinned(&items, &o, 250.0), None, "el mensaje del segundo turno empieza a verse arriba");
         assert_eq!(pinned(&items, &o, 300.0), Some(2));
+        assert_eq!(pinned(&items, &o, 200.0), None, "tras saltar al mensaje 2 queda arriba del todo: se ve, no se fija el anterior");
+        assert_eq!(pinned(&items, &o, 100.0), Some(0));
+    }
+
+    #[test]
+    fn saltos_con_alt_desde_lo_que_se_ve() {
+        let mut v = ConversationView::detached("s".into(), String::new());
+        v.push(Update { appended: vec![user(), reply(), user(), reply()], ..Default::default() });
+        v.offsets = offsets(&[100.0, 100.0, 100.0, 100.0]);
+        (v.first_visible, v.scroll_top) = (2, 200.0);
+        v.jump_user(false);
+        assert_eq!(v.jump_to, None, "el mensaje 2 está arriba del todo y no hay otro después");
+        v.jump_user(true);
+        assert_eq!(v.jump_to.take(), Some(0));
+        (v.first_visible, v.scroll_top) = (2, 250.0);
+        v.jump_user(true);
+        assert_eq!(v.jump_to.take(), Some(2), "el mensaje 2 está a medias: Alt+↑ sube a su principio");
+        (v.first_visible, v.scroll_top) = (0, 0.0);
+        v.jump_user(false);
+        assert_eq!(v.jump_to.take(), Some(2), "no se salta el siguiente");
+    }
+
+    #[test]
+    fn alt_tras_clear_no_se_sale_de_la_lista() {
+        let mut v = ConversationView::detached("s".into(), String::new());
+        v.push(Update { appended: vec![user(), reply(), user()], ..Default::default() });
+        v.offsets = offsets(&[100.0, 100.0, 100.0]);
+        (v.first_visible, v.scroll_top) = (2, 200.0);
+        v.clear();
+        v.jump_user(false);
+        v.jump_user(true);
+        assert_eq!(v.jump_to, None);
     }
 
     #[test]

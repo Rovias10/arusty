@@ -145,10 +145,19 @@ impl ChatState {
 
     fn send(&mut self, o: Outgoing) -> Effect {
         (self.busy, self.exited) = (true, None);
-        if let Outgoing::Text(t) = &o {
+        // Una orden `/` no vuelve como mensaje del usuario: su burbuja no se quitaría hasta el final del turno.
+        if let Outgoing::Text(t) = &o
+            && !t.trim_start().starts_with('/')
+        {
             self.pending.push(t.clone());
         }
         Effect::Send(o)
+    }
+
+    /// Historial de ↑ y ↓ desde cero con los mensajes de `u` (el historial de la sesión, también al releerlo).
+    pub fn load_history(&mut self, u: &Update) {
+        (self.history, self.hist_pos) = (vec![], None);
+        self.remember(u);
     }
 
     /// Guarda los mensajes del usuario de `u` (historial al abrir o los que devuelve Claude) para ↑ y ↓.
@@ -167,7 +176,8 @@ impl ChatState {
     pub fn history_prev(&mut self, current: &str) -> Option<String> {
         let pos = match self.hist_pos {
             Some(p) if self.history.get(p).map(String::as_str) == Some(current) => p.checked_sub(1)?,
-            None if current.is_empty() => self.history.len().checked_sub(1)?,
+            // Con el cuadro vacío (también tras borrar uno recuperado), se empieza otra vez por el último.
+            _ if current.is_empty() => self.history.len().checked_sub(1)?,
             _ => return None,
         };
         self.hist_pos = Some(pos);
@@ -333,6 +343,33 @@ mod tests {
         assert_eq!(s.history_next("uno"), Some("dos".to_string()));
         assert_eq!(s.history_next("dos"), Some(String::new()), "pasado el último, el cuadro vuelve a estar vacío");
         assert_eq!(s.history_prev("escribiendo algo"), None, "con texto propio en el cuadro, ↑ no lo pisa");
+    }
+
+    #[test]
+    fn borrar_un_mensaje_recuperado_no_bloquea_las_flechas() {
+        let mut s = ChatState::new("s".into());
+        s.on_event(user_items(&["uno", "dos"]));
+        assert_eq!(s.history_prev(""), Some("dos".to_string()));
+        // El usuario borra el texto recuperado: el cuadro vuelve a estar vacío.
+        assert_eq!(s.history_prev(""), Some("dos".to_string()), "con el cuadro vacío, ↑ empieza otra vez por el último");
+    }
+
+    #[test]
+    fn releer_el_historial_no_lo_duplica() {
+        let mut s = ChatState::new("s".into());
+        let u = || Update { appended: vec![Item::User { text: "a".into(), at_ms: 0 }, Item::User { text: "b".into(), at_ms: 0 }], ..Default::default() };
+        s.load_history(&u());
+        s.load_history(&u());
+        assert_eq!(s.history_prev(""), Some("b".to_string()));
+        assert_eq!(s.history_prev("b"), Some("a".to_string()));
+        assert_eq!(s.history_prev("a"), None);
+    }
+
+    #[test]
+    fn una_orden_no_deja_burbuja_pendiente() {
+        let mut s = ChatState::new("s".into());
+        s.submit("/compact");
+        assert!(s.pending.is_empty(), "Claude no devuelve las órdenes / como mensaje");
     }
 
     #[test]

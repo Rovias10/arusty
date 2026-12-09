@@ -1091,7 +1091,8 @@ pub(crate) fn block_ui(ui: &mut egui::Ui, i: usize, block: &Block, code: Option<
             // «Copiar» en la esquina de arriba a la derecha, solo con el ratón encima del bloque: así no tapa código.
             if ui.rect_contains_pointer(frame.response.rect) {
                 let corner = egui::Rect::from_min_size(frame.response.rect.right_top() + vec2(-(size * 4.5), 0.0), vec2(size * 4.5, size * 1.6));
-                let copy = ui.put(corner, egui::Button::new(RichText::new("Copiar").size(size * 0.85))).on_hover_text("Copiar el bloque");
+                // `place` y no `put`: `put` mueve el cursor y lo que va debajo del bloque se montaría encima.
+                let copy = ui.place(corner, egui::Button::new(RichText::new("Copiar").size(size * 0.85))).on_hover_text("Copiar el bloque");
                 if copy.clicked() {
                     ui.ctx().copy_text(text.clone());
                 }
