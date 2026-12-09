@@ -666,8 +666,21 @@ impl ChatPane {
     }
 
     /// Pinta el panel. `focused`: es el panel con foco (el cuadro de escribir toma el teclado).
-    pub fn ui(&mut self, ui: &mut egui::Ui, pane: PaneId, theme: &Theme, pal: &Palette, focused: bool, info: &ChatInfo) -> Vec<ChatAction> {
+    /// Pinta el panel con la skin `look`. `focused`: es el panel con foco (el cuadro de escribir toma el teclado).
+    pub fn ui(&mut self, ui: &mut egui::Ui, pane: PaneId, theme: &Theme, look: &crate::skins::Look, focused: bool, info: &ChatInfo) -> Vec<ChatAction> {
         let mut out = vec![];
+        // El chat se pinta con un tema derivado: el fondo y el texto de la skin. Así el Markdown, las herramientas y el
+        // cuadro de escribir la siguen sin tocar cada widget. En «Óxido moderno» es el mismo tema.
+        let mut theme = theme.clone();
+        (theme.background, theme.foreground) = (look.bg, look.fg);
+        let pal = crate::themes::palette(&theme);
+        let (theme, pal) = (&theme, &pal);
+        ui.painter().rect_filled(ui.max_rect(), 0.0, rgb(look.bg));
+        if look.mono {
+            for font in ui.style_mut().text_styles.values_mut() {
+                font.family = egui::FontFamily::Monospace;
+            }
+        }
         let max_input = ui.available_height() / 3.0;
         egui::Panel::bottom(("chat-abajo", pane))
             .resizable(false)
@@ -675,6 +688,7 @@ impl ChatPane {
             .show(ui, |ui| self.composer(ui, pane, (theme, pal), focused, max_input, info, &mut out));
         egui::CentralPanel::default().frame(Frame::NONE.inner_margin(Margin::symmetric(S3 as i8, S2 as i8))).show(ui, |ui| {
             self.view.bubbles = true;
+            self.view.look = Some(*look);
             if let Some(a) = self.view.ui(ui, theme, pal, Vec2::ZERO) {
                 out.push(ChatAction::Conv(a));
             }

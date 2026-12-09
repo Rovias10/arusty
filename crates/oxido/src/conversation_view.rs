@@ -62,6 +62,8 @@ pub struct ConversationView {
     draft_h: f32,
     /// Chat: mensajes del usuario en burbuja a la derecha (skin «Óxido moderno») y el del turno fijo arriba al bajar.
     pub bubbles: bool,
+    /// Skin del chat (`skins::look`): colores y forma de los mensajes del usuario. Solo con `bubbles`.
+    pub look: Option<crate::skins::Look>,
     /// Carpeta contra la que se resuelven las rutas relativas de los mensajes (chat). Sin ella, no hay enlaces a rutas.
     pub cwd: Option<std::path::PathBuf>,
     /// Desplazamiento y primera fila visible del último frame, para el mensaje fijo y los saltos.
@@ -174,6 +176,7 @@ impl ConversationView {
             runs: vec![],
             draft_h: 0.0,
             bubbles: false,
+            look: None,
             cwd: None,
             scroll_top: 0.0,
             first_visible: 0,
@@ -303,7 +306,7 @@ impl ConversationView {
         }
         let mut action = None;
         let mut remeasured = false;
-        let (agent, bubbles, cwd) = (self.agent, self.bubbles, self.cwd.as_deref());
+        let (agent, bubbles, cwd, look) = (self.agent, self.bubbles, self.cwd.as_deref(), self.look);
         let Self { items, rows, offsets, open, draft, pending, runs, draft_h, first_visible, groups, open_groups, .. } = self;
         let mut toggled = None;
         let out = area.show_viewport(ui, |ui, viewport| {
@@ -316,7 +319,7 @@ impl ConversationView {
             ui.add_space(offsets[range.start]);
             for i in range.clone() {
                 let top = ui.cursor().min.y;
-                let ctx = Ctx { theme, pal, agent, bubbles, cwd };
+                let ctx = Ctx { theme, pal, agent, bubbles, cwd, look };
                 // Los comandos `!` lanzados antes del ítem `i` van delante de él, dentro de su fila (y de su alto).
                 for run in runs.iter_mut().filter(|r| r.before == i) {
                     paint_run(ui, &ctx, run);
@@ -351,7 +354,7 @@ impl ConversationView {
                 *draft_h = 0.0;
             } else if range.end == items.len() {
                 let top = ui.cursor().min.y;
-                let ctx = Ctx { theme, pal, agent, bubbles, cwd };
+                let ctx = Ctx { theme, pal, agent, bubbles, cwd, look };
                 for run in runs.iter_mut().filter(|r| r.before >= items.len()) {
                     paint_run(ui, &ctx, run);
                 }
@@ -465,6 +468,18 @@ struct Ctx<'a> {
     agent: Option<stats::Agent>,
     bubbles: bool,
     cwd: Option<&'a std::path::Path>,
+    look: Option<crate::skins::Look>,
+}
+
+impl Ctx<'_> {
+    /// Fondo, texto, radio, si va a la derecha y prefijo del mensaje del usuario en el chat: los de la skin o, sin
+    /// ella, los de «Óxido moderno».
+    fn user_style(&self) -> (egui::Color32, egui::Color32, f32, bool, &'static str) {
+        match self.look {
+            Some(l) => (rgb(l.user_bg), rgb(l.user_fg), l.radius, l.user_right, l.user_prefix),
+            None => (rgb(mix(self.theme.background, self.theme.ansi[5], 0.22)), rgb(self.theme.foreground), RADIUS * 2.0, true, ""),
+        }
+    }
 }
 
 /// Cuerpo en Markdown de un `User` o un `Reply`; se parsea la primera vez.
@@ -606,11 +621,15 @@ fn paint_run(ui: &mut egui::Ui, ctx: &Ctx, run: &mut RunRow) {
 /// Mensaje del usuario ya enviado que Claude aún no ha devuelto: burbuja como la de `User`, sin Markdown y con
 /// «enviando…».
 fn paint_pending(ui: &mut egui::Ui, ctx: &Ctx, text: &str) {
-    let fill = rgb(mix(ctx.theme.background, ctx.theme.ansi[5], 0.22));
-    let max = ui.available_width() * 0.8;
-    ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+    let (fill, _, radius, right, _) = ctx.user_style();
+    let max = if right { ui.available_width() * 0.8 } else { ui.available_width() };
+    let layout = if right { egui::Layout::right_to_left(egui::Align::Min) } else { egui::Layout::left_to_right(egui::Align::Min) };
+    ui.with_layout(layout, |ui| {
         ui.set_max_width(max);
-        Frame::NONE.fill(fill).corner_radius(RADIUS * 2.0).inner_margin(S2 as i8).show(ui, |ui| {
+        Frame::NONE.fill(fill).corner_radius(radius).inner_margin(S2 as i8).show(ui, |ui| {
+            if !right {
+                ui.set_min_width(max - S2 * 2.0);
+            }
             ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
                 ui.add(Label::new(RichText::new("enviando…").size(SMALL).color(ctx.pal.weak)).selectable(false));
                 ui.add(Label::new(RichText::new(text).size(TEXT).color(rgb(ctx.theme.foreground))).wrap());
@@ -640,13 +659,37 @@ fn paint_row(ui: &mut egui::Ui, ctx: &Ctx, i: usize, item: &Item, row: &mut Row,
     let fg = ctx.theme.foreground;
     let pal = ctx.pal;
     match item {
+        Item::User { text, at_ms } if ctx.bubbles && !ctx.user_style().3 => {
+            // Skins de consola: una línea a todo el ancho con el prefijo (`>`) y fondo propio.
+            let (fill, _, radius, _, prefix) = ctx.user_style();
+            Frame::NONE.fill(fill).corner_radius(radius).inner_margin(S2 as i8).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal_top(|ui| {
+                    ui.add(Label::new(RichText::new(prefix).size(TEXT).color(pal.weak)).selectable(false));
+                    ui.vertical(|ui| {
+                        let r = markdown_body(ui, ctx, i, text, row);
+                        ui.horizontal(|ui| {
+                            let at = clock(*at_ms);
+                            if !at.is_empty() {
+                                ui.add(Label::new(RichText::new(at).size(SMALL).color(pal.weak)).selectable(false));
+                            }
+                            copy_button(ui, pal, i, text);
+                        });
+                        r
+                    })
+                    .inner
+                })
+                .inner
+            })
+            .inner
+        }
         Item::User { text, at_ms } if ctx.bubbles => {
-            // Burbuja a la derecha, como mucho el 80 % del ancho; el fondo, el magenta del tema sobre el fondo.
-            let fill = rgb(mix(ctx.theme.background, ctx.theme.ansi[5], 0.22));
+            // Burbuja a la derecha, como mucho el 80 % del ancho, con el fondo de la skin.
+            let (fill, _, radius, _, _) = ctx.user_style();
             let max = ui.available_width() * 0.8;
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
                 ui.set_max_width(max);
-                Frame::NONE.fill(fill).corner_radius(RADIUS * 2.0).inner_margin(S2 as i8).show(ui, |ui| {
+                Frame::NONE.fill(fill).corner_radius(radius).inner_margin(S2 as i8).show(ui, |ui| {
                     ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
                         ui.horizontal(|ui| {
                             let at = clock(*at_ms);
@@ -1000,7 +1043,7 @@ mod tests {
                 ..Default::default()
             };
             let mut out = ctx.run_ui(input, |ui| {
-                let c = Ctx { theme: &theme, pal: &pal, agent: None, bubbles: true, cwd: Some(&repo) };
+                let c = Ctx { theme: &theme, pal: &pal, agent: None, bubbles: true, cwd: Some(&repo), look: None };
                 if let Some(a) = markdown_body(ui, &c, 0, text, &mut row) {
                     action = Some(a);
                 }

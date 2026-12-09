@@ -128,7 +128,7 @@ fn luminance(c: Rgb) -> f64 {
 }
 
 /// Relación de contraste de WCAG 2, de 1 a 21.
-fn contrast(a: Rgb, b: Rgb) -> f64 {
+pub(crate) fn contrast(a: Rgb, b: Rgb) -> f64 {
     let (la, lb) = (luminance(a), luminance(b));
     (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
 }
@@ -177,7 +177,7 @@ impl Palette {
 
 /// `c` si ya llega a `min`:1 de contraste sobre todos los `bgs`; si no, `c` mezclado hacia `toward` en pasos
 /// de 0,05 hasta el primero que llega. Si ninguno llega, `toward`.
-fn readable(c: Rgb, bgs: &[Rgb], toward: Rgb, min: f64) -> Rgb {
+pub(crate) fn readable(c: Rgb, bgs: &[Rgb], toward: Rgb, min: f64) -> Rgb {
     (0..=20).map(|i| mix(c, toward, i as f32 * 0.05)).find(|&m| bgs.iter().all(|&bg| contrast(m, bg) >= min)).unwrap_or(toward)
 }
 

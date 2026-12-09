@@ -160,6 +160,8 @@ pub struct App {
     resources: HashMap<PaneId, crate::resources::Usage>,
     /// Paneles hacia el hilo que lee sus cgroups (solo con `scope`).
     res_tx: Option<std::sync::mpsc::Sender<Vec<(PaneId, u32)>>>,
+    /// Skin de todos los chats (menú «Apariencia», `settings.chat_skin`).
+    chat_skin: crate::skins::Skin,
     /// Panel que espera la confirmación de `Ctrl+Shift+J` (Claude trabaja: cambiar corta el turno).
     confirm_switch: Option<PaneId>,
     /// Paneles entre chat y consola: a qué pasan cuando salga el proceso anterior (`UserEvent::Switch`).
@@ -222,9 +224,11 @@ pub fn run(mut config: Config, first_command: Vec<String>, db: PathBuf) -> Resul
             config.font_size = size;
         }
     }
+    let chat_skin = crate::skins::Skin::from_setting(&settings.as_ref().and_then(|s| s.get_setting("chat_skin")).unwrap_or_default());
     let event_loop = EventLoop::<UserEvent>::with_user_event().build().map_err(|e| e.to_string())?;
     let palette = themes::palette(&config.theme);
     let mut app = App {
+        chat_skin,
         font_pt: config.font_size,
         config,
         proxy: event_loop.create_proxy(),
@@ -477,6 +481,14 @@ impl App {
                         theme = Some(name);
                     }
                 });
+            }
+            ui.separator();
+            ui.label(egui::RichText::new("Skin del chat").strong());
+            for skin in crate::skins::ALL {
+                if ui.selectable_label(self.chat_skin == skin, skin.label()).clicked() {
+                    self.chat_skin = skin;
+                    self.save_setting("chat_skin", skin.key());
+                }
             }
             ui.separator();
             ui.label(egui::RichText::new("Fuente").strong());
@@ -1863,7 +1875,8 @@ impl App {
                 let (theme, pal) = (&self.config.theme, &self.palette);
                 let context = pane.session_id.as_deref().and_then(|s| self.sidebar.as_ref()?.session(s)?.cache.as_ref()).map(|c| c.context);
                 let info = crate::chat_view::ChatInfo { account: pane.account.as_deref(), context };
-                let actions = ui.scope_builder(egui::UiBuilder::new().id_salt(("chat", *id)).max_rect(rect), |ui| chat.ui(ui, *id, theme, pal, *id == focus, &info)).inner;
+                let look = crate::skins::look(self.chat_skin, theme, pal);
+                let actions = ui.scope_builder(egui::UiBuilder::new().id_salt(("chat", *id)).max_rect(outer), |ui| chat.ui(ui, *id, theme, &look, *id == focus, &info)).inner;
                 chat_actions.push((*id, actions));
                 self.pane_frame(ui, outer, area, *id != focus && rects.len() > 1);
                 continue;

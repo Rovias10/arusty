@@ -28,6 +28,7 @@ mod restore;
 mod search;
 mod sessions;
 mod sidebar;
+mod skins;
 mod store;
 mod usage;
 mod viewer;
