@@ -42,6 +42,52 @@ pub fn repaint_after(pose: Pose) -> Option<Duration> {
     }
 }
 
+/// Fuerza del muñeco de «Píxel» para un nivel de esfuerzo (`/effort`): 0 (`low`) a 4 (`max`). `auto` y uno
+/// desconocido, como `medium`.
+pub fn strength(effort: &str) -> u8 {
+    match effort {
+        "low" => 0,
+        "high" => 2,
+        "xhigh" => 3,
+        "max" => 4,
+        _ => 1,
+    }
+}
+
+/// El muñeco de un nivel de esfuerzo, cada vez más fuerte: `low` pequeño; `medium` normal; `high` con cinta en la
+/// cabeza; `xhigh` con brazos; `max` con brazos y un aura que se mueve (`t`). Esquina de arriba a la izquierda en `pos`.
+pub fn paint_strong_sprite(p: &egui::Painter, pos: egui::Pos2, s: f32, effort: &str, t: f64) {
+    let level = strength(effort);
+    let s = s * (0.75 + 0.125 * level as f32);
+    let c = |r, g, b| egui::Color32::from_rgb(r, g, b);
+    let px = |x: f32, y: f32, w: f32, h: f32, col| p.rect_filled(egui::Rect::from_min_size(pos + egui::vec2(x * s, y * s), egui::vec2(w * s, h * s)), 0.0, col);
+    if level >= 4 {
+        // Aura: llamas alrededor que suben y bajan.
+        let flick = |k: f32| ((t * 8.0 + k as f64).sin() * 0.5 + 0.5) as f32;
+        for (k, x) in [0.0, 3.0, 6.0, 9.0, 12.0].into_iter().enumerate() {
+            let h = 1.0 + flick(k as f32);
+            px(x + 0.5, -h - 0.5, 1.0, h, c(0xff, 0xd3, 0x5c));
+        }
+        px(-2.5, 3.0 - flick(7.0), 1.0, 2.0, c(0xff, 0x9a, 0x55));
+        px(15.5, 3.0 - flick(9.0), 1.0, 2.0, c(0xff, 0x9a, 0x55));
+    }
+    if level >= 3 {
+        // Brazos flexionados: hombro, bíceps y puño a cada lado.
+        for (x, dir) in [(-2.0, -1.0), (14.0, 1.0)] {
+            px(x, 3.0, 2.0, 2.0, c(0xd9, 0x77, 0x57));
+            px(x + if dir < 0.0 { 0.0 } else { 1.0 }, 1.0, 1.0, 2.0, c(0xd9, 0x77, 0x57));
+            px(x + if dir < 0.0 { -1.0 } else { 1.0 }, 1.0, 2.0, 1.0, c(0xb4, 0x58, 0x3a));
+        }
+    }
+    paint_sprite(p, pos, s, if level >= 4 { Pose::Thinking } else { Pose::Idle }, t);
+    if level >= 2 {
+        // Cinta roja en la frente, con las puntas al lado.
+        px(2.0, 0.0, 10.0, 1.0, c(0xd9, 0x45, 0x5a));
+        px(12.0, 0.0, 1.0, 1.0, c(0xd9, 0x45, 0x5a));
+        px(13.0, 1.0, 1.0, 1.0, c(0xd9, 0x45, 0x5a));
+    }
+}
+
 /// El muñeco de la skin «Píxel» (14×9 píxeles de `s` puntos) con su esquina de arriba a la izquierda en `pos`. Piensa:
 /// mueve las patas; espera: salta con un «!»; acaba: da saltos. `t`: segundos de egui.
 pub fn paint_sprite(p: &egui::Painter, pos: egui::Pos2, s: f32, pose: Pose, t: f64) {
@@ -53,15 +99,22 @@ pub fn paint_sprite(p: &egui::Painter, pos: egui::Pos2, s: f32, pose: Pose, t: f
     };
     let at = pos - egui::vec2(0.0, jump);
     let px = |x: f32, y: f32, w: f32, h: f32, col| p.rect_filled(egui::Rect::from_min_size(at + egui::vec2(x * s, y * s), egui::vec2(w * s, h * s)), 0.0, col);
+    // Cada tramo seguido del mismo color, un rectángulo: a escala pequeña egui casi no pinta los de 1×1 px.
     for (y, row) in ROWS.iter().enumerate() {
-        for (x, ch) in row.chars().enumerate() {
-            let col = match ch {
-                'o' => c(0xd9, 0x77, 0x57),
-                'd' => c(0xb4, 0x58, 0x3a),
-                'h' => c(0xf2, 0xa3, 0x82),
-                _ => continue,
+        let row = row.as_bytes();
+        let mut x = 0;
+        while x < row.len() {
+            let run = row[x..].iter().take_while(|&&b| b == row[x]).count();
+            let col = match row[x] {
+                b'o' => Some(c(0xd9, 0x77, 0x57)),
+                b'd' => Some(c(0xb4, 0x58, 0x3a)),
+                b'h' => Some(c(0xf2, 0xa3, 0x82)),
+                _ => None,
             };
-            px(x as f32, y as f32, 1.0, 1.0, col);
+            if let Some(col) = col {
+                px(x as f32, y as f32, run as f32, 1.0, col);
+            }
+            x += run;
         }
     }
     px(4.0, 2.0, 1.0, 1.0, c(0x16, 0x13, 0x20));
@@ -108,6 +161,14 @@ pub fn paint_sun(p: &egui::Painter, center: egui::Pos2, r: f32, pose: Pose, t: f
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cada_esfuerzo_mas_fuerte() {
+        let order: Vec<u8> = ["low", "medium", "high", "xhigh", "max"].iter().map(|e| strength(e)).collect();
+        assert_eq!(order, [0, 1, 2, 3, 4]);
+        assert_eq!(strength("auto"), 1, "auto como medio");
+        assert_eq!(strength("raro"), 1);
+    }
 
     #[test]
     fn esperar_un_permiso_no_redibuja_a_30_por_segundo() {

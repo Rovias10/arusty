@@ -32,8 +32,11 @@ pub struct Launch {
 }
 
 /// Programa y argumentos de un arranque. `fresh`: sesión nueva (`chat::new_args`); si no, `--resume`.
-pub fn launch_argv(l: &Launch, session: &str, fresh: bool) -> (String, Vec<String>) {
-    let args = if fresh { chat::new_args(session) } else { chat::args(Some(session)) };
+pub fn launch_argv(l: &Launch, session: &str, fresh: bool, effort: Option<&str>) -> (String, Vec<String>) {
+    let mut args = if fresh { chat::new_args(session) } else { chat::args(Some(session)) };
+    if let Some(e) = effort {
+        args.extend(["--effort".to_string(), e.to_string()]);
+    }
     let mut argv = accounts::claude_argv(l.account, &args.iter().map(String::as_str).collect::<Vec<_>>());
     if l.account.is_none() {
         argv[0] = l.program.clone();
@@ -98,6 +101,12 @@ pub struct ChatPane {
     ended_at: Option<std::time::Instant>,
     /// Skin con que se pintó el último frame.
     skin: crate::skins::Skin,
+    /// Esfuerzo que enseña la pastilla: el de `effortLevel` en `~/.claude/settings.json` hasta que se elige otro.
+    effort: String,
+    /// Esfuerzo elegido en este chat: va como `--effort` al arrancar `claude`.
+    effort_set: Option<String>,
+    /// Hay que enviar `/effort` al proceso en marcha en cuanto no trabaje.
+    effort_due: bool,
     /// Trama de puntos del fondo de «Píxel»: una textura de 12×12 repetida.
     dots: Option<egui::TextureHandle>,
     /// Ventana de `/usage`, `/config` o `/mcp`, si está abierta.
@@ -132,6 +141,33 @@ pub struct ChatInfo<'a> {
 
 /// Modelos del menú de la pastilla del modelo (los alias que acepta `set_model`).
 const MODELS: &[&str] = &["sonnet", "opus", "haiku", "fable", "default"];
+
+/// Niveles de `--effort` de Claude Code, de menos a más.
+const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+
+/// `effortLevel` de `~/.claude/settings.json`, o `""` si no está.
+fn configured_effort() -> String {
+    let path = std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".claude/settings.json"));
+    let json = path.and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
+    serde_json::from_str::<serde_json::Value>(&json).ok().and_then(|v| v["effortLevel"].as_str().map(String::from)).unwrap_or_default()
+}
+
+/// Atajos del chat, para la ventana «?».
+const CHAT_KEYS: &[(&str, &str)] = &[
+    ("Enter", "enviar"),
+    ("Shift+Enter", "otra línea"),
+    ("Esc", "cortar el turno"),
+    ("Shift+Tab", "cambiar el modo de permisos"),
+    ("↑ / ↓", "mensajes anteriores (con el cuadro vacío)"),
+    ("Alt+↑ / Alt+↓", "saltar entre tus mensajes"),
+    ("@", "adjuntar un fichero del proyecto"),
+    ("/", "órdenes"),
+    ("!orden", "comando de fish (Claude no lo ve)"),
+    ("!-orden", "comando; al acabar, Claude recibe su salida"),
+    ("Ctrl+V", "pegar una imagen o ficheros copiados"),
+    ("1 / 2 / 3", "contestar un permiso"),
+    ("Ctrl+Shift+J", "pasar a la consola"),
+];
 
 /// Ajustes de Claude Code: clave → valor.
 type Settings = HashMap<String, String>;
@@ -182,6 +218,59 @@ const THUMB_SHOWN: f32 = 48.0;
 
 /// Lado del botón de enviar o detener, dentro del cuadro de escribir.
 const SEND_BUTTON: f32 = 22.0;
+
+/// Tabla de atajos del chat (`CHAT_KEYS`), para la ventana «?».
+fn keys_grid(ui: &mut egui::Ui, pal: &Palette) {
+    egui::Grid::new("atajos-chat").num_columns(2).spacing(vec2(S3, S1)).show(ui, |ui| {
+        for (k, d) in CHAT_KEYS {
+            ui.label(RichText::new(*k).monospace().color(pal.claude));
+            ui.label(*d);
+            ui.end_row();
+        }
+    });
+}
+
+/// Menú de «Píxel»: fondo morado oscuro y borde de 3 px, como las cajas del boceto.
+fn pixel_popup<R>(r: &egui::Response, add: impl FnOnce(&mut egui::Ui) -> R) -> Option<R> {
+    use crate::conversation_view::pix;
+    let frame = Frame::NONE.fill(pix::CLAUDE_BG).stroke(Stroke::new(3.0, pix::USER_BORDER)).inner_margin(S2 as i8);
+    egui::Popup::menu(r).frame(frame).show(add).map(|i| i.inner)
+}
+
+/// Fila de un menú de «Píxel»: texto en letra de píxeles y, con `effort`, el muñeco de ese esfuerzo delante.
+fn pixel_item(ui: &mut egui::Ui, text: &str, selected: bool, effort: Option<&str>, fg: egui::Color32) -> egui::Response {
+    use crate::conversation_view::pix;
+    let s = 2.0;
+    let sprite = if effort.is_some() { 36.0 } else { 0.0 };
+    let w = (sprite + crate::pixel_font::width(text, s) + S2 * 2.0).max(150.0);
+    let h = if effort.is_some() { 36.0 } else { 8.0 * s + S2 };
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, h), egui::Sense::click());
+    if resp.hovered() {
+        ui.painter().rect_filled(rect, 0.0, pix::PIN_BG);
+    }
+    if let Some(e) = effort {
+        crate::mascot::paint_strong_sprite(ui.painter(), rect.left_top() + vec2(S2 + 2.0, 12.0), 1.4, e, ui.input(|i| i.time));
+    }
+    let color = if selected { pix::USER_BORDER } else { fg };
+    crate::pixel_font::paint(ui.painter(), egui::pos2(rect.left() + S2 + sprite, rect.center().y - 4.0 * s), text, s, color);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Pastilla del esfuerzo en «Píxel»: el muñeco de ese esfuerzo (quieto) y el nivel.
+fn effort_pill(ui: &mut egui::Ui, effort: &str, fg: egui::Color32) -> egui::Response {
+    use crate::conversation_view::pix;
+    let s = 2.0;
+    let text = if effort.is_empty() { "ESFUERZO".to_string() } else { effort.to_uppercase() };
+    let size = vec2(24.0 + crate::pixel_font::width(&text, s) + S2 * 2.0, 8.0 * s + S2);
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    let fill = if resp.hovered() { pix::TOOL_BG.gamma_multiply(1.3) } else { pix::TOOL_BG };
+    ui.painter().rect_filled(rect, 0.0, fill);
+    ui.painter().rect_stroke(rect, 0.0, Stroke::new(2.0, pix::TOOL_BORDER), egui::StrokeKind::Inside);
+    // `t = 0`: en la fila de pastillas el muñeco no se mueve, para no redibujar sin parar.
+    crate::mascot::paint_strong_sprite(ui.painter(), rect.left_top() + vec2(S2, 7.0), 1.0, effort, 0.0);
+    crate::pixel_font::paint(ui.painter(), rect.min + vec2(S2 + 24.0, S1 - 1.0), &text, s, fg);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
 
 /// Pastilla de «Píxel»: texto en letra de píxeles dentro de una caja con borde de 2 px. Tiene clic.
 fn pixel_pill(ui: &mut egui::Ui, text: &str, border: egui::Color32, fg: egui::Color32, fill: egui::Color32) -> egui::Response {
@@ -257,6 +346,9 @@ impl ChatPane {
             silent_from: None,
             ended_at: None,
             skin: crate::skins::Skin::Moderno,
+            effort: configured_effort(),
+            effort_set: None,
+            effort_due: false,
             dots: None,
             files: None,
             files_rx: None,
@@ -287,6 +379,17 @@ impl ChatPane {
                 self.pending_mode = Some(mode.to_string());
                 self.state.mode = mode.to_string();
             }
+        }
+    }
+
+    /// Cambia el esfuerzo (`/effort`). Sin proceso va como `--effort` al arrancar; con él, se envía en cuanto no
+    /// trabaje (en `poll`).
+    pub fn set_effort(&mut self, effort: &str, out: &mut Vec<ChatAction>) {
+        self.effort = effort.to_string();
+        self.effort_set = Some(effort.to_string());
+        self.effort_due = self.engine.is_some();
+        if self.effort_due && self.send_silent(&format!("/effort {effort}"), out) {
+            self.effort_due = false;
         }
     }
 
@@ -371,6 +474,15 @@ impl ChatPane {
                 }
             }
         }
+        // Un esfuerzo elegido con Claude trabajando se envía al acabar el turno: `/effort` es una orden de la consola.
+        if self.effort_due
+            && self.engine.is_some()
+            && self.silent_from.is_none()
+            && let Some(e) = self.effort_set.clone()
+            && self.send_silent(&format!("/effort {e}"), &mut out)
+        {
+            self.effort_due = false;
+        }
         // Un `!-comando` que acaba se envía a Claude con su salida (a la cola si trabaja), como el `!` de la consola.
         let finished: Vec<serde_json::Value> = self
             .runs
@@ -441,7 +553,8 @@ impl ChatPane {
             self.history = Some(chat::load_history(self.state.session.clone(), move || w()));
             return;
         };
-        let (program, argv) = launch_argv(&self.launch, &self.state.session, self.fresh);
+        let (program, argv) = launch_argv(&self.launch, &self.state.session, self.fresh, self.effort_set.as_deref());
+        self.effort_due = false;
         let w = self.wake.clone();
         match Chat::spawn(&program, &argv, &self.launch.cwd, reader, move || w()) {
             Ok(engine) => {
@@ -1164,6 +1277,22 @@ impl ChatPane {
             if ui.add(egui::Button::new(RichText::new(label).size(SMALL).color(color)).small()).on_hover_text("Cambiar el modo de permisos (Shift+Tab)").clicked() {
                 self.set_mode(next_mode(&mode));
             }
+            let mut effort = None;
+            let shown = if self.effort.is_empty() { "esfuerzo".to_string() } else { format!("esfuerzo {}", self.effort) };
+            ui.menu_button(small(&shown), |ui| {
+                for e in EFFORTS {
+                    if ui.selectable_label(self.effort == e, e).clicked() {
+                        effort = Some(e);
+                        ui.close();
+                    }
+                }
+            })
+            .response
+            .on_hover_text("Cambiar el esfuerzo (/effort)");
+            if let Some(e) = effort {
+                self.set_effort(e, out);
+            }
+            ui.menu_button(small("?"), |ui| keys_grid(ui, pal)).response.on_hover_text("Atajos del chat");
             if let Some(a) = info.account {
                 ui.label(small(a));
             }
@@ -1193,9 +1322,10 @@ impl ChatPane {
         let model = if self.state.model.is_empty() { "MODELO".to_string() } else { self.state.model.trim_start_matches("claude-").replace('-', " ").to_uppercase() };
         let r = pixel_pill(ui, &model, pix::TOOL_BORDER, pal.weak, pix::TOOL_BG).on_hover_text("Cambiar el modelo");
         let mut chosen = None;
-        egui::Popup::menu(&r).show(|ui| {
+        let current = self.state.model.clone();
+        pixel_popup(&r, |ui| {
             for m in MODELS {
-                if ui.button(*m).clicked() {
+                if pixel_item(ui, &m.to_uppercase(), current.contains(m), None, pal.weak).clicked() {
                     chosen = Some(*m);
                 }
             }
@@ -1212,6 +1342,22 @@ impl ChatPane {
         let fg = if mode == "auto" { egui::Color32::from_rgb(0x6d, 0xff, 0xa0) } else { pal.weak };
         if pixel_pill(ui, &label, border, fg, pix::TOOL_BG).on_hover_text("Cambiar el modo de permisos (Shift+Tab)").clicked() {
             self.set_mode(next_mode(&mode));
+        }
+        // Esfuerzo: el muñeco es más fuerte cuanto más esfuerzo (`mascot::paint_strong_sprite`).
+        let r = effort_pill(ui, &self.effort, pal.weak).on_hover_text("Cambiar el esfuerzo (/effort)");
+        let mut effort = None;
+        let current = self.effort.clone();
+        pixel_popup(&r, |ui| {
+            // El aura de «max» se mueve solo mientras el menú está abierto.
+            ui.ctx().request_repaint_after(crate::mascot::FRAME);
+            for e in EFFORTS {
+                if pixel_item(ui, &e.to_uppercase(), current == e, Some(e), pal.weak).clicked() {
+                    effort = Some(e);
+                }
+            }
+        });
+        if let Some(e) = effort {
+            self.set_effort(e, out);
         }
         if let Some(a) = info.account {
             pixel_pill(ui, &a.to_uppercase(), pix::TOOL_BORDER, pal.weak, pix::TOOL_BG);
@@ -1233,10 +1379,15 @@ impl ChatPane {
                     self.send_input(out);
                 }
             }
+            let r = pixel_pill(ui, "?", pix::TOOL_BORDER, pal.weak, pix::TOOL_BG).on_hover_text("Atajos del chat");
+            pixel_popup(&r, |ui| keys_grid(ui, pal));
             let s = 2.0;
             let help = "/ ÓRDENES · @ FICHEROS";
-            let (rect, _) = ui.allocate_exact_size(vec2(crate::pixel_font::width(help, s), 8.0 * s), egui::Sense::hover());
-            crate::pixel_font::paint(ui.painter(), rect.min, help, s, pal.weak);
+            // Solo si cabe: en un panel estrecho taparía las pastillas.
+            if ui.available_width() > crate::pixel_font::width(help, s) + S2 {
+                let (rect, _) = ui.allocate_exact_size(vec2(crate::pixel_font::width(help, s), 8.0 * s), egui::Sense::hover());
+                crate::pixel_font::paint(ui.painter(), rect.min, help, s, pal.weak);
+            }
         });
     }
 
@@ -1504,17 +1655,38 @@ mod tests {
     }
 
     #[test]
+    fn el_esfuerzo_elegido_llega_a_claude() {
+        let (_, a) = launch_argv(&launch(None, false), "s1", true, Some("max"));
+        assert!(a.windows(2).any(|w| w == ["--effort", "max"]));
+        let (_, a) = launch_argv(&launch(None, false), "s1", false, Some("low"));
+        assert!(a.windows(2).any(|w| w == ["--effort", "low"]));
+        let (_, a) = launch_argv(&launch(None, false), "s1", false, None);
+        assert!(!a.iter().any(|x| x == "--effort"));
+    }
+
+    #[test]
+    fn el_esfuerzo_antes_de_arrancar_va_en_la_orden() {
+        let mut pane = ChatPane::new("no-existe-0004".into(), String::new(), launch(None, false), || {});
+        let mut out = vec![];
+        pane.set_effort("xhigh", &mut out);
+        assert_eq!(pane.effort, "xhigh");
+        assert_eq!(pane.effort_set.as_deref(), Some("xhigh"));
+        assert!(!pane.effort_due, "sin proceso no hay nada que enviar: va como --effort al arrancar");
+        assert!(out.is_empty());
+    }
+
+    #[test]
     fn argv_de_cada_arranque() {
-        let (p, a) = launch_argv(&launch(None, false), "s1", true);
+        let (p, a) = launch_argv(&launch(None, false), "s1", true, None);
         assert_eq!(p, "claude-falso");
         assert!(a.windows(2).any(|w| w == ["--session-id", "s1"]));
-        let (p, a) = launch_argv(&launch(None, false), "s1", false);
+        let (p, a) = launch_argv(&launch(None, false), "s1", false, None);
         assert_eq!(p, "claude-falso");
         assert!(a.ends_with(&["--resume".to_string(), "s1".to_string()]));
-        let (p, a) = launch_argv(&launch(Some(2), false), "s1", false);
+        let (p, a) = launch_argv(&launch(Some(2), false), "s1", false, None);
         assert_eq!(p, "cswap");
         assert_eq!(&a[..3], ["run", "2", "--"]);
-        let (p, a) = launch_argv(&launch(None, true), "s1", false);
+        let (p, a) = launch_argv(&launch(None, true), "s1", false, None);
         assert_eq!(p, "systemd-run");
         assert!(a.iter().any(|x| x == "claude-falso"));
     }
