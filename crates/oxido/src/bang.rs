@@ -7,6 +7,8 @@ use std::sync::{Arc, Mutex};
 
 /// Bytes que se guardan de cada salida (stdout y stderr) de un comando.
 pub const OUTPUT_MAX: usize = 64 * 1024;
+/// Tras acabar la shell, espera máxima a la salida que quede por leer.
+const OUTPUT_GRACE: std::time::Duration = std::time::Duration::from_secs(1);
 
 #[derive(Debug, PartialEq)]
 pub enum Bang {
@@ -41,6 +43,8 @@ pub struct Run {
     pub shared: bool,
     pub state: Arc<Mutex<RunState>>,
     pid: u32,
+    /// Ya se envió SIGTERM: el siguiente `kill` usa SIGKILL.
+    term_sent: std::sync::atomic::AtomicBool,
 }
 
 /// Lanza `fish -c cmd` (o `sh -c` sin fish) en `cwd`, sin entrada, y lee su salida en hilos. `wake` avisa a la
@@ -70,13 +74,19 @@ pub fn spawn(cmd: &str, shared: bool, cwd: &Path, wake: impl Fn() + Send + Sync 
         std::thread::spawn(move || {
             let mut chunk = [0u8; 8192];
             while let Ok(n @ 1..) = pipe.read(&mut chunk) {
-                if let Ok(mut s) = state.lock() {
+                // Con la salida llena se sigue leyendo (si no, el comando se bloquearía) pero sin despertar a la
+                // interfaz: con `!yes` redibujaría sin parar.
+                let grew = state.lock().is_ok_and(|mut s| {
                     let buf = if err { &mut s.err } else { &mut s.out };
-                    if buf.len() < OUTPUT_MAX {
+                    let room = buf.len() < OUTPUT_MAX;
+                    if room {
                         buf.push_str(&String::from_utf8_lossy(&chunk[..n]));
                     }
+                    room
+                });
+                if grew {
+                    wake();
                 }
-                wake();
             }
         })
     };
@@ -87,30 +97,58 @@ pub fn spawn(cmd: &str, shared: bool, cwd: &Path, wake: impl Fn() + Send + Sync 
     let pid = child.id();
     let (done, wake_end) = (state.clone(), wake);
     std::thread::spawn(move || {
-        for r in readers {
-            let _ = r.join();
-        }
+        // El comando acaba cuando acaba su shell: un hijo que se separa (`setsid … &`) puede dejar la salida abierta
+        // para siempre. Se espera a la salida que quede como mucho `OUTPUT_GRACE`.
         let code = child.wait().ok().map_or(-1, |s| s.code().unwrap_or(-1));
+        let deadline = std::time::Instant::now() + OUTPUT_GRACE;
+        for r in readers {
+            while !r.is_finished() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
         if let Ok(mut s) = done.lock() {
             s.code = Some(code);
         }
         wake_end();
     });
-    Ok(Run { cmd: cmd.to_string(), shared, state, pid })
+    Ok(Run { cmd: cmd.to_string(), shared, state, pid, term_sent: Default::default() })
 }
 
 impl Run {
     /// Corta el comando (`Esc`): señal a su grupo de procesos.
     pub fn kill(&self) {
         if !self.done() {
-            // `kill` y no una llamada al sistema: sin dependencia nueva para un caso raro.
-            let _ = std::process::Command::new("kill").args(["-TERM", "--", &format!("-{}", self.pid)]).status();
+            let first = !self.term_sent.swap(true, std::sync::atomic::Ordering::Relaxed);
+            signal(self.pid, if first { "-TERM" } else { "-KILL" });
         }
     }
 
     pub fn done(&self) -> bool {
         self.state.lock().map(|s| s.code.is_some()).unwrap_or(true)
     }
+}
+
+/// Al soltarlo (se cierra el panel, se pasa a la consola o sale Óxido) el comando muere: SIGTERM y, si a los 2 s
+/// sigue, SIGKILL. Sin esto quedaría vivo (no tiene terminal que le mande SIGHUP) ocupando, por ejemplo, un puerto.
+impl Drop for Run {
+    fn drop(&mut self) {
+        if self.done() {
+            return;
+        }
+        signal(self.pid, "-TERM");
+        let (pid, state) = (self.pid, self.state.clone());
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            if state.lock().is_ok_and(|s| s.code.is_none()) {
+                signal(pid, "-KILL");
+            }
+        });
+    }
+}
+
+/// Señal al grupo de procesos `pgid` con el programa `kill`: sin dependencia nueva para un caso raro.
+fn signal(pgid: u32, sig: &str) {
+    let _ = std::process::Command::new("kill").args([sig, "--", &format!("-{pgid}")]).status();
 }
 
 /// Lo que recibe Claude de un `!-comando`: los dos bloques que envía la consola con su `!`.
@@ -163,7 +201,53 @@ mod tests {
     fn la_salida_se_recorta() {
         let run = spawn("yes x | head -c 200000", false, Path::new("/tmp"), || {}).unwrap();
         wait(&run);
-        assert!(run.state.lock().unwrap().out.len() <= OUTPUT_MAX + 64);
+        assert!(run.state.lock().unwrap().out.len() <= OUTPUT_MAX + 8192, "como mucho un trozo de más");
+    }
+
+    #[test]
+    fn soltar_el_comando_lo_mata() {
+        let run = spawn("sleep 30", false, Path::new("/tmp"), || {}).unwrap();
+        let pid = run.pid;
+        drop(run);
+        let t = Instant::now();
+        while Path::new(&format!("/proc/{pid}")).exists() && t.elapsed() < Duration::from_secs(3) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!Path::new(&format!("/proc/{pid}")).exists(), "al cerrar el panel el comando no puede seguir vivo");
+    }
+
+    #[test]
+    fn un_hijo_que_se_separa_no_deja_el_comando_en_marcha() {
+        // La shell acaba, pero un hijo en otra sesión hereda stdout y lo deja abierto.
+        let run = spawn("setsid sleep 30 &", false, Path::new("/tmp"), || {}).unwrap();
+        wait(&run);
+        assert!(run.done(), "el comando acaba cuando acaba su shell");
+    }
+
+    #[test]
+    fn el_segundo_esc_usa_sigkill() {
+        // La shell misma (y su `sleep`) ignoran SIGTERM.
+        let run = spawn("exec sh -c \"trap '' TERM; sleep 30\"", false, Path::new("/tmp"), || {}).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        run.kill();
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(!run.done(), "SIGTERM no basta");
+        run.kill();
+        wait(&run);
+        assert!(run.done(), "ignora SIGTERM: el segundo Esc lo mata con SIGKILL");
+    }
+
+    #[test]
+    fn con_la_salida_llena_no_despierta_a_la_interfaz() {
+        let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let w = wakes.clone();
+        let run = spawn("yes | head -c 2000000", false, Path::new("/tmp"), move || {
+            w.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        })
+        .unwrap();
+        wait(&run);
+        // 2 MB en trozos de 8 KB son unos 245 trozos; tras llenar OUTPUT_MAX (8 trozos) no se despierta más.
+        assert!(wakes.load(std::sync::atomic::Ordering::Relaxed) < 30, "{}", wakes.load(std::sync::atomic::Ordering::Relaxed));
     }
 
     #[test]

@@ -1024,9 +1024,6 @@ fn estimate_height(block: &Block, size: f32, width: f32) -> f32 {
     h + size * 0.4
 }
 
-/// Un bloque de Markdown. `code` son las líneas preparadas de un `Block::Code`; sin ellas se pintan las del
-/// propio bloque, sin resaltar. Con `wrap`, un bloque de código parte las líneas largas al ancho de la vista
-/// (la conversación no tiene desplazamiento horizontal). Devuelve el enlace pulsado.
 /// Segundos que «Copiar» dice «Copiado» tras el clic.
 const COPIED_SECS: f64 = 1.5;
 
@@ -1056,6 +1053,9 @@ pub(crate) fn copy_button(ui: &mut egui::Ui, id: egui::Id, text: &str, size: f32
     r
 }
 
+/// Un bloque de Markdown. `code` son las líneas preparadas de un `Block::Code`; sin ellas se pintan las del
+/// propio bloque, sin resaltar. Con `wrap`, un bloque de código parte las líneas largas al ancho de la vista
+/// (la conversación no tiene desplazamiento horizontal). Devuelve el enlace pulsado.
 pub(crate) fn block_ui(ui: &mut egui::Ui, i: usize, block: &Block, code: Option<&(Vec<String>, Vec<Toks>)>, size: f32, theme: &Theme, wrap: bool) -> Option<String> {
     let mono = FontId::monospace(size);
     let (bg, fg) = (theme.background, theme.foreground);
@@ -1119,7 +1119,9 @@ pub(crate) fn block_ui(ui: &mut egui::Ui, i: usize, block: &Block, code: Option<
             });
             // «Copiar» en la esquina de arriba a la derecha, solo con el ratón encima del bloque: así no tapa código.
             let id = ui.scope_id().with(("copiar-bloque", i));
-            let recent = ui.ctx().data(|d| d.get_temp::<f64>(id)).is_some();
+            // Tras copiar, «Copiado» se ve aunque el ratón se vaya, solo mientras dura el aviso.
+            let now = ui.input(|i| i.time);
+            let recent = ui.ctx().data(|d| d.get_temp::<f64>(id)).is_some_and(|t| now - t < COPIED_SECS);
             if ui.rect_contains_pointer(frame.response.rect) || recent {
                 let corner = egui::Rect::from_min_size(frame.response.rect.right_top() + vec2(-(size * 5.0), S1), vec2(size * 5.0 - S2, size * 1.4));
                 let weak = ui.visuals().weak_text_color();

@@ -83,6 +83,11 @@ pub fn slash(text: &str) -> Option<Slash> {
     })
 }
 
+/// El mensaje es una orden que resuelve el chat o la consola (no va a Claude): con adjuntos también.
+pub fn is_local_command(text: &str) -> bool {
+    matches!(slash(text), Some(Slash::Console | Slash::Model(Some(_)) | Slash::Plan))
+}
+
 /// Modos de permisos en el orden en que los recorre `Shift+Tab`.
 pub const MODES: [&str; 4] = ["auto", "default", "acceptEdits", "plan"];
 
@@ -497,6 +502,15 @@ mod tests {
         assert_eq!(s.submit("/plan"), Some(Effect::SetMode("plan".into())));
         assert!(!s.busy, "cambiar el modelo o el modo no empieza un turno");
         assert!(matches!(s.submit("/compact"), Some(Effect::Send(_))));
+    }
+
+    #[test]
+    fn una_orden_con_adjuntos_sigue_siendo_una_orden() {
+        assert!(is_local_command("/config"));
+        assert!(is_local_command("/model opus"));
+        assert!(is_local_command("/plan"));
+        assert!(!is_local_command("/compact"), "va a Claude");
+        assert!(!is_local_command("mira esto"));
     }
 
     #[test]

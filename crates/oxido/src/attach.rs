@@ -6,6 +6,18 @@ use std::path::PathBuf;
 /// Alto máximo de una miniatura, en píxeles.
 pub const THUMB_H: u32 = 96;
 
+/// Ancho máximo de una miniatura: una captura muy ancha y baja no puede dar una textura enorme.
+pub const THUMB_W_MAX: u32 = 4 * THUMB_H;
+
+/// Tamaño de `w`×`h` reducido para caber en `max` por lado, conservando la proporción (como mínimo 1 px).
+pub fn fit_within(w: u32, h: u32, max: u32) -> (u32, u32) {
+    if w <= max && h <= max {
+        return (w, h);
+    }
+    let (w64, h64, m) = (w as u64, h as u64, max as u64);
+    if w >= h { (max, ((h64 * m) / w64).max(1) as u32) } else { (((w64 * m) / h64).max(1) as u32, max) }
+}
+
 /// Una imagen pegada, ya codificada: el PNG que se envía y su miniatura.
 pub struct Pasted {
     pub png: Vec<u8>,
@@ -19,8 +31,10 @@ pub fn encode(img: &egui::ColorImage) -> Option<Pasted> {
     let rgba = image::RgbaImage::from_raw(w as u32, h as u32, img.as_raw().to_vec())?;
     let mut png = Vec::new();
     rgba.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).ok()?;
-    let tw = (w as u32 * THUMB_H / h.max(1) as u32).max(1);
-    let small = if h as u32 > THUMB_H { image::imageops::thumbnail(&rgba, tw, THUMB_H) } else { rgba };
+    // Cabe en `THUMB_W_MAX`×`THUMB_H`: una captura muy ancha y baja también se reduce.
+    let scale = (THUMB_W_MAX as f32 / w.max(1) as f32).min(THUMB_H as f32 / h.max(1) as f32).min(1.0);
+    let (tw, th) = (((w as f32 * scale) as u32).max(1), ((h as f32 * scale) as u32).max(1));
+    let small = if scale < 1.0 { image::imageops::thumbnail(&rgba, tw, th) } else { rgba };
     let thumb = egui::ColorImage::from_rgba_unmultiplied([small.width() as usize, small.height() as usize], small.as_raw());
     Some(Pasted { png, thumb })
 }
@@ -150,6 +164,21 @@ mod tests {
         assert_eq!(filter(&items, "ap", 10), ["docs/app.md", "crates/oxido/src/app.rs", "src/mapa.rs"], "primero los nombres que empiezan así");
         assert_eq!(filter(&items, "readme", 10), ["README"], "sin distinguir mayúsculas");
         assert_eq!(filter(&items, "a", 1).len(), 1);
+    }
+
+    #[test]
+    fn una_imagen_muy_ancha_tiene_miniatura_pequena() {
+        let img = egui::ColorImage::new([10_000, 50], vec![egui::Color32::RED; 10_000 * 50]);
+        let p = encode(&img).unwrap();
+        let [w, h] = p.thumb.resolution();
+        assert!(w as u32 <= THUMB_W_MAX && h as u32 <= THUMB_H, "{w}x{h}");
+    }
+
+    #[test]
+    fn cabe_en_la_textura() {
+        assert_eq!(fit_within(1920, 15_000, 8192), (1048, 8192));
+        assert_eq!(fit_within(800, 600, 8192), (800, 600));
+        assert_eq!(fit_within(20_000, 10, 8192), (8192, 4));
     }
 
     #[test]

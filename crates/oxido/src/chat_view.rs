@@ -393,7 +393,8 @@ impl ChatPane {
 
     fn send_input(&mut self, out: &mut Vec<ChatAction>) {
         let text = std::mem::take(&mut self.input);
-        if !self.attachments.is_empty() && bang::parse(&text).is_none() {
+        // Con adjuntos va como bloques, salvo un `!comando` o una orden que resuelve el chat o la consola.
+        if !self.attachments.is_empty() && bang::parse(&text).is_none() && !chat_state::is_local_command(&text) {
             let (mut images, mut files) = (vec![], vec![]);
             for a in std::mem::take(&mut self.attachments) {
                 match a {
@@ -415,6 +416,10 @@ impl ChatPane {
     /// `Esc` con el cuadro de escribir enfocado: cierra el menú `@` o `/` si está abierto; si no, corta el último
     /// comando `!` que siga en marcha; si no, corta el turno. Devuelve `true` si cortó el turno.
     pub fn escape(&mut self) -> bool {
+        // La imagen ampliada se cierra con Esc, como dice su ayuda.
+        if self.zoom.take().is_some() {
+            return false;
+        }
         if let Some(p) = self.popup.take() {
             self.popup_dismissed = Some(p.range.start);
             return false;
@@ -616,6 +621,10 @@ impl ChatPane {
             && let Some(Attachment::Image { png, .. }) = self.attachments.get(k)
             && let Ok(img) = image::load_from_memory(png)
         {
+            // A tamaño real, salvo que pase del lado máximo de una textura: wgpu haría panic y cerraría Óxido.
+            let max = ui.input(|i| i.max_texture_side) as u32;
+            let (w, h) = attach::fit_within(img.width(), img.height(), max);
+            let img = if (w, h) == (img.width(), img.height()) { img } else { img.resize(w, h, image::imageops::FilterType::Triangle) };
             let rgba = img.to_rgba8();
             let color = egui::ColorImage::from_rgba_unmultiplied([rgba.width() as usize, rgba.height() as usize], rgba.as_raw());
             self.zoom = Some((k, ui.ctx().load_texture("adjunto-ampliado", color, egui::TextureOptions::LINEAR)));
@@ -1041,6 +1050,16 @@ mod tests {
         tx.send((Update { appended: items, agent: Some(stats::Agent::Claude), ..Default::default() }, Reader::new(stats::Agent::Claude))).unwrap();
         pane.poll();
         assert!(matches!(pane.view.items().last(), Some(Item::Reply { .. })), "{:?}", pane.view.items());
+    }
+
+    #[test]
+    fn esc_cierra_la_imagen_ampliada() {
+        let ctx = egui::Context::default();
+        let mut pane = ChatPane::new("no-existe-0002".into(), String::new(), launch(None, false), || {});
+        let tex = ctx.load_texture("t", egui::ColorImage::new([2, 2], vec![egui::Color32::RED; 4]), Default::default());
+        pane.zoom = Some((0, tex));
+        assert!(!pane.escape(), "no corta el turno");
+        assert!(pane.zoom.is_none(), "cierra la imagen");
     }
 
     #[test]
