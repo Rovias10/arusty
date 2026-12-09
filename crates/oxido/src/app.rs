@@ -1385,6 +1385,10 @@ impl App {
                 ChatAction::Answered => {
                     self.live.on_key(&session, crate::live::LiveKey::Answer, crate::live::now_ms());
                 }
+                ChatAction::ToConsole => {
+                    self.toggle_chat(id, false);
+                    return self.redraw();
+                }
                 ChatAction::Interrupted => {
                     self.live.on_key(&session, crate::live::LiveKey::Interrupt, crate::live::now_ms());
                 }

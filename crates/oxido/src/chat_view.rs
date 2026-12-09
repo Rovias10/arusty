@@ -56,6 +56,8 @@ pub enum ChatAction {
     Answered,
     /// El usuario cortó el turno con el botón «Detener».
     Interrupted,
+    /// Una orden `/` de consola: el panel pasa a la consola de la misma sesión.
+    ToConsole,
     /// Arrancó el proceso `claude` con este PID.
     Started(u32),
     /// El panel pasa a esta sesión (`/clear`).
@@ -121,8 +123,13 @@ struct Popup {
     kind: char,
     range: std::ops::Range<usize>,
     items: Vec<String>,
+    /// Nota a la derecha de cada fila: «consola» o «chat» en las órdenes `/`.
+    notes: Vec<&'static str>,
     sel: usize,
 }
+
+/// Órdenes del menú `/` antes del primer `init`, cuando aún no se saben las de la sesión.
+const DEFAULT_COMMANDS: &[&str] = &["compact", "clear", "context", "cost", "init", "review", "model", "plan"];
 
 /// Filas del menú `@` o `/`.
 const POPUP_ROWS: usize = 10;
@@ -300,6 +307,9 @@ impl ChatPane {
             Effect::Asked(p) => out.push(ChatAction::Asked(p)),
             Effect::Send(o) => self.deliver(o, out),
             Effect::Draft => self.view.draft.clone_from(&self.state.draft),
+            Effect::ToConsole => out.push(ChatAction::ToConsole),
+            Effect::SetModel(m) => self.set_model(&m),
+            Effect::SetMode(m) => self.set_mode(&m),
         }
     }
 
@@ -433,11 +443,28 @@ impl ChatPane {
                 }
                 self.files.as_deref().map_or_else(Vec::new, |f| attach::filter(f, query, POPUP_ROWS).into_iter().map(String::from).collect())
             }
-            _ => vec![],
+            _ => {
+                // Las de la sesión (`init`) o, antes, las de siempre; más las de consola, que el chat no envía.
+                let mut all: Vec<String> = if self.state.commands.is_empty() { DEFAULT_COMMANDS.iter().map(|c| c.to_string()).collect() } else { self.state.commands.clone() };
+                for c in chat_state::CONSOLE_ONLY {
+                    if !all.iter().any(|a| a == c) {
+                        all.push(c.to_string());
+                    }
+                }
+                attach::filter(&all, query, POPUP_ROWS).into_iter().map(String::from).collect()
+            }
         };
+        let notes = items
+            .iter()
+            .map(|i| match (kind, chat_state::slash(&format!("/{i}"))) {
+                ('/', Some(chat_state::Slash::Console)) => "consola",
+                ('/', Some(chat_state::Slash::Model(_) | chat_state::Slash::Plan)) => "chat",
+                _ => "",
+            })
+            .collect();
         let sel = self.popup.as_ref().filter(|p| p.range.start == range.start).map_or(0, |p| p.sel.min(items.len().saturating_sub(1)));
         let loading = kind == '@' && self.files.is_none();
-        self.popup = Some(Popup { kind, range, items, sel });
+        self.popup = Some(Popup { kind, range, items, notes, sel });
         let Some(p) = &self.popup else { return };
         let mut clicked = None;
         egui::Area::new(ui.scope_id().with("menu-chat"))
@@ -452,10 +479,17 @@ impl ChatPane {
                     } else if p.items.is_empty() {
                         ui.label(RichText::new("Nada coincide").size(SMALL).color(pal.weak));
                     }
-                    for (k, item) in p.items.iter().enumerate() {
-                        if ui.selectable_label(k == p.sel, RichText::new(item.as_str()).size(SMALL)).clicked() {
-                            clicked = Some(item.clone());
-                        }
+                    for (k, (item, note)) in p.items.iter().zip(&p.notes).enumerate() {
+                        ui.horizontal(|ui| {
+                            let label = if p.kind == '/' { format!("/{item}") } else { item.clone() };
+                            if ui.selectable_label(k == p.sel, RichText::new(label).size(SMALL)).clicked() {
+                                clicked = Some(item.clone());
+                            }
+                            if !note.is_empty() {
+                                ui.label(RichText::new(*note).size(SMALL).color(if *note == "consola" { pal.wait } else { pal.weak }))
+                                    .on_hover_text(if *note == "consola" { "Solo en la consola: el panel cambiará a la consola" } else { "La resuelve el chat" });
+                            }
+                        });
                     }
                 });
             });

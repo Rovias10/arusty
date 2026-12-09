@@ -25,6 +25,12 @@ pub enum Effect {
     Send(Outgoing),
     /// Cambió `draft`.
     Draft,
+    /// Una orden `/` que solo funciona en la consola: el panel cambia a la consola (como `Ctrl+Shift+J`).
+    ToConsole,
+    /// `/model <nombre>`: cambiar el modelo.
+    SetModel(String),
+    /// `/plan`: pasar al modo «plan».
+    SetMode(String),
 }
 
 /// El `input` de `AskUserQuestion` con `answers` (pregunta → etiqueta elegida o texto libre) añadido: así se contesta
@@ -42,6 +48,39 @@ pub const CARD_KEYS_DELAY: std::time::Duration = std::time::Duration::from_milli
 
 pub fn card_keys_ready(shown_at: std::time::Instant, now: std::time::Instant) -> bool {
     now.saturating_duration_since(shown_at) >= CARD_KEYS_DELAY
+}
+
+/// Órdenes `/` que solo funcionan en la consola: la extensión de VS Code las resuelve ella misma con su tabla `kBt`
+/// (`webview/index.js` de anthropic.claude-code 2.1.334) y no se las envía a Claude. En el chat cambian a la consola.
+pub const CONSOLE_ONLY: &[&str] = &[
+    "mcp", "config", "settings", "hooks", "memory", "permissions", "allowed-tools", "plugin", "plugins", "marketplace", "rewind",
+    "checkpoint", "undo", "resume", "continue", "help", "bookmarks", "status", "skills", "login", "logout", "tasks", "workflows",
+    "export", "fork", "sandbox", "chrome", "bug", "feedback", "btw", "focus", "copy", "remote-control", "rc", "design-login",
+];
+
+/// Qué hace el chat con un mensaje que es una orden `/`.
+#[derive(Debug, PartialEq)]
+pub enum Slash {
+    /// Solo en la consola (`CONSOLE_ONLY`).
+    Console,
+    /// `/model`, con o sin nombre: el chat cambia el modelo.
+    Model(Option<String>),
+    /// `/plan`: el chat pasa al modo «plan».
+    Plan,
+    /// Cualquier otra (`/compact`, `/clear`, las del usuario, las skills): va a Claude Code.
+    Claude,
+}
+
+/// La orden `/` de un mensaje; `None` si no empieza por `/`.
+pub fn slash(text: &str) -> Option<Slash> {
+    let rest = text.trim().strip_prefix('/')?;
+    let (name, arg) = rest.split_once(char::is_whitespace).map_or((rest, ""), |(n, a)| (n, a.trim()));
+    Some(match name {
+        n if CONSOLE_ONLY.contains(&n) => Slash::Console,
+        "model" => Slash::Model((!arg.is_empty()).then(|| arg.to_string())),
+        "plan" => Slash::Plan,
+        _ => Slash::Claude,
+    })
 }
 
 /// Modos de permisos en el orden en que los recorre `Shift+Tab`.
@@ -202,6 +241,14 @@ impl ChatState {
             return None;
         }
         self.hist_pos = None;
+        // Las órdenes que resuelve el chat (o la consola) no van a Claude ni empiezan un turno. `/model` sin nombre sí va:
+        // Claude Code contesta con la lista de modelos.
+        match slash(text) {
+            Some(Slash::Console) => return Some(Effect::ToConsole),
+            Some(Slash::Model(Some(m))) => return Some(Effect::SetModel(m)),
+            Some(Slash::Plan) => return Some(Effect::SetMode("plan".into())),
+            _ => {}
+        }
         self.enqueue(Outgoing::Text(text.to_string()))
     }
 
@@ -427,6 +474,29 @@ mod tests {
         assert!(s.busy);
         assert_eq!(s.submit_blocks(content.clone()), None);
         assert_eq!(s.queue, [Outgoing::Blocks(content)]);
+    }
+
+    #[test]
+    fn ordenes_de_la_barra() {
+        assert_eq!(slash("/config"), Some(Slash::Console));
+        assert_eq!(slash("/model opus"), Some(Slash::Model(Some("opus".into()))));
+        assert_eq!(slash("/model"), Some(Slash::Model(None)));
+        assert_eq!(slash("/plan"), Some(Slash::Plan));
+        assert_eq!(slash("/compact"), Some(Slash::Claude));
+        assert_eq!(slash("  /mcp  "), Some(Slash::Console));
+        assert_eq!(slash("hola /config"), None);
+        assert_eq!(slash("/"), Some(Slash::Claude), "una barra sola va a Claude, que la ignora o contesta");
+    }
+
+    #[test]
+    fn una_orden_de_consola_no_va_a_claude() {
+        let mut s = ChatState::new("s".into());
+        assert_eq!(s.submit("/mcp"), Some(Effect::ToConsole));
+        assert!(!s.busy && s.queue.is_empty());
+        assert_eq!(s.submit("/model haiku"), Some(Effect::SetModel("haiku".into())));
+        assert_eq!(s.submit("/plan"), Some(Effect::SetMode("plan".into())));
+        assert!(!s.busy, "cambiar el modelo o el modo no empieza un turno");
+        assert!(matches!(s.submit("/compact"), Some(Effect::Send(_))));
     }
 
     #[test]
