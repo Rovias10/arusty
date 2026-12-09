@@ -97,8 +97,6 @@ pub struct TermPane {
 
 pub enum Body {
     Term(TermPane),
-    // Sin construir hasta que `app.rs` abra chats (tarea 6 del plan del chat).
-    #[allow(dead_code)]
     Chat(Box<crate::chat_view::ChatPane>),
 }
 
@@ -207,7 +205,6 @@ impl Pane {
     }
 
     /// Panel de chat. `child_pid` es el del proceso `claude` (0 mientras no ha arrancado).
-    #[allow(dead_code)]
     pub fn from_chat(chat: crate::chat_view::ChatPane, cwd: &Path, child_pid: u32) -> Pane {
         Pane::with_body(Body::Chat(Box::new(chat)), cwd, child_pid, "chat".into())
     }
@@ -235,7 +232,6 @@ impl Pane {
         }
     }
 
-    #[allow(dead_code)]
     pub fn chat(&self) -> Option<&crate::chat_view::ChatPane> {
         match &self.body {
             Body::Chat(c) => Some(c),
@@ -243,7 +239,6 @@ impl Pane {
         }
     }
 
-    #[allow(dead_code)]
     pub fn chat_mut(&mut self) -> Option<&mut crate::chat_view::ChatPane> {
         match &mut self.body {
             Body::Chat(c) => Some(c),

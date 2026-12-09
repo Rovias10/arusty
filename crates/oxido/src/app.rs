@@ -6,6 +6,8 @@ use crate::grid::{self, Snapshot};
 use crate::input::{self, Mods};
 use crate::layout::{self, Dir, PaneId, Tab};
 use crate::links;
+use crate::chat_view::{ChatAction, ChatPane, Launch};
+use crate::conversation_view::ConvAction;
 use crate::pane::{Pane, PaneEvent};
 use crate::render::{TermCallback, TermResources};
 use crate::restore::{self, SavedPane};
@@ -46,6 +48,8 @@ pub enum UserEvent {
     Interrupted(Vec<(String, u64)>),
     /// El hilo de recursos leyó el consumo de los paneles que tienen scope.
     Resources(Vec<(PaneId, crate::resources::Usage)>),
+    /// Un chat tiene algo nuevo (historial o eventos de su `claude`).
+    Chat(PaneId),
 }
 
 struct Gfx {
@@ -680,6 +684,10 @@ impl App {
                     self.redraw();
                 }
             }
+            Action::NewChat => {
+                let cwd = self.focused_cwd();
+                self.open_chat(&cwd, None, self.default_account(), false);
+            }
         }
     }
 
@@ -730,6 +738,13 @@ impl App {
                     return;
                 }
                 let Some((id, rect)) = self.pane_at(pos) else { return };
+                // En un chat, el clic es de egui (texto, botones, el cuadro de escribir): solo le da el foco al panel.
+                if self.panes.get(&id).is_some_and(|p| p.chat().is_some()) {
+                    if let Some(tab) = self.tabs.get_mut(self.active) {
+                        tab.focus = id;
+                    }
+                    return;
+                }
                 // `Ctrl+clic` en un enlace lo abre, también con el informe de ratón del programa activo:
                 // un fichero en el visor (con `Shift`, su carpeta con él seleccionado) y una URL en el navegador.
                 if self.mods.ctrl
@@ -1045,6 +1060,11 @@ impl App {
         if !split && self.focus_session(&s.id) {
             return;
         }
+        // Las sesiones de Claude se abren en chat; las de Codex, en la consola.
+        if s.agent == Agent::Claude && s.cwd.is_dir() {
+            self.open_chat(&s.cwd, Some(s.id.clone()), account, split);
+            return;
+        }
         match sessions::resume_command(s) {
             Ok((cwd, argv)) => {
                 let account = account.filter(|_| s.agent == Agent::Claude);
@@ -1181,6 +1201,82 @@ impl App {
         Some(id)
     }
 
+    /// Abre un chat en `cwd`: sobre `session` o, sin ella, una sesión nueva con el id que pone Óxido (la pestaña queda
+    /// enlazada a su fila en cuanto aparezca el transcript). En una pestaña nueva o dividiendo el panel con foco.
+    fn open_chat(&mut self, cwd: &Path, session: Option<String>, account: Option<u32>, split: bool) -> Option<PaneId> {
+        let session = session.unwrap_or_else(sidebar::new_session_id);
+        if session.is_empty() {
+            eprintln!("aviso: sin id para la sesión nueva (/proc/sys/kernel/random/uuid)");
+            return None;
+        }
+        let title = self.sidebar.as_ref().and_then(|sb| sb.title_of(&session)).unwrap_or("Chat nuevo").to_string();
+        let id = self.next_id;
+        self.next_id += 1;
+        let launch = Launch {
+            program: std::env::var("OXIDO_CLAUDE").unwrap_or_else(|_| "claude".into()),
+            account,
+            scope: self.scope,
+            cwd: cwd.to_path_buf(),
+        };
+        let proxy = Mutex::new(self.proxy.clone());
+        let chat = ChatPane::new(session.clone(), title, launch, move || {
+            let _ = proxy.lock().map(|p| p.send_event(UserEvent::Chat(id)));
+        });
+        let mut pane = Pane::from_chat(chat, cwd, 0);
+        pane.session_id = Some(session);
+        pane.session_cwd = Some(cwd.to_path_buf());
+        self.panes.insert(id, pane);
+        match self.tabs.get_mut(self.active) {
+            Some(tab) if split => tab.split(Dir::Vertical, id),
+            _ => {
+                self.tabs.push(Tab::new(id));
+                self.active = self.tabs.len() - 1;
+            }
+        }
+        self.tag_account(Some(id), account);
+        self.redraw();
+        Some(id)
+    }
+
+    /// Lo que pide un chat: estado en vivo, enlace con su sesión, abrir Cambios o el mapa.
+    fn chat_actions(&mut self, id: PaneId, actions: Vec<ChatAction>) {
+        for a in actions {
+            let Some(pane) = self.panes.get_mut(&id) else { return };
+            let session = pane.session_id.clone().unwrap_or_default();
+            match a {
+                ChatAction::Started(pid) => pane.child_pid = pid,
+                ChatAction::Linked(s) => pane.session_id = Some(s),
+                ChatAction::Answered => {
+                    self.live.on_key(&session, crate::live::LiveKey::Answer, crate::live::now_ms());
+                }
+                // El permiso llega por el protocolo, no por un hook: se aplica como el hook `PermissionRequest`, así
+                // salen el estado «permiso», la notificación y `Ctrl+Shift+Espacio`.
+                ChatAction::Asked(p) => {
+                    let e = crate::live::HookEvent {
+                        agent: Agent::Claude,
+                        session,
+                        kind: crate::live::Kind::Permission,
+                        detail: Some(p.tool),
+                        cwd: pane.cwd.to_string_lossy().into_owned(),
+                        pid: Some(pane.child_pid).filter(|p| *p != 0),
+                        at: crate::live::now_ms(),
+                        transcript: None,
+                        agent_id: None,
+                    };
+                    self.on_hook(e);
+                }
+                ChatAction::Conv(ConvAction::OpenChanges { tool_use_id }) => {
+                    let title = self.sidebar.as_ref().and_then(|sb| sb.title_of(&session)).unwrap_or_default().to_string();
+                    self.show_viewer().open_changes_at(session, title, tool_use_id);
+                    self.sync_changes_session();
+                }
+                ChatAction::Conv(ConvAction::AgentMap) => self.open_agent_map(session),
+                ChatAction::Conv(ConvAction::OpenUrl(url)) => links::open(links::Target::Url(url), None),
+            }
+        }
+        self.redraw();
+    }
+
     fn default_account(&self) -> Option<u32> {
         self.sidebar.as_ref().and_then(Sidebar::default_account)
     }
@@ -1191,11 +1287,7 @@ impl App {
             SidebarAction::OpenSplit(s) => self.open_session(&s, true, self.default_account()),
             SidebarAction::OpenAs(s, account) => self.open_session(&s, false, Some(account)),
             SidebarAction::New { cwd, agent: Agent::Claude, account } => {
-                // El id lo pone Óxido: la pestaña queda enlazada a su fila en cuanto aparezca el transcript.
-                let id = sidebar::new_session_id();
-                let argv = crate::accounts::claude_argv(account, &["--session-id", &id]);
-                let pane = self.launch(&cwd, &argv, false, (!id.is_empty()).then_some(id.clone()));
-                self.tag_account(pane, account);
+                self.open_chat(&cwd, None, account, false);
             }
             SidebarAction::New { cwd, agent: Agent::Codex, .. } => {
                 self.launch(&cwd, &["codex".to_string()], false, None);
@@ -1577,14 +1669,18 @@ impl App {
         let ppp = ui.ctx().pixels_per_point();
         self.link_hover = None;
         self.pane_rects = rects.iter().map(|(id, r)| (*id, Rect::from_min_size(Pos2::new(r.x, r.y), Vec2::new(r.w, r.h)))).collect();
-        let theme = &self.config.theme;
-        let separator = Stroke::new(1.0, self.palette.border);
-        // Velo sobre los paneles sin foco (`dim_unfocused`); `None` si está desactivado.
-        let veil = themes::veil(theme.background, self.config.dim_unfocused);
+        let mut chat_actions = vec![];
         for (id, r) in &rects {
             let outer = Rect::from_min_size(Pos2::new(r.x, r.y), Vec2::new(r.w, r.h));
             let rect = outer.shrink(PANE_PAD);
             let size = layout::cells(layout_rect(rect), cw, ch);
+            if let Some(chat) = self.panes.get_mut(id).and_then(Pane::chat_mut) {
+                let (theme, pal) = (&self.config.theme, &self.palette);
+                let actions = ui.scope_builder(egui::UiBuilder::new().id_salt(("chat", *id)).max_rect(rect), |ui| chat.ui(ui, *id, theme, pal, *id == focus)).inner;
+                chat_actions.push((*id, actions));
+                self.pane_frame(ui, outer, area, *id != focus && rects.len() > 1);
+                continue;
+            }
             let Some(pane) = self.panes.get(id).and_then(Pane::term) else { continue };
             if self.sizes.get(id) != Some(&size) {
                 pane.resize(size.0, size.1, (cw * ppp, ch * ppp));
@@ -1617,17 +1713,26 @@ impl App {
                 painter.hline(x(link.first)..=x(link.last + 1), y, Stroke::new(1.0, color(self.config.theme.cursor)));
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
-            let outer_painter = ui.painter_at(outer);
-            if let Some(veil) = veil.filter(|_| rects.len() > 1 && *id != focus) {
-                outer_painter.rect_filled(outer, 0.0, veil);
-            }
-            // Separador de 1 px en el borde derecho e inferior, salvo en el borde de la zona de paneles.
-            if outer.max.x < area.max.x - 0.5 {
-                outer_painter.vline(outer.max.x - 0.5, outer.y_range(), separator);
-            }
-            if outer.max.y < area.max.y - 0.5 {
-                outer_painter.hline(outer.x_range(), outer.max.y - 0.5, separator);
-            }
+            self.pane_frame(ui, outer, area, rects.len() > 1 && *id != focus);
+        }
+        for (id, actions) in chat_actions {
+            self.chat_actions(id, actions);
+        }
+    }
+
+    /// Velo sobre un panel sin foco (`dim_unfocused`) y separador de 1 px en su borde derecho e inferior, salvo en el
+    /// borde de la zona de paneles.
+    fn pane_frame(&self, ui: &egui::Ui, outer: Rect, area: Rect, dim: bool) {
+        let painter = ui.painter_at(outer);
+        if let Some(veil) = themes::veil(self.config.theme.background, self.config.dim_unfocused).filter(|_| dim) {
+            painter.rect_filled(outer, 0.0, veil);
+        }
+        let separator = Stroke::new(1.0, self.palette.border);
+        if outer.max.x < area.max.x - 0.5 {
+            painter.vline(outer.max.x - 0.5, outer.y_range(), separator);
+        }
+        if outer.max.y < area.max.y - 0.5 {
+            painter.hline(outer.x_range(), outer.max.y - 0.5, separator);
         }
     }
 
@@ -2173,7 +2278,7 @@ impl ApplicationHandler<UserEvent> for App {
             }
             self.save_state();
             if let Some(tx) = &self.res_tx {
-                let _ = tx.send(self.panes.iter().map(|(id, p)| (*id, p.child_pid)).collect());
+                let _ = tx.send(self.panes.iter().filter(|(_, p)| p.child_pid != 0).map(|(id, p)| (*id, p.child_pid)).collect());
             }
         }
         if self.debug_search.as_ref().is_some_and(|(at, _)| *at <= now)
@@ -2271,6 +2376,15 @@ impl ApplicationHandler<UserEvent> for App {
             };
             self.open_viewer(cwd.join(path), line);
         }
+        // Depuración: `OXIDO_CHAT=<id de sesión>` abre esa sesión en chat dividiendo la primera pestaña, en el `cwd`
+        // actual; `OXIDO_CHAT_ENVIAR=<texto>` le envía ese texto en cuanto carga el historial.
+        if let Ok(session) = std::env::var("OXIDO_CHAT")
+            && let Some(id) = self.open_chat(&cwd, Some(session), None, true)
+            && let Ok(text) = std::env::var("OXIDO_CHAT_ENVIAR")
+        {
+            let actions = self.panes.get_mut(&id).and_then(Pane::chat_mut).map(|c| c.send_text(&text)).unwrap_or_default();
+            self.chat_actions(id, actions);
+        }
         // Depuración: `OXIDO_PALETA=<texto>` abre la paleta de órdenes con ese texto.
         if let Ok(q) = std::env::var("OXIDO_PALETA") {
             self.palette_open = Some((q, 0));
@@ -2300,6 +2414,10 @@ impl ApplicationHandler<UserEvent> for App {
                 return self.redraw();
             }
             UserEvent::Hook(e) => return self.on_hook(*e),
+            UserEvent::Chat(id) => {
+                let actions = self.panes.get_mut(&id).and_then(Pane::chat_mut).map(ChatPane::poll).unwrap_or_default();
+                return self.chat_actions(id, actions);
+            }
             UserEvent::Resources(list) => {
                 if std::env::var_os("OXIDO_DEBUG_FRAMES").is_some() {
                     eprintln!("recursos: {list:?}");
@@ -2406,6 +2524,25 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 return;
             }
+        }
+        // `Esc` con el cuadro de escribir de un chat enfocado corta el turno; no llega a egui, que soltaría el foco.
+        if let WindowEvent::KeyboardInput { event, .. } = &event
+            && event.state == ElementState::Pressed
+            && matches!(event.logical_key, Key::Named(NamedKey::Escape))
+            && !self.mods.ctrl
+            && !self.mods.shift
+            && !self.mods.alt
+            && let Some(id) = self.tabs.get(self.active).map(|t| t.focus)
+            && g.egui.memory(|m| m.has_focus(crate::chat_view::input_id(id)))
+            && let Some(chat) = self.panes.get_mut(&id).and_then(Pane::chat_mut)
+        {
+            if chat.interrupt()
+                && let Some(s) = self.panes.get(&id).and_then(|p| p.session_id.clone())
+            {
+                self.live.on_key(&s, crate::live::LiveKey::Interrupt, crate::live::now_ms());
+            }
+            self.redraw();
+            return;
         }
         if keyboard && !g.egui.egui_wants_keyboard_input() {
             if let WindowEvent::KeyboardInput { event, .. } = &event

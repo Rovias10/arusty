@@ -8,6 +8,7 @@ use crate::conversation::Update;
 #[derive(Clone, Debug, PartialEq)]
 pub enum Outgoing {
     Text(String),
+    #[allow(dead_code)] // adjuntos y `!-comando` (tareas 15 y 18 del plan del chat)
     Blocks(serde_json::Value),
 }
 

@@ -45,13 +45,14 @@ pub fn new_args(session: &str) -> Vec<String> {
 
 /// Lee en un hilo el transcript entero de `session` y envía una sola vez lo leído y el `Reader`, que el motor
 /// sigue usando: así los índices de `Update::changed` cuentan desde el primer mensaje del historial.
-/// Sin transcript (sesión nueva), envía un `Update` vacío y un `Reader` nuevo.
+/// Con transcript, `Update::agent` es `Some`; sin él (sesión nueva), el `Update` va vacío con un `Reader` nuevo.
 pub fn load_history(session: String, wake: impl Fn() + Send + 'static) -> mpsc::Receiver<(Update, Reader)> {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let mut reader = Reader::new(stats::Agent::Claude);
         let mut batch = Update::default();
-        if let Some((_, path)) = Finder::default().find(&Roots::default_for_home(), &session) {
+        if let Some((agent, path)) = Finder::default().find(&Roots::default_for_home(), &session) {
+            batch.agent = Some(agent);
             // `base`: ítems emitidos antes de este lote (ninguno: el `Reader` es nuevo).
             read_lines(&path, 0, |line| {
                 let next = reader.feed(line);
@@ -309,11 +310,13 @@ impl Chat {
         write_line(&self.stdin, &blocks_line(content))
     }
 
+    #[allow(dead_code)] // lo usa el plan del chat (tareas 8 y 13)
     /// Cambia el modo de permisos; el nuevo llega como `Event::Mode`.
     pub fn set_mode(&mut self, mode: &str) -> io::Result<String> {
         self.control(json!({"subtype": "set_permission_mode", "mode": mode}))
     }
 
+    #[allow(dead_code)] // lo usa el plan del chat (tareas 8 y 13)
     pub fn set_model(&mut self, model: &str) -> io::Result<String> {
         self.control(json!({"subtype": "set_model", "model": model}))
     }
@@ -334,14 +337,10 @@ impl Chat {
     pub fn interrupt(&mut self) -> io::Result<String> {
         self.control(json!({"subtype": "interrupt"}))
     }
-
-    /// Código de salida si el proceso ya terminó.
-    pub fn exit_code(&mut self) -> Option<i32> {
-        self.child.as_mut()?.try_wait().ok().flatten().map(|s| s.code().unwrap_or(-1))
-    }
 }
 
 impl Chat {
+    #[allow(dead_code)] // lo usa el plan del chat (tareas 8 y 13)
     /// Como soltarlo, pero avisa por el canal cuando el proceso ha salido (o se mató tras `EXIT_GRACE`).
     /// Antes de lanzar otro `claude` sobre la misma sesión hay que esperar ese aviso.
     pub fn close(mut self) -> mpsc::Receiver<()> {
@@ -421,6 +420,12 @@ mod tests {
     const STATUS_MODE: &str = r#"{"type":"system","subtype":"status","status":null,"permissionMode":"plan","session_id":"s1"}"#;
     const STATUS_BUSY: &str = r#"{"type":"system","subtype":"status","status":"requesting","session_id":"s1"}"#;
     const INIT_CMDS: &str = r#"{"type":"system","subtype":"init","session_id":"s2","model":"claude-haiku-5-5","permissionMode":"plan","slash_commands":["compact","clear","model"]}"#;
+
+    #[test]
+    fn historial_de_una_sesion_que_no_existe() {
+        let (u, _) = load_history("no-existe-0000".into(), || {}).recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(u, Update::default(), "sin transcript: sin ítems y sin agente (sesión nueva)");
+    }
 
     #[test]
     fn init_lleva_las_ordenes() {
@@ -598,6 +603,7 @@ mod tests {
         rx.recv_timeout(Duration::from_secs(10)).expect("claude no salió");
         assert!(!Path::new(&format!("/proc/{pid}")).exists());
         let (history, reader) = load_history(id.clone(), || {}).recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(history.agent, Some(stats::Agent::Claude), "con transcript, el agente dice que la sesión existe");
         let mut items = vec![];
         crate::conversation::apply(&mut items, history);
         let second = Chat::spawn("claude", &real_argv(args(Some(&id))), &dir, reader, || {}).unwrap();

@@ -154,7 +154,6 @@ impl ConversationView {
         &self.session
     }
 
-    #[allow(dead_code)] // lo usa el chat (tarea 6)
     pub fn set_session(&mut self, session: String) {
         self.session = session;
     }

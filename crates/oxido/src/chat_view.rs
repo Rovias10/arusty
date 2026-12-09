@@ -68,7 +68,7 @@ pub struct ChatPane {
     /// Texto de «Qué hacer en su lugar» de la tarjeta de permiso.
     deny: String,
     launch: Launch,
-    /// La sesión aún no existe: el primer arranque usa `--session-id`.
+    /// La sesión no tiene transcript: el arranque usa `--session-id` y no `--resume`. Lo decide el historial.
     fresh: bool,
     wake: Arc<dyn Fn() + Send + Sync>,
 }
@@ -79,8 +79,9 @@ pub fn input_id(pane: PaneId) -> egui::Id {
 
 impl ChatPane {
     /// Lee el historial de `session` en un hilo; el proceso `claude` arranca al enviar el primer mensaje.
-    /// `fresh`: sesión nueva, sin transcript.
-    pub fn new(session: String, title: String, fresh: bool, launch: Launch, wake: impl Fn() + Send + Sync + 'static) -> ChatPane {
+    /// Si la sesión no tiene transcript (nueva, o un chat restaurado en el que no se llegó a escribir), arranca con
+    /// `--session-id`.
+    pub fn new(session: String, title: String, launch: Launch, wake: impl Fn() + Send + Sync + 'static) -> ChatPane {
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(wake);
         let w = wake.clone();
         ChatPane {
@@ -94,13 +95,9 @@ impl ChatPane {
             input: String::new(),
             deny: String::new(),
             launch,
-            fresh,
+            fresh: false,
             wake,
         }
-    }
-
-    pub fn pid(&self) -> Option<u32> {
-        self.engine.as_ref().map(Chat::pid)
     }
 
     /// Corta el turno en curso. `false` si no había ninguno.
@@ -118,22 +115,28 @@ impl ChatPane {
             && let Ok((update, reader)) = rx.try_recv()
         {
             self.history = None;
+            self.fresh = update.agent.is_none();
             self.view.push(update);
             self.reader = Some(reader);
             if !self.outbox.is_empty() {
                 self.start(&mut out);
             }
         }
-        let mut effects = vec![];
+        let (mut effects, mut ended) = (vec![], false);
         while let Some(e) = self.engine.as_ref().and_then(|c| c.rx.try_recv().ok()) {
             if matches!(e, Event::Exited { .. }) {
                 // El proceso ya salió: soltarlo solo cierra su entrada.
                 self.engine = None;
             }
+            ended |= matches!(e, Event::TurnEnd { .. } | Event::Exited { .. });
             effects.extend(self.state.on_event(e));
         }
         for e in effects {
             self.apply(e, &mut out);
+        }
+        // El último texto del turno pasa a respuesta (`conversation::close_turn`), como en la vista «Conversación».
+        if ended {
+            self.view.close_turn();
         }
         out
     }
@@ -187,7 +190,6 @@ impl ChatPane {
         let w = self.wake.clone();
         match Chat::spawn(&program, &argv, &self.launch.cwd, reader, move || w()) {
             Ok(engine) => {
-                self.fresh = false;
                 self.notice = None;
                 out.push(ChatAction::Started(engine.pid()));
                 self.engine = Some(engine);
@@ -207,11 +209,20 @@ impl ChatPane {
 
     fn send_input(&mut self, out: &mut Vec<ChatAction>) {
         let text = std::mem::take(&mut self.input);
-        if let Some(e) = self.state.submit(&text) {
-            self.apply(e, out);
-        } else if text.trim().is_empty() {
+        if text.trim().is_empty() {
             self.input = text;
+        } else {
+            out.extend(self.send_text(&text));
         }
+    }
+
+    /// Envía `text` como si se hubiera escrito: ahora, a la cola o en cuanto llegue el historial.
+    pub fn send_text(&mut self, text: &str) -> Vec<ChatAction> {
+        let mut out = vec![];
+        if let Some(e) = self.state.submit(text) {
+            self.apply(e, &mut out);
+        }
+        out
     }
 
     fn answer(&mut self, answer: Answer, out: &mut Vec<ChatAction>) {
@@ -286,6 +297,8 @@ impl ChatPane {
                         .frame(Frame::NONE)
                         .desired_rows(1)
                         .desired_width(f32::INFINITY)
+                        // `Tab` no saca el foco del campo.
+                        .lock_focus(true)
                         .hint_text("Escribe a Claude · Enter envía · Shift+Enter, otra línea")
                         .text_color(fg),
                 )
