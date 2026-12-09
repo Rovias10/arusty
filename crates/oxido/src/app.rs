@@ -2811,7 +2811,11 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::MouseWheel { delta, .. } if self.over_term() => self.mouse_wheel(delta),
             WindowEvent::DroppedFile(path) => {
                 let id = self.pane_at(self.cursor).map(|(id, _)| id).or(self.focused_id());
-                if let Some(pane) = id.and_then(|id| self.panes.get(&id)).and_then(Pane::term) {
+                // Sobre un chat, el fichero se adjunta al próximo mensaje; sobre un terminal, se escribe su ruta.
+                if let Some(chat) = id.and_then(|id| self.panes.get_mut(&id)).and_then(Pane::chat_mut) {
+                    chat.attach_file(path);
+                    self.redraw();
+                } else if let Some(pane) = id.and_then(|id| self.panes.get(&id)).and_then(Pane::term) {
                     pane.write(input::dropped_path(&path).into_bytes());
                 }
             }

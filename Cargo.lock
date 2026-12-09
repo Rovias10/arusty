@@ -2120,11 +2120,13 @@ name = "oxido"
 version = "0.1.0"
 dependencies = [
  "alacritty_terminal",
+ "base64",
  "chrono",
  "egui",
  "egui-wgpu",
  "egui-winit",
  "glyphon",
+ "image",
  "pollster",
  "pulldown-cmark",
  "rusqlite",

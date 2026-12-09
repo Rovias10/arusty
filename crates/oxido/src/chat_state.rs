@@ -8,7 +8,6 @@ use crate::conversation::Update;
 #[derive(Clone, Debug, PartialEq)]
 pub enum Outgoing {
     Text(String),
-    #[allow(dead_code)] // adjuntos y `!-comando` (tareas 15 y 18 del plan del chat)
     Blocks(serde_json::Value),
 }
 
@@ -203,12 +202,7 @@ impl ChatState {
             return None;
         }
         self.hist_pos = None;
-        self.queue.push(Outgoing::Text(text.to_string()));
-        if self.busy {
-            return None;
-        }
-        let next = self.queue.remove(0);
-        Some(self.send(next))
+        self.enqueue(Outgoing::Text(text.to_string()))
     }
 
     /// Quita de la cola el mensaje `index` (✕ en la cola). Un índice que no existe no hace nada.
@@ -216,6 +210,22 @@ impl ChatState {
         if index < self.queue.len() {
             self.queue.remove(index);
         }
+    }
+
+    /// Un mensaje con adjuntos (`attach::blocks`): se envía o se encola como `submit`.
+    pub fn submit_blocks(&mut self, content: serde_json::Value) -> Option<Effect> {
+        self.hist_pos = None;
+        self.enqueue(Outgoing::Blocks(content))
+    }
+
+    /// A la cola y, si Claude no trabaja, se envía el primero de la cola.
+    fn enqueue(&mut self, o: Outgoing) -> Option<Effect> {
+        self.queue.push(o);
+        if self.busy {
+            return None;
+        }
+        let next = self.queue.remove(0);
+        Some(self.send(next))
     }
 
     /// Quita el permiso pendiente y devuelve su id; `None` si no había.
@@ -407,6 +417,16 @@ mod tests {
         assert!(!card_keys_ready(t, t), "una tecla que ya se estaba escribiendo no contesta la tarjeta");
         assert!(!card_keys_ready(t, t + std::time::Duration::from_millis(300)));
         assert!(card_keys_ready(t, t + CARD_KEYS_DELAY));
+    }
+
+    #[test]
+    fn un_mensaje_con_adjuntos_se_envia_o_se_encola() {
+        let mut s = ChatState::new("s".into());
+        let content = json!([{"type": "text", "text": "mira"}]);
+        assert_eq!(s.submit_blocks(content.clone()), Some(Effect::Send(Outgoing::Blocks(content.clone()))));
+        assert!(s.busy);
+        assert_eq!(s.submit_blocks(content.clone()), None);
+        assert_eq!(s.queue, [Outgoing::Blocks(content)]);
     }
 
     #[test]

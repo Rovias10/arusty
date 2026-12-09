@@ -2,6 +2,7 @@
 //! y se lleva el motor (`chat::Chat`), que arranca con el primer mensaje.
 
 use crate::accounts;
+use crate::attach;
 use crate::chat::{self, Answer, Chat, Event, Permission};
 use crate::chat_state::{self, ChatState, Effect, Outgoing, next_mode};
 use crate::config::Theme;
@@ -80,6 +81,12 @@ pub struct ChatPane {
     deny: String,
     /// Respuestas en curso a la pregunta de Claude (`AskUserQuestion`) que está en pantalla.
     question: Option<Question>,
+    /// Imágenes y ficheros que irán con el próximo mensaje.
+    attachments: Vec<Attachment>,
+    /// Imágenes pegadas que se están codificando en un hilo (`attach::encode`).
+    pasted: (mpsc::Sender<attach::Pasted>, mpsc::Receiver<attach::Pasted>),
+    /// Imagen adjunta ampliada (clic en su miniatura): índice y textura a tamaño real.
+    zoom: Option<(usize, egui::TextureHandle)>,
     /// Permiso en pantalla y desde cuándo: las teclas 1, 2 y 3 esperan `CARD_KEYS_DELAY`.
     card_shown: Option<(String, std::time::Instant)>,
     launch: Launch,
@@ -100,6 +107,15 @@ pub struct ChatInfo<'a> {
 
 /// Modelos del menú de la pastilla del modelo (los alias que acepta `set_model`).
 const MODELS: &[&str] = &["sonnet", "opus", "haiku", "fable", "default"];
+
+/// Un adjunto del próximo mensaje: una imagen pegada (su PNG y la miniatura) o un fichero arrastrado.
+enum Attachment {
+    Image { png: Vec<u8>, thumb: egui::TextureHandle },
+    File(PathBuf),
+}
+
+/// Alto con que se pinta la miniatura de un adjunto, en puntos.
+const THUMB_SHOWN: f32 = 48.0;
 
 /// Lado del botón de enviar o detener, dentro del cuadro de escribir.
 const SEND_BUTTON: f32 = 22.0;
@@ -157,6 +173,9 @@ impl ChatPane {
             input: String::new(),
             deny: String::new(),
             question: None,
+            attachments: vec![],
+            pasted: mpsc::channel(),
+            zoom: None,
             card_shown: None,
             launch,
             fresh: false,
@@ -319,11 +338,111 @@ impl ChatPane {
 
     fn send_input(&mut self, out: &mut Vec<ChatAction>) {
         let text = std::mem::take(&mut self.input);
-        if text.trim().is_empty() {
+        if !self.attachments.is_empty() {
+            let (mut images, mut files) = (vec![], vec![]);
+            for a in std::mem::take(&mut self.attachments) {
+                match a {
+                    Attachment::Image { png, .. } => images.push(png),
+                    Attachment::File(f) => files.push(f),
+                }
+            }
+            self.zoom = None;
+            if let Some(e) = self.state.submit_blocks(attach::blocks(&text, &images, &files)) {
+                self.apply(e, out);
+            }
+        } else if text.trim().is_empty() {
             self.input = text;
         } else {
             out.extend(self.send_text(&text));
         }
+    }
+
+    /// Adjunta un fichero (arrastrado sobre el chat): irá como `@ruta` en el próximo mensaje.
+    pub fn attach_file(&mut self, path: PathBuf) {
+        if !self.attachments.iter().any(|a| matches!(a, Attachment::File(f) if *f == path)) {
+            self.attachments.push(Attachment::File(path));
+        }
+    }
+
+    /// Recoge las imágenes pegadas de este frame (`Event::PasteImage`, egui-winit las da si el portapapeles no tiene
+    /// texto) y las codifica en un hilo; añade como adjuntos las que ya están codificadas.
+    fn take_pasted(&mut self, ui: &mut egui::Ui, has_focus: bool) {
+        if has_focus {
+            let images = ui.input_mut(|i| {
+                let mut images = vec![];
+                i.events.retain(|e| match e {
+                    egui::Event::PasteImage(img) => {
+                        images.push(img.clone());
+                        false
+                    }
+                    _ => true,
+                });
+                images
+            });
+            for img in images {
+                let (tx, wake) = (self.pasted.0.clone(), self.wake.clone());
+                std::thread::spawn(move || {
+                    if let Some(p) = attach::encode(&img) {
+                        let _ = tx.send(p);
+                        wake();
+                    }
+                });
+            }
+        }
+        while let Ok(p) = self.pasted.1.try_recv() {
+            let thumb = ui.ctx().load_texture("adjunto", p.thumb, egui::TextureOptions::LINEAR);
+            self.attachments.push(Attachment::Image { png: p.png, thumb });
+        }
+    }
+
+    /// Miniaturas y ficheros adjuntos sobre el cuadro de escribir, con su ✕. Clic en una miniatura la amplía.
+    fn attachments_row(&mut self, ui: &mut egui::Ui, pal: &Palette) {
+        if self.attachments.is_empty() {
+            return;
+        }
+        let (mut remove, mut zoom) = (None, None);
+        ui.horizontal_wrapped(|ui| {
+            for (k, a) in self.attachments.iter().enumerate() {
+                match a {
+                    Attachment::Image { thumb, .. } => {
+                        let size = thumb.resolution_vec2() * (THUMB_SHOWN / thumb.resolution_vec2().y.max(1.0));
+                        let r = ui.add(egui::Image::new(thumb).fit_to_exact_size(size).corner_radius(RADIUS).sense(egui::Sense::click()));
+                        if r.on_hover_cursor(egui::CursorIcon::ZoomIn).on_hover_text("Ampliar").clicked() {
+                            zoom = Some(k);
+                        }
+                    }
+                    Attachment::File(f) => {
+                        let name = f.file_name().map_or_else(|| f.display().to_string(), |n| n.to_string_lossy().into_owned());
+                        ui.label(RichText::new(format!("@{name}")).size(SMALL).color(pal.claude)).on_hover_text(f.display().to_string());
+                    }
+                }
+                if close_button(ui, pal).on_hover_text("Quitar el adjunto").clicked() {
+                    remove = Some(k);
+                }
+            }
+        });
+        if let Some(k) = remove {
+            self.attachments.remove(k);
+            self.zoom = None;
+        }
+        if let Some(k) = zoom
+            && let Some(Attachment::Image { png, .. }) = self.attachments.get(k)
+            && let Ok(img) = image::load_from_memory(png)
+        {
+            let rgba = img.to_rgba8();
+            let color = egui::ColorImage::from_rgba_unmultiplied([rgba.width() as usize, rgba.height() as usize], rgba.as_raw());
+            self.zoom = Some((k, ui.ctx().load_texture("adjunto-ampliado", color, egui::TextureOptions::LINEAR)));
+        }
+        if let Some((_, tex)) = &self.zoom {
+            let max = ui.ctx().content_rect().size() * 0.85;
+            let r = egui::Modal::new(egui::Id::unique(("adjunto-ampliado", self.state.session.as_str()))).show(ui.ctx(), |ui| {
+                ui.add(egui::Image::new(tex).max_size(max).sense(egui::Sense::click())).on_hover_text("Clic o Esc: cerrar").clicked()
+            });
+            if r.inner || r.should_close() {
+                self.zoom = None;
+            }
+        }
+        ui.add_space(S1);
     }
 
     /// Envía `text` como si se hubiera escrito: ahora, a la cola o en cuanto llegue el historial.
@@ -446,6 +565,8 @@ impl ChatPane {
         if has_focus && ui.input_mut(take_plain_enter) {
             self.send_input(out);
         }
+        self.take_pasted(ui, has_focus);
+        self.attachments_row(ui, pal);
         let mut action = None;
         let edit = Frame::NONE.fill(pal.bar_bg).stroke(Stroke::new(1.0, if has_focus { pal.claude } else { pal.border })).corner_radius(RADIUS).inner_margin(S2 as i8).show(ui, |ui| {
             ui.horizontal_top(|ui| {
@@ -465,7 +586,7 @@ impl ChatPane {
                 })
                 .inner;
                 // A la derecha del cuadro: detener mientras Claude trabaja; si no, enviar.
-                let (busy, empty) = (self.state.busy, self.input.trim().is_empty());
+                let (busy, empty) = (self.state.busy, self.input.trim().is_empty() && self.attachments.is_empty());
                 if busy {
                     if send_button(ui, pal, true, true).on_hover_text("Detener la respuesta (Esc)").clicked() {
                         action = Some(true);

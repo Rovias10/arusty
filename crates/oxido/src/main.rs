@@ -5,6 +5,7 @@ mod actions;
 mod agents;
 mod app;
 mod changes;
+mod attach;
 mod chat;
 mod chat_state;
 mod chat_view;
