@@ -45,7 +45,13 @@ pub fn blocks(text: &str, images: &[Vec<u8>], files: &[PathBuf]) -> Value {
 /// ignorados) o, fuera de git, un recorrido que salta `.git`, `target` y `node_modules`. Como mucho `limit`. Lee disco:
 /// va en un hilo.
 pub fn project_files(root: &std::path::Path, limit: usize) -> Vec<String> {
-    let git = std::process::Command::new("git").arg("-C").arg(root).args(["ls-files", "-co", "--exclude-standard", "-z"]).output();
+    // La config del repo puede venir de otro (un clon): `core.fsmonitor` ejecutaría un programa suyo con `ls-files`.
+    // Se anula en la línea de órdenes, que manda sobre la del repo.
+    let git = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "ls-files", "-co", "--exclude-standard", "-z"])
+        .output();
     if let Some(out) = git.ok().filter(|o| o.status.success()) {
         return out.stdout.split(|&b| b == 0).filter(|f| !f.is_empty()).take(limit).map(|f| String::from_utf8_lossy(f).into_owned()).collect();
     }
@@ -119,6 +125,23 @@ mod tests {
         assert!(files.iter().any(|f| f == "Cargo.toml"), "{:?}", &files[..files.len().min(5)]);
         assert!(!files.iter().any(|f| f.starts_with("target/")), "sin lo ignorado");
         assert_eq!(project_files(&repo, 3).len(), 3);
+    }
+
+    #[test]
+    fn la_config_del_repo_no_ejecuta_nada() {
+        // Un repo clonado de otro puede traer en .git/config un fsmonitor: git lo ejecutaría con ls-files.
+        let dir = std::env::temp_dir().join(format!("oxido-fsmonitor-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = |args: &[&str]| std::process::Command::new("git").arg("-C").arg(&dir).args(args).output().unwrap();
+        git(&["init", "-q"]);
+        std::fs::write(dir.join("a.txt"), "x").unwrap();
+        let mark = dir.join("ejecutado");
+        git(&["config", "core.fsmonitor", &format!("touch {}; false", mark.display())]);
+        let files = project_files(&dir, 100);
+        assert!(!mark.exists(), "el fsmonitor del repo se ejecutó");
+        assert!(files.iter().any(|f| f == "a.txt"), "{files:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
