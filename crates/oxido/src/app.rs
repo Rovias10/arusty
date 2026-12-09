@@ -517,6 +517,10 @@ impl App {
             egui::Popup::open_id(ui.ctx(), popup);
             ui.ctx().request_repaint();
         }
+        // Depuración: `OXIDO_MUNECOS=1` pinta todos los muñecos de «Píxel» (modelo × esfuerzo) para capturarlos.
+        if std::env::var_os("OXIDO_MUNECOS").is_some() {
+            crate::mascot::gallery(ui.ctx());
+        }
         if let Some(name) = theme {
             self.set_theme(name);
         }

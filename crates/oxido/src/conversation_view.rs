@@ -70,6 +70,8 @@ pub struct ConversationView {
     pub images: std::cell::RefCell<ImageCache>,
     /// Pose de la mascota del turno en curso (la pone el chat).
     pub pose: crate::mascot::Pose,
+    /// Modelo y esfuerzo del chat: el muñeco de «Píxel» de las respuestas (`mascot::paint_character`).
+    pub character: (String, String),
     /// Skin del chat (`skins::look`): colores y forma de los mensajes del usuario. Solo con `bubbles`.
     pub look: Option<crate::skins::Look>,
     /// Carpeta contra la que se resuelven las rutas relativas de los mensajes (chat). Sin ella, no hay enlaces a rutas.
@@ -187,6 +189,7 @@ impl ConversationView {
             images: Default::default(),
             hidden: HashSet::new(),
             pose: crate::mascot::Pose::Idle,
+            character: Default::default(),
             look: None,
             cwd: None,
             scroll_top: 0.0,
@@ -345,6 +348,7 @@ impl ConversationView {
         let (agent, bubbles, cwd, look) = (self.agent, self.bubbles, self.cwd.as_deref(), self.look);
         let images = bubbles.then_some(&self.images);
         let (pose, last, time) = (self.pose, self.items.len().saturating_sub(1), ui.input(|i| i.time));
+        let character = (self.character.0.as_str(), self.character.1.as_str());
         let Self { items, rows, offsets, open, draft, pending, runs, draft_h, first_visible, groups, open_groups, hidden, .. } = self;
         let mut toggled = None;
         let out = area.show_viewport(ui, |ui, viewport| {
@@ -357,7 +361,7 @@ impl ConversationView {
             ui.add_space(offsets[range.start]);
             for i in range.clone() {
                 let top = ui.cursor().min.y;
-                let ctx = Ctx { theme, pal, agent, bubbles, cwd, look, images, pose, last, time };
+                let ctx = Ctx { theme, pal, agent, bubbles, cwd, look, images, pose, character, last, time };
                 // Los comandos `!` lanzados antes del ítem `i` van delante de él, dentro de su fila (y de su alto).
                 for run in runs.iter_mut().filter(|r| r.before == i) {
                     paint_run(ui, &ctx, run);
@@ -392,7 +396,7 @@ impl ConversationView {
                 *draft_h = 0.0;
             } else if range.end == items.len() {
                 let top = ui.cursor().min.y;
-                let ctx = Ctx { theme, pal, agent, bubbles, cwd, look, images, pose, last, time };
+                let ctx = Ctx { theme, pal, agent, bubbles, cwd, look, images, pose, character, last, time };
                 for run in runs.iter_mut().filter(|r| r.before >= items.len()) {
                     paint_run(ui, &ctx, run);
                 }
@@ -519,6 +523,7 @@ struct Ctx<'a> {
     images: Option<&'a std::cell::RefCell<ImageCache>>,
     /// Pose del muñeco del turno en curso (skin «Píxel»), el ítem que la lleva (el último) y la hora de egui.
     pose: crate::mascot::Pose,
+    character: (&'a str, &'a str),
     last: usize,
     time: f64,
 }
@@ -902,13 +907,16 @@ pub(crate) mod pix {
 fn pixel_header(ui: &mut egui::Ui, ctx: &Ctx, name: &str, pose: crate::mascot::Pose, at_ms: u64) {
     let accent = ctx.look.map_or(ctx.pal.claude, |l| rgb(l.accent));
     let s = 2.0;
-    let (rect, _) = ui.allocate_exact_size(vec2(14.0 * s + S2 + crate::pixel_font::width(name, s) + crate::pixel_font::width("00:00", s) + S2 * 2.0, 9.0 * s + S2), Sense::hover());
-    let top = rect.min + vec2(0.0, S2);
-    crate::mascot::paint_sprite(ui.painter(), top, s, pose, ctx.time);
-    let x = crate::pixel_font::paint(ui.painter(), top + vec2(14.0 * s + S2, 0.0), name, s, accent);
+    // El muñeco del modelo y el esfuerzo del chat; solo se mueve el del turno en curso (con `pose` distinta de Idle).
+    let (sprite, high) = (44.0, 34.0);
+    let (rect, _) = ui.allocate_exact_size(vec2(sprite + S2 + crate::pixel_font::width(name, s) + crate::pixel_font::width("00:00", s) + S2 * 2.0, high), Sense::hover());
+    let t = if pose == crate::mascot::Pose::Idle { 0.0 } else { ctx.time };
+    crate::mascot::paint_character(ui.painter(), egui::Rect::from_min_size(rect.min, vec2(sprite, high)), ctx.character.0, ctx.character.1, pose, t);
+    let top = rect.min + vec2(0.0, high - 8.0 * s - S1);
+    let x = crate::pixel_font::paint(ui.painter(), top + vec2(sprite + S2, 0.0), name, s, accent);
     let at = clock(at_ms);
     if !at.is_empty() {
-        crate::pixel_font::paint(ui.painter(), top + vec2(14.0 * s + S2 * 2.0 + x, 0.0), &at, s, ctx.pal.weak);
+        crate::pixel_font::paint(ui.painter(), top + vec2(sprite + S2 * 2.0 + x, 0.0), &at, s, ctx.pal.weak);
     }
 }
 
@@ -1388,7 +1396,7 @@ mod tests {
                 ..Default::default()
             };
             let mut out = ctx.run_ui(input, |ui| {
-                let c = Ctx { theme: &theme, pal: &pal, agent: None, bubbles: true, cwd: Some(&repo), look: None, images: None, pose: crate::mascot::Pose::Idle, last: 0, time: 0.0 };
+                let c = Ctx { theme: &theme, pal: &pal, agent: None, bubbles: true, cwd: Some(&repo), look: None, images: None, pose: crate::mascot::Pose::Idle, character: ("", ""), last: 0, time: 0.0 };
                 if let Some(a) = markdown_body(ui, &c, 0, text, &mut row) {
                     action = Some(a);
                 }

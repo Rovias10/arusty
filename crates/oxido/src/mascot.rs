@@ -54,38 +54,186 @@ pub fn strength(effort: &str) -> u8 {
     }
 }
 
-/// El muñeco de un nivel de esfuerzo, cada vez más fuerte: `low` pequeño; `medium` normal; `high` con cinta en la
-/// cabeza; `xhigh` con brazos; `max` con brazos y un aura que se mueve (`t`). Esquina de arriba a la izquierda en `pos`.
-pub fn paint_strong_sprite(p: &egui::Painter, pos: egui::Pos2, s: f32, effort: &str, t: f64) {
-    let level = strength(effort);
-    let s = s * (0.75 + 0.125 * level as f32);
+
+/// Modelo del muñeco: cada uno lleva su accesorio (`paint_character`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Family {
+    Haiku,
+    Sonnet,
+    Opus,
+    Fable,
+    Other,
+}
+
+pub fn family(model: &str) -> Family {
+    let m = model.to_ascii_lowercase();
+    [("haiku", Family::Haiku), ("sonnet", Family::Sonnet), ("opus", Family::Opus), ("fable", Family::Fable)]
+        .into_iter()
+        .find(|(k, _)| m.contains(k))
+        .map_or(Family::Other, |(_, f)| f)
+}
+
+/// Fila de arriba del sombrero de Fable (5 filas sobre la cabeza); sin sombrero, la cabeza (0).
+fn hat(f: Family) -> f32 {
+    if f == Family::Fable { -5.0 } else { 0.0 }
+}
+
+/// La barra sobre la cabeza (desde «high»): su fila, el ancho de cada disco y la mitad de su alto.
+fn bar(f: Family, level: u8) -> Option<(f32, f32, f32)> {
+    match level {
+        2 => Some((hat(f) - 3.0, 2.0, 2.0)),
+        3 => Some((hat(f) - 3.0, 2.0, 3.0)),
+        4 => Some((hat(f) - 3.0, 3.0, 4.0)),
+        _ => None,
+    }
+}
+
+/// Fila más alta (en píxeles del muñeco; el cuerpo empieza en 0) que ocupa el dibujo.
+fn top(f: Family, effort: &str) -> f32 {
+    let accessory = match f {
+        Family::Sonnet => -3.0,
+        Family::Opus => -2.0,
+        _ => 0.0,
+    };
+    let mut t = hat(f).min(accessory);
+    if !effort.is_empty()
+        && let Some((y, _, half)) = bar(f, strength(effort))
+    {
+        // «max» echa vapor por encima de los discos.
+        t = t.min(y - half - if strength(effort) >= 4 { 3.0 } else { 0.0 });
+    }
+    t
+}
+
+/// Columnas que ocupa cualquier muñeco: de -6 (rayas de Haiku) a 19 (discos de «max»).
+const LEFT: f32 = -6.0;
+const WIDTH: f32 = 25.0;
+
+/// El muñeco de «Píxel» de un modelo y un esfuerzo, encajado en `rect` (centrado, con los pies abajo).
+/// Modelo: Haiku pequeño, con zapatillas y rayas de velocidad; Sonnet con gafas y pluma; Opus con pajarita y
+/// batuta; Fable con sombrero de mago y libro. Esfuerzo (vacío: sin pesa): `low` mancuerna pequeña; `medium` una
+/// más grande; `high` barra sobre la cabeza y una gota de sudor; `xhigh` discos mayores, colorado y temblando;
+/// `max` la barra se dobla y echa vapor. Con `t = 0` no se mueve nada (para no redibujar).
+pub fn paint_character(p: &egui::Painter, rect: egui::Rect, model: &str, effort: &str, pose: Pose, t: f64) {
+    let f = family(model);
+    let level = if effort.is_empty() { None } else { Some(strength(effort)) };
+    let high = 10.0 - top(f, effort);
+    let mut s = (rect.width() / WIDTH).min(rect.height() / high);
+    if f == Family::Haiku {
+        s *= 0.85;
+    }
+    let shake = if t != 0.0 && level >= Some(3) { (t * 40.0).sin() as f32 * 0.4 * s } else { 0.0 };
+    let o = egui::pos2(rect.center().x - (LEFT + WIDTH / 2.0) * s + shake, rect.bottom() - 10.0 * s);
     let c = |r, g, b| egui::Color32::from_rgb(r, g, b);
-    let px = |x: f32, y: f32, w: f32, h: f32, col| p.rect_filled(egui::Rect::from_min_size(pos + egui::vec2(x * s, y * s), egui::vec2(w * s, h * s)), 0.0, col);
-    if level >= 4 {
-        // Aura: llamas alrededor que suben y bajan.
-        let flick = |k: f32| ((t * 8.0 + k as f64).sin() * 0.5 + 0.5) as f32;
-        for (k, x) in [0.0, 3.0, 6.0, 9.0, 12.0].into_iter().enumerate() {
-            let h = 1.0 + flick(k as f32);
-            px(x + 0.5, -h - 0.5, 1.0, h, c(0xff, 0xd3, 0x5c));
+    let (white, black, gray, dark, red, blue) =
+        (c(0xf4, 0xf0, 0xe8), c(0x16, 0x13, 0x20), c(0x9a, 0x98, 0xb0), c(0x55, 0x53, 0x6e), c(0xd9, 0x45, 0x5a), c(0x6c, 0xc6, 0xff));
+    let px = |x: f32, y: f32, w: f32, h: f32, col| p.rect_filled(egui::Rect::from_min_size(o + egui::vec2(x * s, y * s), egui::vec2(w * s, h * s)), 0.0, col);
+    let wave = if t != 0.0 { (t * 6.0).sin() as f32 } else { 0.0 };
+
+    paint_sprite(p, o, s, pose, t);
+    match f {
+        Family::Haiku => {
+            for x in [1.0, 8.0] {
+                px(x, 9.0, 4.0, 1.0, white);
+                px(x + 3.0, 9.0, 1.0, 1.0, red);
+            }
+            for (y, x, w) in [(3.0, -6.0, 4.0), (5.0, -5.0, 3.0), (7.0, -6.0, 4.0)] {
+                px(x - wave.abs(), y, w, 1.0, gray);
+            }
         }
-        px(-2.5, 3.0 - flick(7.0), 1.0, 2.0, c(0xff, 0x9a, 0x55));
-        px(15.5, 3.0 - flick(9.0), 1.0, 2.0, c(0xff, 0x9a, 0x55));
-    }
-    if level >= 3 {
-        // Brazos flexionados: hombro, bíceps y puño a cada lado.
-        for (x, dir) in [(-2.0, -1.0), (14.0, 1.0)] {
-            px(x, 3.0, 2.0, 2.0, c(0xd9, 0x77, 0x57));
-            px(x + if dir < 0.0 { 0.0 } else { 1.0 }, 1.0, 1.0, 2.0, c(0xd9, 0x77, 0x57));
-            px(x + if dir < 0.0 { -1.0 } else { 1.0 }, 1.0, 2.0, 1.0, c(0xb4, 0x58, 0x3a));
+        Family::Sonnet => {
+            for x in [3.0, 8.0] {
+                px(x, 1.0, 3.0, 1.0, black);
+                px(x, 3.0, 3.0, 1.0, black);
+                px(x, 1.0, 1.0, 3.0, black);
+                px(x + 2.0, 1.0, 1.0, 3.0, black);
+            }
+            px(6.0, 2.0, 2.0, 1.0, black);
+            px(15.0, -3.0, 1.0, 1.0, white);
+            px(14.0, -2.0, 2.0, 3.0, white);
+            px(14.0, 1.0, 1.0, 3.0, dark);
         }
+        Family::Opus => {
+            px(5.0, 3.0, 1.0, 2.0, black);
+            px(6.0, 3.5, 2.0, 1.0, red);
+            px(8.0, 3.0, 1.0, 2.0, black);
+            // Batuta: se mueve dirigiendo mientras Claude piensa.
+            px(14.0, 3.0, 1.0, 1.0, c(0xd9, 0x77, 0x57));
+            px(15.0 + wave * 0.5, -2.0, 1.0, 5.0, white);
+        }
+        Family::Fable => {
+            let purple = c(0x7d, 0x5f, 0xff);
+            for (y, x, w) in [(-1.0, 2.0, 10.0), (-2.0, 4.0, 6.0), (-3.0, 5.0, 4.0), (-4.0, 6.0, 2.0), (-5.0, 7.0, 1.0)] {
+                px(x, y, w, 1.0, purple);
+            }
+            px(6.0, -3.0, 1.0, 1.0, c(0xff, 0xd3, 0x5c));
+            px(14.0, 3.0, 3.0, 4.0, c(0x8a, 0x5a, 0x2b));
+            px(15.0, 4.0, 1.0, 2.0, white);
+        }
+        Family::Other => {}
     }
-    paint_sprite(p, pos, s, if level >= 4 { Pose::Thinking } else { Pose::Idle }, t);
-    if level >= 2 {
-        // Cinta roja en la frente, con las puntas al lado.
-        px(2.0, 0.0, 10.0, 1.0, c(0xd9, 0x45, 0x5a));
-        px(12.0, 0.0, 1.0, 1.0, c(0xd9, 0x45, 0x5a));
-        px(13.0, 1.0, 1.0, 1.0, c(0xd9, 0x45, 0x5a));
+    match level.map(|l| (l, bar(f, l))) {
+        // Mancuerna en las manos, a la altura de la cadera.
+        Some((0, _)) => {
+            let bar = c(0xd8, 0xd6, 0xe8);
+            px(3.0, 5.0, 8.0, 1.0, bar);
+            px(2.0, 4.0, 2.0, 3.0, black);
+            px(10.0, 4.0, 2.0, 3.0, black);
+        }
+        Some((1, _)) => {
+            let bar = c(0xd8, 0xd6, 0xe8);
+            px(1.0, 5.0, 12.0, 1.0, bar);
+            px(-1.0, 3.0, 3.0, 5.0, dark);
+            px(12.0, 3.0, 3.0, 5.0, dark);
+            px(-1.0, 3.0, 3.0, 1.0, gray);
+            px(12.0, 3.0, 3.0, 1.0, gray);
+        }
+        Some((l, Some((by, dw, half)))) => {
+            // Brazos arriba, de los hombros a la barra.
+            px(0.0, by + 1.0, 1.0, 2.0 - by, c(0xd9, 0x77, 0x57));
+            px(13.0, by + 1.0, 1.0, 2.0 - by, c(0xd9, 0x77, 0x57));
+            // En «max» la barra se dobla: las puntas caen una fila.
+            let sag = if l >= 4 { 1.0 } else { 0.0 };
+            px(2.0, by, 10.0, 1.0, gray);
+            px(-2.0, by + sag, 4.0, 1.0, gray);
+            px(12.0, by + sag, 4.0, 1.0, gray);
+            let cy = by + sag;
+            for x in [-2.0 - dw, 16.0] {
+                px(x, cy - half, dw, 2.0 * half + 1.0, dark);
+                px(x, cy - half, dw, 1.0, gray);
+            }
+            px(-2.0, 1.0, 1.0, 2.0, blue);
+            if l >= 3 {
+                px(-3.0, 4.0, 1.0, 1.0, blue);
+                px(2.0, 4.0, 2.0, 1.0, red);
+                px(10.0, 4.0, 2.0, 1.0, red);
+            }
+            if l >= 4 {
+                let up = wave.abs();
+                for x in [-2.0 - dw, 16.0] {
+                    px(x + 0.5, cy - half - 2.0 - up, 1.0, 1.0, gray);
+                    px(x + 1.5, cy - half - 3.0 - up, 1.0, 1.0, gray);
+                }
+            }
+        }
+        _ => {}
     }
+}
+
+/// Todos los muñecos (modelo × esfuerzo) en una ventana, quietos y pensando. Solo para `OXIDO_MUNECOS`.
+pub fn gallery(ctx: &egui::Context) {
+    egui::Area::new(egui::Id::new("galeria-munecos")).fixed_pos(egui::pos2(20.0, 40.0)).order(egui::Order::Foreground).show(ctx, |ui| {
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(7.0 * 90.0, 5.0 * 80.0), egui::Sense::hover());
+        ui.painter().rect_filled(rect, 0.0, egui::Color32::from_rgb(0x1d, 0x1b, 0x2e));
+        for (row, model) in ["haiku", "sonnet", "opus", "fable", "default"].iter().enumerate() {
+            for (col, effort) in ["", "low", "medium", "high", "xhigh", "max"].iter().enumerate() {
+                let cell = egui::Rect::from_min_size(rect.min + egui::vec2(col as f32 * 90.0 + 8.0, row as f32 * 80.0 + 8.0), egui::vec2(80.0, 64.0));
+                paint_character(ui.painter(), cell, model, effort, Pose::Idle, 0.0);
+            }
+            let cell = egui::Rect::from_min_size(rect.min + egui::vec2(6.0 * 90.0 + 8.0, row as f32 * 80.0 + 8.0), egui::vec2(80.0, 64.0));
+            paint_character(ui.painter(), cell, model, "max", Pose::Thinking, 0.4);
+        }
+    });
 }
 
 /// El muñeco de la skin «Píxel» (14×9 píxeles de `s` puntos) con su esquina de arriba a la izquierda en `pos`. Piensa:
@@ -161,6 +309,26 @@ pub fn paint_sun(p: &egui::Painter, center: egui::Pos2, r: f32, pose: Pose, t: f
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cada_modelo_su_muneco() {
+        assert_eq!(family("claude-opus-5-5"), Family::Opus);
+        assert_eq!(family("opus"), Family::Opus);
+        assert_eq!(family("claude-haiku-5-5"), Family::Haiku);
+        assert_eq!(family("claude-sonnet-5-5"), Family::Sonnet);
+        assert_eq!(family("claude-fable-5-2"), Family::Fable);
+        assert_eq!(family("default"), Family::Other);
+        assert_eq!(family(""), Family::Other);
+    }
+
+    #[test]
+    fn mas_esfuerzo_pesa_mas_alto() {
+        // La pesa va sobre la cabeza desde «high»: el dibujo sube; el sombrero de Fable también.
+        assert!(top(Family::Opus, "max") < top(Family::Opus, "high"));
+        assert!(top(Family::Opus, "high") < top(Family::Opus, "low"));
+        assert!(top(Family::Fable, "low") < top(Family::Sonnet, "low"));
+        assert!(top(Family::Fable, "high") < top(Family::Opus, "high"), "la barra pasa por encima del sombrero");
+    }
 
     #[test]
     fn cada_esfuerzo_mas_fuerte() {

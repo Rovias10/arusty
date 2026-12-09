@@ -237,38 +237,38 @@ fn pixel_popup<R>(r: &egui::Response, add: impl FnOnce(&mut egui::Ui) -> R) -> O
     egui::Popup::menu(r).frame(frame).show(add).map(|i| i.inner)
 }
 
-/// Fila de un menú de «Píxel»: texto en letra de píxeles y, con `effort`, el muñeco de ese esfuerzo delante.
-fn pixel_item(ui: &mut egui::Ui, text: &str, selected: bool, effort: Option<&str>, fg: egui::Color32) -> egui::Response {
+/// Fila de un menú de «Píxel»: el muñeco de `(modelo, esfuerzo)` y el texto en letra de píxeles. El muñeco se mueve
+/// (el menú pide redibujar mientras está abierto).
+fn pixel_item(ui: &mut egui::Ui, text: &str, selected: bool, character: (&str, &str), fg: egui::Color32) -> egui::Response {
     use crate::conversation_view::pix;
     let s = 2.0;
-    let sprite = if effort.is_some() { 36.0 } else { 0.0 };
-    let w = (sprite + crate::pixel_font::width(text, s) + S2 * 2.0).max(150.0);
-    let h = if effort.is_some() { 36.0 } else { 8.0 * s + S2 };
-    let (rect, resp) = ui.allocate_exact_size(vec2(w, h), egui::Sense::click());
+    let sprite = 52.0;
+    let w = (sprite + crate::pixel_font::width(text, s) + S2 * 2.0).max(170.0);
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, 44.0), egui::Sense::click());
     if resp.hovered() {
         ui.painter().rect_filled(rect, 0.0, pix::PIN_BG);
     }
-    if let Some(e) = effort {
-        crate::mascot::paint_strong_sprite(ui.painter(), rect.left_top() + vec2(S2 + 2.0, 12.0), 1.4, e, ui.input(|i| i.time));
-    }
+    let pose = if resp.hovered() { crate::mascot::Pose::Thinking } else { crate::mascot::Pose::Idle };
+    let at = egui::Rect::from_min_size(rect.min + vec2(S1, S1), vec2(sprite - S2, rect.height() - S2));
+    crate::mascot::paint_character(ui.painter(), at, character.0, character.1, pose, ui.input(|i| i.time));
     let color = if selected { pix::USER_BORDER } else { fg };
     crate::pixel_font::paint(ui.painter(), egui::pos2(rect.left() + S2 + sprite, rect.center().y - 4.0 * s), text, s, color);
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// Pastilla del esfuerzo en «Píxel»: el muñeco de ese esfuerzo (quieto) y el nivel.
-fn effort_pill(ui: &mut egui::Ui, effort: &str, fg: egui::Color32) -> egui::Response {
+/// Pastilla de «Píxel» con el muñeco de `(modelo, esfuerzo)` (quieto) delante del texto.
+fn character_pill(ui: &mut egui::Ui, text: &str, character: (&str, &str), fg: egui::Color32) -> egui::Response {
     use crate::conversation_view::pix;
     let s = 2.0;
-    let text = if effort.is_empty() { "ESFUERZO".to_string() } else { effort.to_uppercase() };
-    let size = vec2(24.0 + crate::pixel_font::width(&text, s) + S2 * 2.0, 8.0 * s + S2);
+    let size = vec2(30.0 + crate::pixel_font::width(text, s) + S2 * 2.0, 8.0 * s + S2);
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
     let fill = if resp.hovered() { pix::TOOL_BG.gamma_multiply(1.3) } else { pix::TOOL_BG };
     ui.painter().rect_filled(rect, 0.0, fill);
     ui.painter().rect_stroke(rect, 0.0, Stroke::new(2.0, pix::TOOL_BORDER), egui::StrokeKind::Inside);
     // `t = 0`: en la fila de pastillas el muñeco no se mueve, para no redibujar sin parar.
-    crate::mascot::paint_strong_sprite(ui.painter(), rect.left_top() + vec2(S2, 7.0), 1.0, effort, 0.0);
-    crate::pixel_font::paint(ui.painter(), rect.min + vec2(S2 + 24.0, S1 - 1.0), &text, s, fg);
+    let at = egui::Rect::from_min_size(rect.min + vec2(S1, 2.0), vec2(30.0, rect.height() - 4.0));
+    crate::mascot::paint_character(ui.painter(), at, character.0, character.1, crate::mascot::Pose::Idle, 0.0);
+    crate::pixel_font::paint(ui.painter(), rect.min + vec2(S1 + 30.0, S1 - 1.0), text, s, fg);
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
@@ -1029,6 +1029,9 @@ impl ChatPane {
         self.skin = look.skin;
         let pose = crate::mascot::pose(self.state.busy, self.state.permission.is_some(), self.ended_at, std::time::Instant::now());
         self.view.pose = pose;
+        if self.view.character.0 != self.state.model || self.view.character.1 != self.effort {
+            self.view.character = (self.state.model.clone(), self.effort.clone());
+        }
         // Las mascotas solo piden redibujar mientras se mueven (`mascot::repaint_after`); quietas, nada.
         if matches!(look.skin, crate::skins::Skin::Retro | crate::skins::Skin::Pixel)
             && let Some(after) = crate::mascot::repaint_after(pose)
@@ -1179,10 +1182,11 @@ impl ChatPane {
         }
         // «Píxel»: antes de que exista la burbuja del turno, una línea con el muñeco andando y «PENSANDO…».
         if self.skin == crate::skins::Skin::Pixel && self.state.busy && self.state.draft.is_empty() && self.state.permission.is_none() {
-            let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 9.0 * 2.0 + S2), egui::Sense::hover());
+            let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), egui::Sense::hover());
             let t = ui.input(|i| i.time);
-            crate::mascot::paint_sprite(ui.painter(), rect.min, 2.0, crate::mascot::Pose::Thinking, t);
-            crate::pixel_font::paint(ui.painter(), rect.min + vec2(14.0 * 2.0 + S2, 2.0), "PENSANDO…", 2.0, pal.claude);
+            let at = egui::Rect::from_min_size(rect.min, vec2(44.0, rect.height()));
+            crate::mascot::paint_character(ui.painter(), at, &self.state.model, &self.effort, crate::mascot::Pose::Thinking, t);
+            crate::pixel_font::paint(ui.painter(), rect.min + vec2(44.0 + S2, rect.height() / 2.0 - 8.0), "PENSANDO…", 2.0, pal.claude);
         }
         self.take_pasted(ui, has_focus);
         self.attachments_row(ui, pal);
@@ -1320,12 +1324,13 @@ impl ChatPane {
     fn pixel_pills(&mut self, ui: &mut egui::Ui, pal: &Palette, info: &ChatInfo, out: &mut Vec<ChatAction>) {
         use crate::conversation_view::pix;
         let model = if self.state.model.is_empty() { "MODELO".to_string() } else { self.state.model.trim_start_matches("claude-").replace('-', " ").to_uppercase() };
-        let r = pixel_pill(ui, &model, pix::TOOL_BORDER, pal.weak, pix::TOOL_BG).on_hover_text("Cambiar el modelo");
+        let r = character_pill(ui, &model, (&self.state.model, ""), pal.weak).on_hover_text("Cambiar el modelo");
         let mut chosen = None;
         let current = self.state.model.clone();
         pixel_popup(&r, |ui| {
+            ui.ctx().request_repaint_after(crate::mascot::FRAME);
             for m in MODELS {
-                if pixel_item(ui, &m.to_uppercase(), current.contains(m), None, pal.weak).clicked() {
+                if pixel_item(ui, &m.to_uppercase(), current.contains(m), (m, ""), pal.weak).clicked() {
                     chosen = Some(*m);
                 }
             }
@@ -1343,15 +1348,17 @@ impl ChatPane {
         if pixel_pill(ui, &label, border, fg, pix::TOOL_BG).on_hover_text("Cambiar el modo de permisos (Shift+Tab)").clicked() {
             self.set_mode(next_mode(&mode));
         }
-        // Esfuerzo: el muñeco es más fuerte cuanto más esfuerzo (`mascot::paint_strong_sprite`).
-        let r = effort_pill(ui, &self.effort, pal.weak).on_hover_text("Cambiar el esfuerzo (/effort)");
+        // Esfuerzo: el muñeco levanta más peso cuanto más esfuerzo (`mascot::paint_character`).
+        let text = if self.effort.is_empty() { "ESFUERZO".to_string() } else { self.effort.to_uppercase() };
+        let r = character_pill(ui, &text, ("", &self.effort), pal.weak).on_hover_text("Cambiar el esfuerzo (/effort)");
         let mut effort = None;
         let current = self.effort.clone();
+        let model = self.state.model.clone();
         pixel_popup(&r, |ui| {
-            // El aura de «max» se mueve solo mientras el menú está abierto.
+            // Los muñecos se mueven solo mientras el menú está abierto.
             ui.ctx().request_repaint_after(crate::mascot::FRAME);
             for e in EFFORTS {
-                if pixel_item(ui, &e.to_uppercase(), current == e, Some(e), pal.weak).clicked() {
+                if pixel_item(ui, &e.to_uppercase(), current == e, (&model, e), pal.weak).clicked() {
                     effort = Some(e);
                 }
             }
