@@ -1,4 +1,6 @@
 target/
-graphify-out/cache/
-.superpowers/
 dist/
+.superpowers/
+graphify-out/
+.claude/worktrees/
+.claude/settings.local.json
