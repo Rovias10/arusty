@@ -2745,7 +2745,7 @@ impl ApplicationHandler<UserEvent> for App {
             && g.egui.memory(|m| m.has_focus(crate::chat_view::input_id(id)))
             && let Some(chat) = self.panes.get_mut(&id).and_then(Pane::chat_mut)
         {
-            if chat.interrupt()
+            if chat.escape()
                 && let Some(s) = self.panes.get(&id).and_then(|p| p.session_id.clone())
             {
                 self.live.on_key(&s, crate::live::LiveKey::Interrupt, crate::live::now_ms());

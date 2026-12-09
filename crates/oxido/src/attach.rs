@@ -41,9 +41,93 @@ pub fn blocks(text: &str, images: &[Vec<u8>], files: &[PathBuf]) -> Value {
     Value::Array(out)
 }
 
+/// Ficheros del proyecto para el menú `@`, relativos a `root`: los de `git ls-files` (seguidos y sin seguir, sin los
+/// ignorados) o, fuera de git, un recorrido que salta `.git`, `target` y `node_modules`. Como mucho `limit`. Lee disco:
+/// va en un hilo.
+pub fn project_files(root: &std::path::Path, limit: usize) -> Vec<String> {
+    let git = std::process::Command::new("git").arg("-C").arg(root).args(["ls-files", "-co", "--exclude-standard", "-z"]).output();
+    if let Some(out) = git.ok().filter(|o| o.status.success()) {
+        return out.stdout.split(|&b| b == 0).filter(|f| !f.is_empty()).take(limit).map(|f| String::from_utf8_lossy(f).into_owned()).collect();
+    }
+    let mut files = vec![];
+    let mut dirs = vec![root.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            if files.len() >= limit {
+                return files;
+            }
+            let path = entry.path();
+            let name = entry.file_name();
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                if !matches!(name.to_str(), Some(".git" | "target" | "node_modules")) {
+                    dirs.push(path);
+                }
+            } else if let Ok(rel) = path.strip_prefix(root) {
+                files.push(rel.to_string_lossy().into_owned());
+            }
+        }
+    }
+    files
+}
+
+/// La palabra que empieza por `@` (o por `/` al principio del mensaje) y acaba en `cursor` (byte): su marca y su tramo.
+pub fn word_at(text: &str, cursor: usize) -> Option<(char, std::ops::Range<usize>)> {
+    let before = text.get(..cursor)?;
+    let start = before.char_indices().rev().find(|(_, c)| c.is_whitespace()).map_or(0, |(i, c)| i + c.len_utf8());
+    match before[start..].chars().next()? {
+        '@' => Some(('@', start..cursor)),
+        '/' if start == 0 => Some(('/', 0..cursor)),
+        _ => None,
+    }
+}
+
+/// Los `n` primeros de `items` que contienen `query` (sin distinguir mayúsculas); antes los que empiezan por él o cuyo
+/// nombre de fichero empieza por él.
+pub fn filter<'a>(items: &'a [String], query: &str, n: usize) -> Vec<&'a str> {
+    let q = query.to_lowercase();
+    let mut found: Vec<(u8, &str)> = items
+        .iter()
+        .filter_map(|item| {
+            let low = item.to_lowercase();
+            let name = low.rsplit('/').next().unwrap_or(&low);
+            let rank = if name.starts_with(&q) { 0 } else if low.starts_with(&q) { 1 } else if low.contains(&q) { 2 } else { return None };
+            Some((rank, item.as_str()))
+        })
+        .collect();
+    found.sort_by_key(|(rank, _)| *rank);
+    found.into_iter().take(n).map(|(_, item)| item).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn palabra_bajo_el_cursor() {
+        assert_eq!(word_at("mira @src/ap", 12), Some(('@', 5..12)));
+        assert_eq!(word_at("a b", 1), None);
+        assert_eq!(word_at("/comp", 5), Some(('/', 0..5)));
+        assert_eq!(word_at("hola /comp", 10), None, "una orden solo va al principio del mensaje");
+        assert_eq!(word_at("ñ @é", 6), Some(('@', 3..6)), "tramos en bytes");
+        assert_eq!(word_at("correo@x", 8), None, "la @ tiene que empezar la palabra");
+    }
+
+    #[test]
+    fn ficheros_del_proyecto() {
+        let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let files = project_files(&repo, 100_000);
+        assert!(files.iter().any(|f| f == "Cargo.toml"), "{:?}", &files[..files.len().min(5)]);
+        assert!(!files.iter().any(|f| f.starts_with("target/")), "sin lo ignorado");
+        assert_eq!(project_files(&repo, 3).len(), 3);
+    }
+
+    #[test]
+    fn filtrar_ficheros() {
+        let items: Vec<String> = ["src/mapa.rs", "docs/app.md", "crates/oxido/src/app.rs", "README"].map(String::from).into();
+        assert_eq!(filter(&items, "ap", 10), ["docs/app.md", "crates/oxido/src/app.rs", "src/mapa.rs"], "primero los nombres que empiezan así");
+        assert_eq!(filter(&items, "readme", 10), ["README"], "sin distinguir mayúsculas");
+        assert_eq!(filter(&items, "a", 1).len(), 1);
+    }
 
     #[test]
     fn bloques_de_un_mensaje_con_adjuntos() {

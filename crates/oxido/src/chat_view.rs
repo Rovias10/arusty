@@ -13,7 +13,7 @@ use crate::resources;
 use crate::themes::Palette;
 use crate::themes::scale::{RADIUS, S1, S2, S3, SMALL, TEXT};
 use crate::viewer::rgb;
-use egui::{Frame, Key, Label, Margin, Modifiers, RichText, ScrollArea, Stroke, TextEdit, Vec2};
+use egui::{Frame, Key, Label, Margin, Modifiers, RichText, ScrollArea, Stroke, TextEdit, Vec2, vec2};
 use std::path::PathBuf;
 use std::sync::{Arc, mpsc};
 
@@ -81,6 +81,13 @@ pub struct ChatPane {
     deny: String,
     /// Respuestas en curso a la pregunta de Claude (`AskUserQuestion`) que está en pantalla.
     question: Option<Question>,
+    /// Menú `@` (ficheros) o `/` (órdenes) del último frame, sobre el cuadro de escribir.
+    popup: Option<Popup>,
+    /// Inicio de la palabra cuyo menú se cerró con `Esc`: no vuelve a salir hasta otra palabra.
+    popup_dismissed: Option<usize>,
+    /// Ficheros del proyecto para `@` (`attach::project_files`), leídos en un hilo la primera vez.
+    files: Option<Vec<String>>,
+    files_rx: Option<mpsc::Receiver<Vec<String>>>,
     /// Imágenes y ficheros que irán con el próximo mensaje.
     attachments: Vec<Attachment>,
     /// Imágenes pegadas que se están codificando en un hilo (`attach::encode`).
@@ -107,6 +114,20 @@ pub struct ChatInfo<'a> {
 
 /// Modelos del menú de la pastilla del modelo (los alias que acepta `set_model`).
 const MODELS: &[&str] = &["sonnet", "opus", "haiku", "fable", "default"];
+
+/// Menú sobre el cuadro de escribir: la palabra que lo abrió (`@` o `/`, su tramo en bytes), lo que se puede elegir y
+/// la fila elegida.
+struct Popup {
+    kind: char,
+    range: std::ops::Range<usize>,
+    items: Vec<String>,
+    sel: usize,
+}
+
+/// Filas del menú `@` o `/`.
+const POPUP_ROWS: usize = 10;
+/// Ficheros del proyecto que lee el menú `@` como mucho.
+const PROJECT_FILES_MAX: usize = 20_000;
 
 /// Un adjunto del próximo mensaje: una imagen pegada (su PNG y la miniatura) o un fichero arrastrado.
 enum Attachment {
@@ -173,6 +194,10 @@ impl ChatPane {
             input: String::new(),
             deny: String::new(),
             question: None,
+            popup: None,
+            popup_dismissed: None,
+            files: None,
+            files_rx: None,
             attachments: vec![],
             pasted: mpsc::channel(),
             zoom: None,
@@ -357,6 +382,90 @@ impl ChatPane {
         }
     }
 
+    /// `Esc` con el cuadro de escribir enfocado: cierra el menú `@` o `/` si está abierto y, si no, corta el turno.
+    /// Devuelve `true` si cortó el turno.
+    pub fn escape(&mut self) -> bool {
+        if let Some(p) = self.popup.take() {
+            self.popup_dismissed = Some(p.range.start);
+            return false;
+        }
+        self.interrupt()
+    }
+
+    /// Sustituye la palabra `range` del cuadro por lo elegido en el menú y deja el cursor detrás.
+    fn choose(&mut self, ui: &egui::Ui, id: egui::Id, range: std::ops::Range<usize>, item: &str) {
+        let Some(p) = &self.popup else { return };
+        let text = format!("{}{item} ", p.kind);
+        self.input.replace_range(range.clone(), &text);
+        let end = self.input[..range.start + text.len()].chars().count();
+        let mut st = egui::text_edit::TextEditState::load(ui.ctx(), id).unwrap_or_default();
+        st.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(end))));
+        st.store(ui.ctx(), id);
+        self.popup = None;
+    }
+
+    /// Calcula el menú del frame según la palabra bajo el cursor (`attach::word_at`) y lo pinta sobre el cuadro.
+    fn update_popup(&mut self, ui: &mut egui::Ui, id: egui::Id, input_rect: egui::Rect, pal: &Palette) {
+        let cursor = egui::text_edit::TextEditState::load(ui.ctx(), id).and_then(|s| s.cursor.char_range()).map(|r| r.primary.index.0);
+        let byte = cursor.map(|c| self.input.char_indices().nth(c).map_or(self.input.len(), |(b, _)| b));
+        let word = byte.and_then(|b| attach::word_at(&self.input, b)).filter(|(_, r)| self.popup_dismissed != Some(r.start));
+        if word.is_none() {
+            self.popup_dismissed = None;
+        }
+        let Some((kind, range)) = word.filter(|_| ui.memory(|m| m.has_focus(id))) else {
+            self.popup = None;
+            return;
+        };
+        let query = &self.input[range.start + 1..range.end];
+        let items: Vec<String> = match kind {
+            '@' => {
+                if self.files.is_none() && self.files_rx.is_none() {
+                    let (tx, rx) = mpsc::channel();
+                    let (root, wake) = (self.launch.cwd.clone(), self.wake.clone());
+                    std::thread::spawn(move || {
+                        let _ = tx.send(attach::project_files(&root, PROJECT_FILES_MAX));
+                        wake();
+                    });
+                    self.files_rx = Some(rx);
+                }
+                if let Some(files) = self.files_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
+                    (self.files, self.files_rx) = (Some(files), None);
+                }
+                self.files.as_deref().map_or_else(Vec::new, |f| attach::filter(f, query, POPUP_ROWS).into_iter().map(String::from).collect())
+            }
+            _ => vec![],
+        };
+        let sel = self.popup.as_ref().filter(|p| p.range.start == range.start).map_or(0, |p| p.sel.min(items.len().saturating_sub(1)));
+        let loading = kind == '@' && self.files.is_none();
+        self.popup = Some(Popup { kind, range, items, sel });
+        let Some(p) = &self.popup else { return };
+        let mut clicked = None;
+        egui::Area::new(ui.scope_id().with("menu-chat"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(input_rect.left_top() - vec2(0.0, S1))
+            .pivot(egui::Align2::LEFT_BOTTOM)
+            .show(ui.ctx(), |ui| {
+                Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.set_min_width(input_rect.width().min(480.0));
+                    if loading {
+                        ui.label(RichText::new("Buscando ficheros…").size(SMALL).color(pal.weak));
+                    } else if p.items.is_empty() {
+                        ui.label(RichText::new("Nada coincide").size(SMALL).color(pal.weak));
+                    }
+                    for (k, item) in p.items.iter().enumerate() {
+                        if ui.selectable_label(k == p.sel, RichText::new(item.as_str()).size(SMALL)).clicked() {
+                            clicked = Some(item.clone());
+                        }
+                    }
+                });
+            });
+        if let Some(item) = clicked {
+            let range = p.range.clone();
+            self.choose(ui, id, range, &item);
+            ui.memory_mut(|m| m.request_focus(id));
+        }
+    }
+
     /// Adjunta un fichero (arrastrado sobre el chat): irá como `@ruta` en el próximo mensaje.
     pub fn attach_file(&mut self, path: PathBuf) {
         if !self.attachments.iter().any(|a| matches!(a, Attachment::File(f) if *f == path)) {
@@ -535,6 +644,20 @@ impl ChatPane {
         if let Some(k) = unqueue {
             self.state.unqueue(k);
         }
+        // Con el menú `@` o `/` abierto, las flechas lo recorren y Enter o Tab eligen: antes que el cuadro y que el envío.
+        if has_focus && let Some(p) = self.popup.as_mut().filter(|p| !p.items.is_empty()) {
+            let n = p.items.len();
+            if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowDown)) {
+                p.sel = (p.sel + 1) % n;
+            }
+            if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowUp)) {
+                p.sel = (p.sel + n - 1) % n;
+            }
+            if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Tab) || take_plain_enter(i)) {
+                let (range, item) = (p.range.clone(), p.items[p.sel].clone());
+                self.choose(ui, id, range, &item);
+            }
+        }
         // `Shift+Tab` cambia el modo de permisos, como en la consola.
         if has_focus && ui.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::Tab)) {
             self.set_mode(next_mode(&self.state.mode));
@@ -604,6 +727,7 @@ impl ChatPane {
             _ => {}
         }
         let resp = edit.inner;
+        self.update_popup(ui, id, resp.rect, pal);
         if focused && !has_focus && ui.memory(|m| m.focused().is_none()) {
             resp.request_focus();
         } else if !focused && has_focus {
