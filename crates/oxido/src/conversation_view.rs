@@ -22,6 +22,10 @@ pub enum ConvAction {
     AgentMap,
     /// Enlace `http` o `https` de un texto en Markdown.
     OpenUrl(String),
+    /// Clic en una ruta de un mensaje: su carpeta, con el fichero seleccionado.
+    ShowInFolder(std::path::PathBuf),
+    /// `Shift+clic` en una ruta: el fichero en el visor.
+    OpenFile(std::path::PathBuf, Option<u32>),
 }
 
 /// Lo que la vista sabe de cada `Item`, en el mismo orden.
@@ -56,6 +60,8 @@ pub struct ConversationView {
     draft_h: f32,
     /// Chat: mensajes del usuario en burbuja a la derecha (skin «Óxido moderno») y el del turno fijo arriba al bajar.
     pub bubbles: bool,
+    /// Carpeta contra la que se resuelven las rutas relativas de los mensajes (chat). Sin ella, no hay enlaces a rutas.
+    pub cwd: Option<std::path::PathBuf>,
     /// Desplazamiento y primera fila visible del último frame, para el mensaje fijo y los saltos.
     scroll_top: f32,
     first_visible: usize,
@@ -159,6 +165,7 @@ impl ConversationView {
             pending: vec![],
             draft_h: 0.0,
             bubbles: false,
+            cwd: None,
             scroll_top: 0.0,
             first_visible: 0,
             jump_to: None,
@@ -275,7 +282,7 @@ impl ConversationView {
         }
         let mut action = None;
         let mut remeasured = false;
-        let (agent, bubbles) = (self.agent, self.bubbles);
+        let (agent, bubbles, cwd) = (self.agent, self.bubbles, self.cwd.as_deref());
         let Self { items, rows, offsets, open, draft, pending, draft_h, first_visible, .. } = self;
         let out = area.show_viewport(ui, |ui, viewport| {
             if keys != Vec2::ZERO {
@@ -287,7 +294,7 @@ impl ConversationView {
             ui.add_space(offsets[range.start]);
             for i in range.clone() {
                 let top = ui.cursor().min.y;
-                let ctx = Ctx { theme, pal, agent, bubbles };
+                let ctx = Ctx { theme, pal, agent, bubbles, cwd };
                 if let Some(a) = paint_row(ui, &ctx, i, &items[i], &mut rows[i], open) {
                     action = Some(a);
                 }
@@ -304,7 +311,7 @@ impl ConversationView {
                 *draft_h = 0.0;
             } else if range.end == items.len() {
                 let top = ui.cursor().min.y;
-                let ctx = Ctx { theme, pal, agent, bubbles };
+                let ctx = Ctx { theme, pal, agent, bubbles, cwd };
                 for text in pending.iter() {
                     paint_pending(ui, &ctx, text);
                 }
@@ -401,11 +408,18 @@ struct Ctx<'a> {
     pal: &'a Palette,
     agent: Option<stats::Agent>,
     bubbles: bool,
+    cwd: Option<&'a std::path::Path>,
 }
 
 /// Cuerpo en Markdown de un `User` o un `Reply`; se parsea la primera vez.
 fn markdown_body(ui: &mut egui::Ui, ctx: &Ctx, i: usize, text: &str, row: &mut Row) -> Option<ConvAction> {
-    let blocks = row.blocks.get_or_insert_with(|| markdown::parse(text));
+    let blocks = row.blocks.get_or_insert_with(|| {
+        let mut blocks = markdown::parse(text);
+        if let Some(cwd) = ctx.cwd {
+            link_paths(&mut blocks, cwd);
+        }
+        blocks
+    });
     let mut link = None;
     for (b, block) in blocks.iter().enumerate() {
         // La separación entre bloques va dentro de `block_ui`; el identificador de las tablas no se repite entre filas.
@@ -414,7 +428,62 @@ fn markdown_body(ui: &mut egui::Ui, ctx: &Ctx, i: usize, text: &str, row: &mut R
         }
         ui.add_space(S1);
     }
-    link.filter(|u| u.starts_with("http://") || u.starts_with("https://")).map(ConvAction::OpenUrl)
+    let url = link?;
+    if url.starts_with("http://") || url.starts_with("https://") {
+        return Some(ConvAction::OpenUrl(url));
+    }
+    // Una ruta (`link_paths`): `ruta` o `ruta:línea`.
+    let (path, line) = match url.rsplit_once(':') {
+        Some((p, n)) if n.parse::<u32>().is_ok() => (p.to_string(), n.parse().ok()),
+        _ => (url, None),
+    };
+    let path = std::path::PathBuf::from(path);
+    Some(if ui.input(|i| i.modifiers.shift) { ConvAction::OpenFile(path, line) } else { ConvAction::ShowInFolder(path) })
+}
+
+/// Convierte en enlaces las rutas de fichero que existen (`links::paths_in`): el enlace es la ruta absoluta, con
+/// `:línea` si la traía. Se hace una vez por mensaje, al parsearlo.
+fn link_paths(blocks: &mut [Block], cwd: &std::path::Path) {
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_default();
+    let split = |spans: &mut Vec<markdown::Span>| {
+        let mut out = Vec::with_capacity(spans.len());
+        for s in spans.drain(..) {
+            let found = if s.link.is_none() { crate::links::paths_in(&s.text, cwd, &home) } else { vec![] };
+            let mut at = 0;
+            for (range, target) in found {
+                let crate::links::Target::File { path, line, .. } = target else { continue };
+                if range.start > at {
+                    out.push(markdown::Span { text: s.text[at..range.start].to_string(), ..s.clone() });
+                }
+                let link = match line {
+                    Some(n) => format!("{}:{n}", path.display()),
+                    None => path.display().to_string(),
+                };
+                out.push(markdown::Span { text: s.text[range.clone()].to_string(), link: Some(link), ..s.clone() });
+                at = range.end;
+            }
+            if at == 0 {
+                out.push(s);
+            } else if at < s.text.len() {
+                out.push(markdown::Span { text: s.text[at..].to_string(), ..s });
+            }
+        }
+        *spans = out;
+    };
+    for b in blocks {
+        match b {
+            Block::Heading(_, spans) | Block::Para(spans) | Block::Quote(spans) | Block::Item { spans, .. } => split(spans),
+            Block::Table { header, rows } => header.iter_mut().chain(rows.iter_mut().flatten()).for_each(split),
+            Block::Code { .. } | Block::Rule => {}
+        }
+    }
+}
+
+/// Botón pequeño «Copiar»: copia `text` al portapapeles.
+fn copy_button(ui: &mut egui::Ui, pal: &Palette, text: &str) {
+    if ui.add(egui::Button::new(RichText::new("Copiar").size(SMALL).color(pal.weak)).frame(false)).on_hover_text("Copiar el mensaje").clicked() {
+        ui.ctx().copy_text(text.to_string());
+    }
 }
 
 /// Mensaje del usuario ya enviado que Claude aún no ha devuelto: burbuja como la de `User`, sin Markdown y con
@@ -462,10 +531,13 @@ fn paint_row(ui: &mut egui::Ui, ctx: &Ctx, i: usize, item: &Item, row: &mut Row,
                 ui.set_max_width(max);
                 Frame::NONE.fill(fill).corner_radius(RADIUS * 2.0).inner_margin(S2 as i8).show(ui, |ui| {
                     ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
-                        let at = clock(*at_ms);
-                        if !at.is_empty() {
-                            ui.add(Label::new(RichText::new(at).size(SMALL).color(pal.weak)).selectable(false));
-                        }
+                        ui.horizontal(|ui| {
+                            let at = clock(*at_ms);
+                            if !at.is_empty() {
+                                ui.add(Label::new(RichText::new(at).size(SMALL).color(pal.weak)).selectable(false));
+                            }
+                            copy_button(ui, pal, text);
+                        });
                         markdown_body(ui, ctx, i, text, row)
                     })
                     .inner
@@ -500,6 +572,9 @@ fn paint_row(ui: &mut egui::Ui, ctx: &Ctx, i: usize, item: &Item, row: &mut Row,
                     let at = clock(*at_ms);
                     if !at.is_empty() {
                         ui.add(Label::new(RichText::new(format!("· {at}")).size(SMALL).color(pal.weak)).selectable(false));
+                    }
+                    if ctx.bubbles {
+                        copy_button(ui, pal, text);
                     }
                 });
                 markdown_body(ui, ctx, i, text, row)
@@ -689,6 +764,21 @@ mod tests {
     }
     fn reply() -> Item {
         Item::Reply { text: "r".into(), at_ms: 0 }
+    }
+
+    #[test]
+    fn rutas_de_un_mensaje_como_enlaces() {
+        let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut blocks = markdown::parse("mira crates/oxido/src/app.rs:10 y `crates/oxido/Cargo.toml` o https://example.com");
+        link_paths(&mut blocks, &repo);
+        let Block::Para(spans) = &blocks[0] else { panic!("{blocks:?}") };
+        let links: Vec<_> = spans.iter().filter_map(|s| Some((s.text.as_str(), s.link.as_deref()?))).collect();
+        assert_eq!(links.len(), 2, "solo las dos rutas; una URL suelta no es una ruta: {spans:?}");
+        assert_eq!(links[0].0, "crates/oxido/src/app.rs:10");
+        assert!(links[0].1.ends_with("src/app.rs:10"), "con la línea: {}", links[0].1);
+        assert!(links[1].1.ends_with("oxido/Cargo.toml"), "también en código");
+        let text: String = spans.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(text, "mira crates/oxido/src/app.rs:10 y crates/oxido/Cargo.toml o https://example.com", "no se pierde texto");
     }
 
     #[test]

@@ -600,6 +600,8 @@ impl Viewer {
                 ConvAction::OpenChanges { tool_use_id } => ViewerAction::OpenChangesAt(tool_use_id),
                 ConvAction::AgentMap => ViewerAction::AgentMap,
                 ConvAction::OpenUrl(url) => ViewerAction::OpenUrl(url),
+                ConvAction::ShowInFolder(path) => ViewerAction::ShowInFolder(path),
+                ConvAction::OpenFile(path, line) => ViewerAction::OpenFile(path, line),
             });
             return from_conversation.or(action);
         }
@@ -1062,7 +1064,7 @@ pub(crate) fn block_ui(ui: &mut egui::Ui, i: usize, block: &Block, code: Option<
             r.inner
         }
         Block::Code { text, .. } => {
-            egui::Frame::NONE.fill(rgb(mix(bg, fg, 0.06))).corner_radius(RADIUS).inner_margin(S2 as i8).show(ui, |ui| {
+            let frame = egui::Frame::NONE.fill(rgb(mix(bg, fg, 0.06))).corner_radius(RADIUS).inner_margin(S2 as i8).show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 let mut job = LayoutJob::default();
                 let plain;
@@ -1086,6 +1088,14 @@ pub(crate) fn block_ui(ui: &mut egui::Ui, i: usize, block: &Block, code: Option<
                     ui.label(job);
                 }
             });
+            // «Copiar» en la esquina de arriba a la derecha, solo con el ratón encima del bloque: así no tapa código.
+            if ui.rect_contains_pointer(frame.response.rect) {
+                let corner = egui::Rect::from_min_size(frame.response.rect.right_top() + vec2(-(size * 4.5), 0.0), vec2(size * 4.5, size * 1.6));
+                let copy = ui.put(corner, egui::Button::new(RichText::new("Copiar").size(size * 0.85))).on_hover_text("Copiar el bloque");
+                if copy.clicked() {
+                    ui.ctx().copy_text(text.clone());
+                }
+            }
             None
         }
         Block::Table { header, rows } => {

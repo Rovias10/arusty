@@ -1411,6 +1411,8 @@ impl App {
                 }
                 ChatAction::Conv(ConvAction::AgentMap) => self.open_agent_map(session),
                 ChatAction::Conv(ConvAction::OpenUrl(url)) => links::open(links::Target::Url(url), None),
+                ChatAction::Conv(ConvAction::ShowInFolder(path)) => links::show_in_folder(path),
+                ChatAction::Conv(ConvAction::OpenFile(path, line)) => self.open_viewer(path, line),
             }
         }
         self.redraw();

@@ -124,7 +124,11 @@ impl ChatPane {
         let w = wake.clone();
         ChatPane {
             history: Some(chat::load_history(session.clone(), move || w())),
-            view: ConversationView::detached(session.clone(), title),
+            view: {
+                let mut v = ConversationView::detached(session.clone(), title);
+                v.cwd = Some(launch.cwd.clone());
+                v
+            },
             state: ChatState::new(session),
             notice: None,
             engine: None,

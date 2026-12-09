@@ -94,6 +94,20 @@ fn trim_end(s: &[char], url: bool) -> usize {
     end
 }
 
+/// Rutas de fichero que existen dentro de un texto (un mensaje del chat), con su tramo en bytes. Las mismas reglas
+/// que `find` para una fila de la terminal.
+pub fn paths_in(text: &str, cwd: &Path, home: &Path) -> Vec<(std::ops::Range<usize>, Target)> {
+    // Una columna por carácter (los saltos de línea separan como un espacio). Más allá de `u16::MAX` caracteres no se busca.
+    let bytes: Vec<usize> = text.char_indices().map(|(b, _)| b).take(u16::MAX as usize).collect();
+    let cells: Vec<(u16, char, bool)> = text.chars().take(bytes.len()).enumerate().map(|(i, c)| (i as u16, if c == '\n' { ' ' } else { c }, false)).collect();
+    let byte_at = |col: usize| bytes.get(col).copied().unwrap_or(text.len());
+    find(&cells, cwd, home)
+        .into_iter()
+        .filter(|l| matches!(l.target, Target::File { .. }))
+        .map(|l| (byte_at(l.first as usize)..byte_at(l.last as usize + 1), l.target))
+        .collect()
+}
+
 /// `ruta`, `ruta:línea` o `ruta:línea:columna`, si la ruta parece de fichero y existe.
 fn file_target(word: &str, cwd: &Path, home: &Path) -> Option<Target> {
     let mut path = word;
@@ -223,6 +237,20 @@ pub fn open(target: Target, editor: Option<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rutas_dentro_de_un_texto() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let text = "mira crates/oxido/src/app.rs:10 y nada";
+        let found = paths_in(text, &repo, Path::new("/no-existe"));
+        assert_eq!(found.len(), 1, "{found:?}");
+        let (range, Target::File { path, line, .. }) = &found[0] else { panic!("se esperaba un fichero") };
+        assert_eq!(&text[range.clone()], "crates/oxido/src/app.rs:10");
+        assert!(path.ends_with("app.rs"));
+        assert_eq!(*line, Some(10));
+        assert!(paths_in("mira no/existe/nada.rs y ya", &repo, Path::new("/no-existe")).is_empty());
+        assert_eq!(paths_in("ñandú `crates/oxido/Cargo.toml`", &repo, Path::new("/no-existe"))[0].0, 9..32, "rangos en bytes");
+    }
 
     fn row(s: &str) -> Vec<(u16, char, bool)> {
         let mut col = 0;
