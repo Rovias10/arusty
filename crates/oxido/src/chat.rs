@@ -2,7 +2,9 @@
 //! extensión de VS Code. `Protocol` traduce cada línea de salida en `Event` (puro); `Chat` lleva el proceso.
 //! Diseño y protocolo capturado: `docs/superpowers/specs/2026-12-08-modo-chat-design.md`.
 
+use crate::agents::{Finder, read_lines};
 use crate::conversation::{Reader, Update};
+use crate::sessions::Roots;
 use serde_json::{Value, json};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::Path;
@@ -33,6 +35,37 @@ pub fn args(resume: Option<&str>) -> Vec<String> {
     v
 }
 
+/// Flags de una sesión nueva: su id lo fija Óxido y arranca en modo auto. Al reanudar no se pasa el modo:
+/// `--resume` conserva el de la sesión.
+pub fn new_args(session: &str) -> Vec<String> {
+    let mut v = args(None);
+    v.extend(["--session-id", session, "--permission-mode", "auto"].map(String::from));
+    v
+}
+
+/// Lee en un hilo el transcript entero de `session` y envía una sola vez lo leído y el `Reader`, que el motor
+/// sigue usando: así los índices de `Update::changed` cuentan desde el primer mensaje del historial.
+/// Sin transcript (sesión nueva), envía un `Update` vacío y un `Reader` nuevo.
+pub fn load_history(session: String, wake: impl Fn() + Send + 'static) -> mpsc::Receiver<(Update, Reader)> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut reader = Reader::new(stats::Agent::Claude);
+        let mut batch = Update::default();
+        if let Some((_, path)) = Finder::default().find(&Roots::default_for_home(), &session) {
+            // `base`: ítems emitidos antes de este lote (ninguno: el `Reader` es nuevo).
+            read_lines(&path, 0, |line| {
+                let next = reader.feed(line);
+                batch.merge(next, 0);
+                true
+            });
+        }
+        if tx.send((batch, reader)).is_ok() {
+            wake();
+        }
+    });
+    rx
+}
+
 /// Claude pide permiso para usar una herramienta. `AskUserQuestion` también llega así: se contesta
 /// `Answer::Allow` con `answers` (pregunta → etiqueta elegida) añadido a `input`.
 #[derive(Clone, Debug, PartialEq)]
@@ -56,8 +89,12 @@ pub enum Answer {
 
 #[derive(Debug, PartialEq)]
 pub enum Event {
-    /// Empieza un turno (`system/init`): la sesión, el modelo y el modo de permisos con que corre.
-    Init { session: String, model: String, mode: String },
+    /// Empieza un turno (`system/init`): la sesión, el modelo, el modo de permisos y las órdenes `/`.
+    Init { session: String, model: String, mode: String, commands: Vec<String> },
+    /// `/clear`: la conversación empieza de cero. El siguiente `Init` trae la sesión nueva.
+    Reset,
+    /// Cambió el modo de permisos (`system/status` con `permissionMode`).
+    Mode(String),
     /// Mensajes completos de la conversación. El texto parcial de `Delta` acumulado hasta aquí sobra.
     Items(Update),
     /// Un trozo del texto que el modelo está escribiendo.
@@ -81,11 +118,16 @@ pub struct Protocol {
 
 impl Default for Protocol {
     fn default() -> Protocol {
-        Protocol { reader: Reader::new(stats::Agent::Claude) }
+        Protocol::new(Reader::new(stats::Agent::Claude))
     }
 }
 
 impl Protocol {
+    /// Sigue con `reader`, el que ya leyó el historial (`load_history`).
+    pub fn new(reader: Reader) -> Protocol {
+        Protocol { reader }
+    }
+
     pub fn feed(&mut self, line: &str) -> Option<Event> {
         let v: Value = serde_json::from_str(line).ok()?;
         let top = v["parent_tool_use_id"].is_null();
@@ -94,7 +136,10 @@ impl Protocol {
                 session: v["session_id"].as_str()?.to_string(),
                 model: v["model"].as_str().unwrap_or_default().to_string(),
                 mode: v["permissionMode"].as_str().unwrap_or_default().to_string(),
+                commands: v["slash_commands"].as_array().map_or_else(Vec::new, |a| a.iter().filter_map(|c| Some(c.as_str()?.to_string())).collect()),
             }),
+            "system" if v["subtype"] == "status" => v["permissionMode"].as_str().map(|m| Event::Mode(m.to_string())),
+            "conversation_reset" => Some(Event::Reset),
             "user" | "assistant" if top => Some(self.reader.feed_value(&v)).filter(|u| !u.is_empty()).map(Event::Items),
             "stream_event" if top => {
                 let d = &v["event"]["delta"];
@@ -134,7 +179,12 @@ impl Protocol {
 
 /// Línea de un mensaje del usuario.
 pub fn user_line(text: &str) -> String {
-    json!({"type": "user", "message": {"role": "user", "content": text}, "parent_tool_use_id": null, "session_id": ""})
+    blocks_line(&json!(text))
+}
+
+/// Línea de un mensaje del usuario con `content` ya hecho: texto o lista de bloques (texto, imagen).
+pub fn blocks_line(content: &Value) -> String {
+    json!({"type": "user", "message": {"role": "user", "content": content}, "parent_tool_use_id": null, "session_id": ""})
         .to_string()
 }
 
@@ -203,8 +253,9 @@ pub struct Chat {
 }
 
 impl Chat {
-    /// Arranca `program` con `argv` (que ya llevan `args`: `claude …` o `cswap run N -- …`) en `cwd`.
-    pub fn spawn(program: &str, argv: &[String], cwd: &Path, wake: impl Fn() + Send + 'static) -> io::Result<Chat> {
+    /// Arranca `program` con `argv` (que ya llevan `args`: `claude …` o `cswap run N -- …`) en `cwd`. `reader` es el
+    /// que leyó el historial (`load_history`), o uno nuevo.
+    pub fn spawn(program: &str, argv: &[String], cwd: &Path, reader: Reader, wake: impl Fn() + Send + 'static) -> io::Result<Chat> {
         let mut child = Command::new(program)
             .args(argv)
             .current_dir(cwd)
@@ -221,7 +272,7 @@ impl Chat {
         let (tx, rx) = mpsc::channel();
         let writer = stdin.clone();
         std::thread::spawn(move || {
-            let (mut protocol, mut out, mut line) = (Protocol::default(), BufReader::new(stdout), Vec::new());
+            let (mut protocol, mut out, mut line) = (Protocol::new(reader), BufReader::new(stdout), Vec::new());
             // `read_until` y no `lines`: un byte no UTF-8 cortaría la lectura con el proceso vivo.
             while out.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
                 match protocol.feed(&String::from_utf8_lossy(&line)) {
@@ -253,6 +304,20 @@ impl Chat {
         write_line(&self.stdin, &user_line(text))
     }
 
+    /// Mensaje con `content` como lista de bloques (texto e imágenes, o los de un `!-comando`).
+    pub fn send_blocks(&self, content: &Value) -> io::Result<()> {
+        write_line(&self.stdin, &blocks_line(content))
+    }
+
+    /// Cambia el modo de permisos; el nuevo llega como `Event::Mode`.
+    pub fn set_mode(&mut self, mode: &str) -> io::Result<String> {
+        self.control(json!({"subtype": "set_permission_mode", "mode": mode}))
+    }
+
+    pub fn set_model(&mut self, model: &str) -> io::Result<String> {
+        self.control(json!({"subtype": "set_model", "model": model}))
+    }
+
     pub fn answer(&self, id: &str, answer: &Answer) -> io::Result<()> {
         write_line(&self.stdin, &answer_line(id, answer))
     }
@@ -276,23 +341,40 @@ impl Chat {
     }
 }
 
-impl Drop for Chat {
-    fn drop(&mut self) {
+impl Chat {
+    /// Como soltarlo, pero avisa por el canal cuando el proceso ha salido (o se mató tras `EXIT_GRACE`).
+    /// Antes de lanzar otro `claude` sobre la misma sesión hay que esperar ese aviso.
+    pub fn close(mut self) -> mpsc::Receiver<()> {
+        self.shutdown()
+    }
+
+    fn shutdown(&mut self) -> mpsc::Receiver<()> {
+        let (tx, rx) = mpsc::channel();
         // Sin `interrupt`, Claude acaba el turno entero antes de salir (20 s en una prueba).
         let _ = self.interrupt();
         self.stdin.lock().unwrap_or_else(|e| e.into_inner()).take();
-        let Some(mut child) = self.child.take() else { return };
+        let Some(mut child) = self.child.take() else {
+            let _ = tx.send(());
+            return rx;
+        };
         std::thread::spawn(move || {
             let deadline = Instant::now() + EXIT_GRACE;
-            while Instant::now() < deadline {
-                if !matches!(child.try_wait(), Ok(None)) {
-                    return;
-                }
+            while Instant::now() < deadline && matches!(child.try_wait(), Ok(None)) {
                 std::thread::sleep(Duration::from_millis(100));
             }
-            let _ = child.kill();
+            if matches!(child.try_wait(), Ok(None)) {
+                let _ = child.kill();
+            }
             let _ = child.wait();
+            let _ = tx.send(());
         });
+        rx
+    }
+}
+
+impl Drop for Chat {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }
 
@@ -323,7 +405,7 @@ mod tests {
         let mut p = Protocol::default();
         assert_eq!(
             p.feed(INIT),
-            Some(Event::Init { session: "s1".into(), model: "claude-haiku-5-5".into(), mode: "default".into() })
+            Some(Event::Init { session: "s1".into(), model: "claude-haiku-5-5".into(), mode: "default".into(), commands: vec![] })
         );
         assert!(matches!(&items(p.feed(REPLAY))[..], [Item::User { text, .. }] if text == "Responde solo: hola"));
         assert_eq!(p.feed(THINKING_DELTA), None, "el razonamiento llega vacío y no se enseña");
@@ -332,6 +414,42 @@ mod tests {
         assert_eq!(p.feed(RESULT_OK), Some(Event::TurnEnd { error: false, reason: "completed".into(), cost_usd: 0.005 }));
         assert_eq!(p.feed(r#"{"type":"rate_limit_event"}"#), None);
         assert_eq!(p.feed("no es json"), None);
+    }
+
+    // Capturadas el 2026-12-09: `/clear` y `set_permission_mode`.
+    const RESET: &str = r#"{"type":"conversation_reset","session_id":"s1"}"#;
+    const STATUS_MODE: &str = r#"{"type":"system","subtype":"status","status":null,"permissionMode":"plan","session_id":"s1"}"#;
+    const STATUS_BUSY: &str = r#"{"type":"system","subtype":"status","status":"requesting","session_id":"s1"}"#;
+    const INIT_CMDS: &str = r#"{"type":"system","subtype":"init","session_id":"s2","model":"claude-haiku-5-5","permissionMode":"plan","slash_commands":["compact","clear","model"]}"#;
+
+    #[test]
+    fn init_lleva_las_ordenes() {
+        let mut p = Protocol::default();
+        assert_eq!(
+            p.feed(INIT_CMDS),
+            Some(Event::Init {
+                session: "s2".into(),
+                model: "claude-haiku-5-5".into(),
+                mode: "plan".into(),
+                commands: vec!["compact".into(), "clear".into(), "model".into()]
+            })
+        );
+    }
+
+    #[test]
+    fn reset_y_modo() {
+        let mut p = Protocol::default();
+        assert_eq!(p.feed(RESET), Some(Event::Reset));
+        assert_eq!(p.feed(STATUS_MODE), Some(Event::Mode("plan".into())));
+        assert_eq!(p.feed(STATUS_BUSY), None, "un status sin modo no es un cambio de modo");
+    }
+
+    #[test]
+    fn sesion_nueva_en_auto() {
+        let a = new_args("abc");
+        assert!(a.windows(2).any(|w| w == ["--session-id", "abc"]));
+        assert!(a.windows(2).any(|w| w == ["--permission-mode", "auto"]));
+        assert!(!args(Some("abc")).iter().any(|x| x == "--permission-mode"));
     }
 
     #[test]
@@ -407,7 +525,7 @@ mod tests {
         let mut argv = args(None);
         // Sin hooks: la sesión de prueba no debe llegar al Óxido del usuario ni notificar.
         argv.extend(["--model".into(), "haiku".into(), "--settings".into(), r#"{"disableAllHooks":true}"#.into()]);
-        let chat = Chat::spawn("claude", &argv, &dir, || {}).unwrap();
+        let chat = Chat::spawn("claude", &argv, &dir, Reader::new(stats::Agent::Claude), || {}).unwrap();
         chat.send("Crea el fichero a.txt con el texto x usando Write. Nada más.").unwrap();
         let (mut asked, mut session) = (false, None);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
@@ -436,6 +554,59 @@ mod tests {
         }
         // El hilo de `drop` espera al proceso; sin él quedaría zombi y `/proc/<pid>` seguiría existiendo.
         assert!(started.elapsed() < Duration::from_secs(3), "claude tardó {:?} en salir", started.elapsed());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Un turno real: envía `text`, contesta los permisos y devuelve los `Update` hasta el fin del turno.
+    fn real_turn(chat: &Chat, text: &str) -> (String, Vec<Update>) {
+        chat.send(text).unwrap();
+        let (mut session, mut updates) = (String::new(), vec![]);
+        let deadline = Instant::now() + Duration::from_secs(90);
+        loop {
+            match chat.rx.recv_timeout(deadline.saturating_duration_since(Instant::now())).expect("sin respuesta de claude") {
+                Event::Init { session: s, .. } => session = s,
+                Event::Items(u) => updates.push(u),
+                Event::Permission(p) => chat.answer(&p.id, &Answer::Allow { input: p.input, permissions: None }).unwrap(),
+                Event::TurnEnd { error, .. } => {
+                    assert!(!error);
+                    return (session, updates);
+                }
+                Event::Exited { stderr } => panic!("claude salió: {stderr}"),
+                _ => {}
+            }
+        }
+    }
+
+    fn real_argv(mut argv: Vec<String>) -> Vec<String> {
+        argv.extend(["--model".into(), "haiku".into(), "--settings".into(), r#"{"disableAllHooks":true}"#.into()]);
+        argv
+    }
+
+    /// Reanudar con el historial no duplica mensajes:
+    /// `cargo test -p oxido chat::tests::historial_y_turno_sin_duplicados -- --ignored`. Gasta unos céntimos.
+    #[test]
+    #[ignore]
+    fn historial_y_turno_sin_duplicados() {
+        let dir = std::env::temp_dir().join(format!("oxido-chat-hist-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let id = crate::sidebar::new_session_id();
+        let first = Chat::spawn("claude", &real_argv(new_args(&id)), &dir, Reader::new(stats::Agent::Claude), || {}).unwrap();
+        let (session, _) = real_turn(&first, "Responde solo: uno");
+        assert_eq!(session, id);
+        let pid = first.pid();
+        let rx = first.close();
+        rx.recv_timeout(Duration::from_secs(10)).expect("claude no salió");
+        assert!(!Path::new(&format!("/proc/{pid}")).exists());
+        let (history, reader) = load_history(id.clone(), || {}).recv_timeout(Duration::from_secs(10)).unwrap();
+        let mut items = vec![];
+        crate::conversation::apply(&mut items, history);
+        let second = Chat::spawn("claude", &real_argv(args(Some(&id))), &dir, reader, || {}).unwrap();
+        for u in real_turn(&second, "Responde solo: dos").1 {
+            crate::conversation::apply(&mut items, u);
+        }
+        let users: Vec<_> = items.iter().filter_map(|i| if let Item::User { text, .. } = i { Some(text.as_str()) } else { None }).collect();
+        assert_eq!(users, ["Responde solo: uno", "Responde solo: dos"]);
+        drop(second);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
