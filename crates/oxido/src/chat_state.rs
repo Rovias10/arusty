@@ -73,7 +73,8 @@ impl ChatState {
                 out.push(Effect::Asked(p));
             }
             Event::TurnEnd { .. } => {
-                self.busy = false;
+                // Un permiso pendiente se pierde con el turno (Esc): su petición ya no existe.
+                (self.busy, self.permission) = (false, None);
                 self.clear_draft(&mut out);
                 if !self.queue.is_empty() {
                     let next = self.queue.remove(0);
@@ -203,6 +204,15 @@ mod tests {
         assert_eq!(s.on_event(Event::Permission(perm())), [Effect::Asked(perm())]);
         assert_eq!(s.answered(), Some("r1".into()));
         assert_eq!(s.answered(), None);
+    }
+
+    #[test]
+    fn el_fin_del_turno_quita_el_permiso() {
+        let mut s = ChatState::new("s".into());
+        s.submit("a");
+        s.on_event(Event::Permission(perm()));
+        s.on_event(turn_end(true));
+        assert!(s.permission.is_none(), "tras Esc la tarjeta no puede seguir");
     }
 
     #[test]

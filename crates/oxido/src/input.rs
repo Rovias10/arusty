@@ -172,11 +172,27 @@ pub fn is_ctrl_c(key: &Key, mods: Mods) -> bool {
     mods.ctrl && !mods.shift && !mods.alt && matches!(key, Key::Character(c) if c.eq_ignore_ascii_case("c"))
 }
 
+/// Respuesta de una ventana de confirmación a una tecla: `Esc` cancela, Enter acepta y el resto no hace nada.
+pub fn confirm_key(key: &Key) -> Option<bool> {
+    match key {
+        Key::Named(NamedKey::Escape) => Some(false),
+        Key::Named(NamedKey::Enter) => Some(true),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::path::Path;
     use winit::keyboard::{Key, NamedKey};
+
+    #[test]
+    fn teclas_de_una_confirmacion() {
+        assert_eq!(confirm_key(&Key::Named(NamedKey::Escape)), Some(false));
+        assert_eq!(confirm_key(&Key::Named(NamedKey::Enter)), Some(true));
+        assert_eq!(confirm_key(&Key::Character("a".into())), None);
+    }
 
     const NONE: Mods = Mods { ctrl: false, shift: false, alt: false };
     const CTRL: Mods = Mods { ctrl: true, ..NONE };

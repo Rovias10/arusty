@@ -260,6 +260,8 @@ pub fn visuals(t: &Theme) -> egui::Visuals {
     let p = palette(t);
     let mut v = if is_light(t) { egui::Visuals::light() } else { egui::Visuals::dark() };
     v.panel_fill = p.bar_bg;
+    // Sin parpadeo: con un campo enfocado redibujaría dos veces por segundo y la CPU en reposo no sería 0 %.
+    v.text_cursor.blink = false;
     v.warn_fg_color = p.wait;
     v.error_fg_color = p.alert;
     v.weak_text_color = Some(p.weak);
@@ -290,6 +292,12 @@ pub fn visuals(t: &Theme) -> egui::Visuals {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn el_cursor_de_texto_no_parpadea() {
+        // El parpadeo redibuja dos veces por segundo con un campo enfocado: la CPU en reposo dejaría de ser 0 %.
+        assert!(!visuals(&Theme::default()).text_cursor.blink);
+    }
 
     #[test]
     fn velo_del_panel_sin_foco() {

@@ -140,7 +140,11 @@ impl Protocol {
                 commands: v["slash_commands"].as_array().map_or_else(Vec::new, |a| a.iter().filter_map(|c| Some(c.as_str()?.to_string())).collect()),
             }),
             "system" if v["subtype"] == "status" => v["permissionMode"].as_str().map(|m| Event::Mode(m.to_string())),
-            "conversation_reset" => Some(Event::Reset),
+            // La conversación empieza de cero: los índices de `Update::changed` también.
+            "conversation_reset" => {
+                self.reader = Reader::new(stats::Agent::Claude);
+                Some(Event::Reset)
+            }
             "user" | "assistant" if top => Some(self.reader.feed_value(&v)).filter(|u| !u.is_empty()).map(Event::Items),
             "stream_event" if top => {
                 let d = &v["event"]["delta"];
@@ -438,6 +442,17 @@ mod tests {
                 commands: vec!["compact".into(), "clear".into(), "model".into()]
             })
         );
+    }
+
+    #[test]
+    fn tras_clear_los_indices_empiezan_de_cero() {
+        let mut p = Protocol::default();
+        p.feed(REPLAY);
+        p.feed(TEXT);
+        assert_eq!(p.feed(RESET), Some(Event::Reset));
+        let Some(Event::Items(u)) = p.feed(&REPLAY.replace("u1", "u9")) else { panic!("se esperaba el mensaje") };
+        assert!(u.changed.is_empty(), "un ítem de antes de /clear no cambia: {:?}", u.changed);
+        assert_eq!(u.appended.len(), 1);
     }
 
     #[test]

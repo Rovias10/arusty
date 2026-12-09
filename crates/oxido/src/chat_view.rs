@@ -39,6 +39,12 @@ pub fn launch_argv(l: &Launch, session: &str, fresh: bool) -> (String, Vec<Strin
     if l.scope { resources::scoped(&program, &args) } else { (program, args) }
 }
 
+/// Orden de la consola de Claude para la sesión de un chat (`Ctrl+Shift+J`). Sin transcript (`exists` falso), la
+/// sesión aún no existe y `--resume` fallaría: se abre con su id.
+pub fn console_argv(account: Option<u32>, session: &str, exists: bool) -> Vec<String> {
+    accounts::claude_argv(account, &[if exists { "--resume" } else { "--session-id" }, session])
+}
+
 /// Lo que `App` tiene que saber de un chat.
 pub enum ChatAction {
     /// Clic en la conversación (abrir Cambios, el mapa de agentes, una URL).
@@ -70,6 +76,8 @@ pub struct ChatPane {
     launch: Launch,
     /// La sesión no tiene transcript: el arranque usa `--session-id` y no `--resume`. Lo decide el historial.
     fresh: bool,
+    /// `claude` arrancó alguna vez desde este panel: la sesión ya existe aunque `fresh` diga que no.
+    started: bool,
     wake: Arc<dyn Fn() + Send + Sync>,
 }
 
@@ -96,8 +104,14 @@ impl ChatPane {
             deny: String::new(),
             launch,
             fresh: false,
+            started: false,
             wake,
         }
+    }
+
+    /// La sesión tiene transcript (o `claude` ya arrancó con ella): se puede reanudar con `--resume`.
+    pub fn session_exists(&self) -> bool {
+        !self.fresh || self.started
     }
 
     /// Cierra el proceso `claude`; el canal avisa cuando ha salido. `None` si no había ninguno.
@@ -195,7 +209,7 @@ impl ChatPane {
         let w = self.wake.clone();
         match Chat::spawn(&program, &argv, &self.launch.cwd, reader, move || w()) {
             Ok(engine) => {
-                self.notice = None;
+                (self.notice, self.started) = (None, true);
                 out.push(ChatAction::Started(engine.pid()));
                 self.engine = Some(engine);
                 for o in std::mem::take(&mut self.outbox) {
@@ -370,6 +384,13 @@ mod tests {
 
     fn launch(account: Option<u32>, scope: bool) -> Launch {
         Launch { program: "claude-falso".into(), account, scope, cwd: "/tmp".into() }
+    }
+
+    #[test]
+    fn consola_de_una_sesion_sin_transcript() {
+        assert_eq!(console_argv(None, "s1", false), ["claude", "--session-id", "s1"]);
+        assert_eq!(console_argv(None, "s1", true), ["claude", "--resume", "s1"]);
+        assert_eq!(console_argv(Some(3), "s1", true), ["cswap", "run", "3", "--", "--resume", "s1"]);
     }
 
     #[test]

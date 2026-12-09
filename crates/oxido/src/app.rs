@@ -170,7 +170,8 @@ pub struct App {
 #[derive(Clone, Copy, PartialEq)]
 enum Switch {
     Chat,
-    Console,
+    /// `exists`: la sesión tiene transcript. Si no, la consola la abre con su id y no con `--resume`.
+    Console { exists: bool },
 }
 
 /// Mensaje al hilo de guardado: JSON de `App::saved` y `(panel, child_pid)` de los paneles sin sesión.
@@ -1077,7 +1078,8 @@ impl App {
 
     /// Reanuda una sesión. Las de Claude se abren con `account` (cuenta de `cswap`) si hay una.
     fn open_session(&mut self, s: &Session, split: bool, account: Option<u32>) {
-        if !split && self.focus_session(&s.id) {
+        // Una sesión con panel se enfoca, también al pedirla en un panel dividido: nunca dos `claude` sobre ella.
+        if self.focus_session(&s.id) {
             return;
         }
         // Las sesiones de Claude se abren en chat; las de Codex, en la consola.
@@ -1295,7 +1297,7 @@ impl App {
         }
         let Some(pane) = self.panes.get_mut(&id) else { return };
         let (to, done) = match std::mem::replace(&mut pane.body, crate::pane::Body::Switching) {
-            crate::pane::Body::Chat(chat) => (Switch::Console, chat.close()),
+            crate::pane::Body::Chat(chat) => (Switch::Console { exists: chat.session_exists() }, chat.close()),
             // Soltar el terminal cierra el PTY: su proceso recibe SIGHUP. Se espera a que desaparezca su PID.
             crate::pane::Body::Term(term) => {
                 drop(term);
@@ -1337,8 +1339,8 @@ impl App {
                     (pane.body, pane.child_pid, pane.label) = (crate::pane::Body::Chat(Box::new(chat)), 0, "chat".into());
                 }
             }
-            Switch::Console => {
-                let argv = crate::accounts::claude_argv(account, &["--resume", &session]);
+            Switch::Console { exists } => {
+                let argv = crate::chat_view::console_argv(account, &session, exists);
                 let proxy = Mutex::new(self.proxy.clone());
                 let notify = move |e: PaneEvent| {
                     let _ = proxy.lock().map(|p| p.send_event(UserEvent::Pane(e)));
@@ -2649,6 +2651,25 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn window_event(&mut self, el: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
+        // Con la confirmación de `Ctrl+Shift+J` abierta, el teclado es solo suyo: `Esc` cancela, Enter cambia y
+        // ninguna tecla llega a un panel (un `Esc` en el chat o en la consola cortaría el turno que se quería salvar).
+        if let Some(id) = self.confirm_switch
+            && let WindowEvent::KeyboardInput { event: key, .. } = &event
+        {
+            if key.state == ElementState::Pressed
+                && let Some(yes) = input::confirm_key(&key.logical_key)
+            {
+                self.confirm_switch = None;
+                if yes {
+                    self.toggle_chat(id, true);
+                }
+                self.redraw();
+            }
+            return;
+        }
+        if self.confirm_switch.is_some() && matches!(event, WindowEvent::Ime(_)) {
+            return;
+        }
         let Some(g) = self.gfx.as_mut() else { return };
         // El teclado es del panel salvo que un widget de egui (el buscador) tenga el foco. Si egui recibiera
         // `Tab` con el foco en el panel, lo usaría para mover el foco entre sus widgets.
