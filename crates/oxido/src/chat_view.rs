@@ -194,6 +194,8 @@ impl ChatPane {
             view: {
                 let mut v = ConversationView::detached(session.clone(), title);
                 v.cwd = Some(launch.cwd.clone());
+                let w = wake.clone();
+                v.images.get_mut().wake = Some(std::sync::Arc::new(move || w()));
                 v
             },
             state: ChatState::new(session),

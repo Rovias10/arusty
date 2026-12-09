@@ -103,8 +103,17 @@ pub fn paths_in(text: &str, cwd: &Path, home: &Path) -> Vec<(std::ops::Range<usi
     let byte_at = |col: usize| bytes.get(col).copied().unwrap_or(text.len());
     find(&cells, cwd, home)
         .into_iter()
-        .filter(|l| matches!(l.target, Target::File { .. }))
-        .map(|l| (byte_at(l.first as usize)..byte_at(l.last as usize + 1), l.target))
+        .filter_map(|l| {
+            let target = match l.target {
+                // Una URI `file://` de un fichero que existe cuenta como su ruta (la pega el gestor de ficheros).
+                Target::Url(u) => {
+                    let path = crate::attach::pasted_paths(&u).pop()?;
+                    Target::File { path, line: None, col: None }
+                }
+                t => t,
+            };
+            Some((byte_at(l.first as usize)..byte_at(l.last as usize + 1), target))
+        })
         .collect()
 }
 
@@ -237,6 +246,16 @@ pub fn open(target: Target, editor: Option<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uri_file_dentro_de_un_texto() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).canonicalize().unwrap();
+        let text = format!("mira file://{} ya", repo.join("Cargo.toml").display());
+        let found = paths_in(&text, Path::new("/"), Path::new("/no-existe"));
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(matches!(&found[0].1, Target::File { path, .. } if path.ends_with("Cargo.toml")));
+        assert!(paths_in("file:///no/existe.png", Path::new("/"), Path::new("/")).is_empty());
+    }
 
     #[test]
     fn rutas_dentro_de_un_texto() {

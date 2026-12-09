@@ -43,6 +43,8 @@ struct State {
     quote: u32,
     code: Option<(String, String)>,
     image: Option<String>,
+    /// Destino de la imagen que se está leyendo.
+    image_url: Option<String>,
     header: Vec<Vec<Span>>,
     rows: Vec<Vec<Vec<Span>>>,
     row: Vec<Vec<Span>>,
@@ -97,7 +99,10 @@ pub fn parse(text: &str) -> Vec<Block> {
                 Tag::Emphasis => st.italic += 1,
                 Tag::Strikethrough => st.strike += 1,
                 Tag::Link { dest_url, .. } => st.link = Some(dest_url.to_string()),
-                Tag::Image { .. } => st.image = Some(String::new()),
+                Tag::Image { dest_url, .. } => {
+                    st.image = Some(String::new());
+                    st.image_url = Some(dest_url.to_string());
+                }
                 Tag::BlockQuote(_) => st.quote += 1,
                 Tag::List(n) => {
                     st.flush_text(); // un ítem con texto y una lista dentro emite primero su texto
@@ -130,8 +135,11 @@ pub fn parse(text: &str) -> Vec<Block> {
                 TagEnd::Strikethrough => st.strike = st.strike.saturating_sub(1),
                 TagEnd::Link => st.link = None,
                 TagEnd::Image => {
+                    // El texto alternativo, con la ruta de la imagen como enlace: el chat pinta su miniatura.
                     let alt = st.image.take().unwrap_or_default();
+                    let outer = std::mem::replace(&mut st.link, st.image_url.take());
                     st.text(&format!("[{alt}]"), false);
+                    st.link = outer;
                 }
                 TagEnd::BlockQuote(_) => st.quote = st.quote.saturating_sub(1),
                 TagEnd::List(_) => {
@@ -187,6 +195,14 @@ pub fn is_markdown(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn una_imagen_es_un_enlace_a_su_ruta() {
+        let blocks = parse("mira ![captura](/tmp/a.png)");
+        let Block::Para(spans) = &blocks[0] else { panic!("{blocks:?}") };
+        let img = spans.iter().find(|s| s.text == "[captura]").expect("el texto alternativo");
+        assert_eq!(img.link.as_deref(), Some("/tmp/a.png"));
+    }
 
     fn plain(spans: &[Span]) -> String {
         spans.iter().map(|s| s.text.as_str()).collect()

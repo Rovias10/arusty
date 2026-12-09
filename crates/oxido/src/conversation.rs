@@ -419,30 +419,34 @@ impl Reader {
             Value::Array(blocks) => blocks.iter().map(|b| (None, b)).collect(),
             _ => vec![],
         };
-        let (mut said, mut image) = (false, false);
+        // Los textos y las imágenes de un mismo mensaje van en un solo `Item::User`. Cada imagen se guarda en la caché
+        // de Óxido y entra como `![imagen](ruta)`: el chat pinta su miniatura (también al reabrir la sesión).
+        let mut parts: Vec<String> = vec![];
         for (plain, block) in texts {
             let text = plain.or_else(|| (block["type"] == "text").then(|| block["text"].as_str()).flatten());
             if let Some(text) = text {
                 if foreign || injected(text) {
                     continue;
                 }
-                said = true;
                 if interruption(text) {
                     self.open_note = None;
                     self.push(u, Item::Interrupted);
                 } else {
-                    self.push_user(u, clip(text, TEXT_MAX), at);
+                    parts.push(clip(text, TEXT_MAX));
                 }
             } else if block["type"] == "tool_result" {
                 let error = block["is_error"].as_bool().unwrap_or(false);
                 self.close_tool(u, block["tool_use_id"].as_str(), &block["content"], error);
-            } else if block["type"] == "image" {
-                image = true;
+            } else if block["type"] == "image" && !foreign {
+                let src = &block["source"];
+                let cached = (src["type"] == "base64")
+                    .then(|| crate::attach::cache_image(&crate::attach::image_cache_dir()?, src["data"].as_str()?, src["media_type"].as_str().unwrap_or("image/png")))
+                    .flatten();
+                parts.push(cached.map_or_else(|| "[imagen]".to_string(), |p| format!("![imagen]({})", p.display())));
             }
         }
-        // Un mensaje que solo lleva una imagen también cierra el turno.
-        if image && !said && !foreign {
-            self.push_user(u, "[imagen]".to_string(), at);
+        if !parts.is_empty() {
+            self.push_user(u, parts.join("\n\n"), at);
         }
     }
 
@@ -756,7 +760,20 @@ mod tests {
             // Un mensaje de contexto con la ruta de la imagen no cuenta.
             user_line(json!([{"type":"text","text":"[Image: source: /tmp/a.png]"}]), json!({"isMeta":true})),
         ]);
-        assert!(matches!(&items[..], [Item::Reply { .. }, Item::User { text, .. }] if text == "[imagen]"), "{items:?}");
+        assert!(matches!(&items[..], [Item::Reply { .. }, Item::User { text, .. }] if text.starts_with("![imagen](") && text.ends_with(".png)")), "{items:?}");
+    }
+
+    #[test]
+    fn texto_con_imagen() {
+        let items = run(&[user_line(
+            json!([{"type":"text","text":"mira esto"},{"type":"image","source":{"type":"base64","media_type":"image/jpeg","data":"AQI="}}]),
+            json!({}),
+        )]);
+        let [Item::User { text, .. }] = &items[..] else { panic!("{items:?}") };
+        let (said, image) = text.split_once("\n\n").unwrap();
+        assert_eq!(said, "mira esto");
+        let path = image.strip_prefix("![imagen](").and_then(|p| p.strip_suffix(')')).unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), [1, 2], "la imagen está en la caché");
     }
 
     #[test]

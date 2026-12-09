@@ -38,6 +38,8 @@ struct Row {
     len: usize,
     /// Markdown ya parseado (`User` y `Reply`); `None` hasta pintar la fila.
     blocks: Option<Vec<Block>>,
+    /// Imágenes enlazadas en el mensaje (`image_paths`); se calculan con `blocks`.
+    images: Vec<std::path::PathBuf>,
 }
 
 pub struct ConversationView {
@@ -62,6 +64,8 @@ pub struct ConversationView {
     draft_h: f32,
     /// Chat: mensajes del usuario en burbuja a la derecha (skin «Óxido moderno») y el del turno fijo arriba al bajar.
     pub bubbles: bool,
+    /// Miniaturas de las imágenes de los mensajes (chat).
+    pub images: std::cell::RefCell<ImageCache>,
     /// Skin del chat (`skins::look`): colores y forma de los mensajes del usuario. Solo con `bubbles`.
     pub look: Option<crate::skins::Look>,
     /// Carpeta contra la que se resuelven las rutas relativas de los mensajes (chat). Sin ella, no hay enlaces a rutas.
@@ -142,7 +146,7 @@ fn size_of(item: &Item) -> (usize, usize) {
 
 fn new_row(item: &Item, width: f32) -> Row {
     let (lines, len) = size_of(item);
-    Row { h: estimate(item, lines, len, width), measured: false, lines, len, blocks: None }
+    Row { h: estimate(item, lines, len, width), measured: false, lines, len, blocks: None, images: vec![] }
 }
 
 /// «HH:MM» en hora local; vacío sin fecha.
@@ -176,6 +180,7 @@ impl ConversationView {
             runs: vec![],
             draft_h: 0.0,
             bubbles: false,
+            images: Default::default(),
             look: None,
             cwd: None,
             scroll_top: 0.0,
@@ -307,6 +312,7 @@ impl ConversationView {
         let mut action = None;
         let mut remeasured = false;
         let (agent, bubbles, cwd, look) = (self.agent, self.bubbles, self.cwd.as_deref(), self.look);
+        let images = bubbles.then_some(&self.images);
         let Self { items, rows, offsets, open, draft, pending, runs, draft_h, first_visible, groups, open_groups, .. } = self;
         let mut toggled = None;
         let out = area.show_viewport(ui, |ui, viewport| {
@@ -319,7 +325,7 @@ impl ConversationView {
             ui.add_space(offsets[range.start]);
             for i in range.clone() {
                 let top = ui.cursor().min.y;
-                let ctx = Ctx { theme, pal, agent, bubbles, cwd, look };
+                let ctx = Ctx { theme, pal, agent, bubbles, cwd, look, images };
                 // Los comandos `!` lanzados antes del ítem `i` van delante de él, dentro de su fila (y de su alto).
                 for run in runs.iter_mut().filter(|r| r.before == i) {
                     paint_run(ui, &ctx, run);
@@ -354,7 +360,7 @@ impl ConversationView {
                 *draft_h = 0.0;
             } else if range.end == items.len() {
                 let top = ui.cursor().min.y;
-                let ctx = Ctx { theme, pal, agent, bubbles, cwd, look };
+                let ctx = Ctx { theme, pal, agent, bubbles, cwd, look, images };
                 for run in runs.iter_mut().filter(|r| r.before >= items.len()) {
                     paint_run(ui, &ctx, run);
                 }
@@ -389,6 +395,7 @@ impl ConversationView {
         {
             self.pinned_line(ui, out.inner_rect, i, pal);
         }
+        self.images.borrow_mut().zoom_ui(ui.ctx());
         if self.at_end {
             self.unseen = false;
         } else if self.unseen {
@@ -469,6 +476,73 @@ struct Ctx<'a> {
     bubbles: bool,
     cwd: Option<&'a std::path::Path>,
     look: Option<crate::skins::Look>,
+    /// Miniaturas de las imágenes de los mensajes (solo en el chat).
+    images: Option<&'a std::cell::RefCell<ImageCache>>,
+}
+
+/// Una miniatura leída en un hilo: su ruta y la imagen (`None` si no se pudo leer).
+type Loaded = (std::path::PathBuf, Option<egui::ColorImage>);
+
+/// Miniaturas de las imágenes de los mensajes del chat, cargadas en un hilo la primera vez que se pintan, y la
+/// imagen ampliada.
+#[derive(Default)]
+pub struct ImageCache {
+    slots: std::collections::HashMap<std::path::PathBuf, Option<egui::TextureHandle>>,
+    loaded: Option<(std::sync::mpsc::Sender<Loaded>, std::sync::mpsc::Receiver<Loaded>)>,
+    /// Avisa a la interfaz cuando llega una miniatura.
+    pub wake: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+    zoom: Option<egui::TextureHandle>,
+}
+
+impl ImageCache {
+    /// La miniatura de `path` (clic: ampliarla) o, mientras se carga, su hueco.
+    fn thumb_ui(&mut self, ui: &mut egui::Ui, path: &std::path::Path, pal: &Palette) {
+        let (tx, rx) = self.loaded.get_or_insert_with(std::sync::mpsc::channel);
+        while let Ok((p, img)) = rx.try_recv() {
+            let tex = img.map(|i| ui.ctx().load_texture(p.display().to_string(), i, egui::TextureOptions::LINEAR));
+            self.slots.insert(p, tex);
+        }
+        if !self.slots.contains_key(path) {
+            self.slots.insert(path.to_path_buf(), None);
+            let (tx, p, wake) = (tx.clone(), path.to_path_buf(), self.wake.clone());
+            std::thread::spawn(move || {
+                let thumb = crate::attach::load_image_file(&p).map(|i| i.thumb);
+                let _ = tx.send((p, thumb));
+                if let Some(w) = wake {
+                    w();
+                }
+            });
+        }
+        match self.slots.get(path).cloned().flatten() {
+            Some(tex) => {
+                let size = tex.resolution_vec2();
+                let r = ui.add(egui::Image::new(&tex).fit_to_exact_size(size).corner_radius(RADIUS).sense(Sense::click()));
+                if r.on_hover_cursor(CursorIcon::ZoomIn).on_hover_text(path.display().to_string()).clicked()
+                    && let Ok(img) = image::open(path)
+                {
+                    let max = ui.input(|i| i.max_texture_side) as u32;
+                    let (w, h) = crate::attach::fit_within(img.width(), img.height(), max);
+                    let img = if (w, h) == (img.width(), img.height()) { img } else { img.resize(w, h, image::imageops::FilterType::Triangle) };
+                    let rgba = img.to_rgba8();
+                    let color = egui::ColorImage::from_rgba_unmultiplied([rgba.width() as usize, rgba.height() as usize], rgba.as_raw());
+                    self.zoom = Some(ui.ctx().load_texture("imagen-ampliada", color, egui::TextureOptions::LINEAR));
+                }
+            }
+            None => {
+                ui.label(RichText::new("[imagen]").size(SMALL).color(pal.weak)).on_hover_text(path.display().to_string());
+            }
+        }
+    }
+
+    /// La imagen ampliada, en una ventana sobre todo. Clic o Esc la cierran.
+    fn zoom_ui(&mut self, ctx: &egui::Context) {
+        let Some(tex) = &self.zoom else { return };
+        let max = ctx.content_rect().size() * 0.85;
+        let r = egui::Modal::new(egui::Id::unique("imagen-del-chat")).show(ctx, |ui| ui.add(egui::Image::new(tex).max_size(max).sense(Sense::click())).clicked());
+        if r.inner || r.should_close() {
+            self.zoom = None;
+        }
+    }
 }
 
 impl Ctx<'_> {
@@ -484,13 +558,15 @@ impl Ctx<'_> {
 
 /// Cuerpo en Markdown de un `User` o un `Reply`; se parsea la primera vez.
 fn markdown_body(ui: &mut egui::Ui, ctx: &Ctx, i: usize, text: &str, row: &mut Row) -> Option<ConvAction> {
-    let blocks = row.blocks.get_or_insert_with(|| {
+    if row.blocks.is_none() {
         let mut blocks = markdown::parse(text);
         if let Some(cwd) = ctx.cwd {
             link_paths(&mut blocks, cwd);
         }
-        blocks
-    });
+        row.images = image_paths(&blocks);
+        row.blocks = Some(blocks);
+    }
+    let Some(blocks) = &row.blocks else { return None };
     let mut link = None;
     for (b, block) in blocks.iter().enumerate() {
         // Un bloque de código lleva aire arriba y abajo: si no, el párrafo siguiente se pega a su fondo.
@@ -503,6 +579,15 @@ fn markdown_body(ui: &mut egui::Ui, ctx: &Ctx, i: usize, text: &str, row: &mut R
             link = Some(url);
         }
         ui.add_space(if code { S2 } else { S1 });
+    }
+    // En el chat, las imágenes del mensaje van debajo, en miniatura; clic las amplía.
+    if let Some(cache) = ctx.images.filter(|_| !row.images.is_empty()) {
+        ui.horizontal_wrapped(|ui| {
+            for path in &row.images {
+                cache.borrow_mut().thumb_ui(ui, path, ctx.pal);
+            }
+        });
+        ui.add_space(S1);
     }
     let link = link?;
     let shift = ui.input(|i| i.modifiers.shift);
@@ -568,6 +653,29 @@ fn link_paths(blocks: &mut [Block], cwd: &std::path::Path) {
             Block::Code { .. } | Block::Rule => {}
         }
     }
+}
+
+/// Rutas de las imágenes (PNG o JPEG que existen) enlazadas en un mensaje ya parseado: `![…](ruta)` o una ruta
+/// suelta (`link_paths`). El chat pinta su miniatura debajo del mensaje.
+fn image_paths(blocks: &[Block]) -> Vec<std::path::PathBuf> {
+    let mut out: Vec<std::path::PathBuf> = vec![];
+    let mut add = |spans: &[markdown::Span]| {
+        for link in spans.iter().filter_map(|s| s.link.as_deref()) {
+            // `link_paths` deja `ruta:línea`; una imagen no tiene línea.
+            let path = std::path::Path::new(link.rsplit_once(':').filter(|(_, n)| n.parse::<u32>().is_ok()).map_or(link, |(p, _)| p));
+            if path.is_absolute() && crate::attach::image_media(path).is_some() && path.exists() && !out.iter().any(|o| o == path) {
+                out.push(path.to_path_buf());
+            }
+        }
+    };
+    for b in blocks {
+        match b {
+            Block::Heading(_, spans) | Block::Para(spans) | Block::Quote(spans) | Block::Item { spans, .. } => add(spans),
+            Block::Table { header, rows } => header.iter().chain(rows.iter().flatten()).for_each(|c| add(c)),
+            Block::Code { .. } | Block::Rule => {}
+        }
+    }
+    out
 }
 
 /// «Copiar» de la cabecera del mensaje `i` (`viewer::copy_button`).
@@ -983,6 +1091,19 @@ mod tests {
     }
 
     #[test]
+    fn imagenes_de_un_mensaje() {
+        let dir = std::env::temp_dir().join(format!("oxido-imgs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let png = dir.join("a.png");
+        std::fs::write(&png, "x").unwrap();
+        let text = format!("hola ![imagen]({}) y {} y [x](https://example.com/b.png)", png.display(), dir.join("no-existe.png").display());
+        let mut blocks = markdown::parse(&text);
+        link_paths(&mut blocks, &dir);
+        assert_eq!(image_paths(&blocks), std::slice::from_ref(&png), "solo las imágenes que existen, sin repetir y sin URLs");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn mensaje_fijo_arriba() {
         let items = [user(), reply(), user()];
         let o = offsets(&[100.0, 100.0, 100.0]);
@@ -1043,7 +1164,7 @@ mod tests {
                 ..Default::default()
             };
             let mut out = ctx.run_ui(input, |ui| {
-                let c = Ctx { theme: &theme, pal: &pal, agent: None, bubbles: true, cwd: Some(&repo), look: None };
+                let c = Ctx { theme: &theme, pal: &pal, agent: None, bubbles: true, cwd: Some(&repo), look: None, images: None };
                 if let Some(a) = markdown_body(ui, &c, 0, text, &mut row) {
                     action = Some(a);
                 }

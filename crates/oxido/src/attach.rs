@@ -25,6 +25,35 @@ pub struct Pasted {
     pub thumb: egui::ColorImage,
 }
 
+/// Carpeta donde se guardan las imágenes de los transcripts para pintarlas en el chat: `~/.cache/oxido/imagenes`.
+pub fn image_cache_dir() -> Option<PathBuf> {
+    crate::live::before_dir().and_then(|d| Some(d.parent()?.join("imagenes")))
+}
+
+/// Guarda en `dir` una imagen en base64 de un mensaje (`media_type` `image/png`, `image/jpeg`…) y devuelve su ruta.
+/// El nombre sale de su contenido: la misma imagen no se escribe dos veces. `None` si no es base64 o no se escribe.
+pub fn cache_image(dir: &std::path::Path, b64: &str, media_type: &str) -> Option<PathBuf> {
+    use base64::Engine;
+    use std::hash::{Hash, Hasher};
+    let data = base64::engine::general_purpose::STANDARD.decode(b64).ok()?;
+    // `DefaultHasher::new` usa claves fijas: el mismo contenido da el mismo nombre en cada arranque.
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    data.hash(&mut h);
+    let ext = match media_type {
+        "image/png" => "png",
+        "image/jpeg" => "jpg",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        _ => "img",
+    };
+    let path = dir.join(format!("{:016x}.{ext}", h.finish()));
+    if !path.exists() {
+        std::fs::create_dir_all(dir).ok()?;
+        std::fs::write(&path, &data).ok()?;
+    }
+    Some(path)
+}
+
 /// Rutas de ficheros que existen si todo `text` son ficheros, uno por línea: URIs `file://` (lo que pega Dolphin al
 /// copiar ficheros) o rutas absolutas. Si alguna línea no lo es, `text` es texto normal y no hay rutas.
 pub fn pasted_paths(text: &str) -> Vec<PathBuf> {
@@ -250,6 +279,18 @@ mod tests {
         assert_eq!(fit_within(1920, 15_000, 8192), (1048, 8192));
         assert_eq!(fit_within(800, 600, 8192), (800, 600));
         assert_eq!(fit_within(20_000, 10, 8192), (8192, 4));
+    }
+
+    #[test]
+    fn imagen_del_transcript_a_la_cache() {
+        let dir = std::env::temp_dir().join(format!("oxido-cache-img-{}", std::process::id()));
+        let p = cache_image(&dir, "AQI=", "image/png").unwrap();
+        assert_eq!(p.extension().unwrap(), "png");
+        assert_eq!(std::fs::read(&p).unwrap(), [1, 2]);
+        assert_eq!(cache_image(&dir, "AQI=", "image/png").unwrap(), p, "la misma imagen, el mismo fichero");
+        assert_eq!(cache_image(&dir, "AQI=", "image/jpeg").unwrap().extension().unwrap(), "jpg");
+        assert!(cache_image(&dir, "no es base64!", "image/png").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
