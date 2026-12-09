@@ -37,6 +37,14 @@ pub fn question_answer(input: &serde_json::Value, picks: &[(String, String)]) ->
     out
 }
 
+/// Tiempo que una tarjeta de permiso o de pregunta tiene que llevar en pantalla para que 1, 2, 3… la contesten: así
+/// un número que se estaba tecleando cuando apareció no aprueba nada.
+pub const CARD_KEYS_DELAY: std::time::Duration = std::time::Duration::from_millis(500);
+
+pub fn card_keys_ready(shown_at: std::time::Instant, now: std::time::Instant) -> bool {
+    now.saturating_duration_since(shown_at) >= CARD_KEYS_DELAY
+}
+
 /// Modos de permisos en el orden en que los recorre `Shift+Tab`.
 pub const MODES: [&str; 4] = ["auto", "default", "acceptEdits", "plan"];
 
@@ -354,6 +362,14 @@ mod tests {
         assert_eq!(s.queue, [Outgoing::Text("c".into())]);
         s.unqueue(5);
         assert_eq!(s.queue.len(), 1, "un índice que no existe no hace nada");
+    }
+
+    #[test]
+    fn las_teclas_de_la_tarjeta_esperan_medio_segundo() {
+        let t = std::time::Instant::now();
+        assert!(!card_keys_ready(t, t), "una tecla que ya se estaba escribiendo no contesta la tarjeta");
+        assert!(!card_keys_ready(t, t + std::time::Duration::from_millis(300)));
+        assert!(card_keys_ready(t, t + CARD_KEYS_DELAY));
     }
 
     #[test]

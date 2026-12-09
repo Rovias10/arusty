@@ -80,6 +80,8 @@ pub struct ChatPane {
     deny: String,
     /// Respuestas en curso a la pregunta de Claude (`AskUserQuestion`) que está en pantalla.
     question: Option<Question>,
+    /// Permiso en pantalla y desde cuándo: las teclas 1, 2 y 3 esperan `CARD_KEYS_DELAY`.
+    card_shown: Option<(String, std::time::Instant)>,
     launch: Launch,
     /// La sesión no tiene transcript: el arranque usa `--session-id` y no `--resume`. Lo decide el historial.
     fresh: bool,
@@ -155,6 +157,7 @@ impl ChatPane {
             input: String::new(),
             deny: String::new(),
             question: None,
+            card_shown: None,
             launch,
             fresh: false,
             started: false,
@@ -378,7 +381,14 @@ impl ChatPane {
         let id = input_id(pane);
         let has_focus = ui.memory(|m| m.has_focus(id));
         // Con el cuadro vacío, 1, 2, 3… contestan la tarjeta en pantalla en vez de escribirse.
-        let digit = if has_focus && self.input.is_empty() && self.state.permission.is_some() { take_digit(ui) } else { None };
+        let now = std::time::Instant::now();
+        match &self.state.permission {
+            Some(p) if self.card_shown.as_ref().is_none_or(|(id, _)| *id != p.id) => self.card_shown = Some((p.id.clone(), now)),
+            None => self.card_shown = None,
+            _ => {}
+        }
+        let ready = self.card_shown.as_ref().is_some_and(|(_, at)| chat_state::card_keys_ready(*at, now));
+        let digit = if has_focus && self.input.is_empty() && ready { take_digit(ui) } else { None };
         if let Some(p) = self.state.permission.clone() {
             if p.tool == "AskUserQuestion" {
                 self.question_card(ui, &p, theme, pal, digit, out);
