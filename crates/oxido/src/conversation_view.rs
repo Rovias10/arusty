@@ -54,8 +54,13 @@ pub struct ConversationView {
     pub pending: Vec<String>,
     /// Alto de `pending` y `draft` en el último frame que se pintó.
     draft_h: f32,
-    /// Mensajes del usuario en burbuja a la derecha (chat, skin «Óxido moderno»).
+    /// Chat: mensajes del usuario en burbuja a la derecha (skin «Óxido moderno») y el del turno fijo arriba al bajar.
     pub bubbles: bool,
+    /// Desplazamiento y primera fila visible del último frame, para el mensaje fijo y los saltos.
+    scroll_top: f32,
+    first_visible: usize,
+    /// El próximo frame sube o baja hasta esta fila (clic en el mensaje fijo, `Alt+↑`/`Alt+↓`).
+    jump_to: Option<usize>,
     items: Vec<Item>,
     rows: Vec<Row>,
     /// Dónde empieza cada fila (n + 1 valores); se recalcula con `dirty`.
@@ -70,6 +75,19 @@ pub struct ConversationView {
     /// El próximo frame baja al final (clic en «↓ nuevo»).
     to_end: bool,
     width: f32,
+}
+
+/// Índice del último mensaje del usuario que ha quedado entero por encima de `scroll_top`: el del turno que se está
+/// leyendo, que se fija arriba. `None` si se ve (aunque sea una parte) o si no hay ninguno arriba.
+pub fn pinned(items: &[Item], offsets: &[f32], scroll_top: f32) -> Option<usize> {
+    let i = (0..items.len()).rev().find(|&i| matches!(items[i], Item::User { .. }) && offsets[i] < scroll_top)?;
+    (offsets[i + 1] <= scroll_top).then_some(i)
+}
+
+/// El mensaje del usuario anterior (`up`) o siguiente a `from`.
+pub fn user_jump(items: &[Item], from: usize, up: bool) -> Option<usize> {
+    let user = |i: &usize| matches!(items[*i], Item::User { .. });
+    if up { (0..from.min(items.len())).rev().find(user) } else { (from + 1..items.len()).find(user) }
 }
 
 /// Dónde empieza cada fila: n + 1 valores, de 0 al alto total.
@@ -141,6 +159,9 @@ impl ConversationView {
             pending: vec![],
             draft_h: 0.0,
             bubbles: false,
+            scroll_top: 0.0,
+            first_visible: 0,
+            jump_to: None,
             items: vec![],
             rows: vec![],
             offsets: vec![0.0],
@@ -249,17 +270,20 @@ impl ConversationView {
         let mut area = ScrollArea::vertical().id_salt("visor-conversacion").auto_shrink(false).stick_to_bottom(true);
         if std::mem::take(&mut self.to_end) {
             area = area.vertical_scroll_offset((self.offsets[self.items.len()] - ui.available_height()).max(0.0));
+        } else if let Some(i) = self.jump_to.take().filter(|&i| i < self.items.len()) {
+            area = area.vertical_scroll_offset(self.offsets[i]);
         }
         let mut action = None;
         let mut remeasured = false;
         let (agent, bubbles) = (self.agent, self.bubbles);
-        let Self { items, rows, offsets, open, draft, pending, draft_h, .. } = self;
+        let Self { items, rows, offsets, open, draft, pending, draft_h, first_visible, .. } = self;
         let out = area.show_viewport(ui, |ui, viewport| {
             if keys != Vec2::ZERO {
                 ui.scroll_with_delta_animation(keys, egui::style::ScrollAnimation::none());
             }
             ui.spacing_mut().item_spacing.y = 0.0;
             let range: Range<usize> = crate::sidebar::visible(offsets, viewport.min.y, viewport.max.y);
+            *first_visible = range.start;
             ui.add_space(offsets[range.start]);
             for i in range.clone() {
                 let top = ui.cursor().min.y;
@@ -297,6 +321,12 @@ impl ConversationView {
             ui.ctx().request_repaint();
         }
         self.at_end = follows(out.state.clamped_offset().y, out.content_size.y, out.inner_rect.height());
+        self.scroll_top = out.state.clamped_offset().y;
+        if self.bubbles
+            && let Some(i) = pinned(&self.items, &self.offsets, self.scroll_top)
+        {
+            self.pinned_line(ui, out.inner_rect, i, pal);
+        }
         if self.at_end {
             self.unseen = false;
         } else if self.unseen {
@@ -314,6 +344,48 @@ impl ConversationView {
             }
         }
         action
+    }
+
+    /// `Alt+↑` y `Alt+↓`: sube o baja al mensaje del usuario anterior o siguiente al primero que se ve.
+    pub fn jump_user(&mut self, up: bool) {
+        if let Some(i) = user_jump(&self.items, self.first_visible + usize::from(!up && self.scroll_top <= self.offsets[self.first_visible]), up) {
+            self.jump_to = Some(i);
+        }
+    }
+
+    /// Una línea sobre la lista con el mensaje del usuario del turno que se está leyendo. Clic: sube a él entero;
+    /// `↑`/`↓` con el ratón encima: al anterior o al siguiente.
+    fn pinned_line(&mut self, ui: &mut egui::Ui, list: egui::Rect, i: usize, pal: &Palette) {
+        let Item::User { text, .. } = &self.items[i] else { return };
+        let first = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim().to_string();
+        let r = egui::Area::new(ui.scope_id().with("fijo"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(list.left_top())
+            .show(ui.ctx(), |ui| {
+                Frame::NONE.fill(pal.bar_bg).stroke(Stroke::new(1.0, pal.border)).corner_radius(RADIUS).inner_margin(egui::Margin::symmetric(S2 as i8, S1 as i8)).show(ui, |ui| {
+                    ui.set_width(list.width() - S2 * 2.0);
+                    ui.add(Label::new(RichText::new(format!("Tú: {first}")).size(SMALL).color(pal.weak)).truncate().selectable(false));
+                })
+                .response
+                .interact(Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .on_hover_text("Clic: subir a tu mensaje · ↑/↓: anterior o siguiente")
+            })
+            .inner;
+        if r.clicked() {
+            self.jump_to = Some(i);
+        } else if r.hovered() {
+            for (key, up) in [(egui::Key::ArrowUp, true), (egui::Key::ArrowDown, false)] {
+                if ui.input_mut(|inp| inp.consume_key(egui::Modifiers::NONE, key))
+                    && let Some(j) = user_jump(&self.items, i, up)
+                {
+                    self.jump_to = Some(j);
+                }
+            }
+        }
+        if self.jump_to.is_some() {
+            ui.ctx().request_repaint();
+        }
     }
 
     fn refresh_offsets(&mut self) {
@@ -611,6 +683,34 @@ fn line_row(ui: &mut egui::Ui, ctx: &Ctx, icon: &str, name: &str, summary: &str,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn user() -> Item {
+        Item::User { text: "u".into(), at_ms: 0 }
+    }
+    fn reply() -> Item {
+        Item::Reply { text: "r".into(), at_ms: 0 }
+    }
+
+    #[test]
+    fn mensaje_fijo_arriba() {
+        let items = [user(), reply(), user()];
+        let o = offsets(&[100.0, 100.0, 100.0]);
+        assert_eq!(pinned(&items, &o, 150.0), Some(0), "el mensaje del turno ya no se ve");
+        assert_eq!(pinned(&items, &o, 0.0), None, "se ve entero");
+        assert_eq!(pinned(&items, &o, 50.0), None, "aún se ve una parte");
+        assert_eq!(pinned(&items, &o, 250.0), None, "el mensaje del segundo turno empieza a verse arriba");
+        assert_eq!(pinned(&items, &o, 300.0), Some(2));
+    }
+
+    #[test]
+    fn saltos_entre_mensajes_del_usuario() {
+        let items = [user(), reply(), user(), reply()];
+        assert_eq!(user_jump(&items, 3, true), Some(2));
+        assert_eq!(user_jump(&items, 2, true), Some(0));
+        assert_eq!(user_jump(&items, 0, true), None);
+        assert_eq!(user_jump(&items, 0, false), Some(2));
+        assert_eq!(user_jump(&items, 2, false), None);
+    }
 
     #[test]
     fn push_sin_hilo() {

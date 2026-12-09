@@ -83,6 +83,34 @@ pub struct ChatPane {
     wake: Arc<dyn Fn() + Send + Sync>,
 }
 
+/// Lado del botón de enviar o detener, dentro del cuadro de escribir.
+const SEND_BUTTON: f32 = 22.0;
+
+/// Botón cuadrado del cuadro de escribir, dibujado con formas (las fuentes de egui no tienen flechas ni `■`):
+/// `stop` es un cuadrado relleno; si no, un triángulo de enviar. Sin `enabled`, se pinta apagado.
+fn send_button(ui: &mut egui::Ui, pal: &Palette, stop: bool, enabled: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(SEND_BUTTON), egui::Sense::click());
+    let resp = if enabled { resp.on_hover_cursor(egui::CursorIcon::PointingHand) } else { resp };
+    let color = match (stop, enabled) {
+        (_, false) => pal.weak.gamma_multiply(0.5),
+        (true, _) => pal.alert,
+        (false, _) => pal.claude,
+    };
+    if enabled && resp.hovered() {
+        ui.painter().rect_filled(rect, RADIUS, color.gamma_multiply(0.15));
+    }
+    ui.painter().rect_stroke(rect, RADIUS, Stroke::new(1.0, color), egui::StrokeKind::Inside);
+    let c = rect.center();
+    if stop {
+        ui.painter().rect_filled(egui::Rect::from_center_size(c, Vec2::splat(8.0)), 1.0, color);
+    } else {
+        let s = 5.0;
+        let tip = vec![egui::pos2(c.x - s * 0.6, c.y - s), egui::pos2(c.x + s, c.y), egui::pos2(c.x - s * 0.6, c.y + s)];
+        ui.painter().add(egui::Shape::convex_polygon(tip, color, Stroke::NONE));
+    }
+    resp
+}
+
 pub fn input_id(pane: PaneId) -> egui::Id {
     egui::Id::unique(("chat-escribir", pane))
 }
@@ -309,6 +337,13 @@ impl ChatPane {
         }
         let id = input_id(pane);
         let has_focus = ui.memory(|m| m.has_focus(id));
+        // `Alt+↑` y `Alt+↓` saltan entre los mensajes del usuario de la lista.
+        for (key, up) in [(Key::ArrowUp, true), (Key::ArrowDown, false)] {
+            if has_focus && ui.input_mut(|i| i.consume_key(Modifiers::ALT, key)) {
+                self.view.jump_user(up);
+                ui.ctx().request_repaint();
+            }
+        }
         // ↑ y ↓ recuperan los mensajes anteriores con el cuadro vacío o con uno ya recuperado; si no, mueven el cursor.
         for (key, up) in [(Key::ArrowUp, true), (Key::ArrowDown, false)] {
             if !has_focus || !ui.input(|i| i.key_pressed(key) && i.modifiers.is_none()) {
@@ -328,22 +363,42 @@ impl ChatPane {
         if has_focus && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
             self.send_input(out);
         }
+        let mut action = None;
         let edit = Frame::NONE.fill(pal.bar_bg).stroke(Stroke::new(1.0, if has_focus { pal.claude } else { pal.border })).corner_radius(RADIUS).inner_margin(S2 as i8).show(ui, |ui| {
-            ScrollArea::vertical().id_salt(("chat-campo", pane)).max_height(max_input).stick_to_bottom(true).show(ui, |ui| {
-                ui.add(
-                    TextEdit::multiline(&mut self.input)
-                        .id(id)
-                        .frame(Frame::NONE)
-                        .desired_rows(1)
-                        .desired_width(f32::INFINITY)
-                        // `Tab` no saca el foco del campo.
-                        .lock_focus(true)
-                        .hint_text("Escribe a Claude · Enter envía · Shift+Enter, otra línea")
-                        .text_color(fg),
-                )
+            ui.horizontal_top(|ui| {
+                let w = ui.available_width() - SEND_BUTTON - S2;
+                let resp = ScrollArea::vertical().id_salt(("chat-campo", pane)).max_height(max_input).max_width(w).stick_to_bottom(true).show(ui, |ui| {
+                    ui.add(
+                        TextEdit::multiline(&mut self.input)
+                            .id(id)
+                            .frame(Frame::NONE)
+                            .desired_rows(1)
+                            .desired_width(w)
+                            // `Tab` no saca el foco del campo.
+                            .lock_focus(true)
+                            .hint_text("Escribe a Claude · Enter envía · Shift+Enter, otra línea")
+                            .text_color(fg),
+                    )
+                })
+                .inner;
+                // A la derecha del cuadro: detener mientras Claude trabaja; si no, enviar.
+                let (busy, empty) = (self.state.busy, self.input.trim().is_empty());
+                if busy {
+                    if send_button(ui, pal, true, true).on_hover_text("Detener la respuesta (Esc)").clicked() {
+                        action = Some(true);
+                    }
+                } else if send_button(ui, pal, false, !empty).on_hover_text("Enviar (Enter)").clicked() && !empty {
+                    action = Some(false);
+                }
+                resp
             })
             .inner
         });
+        match action {
+            Some(true) if self.interrupt() => out.push(ChatAction::Interrupted),
+            Some(false) => self.send_input(out),
+            _ => {}
+        }
         let resp = edit.inner;
         if focused && !has_focus && ui.memory(|m| m.focused().is_none()) {
             resp.request_focus();
@@ -364,9 +419,6 @@ impl ChatPane {
                 ui.label(small("cargando…"));
             } else if self.state.busy {
                 ui.label(RichText::new("trabajando…").size(SMALL).color(pal.claude));
-                if ui.small_button("Detener").on_hover_text("Corta la respuesta (Esc)").clicked() && self.interrupt() {
-                    out.push(ChatAction::Interrupted);
-                }
             }
         });
     }
