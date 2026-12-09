@@ -56,6 +56,8 @@ pub struct ConversationView {
     pub draft: String,
     /// Mensajes del usuario enviados que Claude aún no ha devuelto (chat): se pintan tras los ítems.
     pub pending: Vec<String>,
+    /// Comandos `!` del chat, cada uno delante del ítem `RunRow::before` (o al final si aún no hay ninguno después).
+    pub runs: Vec<RunRow>,
     /// Alto de `pending` y `draft` en el último frame que se pintó.
     draft_h: f32,
     /// Chat: mensajes del usuario en burbuja a la derecha (skin «Óxido moderno») y el del turno fijo arriba al bajar.
@@ -169,6 +171,7 @@ impl ConversationView {
             feed: None,
             draft: String::new(),
             pending: vec![],
+            runs: vec![],
             draft_h: 0.0,
             bubbles: false,
             cwd: None,
@@ -191,6 +194,11 @@ impl ConversationView {
 
     pub fn session(&self) -> &str {
         &self.session
+    }
+
+    /// Ítems de la conversación: el índice delante del que va un comando `!` que se lanza ahora.
+    pub fn item_count(&self) -> usize {
+        self.items.len()
     }
 
     pub fn set_session(&mut self, session: String) {
@@ -244,6 +252,7 @@ impl ConversationView {
         self.open.clear();
         self.groups.clear();
         self.open_groups.clear();
+        self.runs.clear();
         self.offsets = vec![0.0];
         (self.first_visible, self.scroll_top, self.jump_to) = (0, 0.0, None);
         self.draft.clear();
@@ -276,7 +285,7 @@ impl ConversationView {
             }
             self.dirty = true;
         }
-        if self.items.is_empty() && self.draft.is_empty() && self.pending.is_empty() {
+        if self.items.is_empty() && self.draft.is_empty() && self.pending.is_empty() && self.runs.is_empty() {
             ui.weak(match (self.loaded, self.found, self.feed.is_none()) {
                 (false, ..) => "Cargando…",
                 (true, _, true) => "Escribe un mensaje para empezar",
@@ -295,7 +304,7 @@ impl ConversationView {
         let mut action = None;
         let mut remeasured = false;
         let (agent, bubbles, cwd) = (self.agent, self.bubbles, self.cwd.as_deref());
-        let Self { items, rows, offsets, open, draft, pending, draft_h, first_visible, groups, open_groups, .. } = self;
+        let Self { items, rows, offsets, open, draft, pending, runs, draft_h, first_visible, groups, open_groups, .. } = self;
         let mut toggled = None;
         let out = area.show_viewport(ui, |ui, viewport| {
             if keys != Vec2::ZERO {
@@ -308,6 +317,10 @@ impl ConversationView {
             for i in range.clone() {
                 let top = ui.cursor().min.y;
                 let ctx = Ctx { theme, pal, agent, bubbles, cwd };
+                // Los comandos `!` lanzados antes del ítem `i` van delante de él, dentro de su fila (y de su alto).
+                for run in runs.iter_mut().filter(|r| r.before == i) {
+                    paint_run(ui, &ctx, run);
+                }
                 // En el chat, un tramo de lecturas es una línea «Exploró»: la primera fila la pinta y, plegado, las
                 // demás no ocupan nada.
                 let group = bubbles.then(|| groups.get(groups.partition_point(|g| g.start <= i).checked_sub(1)?).filter(|g| g.contains(&i))).flatten();
@@ -333,11 +346,15 @@ impl ConversationView {
             ui.add_space(offsets[offsets.len() - 1] - offsets[range.end]);
             // Los mensajes por confirmar y el texto en curso van al final y se pintan solo si el final se ve; si no,
             // ocupan su último alto.
-            if draft.is_empty() && pending.is_empty() {
+            let tail_runs = runs.iter().any(|r| r.before >= items.len());
+            if draft.is_empty() && pending.is_empty() && !tail_runs {
                 *draft_h = 0.0;
             } else if range.end == items.len() {
                 let top = ui.cursor().min.y;
                 let ctx = Ctx { theme, pal, agent, bubbles, cwd };
+                for run in runs.iter_mut().filter(|r| r.before >= items.len()) {
+                    paint_run(ui, &ctx, run);
+                }
                 for text in pending.iter() {
                     paint_pending(ui, &ctx, text);
                 }
@@ -541,6 +558,49 @@ fn link_paths(blocks: &mut [Block], cwd: &std::path::Path) {
 /// «Copiar» de la cabecera del mensaje `i` (`viewer::copy_button`).
 fn copy_button(ui: &mut egui::Ui, pal: &Palette, i: usize, text: &str) {
     crate::viewer::copy_button(ui, ui.scope_id().with(("copiar-mensaje", i)), text, SMALL, pal.weak);
+}
+
+/// Un comando `!` del chat en la lista: delante de qué ítem va, el comando, si Claude lo verá y su salida en marcha.
+pub struct RunRow {
+    pub before: usize,
+    pub cmd: String,
+    pub shared: bool,
+    pub state: std::sync::Arc<std::sync::Mutex<crate::bang::RunState>>,
+    /// Desplegado: con la salida a la vista (al lanzarlo lo está).
+    pub open: bool,
+}
+
+/// Recuadro de un comando `!`: una línea con el comando, si Claude lo verá y su estado; desplegado, la salida.
+fn paint_run(ui: &mut egui::Ui, ctx: &Ctx, run: &mut RunRow) {
+    let pal = ctx.pal;
+    let Ok(state) = run.state.lock() else { return };
+    let mark = match state.code {
+        None => (Mark::Pending, pal.weak),
+        Some(0) => (Mark::Ok, pal.ok),
+        Some(_) => (Mark::Err, pal.alert),
+    };
+    let who = if run.shared { "fish · Claude lo verá" } else { "fish · solo tú" };
+    let click = line_row(ui, ctx, "", who, &run.cmd, Some(mark), Some(run.open), true, "");
+    if run.open {
+        Frame::NONE.fill(pal.bar_bg).corner_radius(RADIUS).inner_margin(S2 as i8).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            if state.out.is_empty() && state.err.is_empty() {
+                let note = if state.code.is_none() { "(sin salida todavía · Esc lo corta)" } else { "(sin salida)" };
+                ui.add(Label::new(RichText::new(note).size(SMALL).color(pal.weak)));
+            }
+            if !state.out.is_empty() {
+                ui.add(Label::new(RichText::new(state.out.trim_end()).monospace().size(SMALL).color(rgb(ctx.theme.foreground))).wrap());
+            }
+            if !state.err.is_empty() {
+                ui.add(Label::new(RichText::new(state.err.trim_end()).monospace().size(SMALL).color(pal.alert)).wrap());
+            }
+        });
+    }
+    drop(state);
+    if click != Click::None {
+        run.open = !run.open;
+    }
+    ui.add_space(S2);
 }
 
 /// Mensaje del usuario ya enviado que Claude aún no ha devuelto: burbuja como la de `User`, sin Markdown y con

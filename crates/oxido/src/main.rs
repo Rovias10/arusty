@@ -6,6 +6,7 @@ mod agents;
 mod app;
 mod changes;
 mod attach;
+mod bang;
 mod chat;
 mod chat_state;
 mod chat_view;

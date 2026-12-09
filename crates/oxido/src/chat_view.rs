@@ -3,11 +3,12 @@
 
 use crate::accounts;
 use crate::attach;
+use crate::bang;
 use crate::chat::{self, Answer, Chat, Event, Permission};
 use crate::chat_state::{self, ChatState, Effect, Outgoing, next_mode};
 use crate::config::Theme;
 use crate::conversation::{self, Reader, Update};
-use crate::conversation_view::{ConvAction, ConversationView};
+use crate::conversation_view::{ConvAction, ConversationView, RunRow};
 use crate::layout::PaneId;
 use crate::resources;
 use crate::themes::Palette;
@@ -90,6 +91,8 @@ pub struct ChatPane {
     /// Ficheros del proyecto para `@` (`attach::project_files`), leídos en un hilo la primera vez.
     files: Option<Vec<String>>,
     files_rx: Option<mpsc::Receiver<Vec<String>>>,
+    /// Comandos `!` lanzados desde este chat; `bool`: si un `!-comando` ya se envió a Claude.
+    runs: Vec<(bang::Run, bool)>,
     /// Imágenes y ficheros que irán con el próximo mensaje.
     attachments: Vec<Attachment>,
     /// Imágenes pegadas que se están codificando en un hilo (`attach::encode`).
@@ -203,6 +206,7 @@ impl ChatPane {
             question: None,
             popup: None,
             popup_dismissed: None,
+            runs: vec![],
             files: None,
             files_rx: None,
             attachments: vec![],
@@ -292,6 +296,22 @@ impl ChatPane {
         if ended {
             self.view.close_turn();
         }
+        // Un `!-comando` que acaba se envía a Claude con su salida (a la cola si trabaja), como el `!` de la consola.
+        let finished: Vec<serde_json::Value> = self
+            .runs
+            .iter_mut()
+            .filter(|(r, sent)| r.shared && !*sent && r.done())
+            .filter_map(|(r, sent)| {
+                *sent = true;
+                let s = r.state.lock().ok()?;
+                Some(bang::blocks(&r.cmd, &s.out, &s.err))
+            })
+            .collect();
+        for content in finished {
+            if let Some(e) = self.state.submit_blocks(content) {
+                self.apply(e, &mut out);
+            }
+        }
         self.view.pending.clone_from(&self.state.pending);
         out
     }
@@ -373,7 +393,7 @@ impl ChatPane {
 
     fn send_input(&mut self, out: &mut Vec<ChatAction>) {
         let text = std::mem::take(&mut self.input);
-        if !self.attachments.is_empty() {
+        if !self.attachments.is_empty() && bang::parse(&text).is_none() {
             let (mut images, mut files) = (vec![], vec![]);
             for a in std::mem::take(&mut self.attachments) {
                 match a {
@@ -392,14 +412,38 @@ impl ChatPane {
         }
     }
 
-    /// `Esc` con el cuadro de escribir enfocado: cierra el menú `@` o `/` si está abierto y, si no, corta el turno.
-    /// Devuelve `true` si cortó el turno.
+    /// `Esc` con el cuadro de escribir enfocado: cierra el menú `@` o `/` si está abierto; si no, corta el último
+    /// comando `!` que siga en marcha; si no, corta el turno. Devuelve `true` si cortó el turno.
     pub fn escape(&mut self) -> bool {
         if let Some(p) = self.popup.take() {
             self.popup_dismissed = Some(p.range.start);
             return false;
         }
+        if let Some((run, _)) = self.runs.iter().rev().find(|(r, _)| !r.done()) {
+            run.kill();
+            return false;
+        }
         self.interrupt()
+    }
+
+    /// Lanza un `!comando` o `!-comando` con fish en la carpeta de la sesión y lo pone en la lista.
+    fn run_bang(&mut self, b: bang::Bang) {
+        let (cmd, shared) = match b {
+            bang::Bang::Hidden(c) => (c, false),
+            bang::Bang::Shared(c) => (c, true),
+        };
+        let wake = self.wake.clone();
+        match bang::spawn(&cmd, shared, &self.launch.cwd, move || wake()) {
+            Ok(run) => {
+                let before = self.view.item_count();
+                self.view.runs.push(RunRow { before, cmd: run.cmd.clone(), shared, state: run.state.clone(), open: true });
+                self.runs.push((run, false));
+            }
+            Err(e) => {
+                let state = std::sync::Arc::new(std::sync::Mutex::new(bang::RunState { err: format!("No se pudo lanzar fish: {e}"), code: Some(-1), ..Default::default() }));
+                self.view.runs.push(RunRow { before: self.view.item_count(), cmd, shared: false, state, open: true });
+            }
+        }
     }
 
     /// Sustituye la palabra `range` del cuadro por lo elegido en el menú y deja el cursor detrás.
@@ -591,6 +635,11 @@ impl ChatPane {
     /// Envía `text` como si se hubiera escrito: ahora, a la cola o en cuanto llegue el historial.
     pub fn send_text(&mut self, text: &str) -> Vec<ChatAction> {
         let mut out = vec![];
+        // `!comando` y `!-comando` los ejecuta Óxido con fish: no van a Claude como texto.
+        if let Some(b) = bang::parse(text) {
+            self.run_bang(b);
+            return out;
+        }
         if let Some(e) = self.state.submit(text) {
             self.apply(e, &mut out);
         }
