@@ -98,6 +98,8 @@ pub struct ChatPane {
     ended_at: Option<std::time::Instant>,
     /// Skin con que se pintó el último frame.
     skin: crate::skins::Skin,
+    /// Trama de puntos del fondo de «Píxel»: una textura de 12×12 repetida.
+    dots: Option<egui::TextureHandle>,
     /// Ventana de `/usage`, `/config` o `/mcp`, si está abierta.
     modal: Option<LocalModal>,
     /// Índice desde el que los ítems que llegan son la salida de una orden de la ventana: no se pintan en la lista.
@@ -181,6 +183,18 @@ const THUMB_SHOWN: f32 = 48.0;
 /// Lado del botón de enviar o detener, dentro del cuadro de escribir.
 const SEND_BUTTON: f32 = 22.0;
 
+/// Pastilla de «Píxel»: texto en letra de píxeles dentro de una caja con borde de 2 px. Tiene clic.
+fn pixel_pill(ui: &mut egui::Ui, text: &str, border: egui::Color32, fg: egui::Color32, fill: egui::Color32) -> egui::Response {
+    let s = 2.0;
+    let size = vec2(crate::pixel_font::width(text, s) + S2 * 2.0, 8.0 * s + S2);
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    let fill = if resp.hovered() { fill.gamma_multiply(1.3) } else { fill };
+    ui.painter().rect_filled(rect, 0.0, fill);
+    ui.painter().rect_stroke(rect, 0.0, Stroke::new(2.0, border), egui::StrokeKind::Inside);
+    crate::pixel_font::paint(ui.painter(), rect.min + vec2(S2, S1 - 1.0), text, s, fg);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 /// Botón cuadrado del cuadro de escribir, dibujado con formas (las fuentes de egui no tienen flechas ni `■`):
 /// `stop` es un cuadrado relleno; si no, un triángulo de enviar. Sin `enabled`, se pinta apagado.
 fn send_button(ui: &mut egui::Ui, pal: &Palette, stop: bool, enabled: bool) -> egui::Response {
@@ -243,6 +257,7 @@ impl ChatPane {
             silent_from: None,
             ended_at: None,
             skin: crate::skins::Skin::Moderno,
+            dots: None,
             files: None,
             files_rx: None,
             attachments: vec![],
@@ -918,6 +933,18 @@ impl ChatPane {
             }
             ui.painter().rect_stroke(r.shrink(2.0), 14.0, Stroke::new(4.0, egui::Color32::from_rgb(0x1c, 0x2b, 0x20)), egui::StrokeKind::Inside);
         }
+        if look.skin == crate::skins::Skin::Pixel {
+            // Trama de puntos cada 12 px, como el boceto: una textura repetida, un solo rectángulo por frame.
+            let tex = self.dots.get_or_insert_with(|| {
+                let (n, bg, dot) = (12usize, rgb(look.bg), crate::conversation_view::pix::DOT);
+                let pixels = (0..n * n).map(|k| if matches!((k % n, k / n), (5 | 6, 5 | 6)) { dot } else { bg }).collect();
+                let options = egui::TextureOptions { wrap_mode: egui::TextureWrapMode::Repeat, ..egui::TextureOptions::NEAREST };
+                ui.ctx().load_texture("puntos-pixel", egui::ColorImage::new([n, n], pixels), options)
+            });
+            let r = ui.max_rect();
+            let uv = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(r.width() / 12.0, r.height() / 12.0));
+            ui.painter().image(tex.id(), r, uv, egui::Color32::WHITE);
+        }
         if look.mono {
             for font in ui.style_mut().text_styles.values_mut() {
                 font.family = egui::FontFamily::Monospace;
@@ -1047,7 +1074,14 @@ impl ChatPane {
         self.take_pasted(ui, has_focus);
         self.attachments_row(ui, pal);
         let mut action = None;
-        let edit = Frame::NONE.fill(pal.bar_bg).stroke(Stroke::new(1.0, if has_focus { pal.claude } else { pal.border })).corner_radius(RADIUS).inner_margin(S2 as i8).show(ui, |ui| {
+        let pixel = self.skin == crate::skins::Skin::Pixel;
+        let input_frame = if pixel {
+            use crate::conversation_view::pix;
+            Frame::NONE.fill(pix::TOOL_BG).stroke(Stroke::new(3.0, if has_focus { pix::USER_BORDER } else { pix::INPUT_BORDER })).inner_margin(egui::Margin::symmetric(S3 as i8, S2 as i8))
+        } else {
+            Frame::NONE.fill(pal.bar_bg).stroke(Stroke::new(1.0, if has_focus { pal.claude } else { pal.border })).corner_radius(RADIUS).inner_margin(S2 as i8)
+        };
+        let edit = input_frame.show(ui, |ui| {
             ui.horizontal_top(|ui| {
                 let w = ui.available_width() - SEND_BUTTON - S2;
                 let resp = ScrollArea::vertical().id_salt(("chat-campo", pane)).max_height(max_input).max_width(w).stick_to_bottom(true).show(ui, |ui| {
@@ -1064,9 +1098,11 @@ impl ChatPane {
                     )
                 })
                 .inner;
-                // A la derecha del cuadro: detener mientras Claude trabaja; si no, enviar.
+                // A la derecha del cuadro: detener mientras Claude trabaja; si no, enviar. En «Píxel» van en la fila de
+                // pastillas, como «ENVIAR».
                 let (busy, empty) = (self.state.busy, self.input.trim().is_empty() && self.attachments.is_empty());
-                if busy {
+                if pixel {
+                } else if busy {
                     if send_button(ui, pal, true, true).on_hover_text("Detener la respuesta (Esc)").clicked() {
                         action = Some(true);
                     }
@@ -1083,6 +1119,9 @@ impl ChatPane {
             _ => {}
         }
         let resp = edit.inner;
+        if pixel {
+            crate::conversation_view::pixel_corners(ui, edit.response.rect, rgb(theme.background), if has_focus { crate::conversation_view::pix::USER_BORDER } else { crate::conversation_view::pix::INPUT_BORDER });
+        }
         self.update_popup(ui, id, resp.rect, pal);
         if focused && !has_focus && ui.memory(|m| m.focused().is_none()) {
             resp.request_focus();
@@ -1092,6 +1131,10 @@ impl ChatPane {
         ui.add_space(S1);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = S2;
+            if self.skin == crate::skins::Skin::Pixel {
+                self.pixel_pills(ui, pal, info, out);
+                return;
+            }
             let small = |t: &str| RichText::new(t).size(SMALL).color(pal.weak);
             // Pastillas: modelo (clic: elegir otro), modo (clic o Shift+Tab: el siguiente), cuenta y contexto usado.
             let model = if self.state.model.is_empty() { "modelo" } else { self.state.model.as_str() };
@@ -1140,6 +1183,60 @@ impl ChatPane {
                     crate::mascot::paint_sun(ui.painter(), rect.center(), 14.0, pose, ui.input(|i| i.time));
                 });
             }
+        });
+    }
+
+    /// Fila de pastillas de «Píxel», como el boceto: modelo (menú), modo, cuenta y contexto en letra de píxeles y, a la
+    /// derecha, la ayuda de `/` y `@` y el botón «ENVIAR» (o «PARAR» con un turno en marcha).
+    fn pixel_pills(&mut self, ui: &mut egui::Ui, pal: &Palette, info: &ChatInfo, out: &mut Vec<ChatAction>) {
+        use crate::conversation_view::pix;
+        let model = if self.state.model.is_empty() { "MODELO".to_string() } else { self.state.model.trim_start_matches("claude-").replace('-', " ").to_uppercase() };
+        let r = pixel_pill(ui, &model, pix::TOOL_BORDER, pal.weak, pix::TOOL_BG).on_hover_text("Cambiar el modelo");
+        let mut chosen = None;
+        egui::Popup::menu(&r).show(|ui| {
+            for m in MODELS {
+                if ui.button(*m).clicked() {
+                    chosen = Some(*m);
+                }
+            }
+        });
+        if let Some(m) = chosen {
+            self.set_model(m);
+        }
+        let mode = self.state.mode.clone();
+        let (label, border) = match mode.as_str() {
+            "" => ("MODO".to_string(), pix::TOOL_BORDER),
+            "auto" => ("AUTO".to_string(), pix::GREEN),
+            m => (m.to_uppercase(), pal.wait),
+        };
+        let fg = if mode == "auto" { egui::Color32::from_rgb(0x6d, 0xff, 0xa0) } else { pal.weak };
+        if pixel_pill(ui, &label, border, fg, pix::TOOL_BG).on_hover_text("Cambiar el modo de permisos (Shift+Tab)").clicked() {
+            self.set_mode(next_mode(&mode));
+        }
+        if let Some(a) = info.account {
+            pixel_pill(ui, &a.to_uppercase(), pix::TOOL_BORDER, pal.weak, pix::TOOL_BG);
+        }
+        if let Some(c) = info.context {
+            pixel_pill(ui, &format!("CTX {}K", c / 1000), pix::TOOL_BORDER, pal.weak, pix::TOOL_BG);
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let busy = self.state.busy;
+            let (text, fill) = if busy { ("PARAR", pix::RED) } else { ("ENVIAR", pix::GREEN) };
+            let empty = self.input.trim().is_empty() && self.attachments.is_empty();
+            let r = pixel_pill(ui, text, fill, egui::Color32::WHITE, fill).on_hover_text(if busy { "Detener la respuesta (Esc)" } else { "Enviar (Enter)" });
+            if r.clicked() {
+                if busy {
+                    if self.interrupt() {
+                        out.push(ChatAction::Interrupted);
+                    }
+                } else if !empty {
+                    self.send_input(out);
+                }
+            }
+            let s = 2.0;
+            let help = "/ ÓRDENES · @ FICHEROS";
+            let (rect, _) = ui.allocate_exact_size(vec2(crate::pixel_font::width(help, s), 8.0 * s), egui::Sense::hover());
+            crate::pixel_font::paint(ui.painter(), rect.min, help, s, pal.weak);
         });
     }
 

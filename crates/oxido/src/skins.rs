@@ -107,7 +107,7 @@ pub fn look(skin: Skin, theme: &Theme, pal: &Palette) -> Look {
             user_fg: [0xff, 0xff, 0xff],
             user_right: true,
             user_prefix: "",
-            mono: false,
+            mono: true,
             radius: 0.0,
         },
     }
