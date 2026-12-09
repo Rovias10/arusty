@@ -428,17 +428,26 @@ fn markdown_body(ui: &mut egui::Ui, ctx: &Ctx, i: usize, text: &str, row: &mut R
         }
         ui.add_space(S1);
     }
-    let url = link?;
+    link_action(&link?, ui.input(|i| i.modifiers.shift))
+}
+
+/// Qué hace un clic en un enlace de un mensaje. Las URLs `http(s)` van al navegador. Lo demás solo se acepta como
+/// ruta (las de `link_paths`: absoluta, que existe, con `:línea` opcional): clic abre su carpeta y `Shift+clic` el
+/// visor. Un enlace de Markdown que escribe el modelo (`-rf`, `smb://…`, `javascript:…`) no hace nada.
+fn link_action(url: &str, shift: bool) -> Option<ConvAction> {
     if url.starts_with("http://") || url.starts_with("https://") {
-        return Some(ConvAction::OpenUrl(url));
+        return Some(ConvAction::OpenUrl(url.to_string()));
     }
-    // Una ruta (`link_paths`): `ruta` o `ruta:línea`.
     let (path, line) = match url.rsplit_once(':') {
-        Some((p, n)) if n.parse::<u32>().is_ok() => (p.to_string(), n.parse().ok()),
+        Some((p, n)) if n.parse::<u32>().is_ok() => (p, n.parse().ok()),
         _ => (url, None),
     };
-    let path = std::path::PathBuf::from(path);
-    Some(if ui.input(|i| i.modifiers.shift) { ConvAction::OpenFile(path, line) } else { ConvAction::ShowInFolder(path) })
+    let path = std::path::Path::new(path);
+    if !path.is_absolute() || !path.exists() {
+        return None;
+    }
+    let path = path.to_path_buf();
+    Some(if shift { ConvAction::OpenFile(path, line) } else { ConvAction::ShowInFolder(path) })
 }
 
 /// Convierte en enlaces las rutas de fichero que existen (`links::paths_in`): el enlace es la ruta absoluta, con
@@ -607,7 +616,7 @@ fn paint_row(ui: &mut egui::Ui, ctx: &Ctx, i: usize, item: &Item, row: &mut Row,
             ui.add(Label::new(RichText::new("Interrumpido por el usuario").size(SMALL).italics().color(pal.weak)).selectable(false));
             None
         }
-        Item::Tool { id, name, summary, kind, result, error } => {
+        Item::Tool { id, name, summary, kind, result, error, .. } => {
             let shown = open.contains(&i);
             let mark = match (result, error) {
                 (None, _) => (Mark::Pending, pal.weak),
@@ -764,6 +773,19 @@ mod tests {
     }
     fn reply() -> Item {
         Item::Reply { text: "r".into(), at_ms: 0 }
+    }
+
+    #[test]
+    fn solo_se_abren_urls_web_y_rutas_que_existen() {
+        let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).canonicalize().unwrap();
+        let file = repo.join("Cargo.toml").display().to_string();
+        assert!(matches!(link_action("https://example.com", false), Some(ConvAction::OpenUrl(_))));
+        assert!(matches!(link_action(&file, false), Some(ConvAction::ShowInFolder(_))));
+        assert!(matches!(link_action(&format!("{file}:3"), true), Some(ConvAction::OpenFile(_, Some(3)))));
+        // Enlaces de Markdown que escribe el modelo: nunca llegan a `xdg-open` ni al gestor de ficheros.
+        for bad in ["-rf", "javascript:alert(1)", "smb://servidor/x", "file:///etc/passwd", "relativo/Cargo.toml", "/no/existe/nada.rs"] {
+            assert!(link_action(bad, false).is_none(), "{bad}");
+        }
     }
 
     #[test]

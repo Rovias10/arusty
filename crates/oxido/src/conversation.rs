@@ -33,7 +33,68 @@ pub enum Item {
     Thinking { text: String },
     /// El usuario interrumpió al agente (`[Request interrupted by user]`): el turno acaba sin respuesta.
     Interrupted,
-    Tool { id: String, name: String, summary: String, kind: ToolKind, result: Option<String>, error: bool },
+    /// `edit`: líneas añadidas y quitadas, y el cambio, de `Edit`, `MultiEdit` y `Write` (`edit_diff`).
+    Tool { id: String, name: String, summary: String, kind: ToolKind, result: Option<String>, error: bool, edit: Option<Box<Edit>> },
+}
+
+/// Lo que cambia una edición, sacado de su `input`: líneas añadidas y quitadas y el cambio en texto, una línea por
+/// renglón con `+ `, `- ` o `  ` delante (recortado a `TEXT_MAX`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Edit {
+    pub added: u32,
+    pub removed: u32,
+    pub diff: String,
+}
+
+/// El cambio de una herramienta de edición; `None` si `name` no edita.
+pub fn edit_diff(name: &str, input: &Value) -> Option<Edit> {
+    let s = |v: &Value, k: &str| v[k].as_str().unwrap_or_default().to_string();
+    let pairs: Vec<(String, String)> = match name {
+        "Edit" => vec![(s(input, "old_string"), s(input, "new_string"))],
+        "MultiEdit" => input["edits"].as_array()?.iter().map(|e| (s(e, "old_string"), s(e, "new_string"))).collect(),
+        "Write" => vec![(String::new(), s(input, "content"))],
+        _ => return None,
+    };
+    let mut e = Edit { added: 0, removed: 0, diff: String::new() };
+    for (old, new) in &pairs {
+        for change in similar::TextDiff::from_lines(old, new).iter_all_changes() {
+            let mark = match change.tag() {
+                similar::ChangeTag::Insert => {
+                    e.added += 1;
+                    "+ "
+                }
+                similar::ChangeTag::Delete => {
+                    e.removed += 1;
+                    "- "
+                }
+                similar::ChangeTag::Equal => "  ",
+            };
+            if e.diff.len() < TEXT_MAX {
+                e.diff.push_str(mark);
+                e.diff.push_str(change.value().trim_end_matches('\n'));
+                e.diff.push('\n');
+            }
+        }
+    }
+    Some(e)
+}
+
+/// Tramos de dos o más lecturas o búsquedas seguidas (`Read`, `Grep`, `Glob`): el chat los enseña como una sola línea.
+pub fn explored(items: &[Item]) -> Vec<std::ops::Range<usize>> {
+    let reads = |i: &Item| matches!(i, Item::Tool { name, .. } if matches!(name.as_str(), "Read" | "Grep" | "Glob"));
+    let mut out = vec![];
+    let mut i = 0;
+    while i < items.len() {
+        let start = i;
+        while i < items.len() && reads(&items[i]) {
+            i += 1;
+        }
+        if i - start >= 2 {
+            out.push(start..i);
+        }
+        i = i.max(start + 1);
+    }
+    out
 }
 
 /// Lo que cambia en la conversación tras leer más transcript.
@@ -238,6 +299,7 @@ impl Reader {
 
     /// Añade una herramienta sin resultado y la recuerda hasta que llegue su salida.
     fn open_tool(&mut self, u: &mut Update, id: String, name: String, input: &Value) {
+        let name_for_edit = name.clone();
         let item = Item::Tool {
             summary: summary(&name, input),
             kind: kind_of(&name),
@@ -245,6 +307,7 @@ impl Reader {
             name,
             result: None,
             error: false,
+            edit: edit_diff(&name_for_edit, input).map(Box::new),
         };
         let idx = self.push(u, item.clone());
         self.pending.insert(id, (idx, item));
@@ -252,11 +315,11 @@ impl Reader {
 
     /// Pone el resultado a la herramienta `id`. Si no hay ninguna abierta con ese id, no hace nada.
     fn close_tool(&mut self, u: &mut Update, id: Option<&str>, content: &Value, error: bool) {
-        let Some((idx, Item::Tool { id, name, summary, kind, .. })) = id.and_then(|id| self.pending.remove(id)) else {
+        let Some((idx, Item::Tool { id, name, summary, kind, edit, .. })) = id.and_then(|id| self.pending.remove(id)) else {
             return;
         };
         let result = Some(clip(&result_text(content), RESULT_MAX));
-        self.change(u, idx, Item::Tool { id, name, summary, kind, result, error });
+        self.change(u, idx, Item::Tool { id, name, summary, kind, result, error, edit });
     }
 
     fn codex(&mut self, v: &Value, u: &mut Update) {
@@ -493,6 +556,28 @@ pub fn watch(session: String, wake: impl Fn() + Send + 'static) -> Feed {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn tool(name: &str) -> Item {
+        Item::Tool { id: "t".into(), name: name.into(), summary: String::new(), kind: ToolKind::Plain, result: None, error: false, edit: None }
+    }
+
+    #[test]
+    fn lecturas_seguidas_se_agrupan() {
+        let items = [tool("Read"), tool("Grep"), tool("Bash"), tool("Read"), tool("Glob"), tool("Read"), Item::Interrupted, tool("Read")];
+        assert_eq!(explored(&items), [0..2, 3..6], "solo dos o más seguidas");
+    }
+
+    #[test]
+    fn lineas_de_cada_edicion() {
+        let e = edit_diff("Edit", &serde_json::json!({"old_string": "a\nb", "new_string": "a\nc\nd"})).unwrap();
+        assert_eq!((e.added, e.removed), (2, 1));
+        assert!(e.diff.contains("- b") && e.diff.contains("+ c") && e.diff.contains("  a"), "{}", e.diff);
+        let w = edit_diff("Write", &serde_json::json!({"content": "x\ny\n"})).unwrap();
+        assert_eq!((w.added, w.removed), (2, 0));
+        let m = edit_diff("MultiEdit", &serde_json::json!({"edits": [{"old_string": "a", "new_string": "b"}, {"old_string": "c", "new_string": ""}]})).unwrap();
+        assert_eq!((m.added, m.removed), (1, 2));
+        assert!(edit_diff("Bash", &serde_json::json!({"command": "ls"})).is_none());
+    }
     use serde_json::json;
 
     fn user(text: &str, ts: &str) -> String {
@@ -542,7 +627,8 @@ mod tests {
                     summary: "cargo test".into(),
                     kind: ToolKind::Plain,
                     result: Some("ok\n".into()),
-                    error: false
+                    error: false,
+                    edit: None,
                 },
                 Item::Reply { text: "Arreglado.".into(), at_ms: at("2026-12-04T10:00:06Z") },
                 Item::User { text: "gracias".into(), at_ms: at("2026-12-04T10:01:00Z") },
@@ -813,7 +899,8 @@ mod tests {
                     summary: "cargo test".into(),
                     kind: ToolKind::Plain,
                     result: Some("ok".into()),
-                    error: false
+                    error: false,
+                    edit: None,
                 },
                 Item::Reply { text: "Arreglado.".into(), at_ms: at },
             ]
