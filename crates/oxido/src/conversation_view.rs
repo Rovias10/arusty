@@ -226,6 +226,11 @@ impl ConversationView {
         }
     }
 
+    #[cfg(test)]
+    pub fn is_hidden(&self, i: usize) -> bool {
+        self.hidden.contains(&i)
+    }
+
     /// Texto de un mensaje del usuario o de Claude.
     pub fn item_text(&self, i: usize) -> Option<&str> {
         match self.items.get(i)? {
@@ -563,6 +568,21 @@ impl ImageCache {
                 ui.label(RichText::new("[imagen]").size(SMALL).color(pal.weak)).on_hover_text(path.display().to_string());
             }
         }
+    }
+
+    #[cfg(test)]
+    pub fn open_zoom(&mut self, tex: egui::TextureHandle) {
+        self.zoom = Some(tex);
+    }
+
+    #[cfg(test)]
+    pub fn has_zoom(&self) -> bool {
+        self.zoom.is_some()
+    }
+
+    /// Cierra la imagen ampliada (`Esc`). `false` si no había ninguna.
+    pub fn close_zoom(&mut self) -> bool {
+        self.zoom.take().is_some()
     }
 
     /// La imagen ampliada, en una ventana sobre todo. Clic o Esc la cierran.

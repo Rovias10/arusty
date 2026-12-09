@@ -2545,6 +2545,10 @@ impl ApplicationHandler<UserEvent> for App {
         if let Some(dir) = crate::live::before_dir() {
             std::thread::spawn(move || crate::live::prune_before(&dir, Duration::from_secs(7 * 86400), SystemTime::now()));
         }
+        // Las imágenes de los transcripts que el chat copió a la caché se borran a los 30 días (vuelven al abrir su sesión).
+        if let Some(dir) = crate::attach::image_cache_dir() {
+            std::thread::spawn(move || crate::attach::prune_images(&dir, Duration::from_secs(30 * 86400), SystemTime::now()));
+        }
         self.hook_socket = self.listen_hooks();
         self.spawn_tail_reader();
         let proxy = Mutex::new(self.proxy.clone());

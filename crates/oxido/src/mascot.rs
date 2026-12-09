@@ -32,6 +32,16 @@ pub fn pose(busy: bool, permission: bool, ended_at: Option<Instant>, now: Instan
 /// Repintado mientras la mascota se mueve (unos 30 por segundo).
 pub const FRAME: Duration = Duration::from_millis(33);
 
+/// Cada cuánto se redibuja una mascota en `pose`; `None`: quieta. Esperando un permiso, que puede durar horas, salta
+/// a 2 por segundo, como el punto de la pestaña, y no a 30.
+pub fn repaint_after(pose: Pose) -> Option<Duration> {
+    match pose {
+        Pose::Thinking | Pose::Done => Some(FRAME),
+        Pose::Waiting => Some(Duration::from_millis(500)),
+        Pose::Idle => None,
+    }
+}
+
 /// El muñeco de la skin «Píxel» (14×9 píxeles de `s` puntos) con su esquina de arriba a la izquierda en `pos`. Piensa:
 /// mueve las patas; espera: salta con un «!»; acaba: da saltos. `t`: segundos de egui.
 pub fn paint_sprite(p: &egui::Painter, pos: egui::Pos2, s: f32, pose: Pose, t: f64) {
@@ -98,6 +108,14 @@ pub fn paint_sun(p: &egui::Painter, center: egui::Pos2, r: f32, pose: Pose, t: f
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn esperar_un_permiso_no_redibuja_a_30_por_segundo() {
+        assert_eq!(repaint_after(Pose::Thinking), Some(FRAME));
+        assert_eq!(repaint_after(Pose::Done), Some(FRAME));
+        assert_eq!(repaint_after(Pose::Waiting), Some(Duration::from_millis(500)), "un permiso puede esperar horas");
+        assert_eq!(repaint_after(Pose::Idle), None);
+    }
 
     #[test]
     fn la_pose_sale_del_estado() {

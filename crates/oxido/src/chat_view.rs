@@ -309,6 +309,10 @@ impl ChatPane {
             self.fresh = update.agent.is_none();
             self.state.load_history(&update);
             self.view.push(update);
+            // Una orden de ventana enviada antes de llegar el historial oculta desde aquí, no desde el principio.
+            if self.silent_from.is_some() {
+                self.silent_from = Some(self.view.item_count());
+            }
             // El historial es de turnos ya acabados: su último texto es la respuesta, como al llegar `TurnEnd`.
             self.view.close_turn();
             self.reader = Some(reader);
@@ -488,7 +492,7 @@ impl ChatPane {
             m.waiting = false;
             m.text = "Claude está trabajando: abre la ventana cuando acabe el turno.".into();
         } else {
-            self.send_silent(&format!("/{kind}"), out);
+            let _ = self.send_silent(&format!("/{kind}"), out);
         }
         if kind == "mcp" {
             // `claude mcp list` comprueba cada servidor: tarda. Con la cuenta del chat y en su carpeta.
@@ -509,16 +513,22 @@ impl ChatPane {
         self.modal = Some(m);
     }
 
-    /// Envía una orden a Claude Code cuya salida va a la ventana y no a la lista.
-    fn send_silent(&mut self, cmd: &str, out: &mut Vec<ChatAction>) {
+    /// Envía una orden a Claude Code cuya salida va a la ventana y no a la lista. Con un turno en marcha no la envía
+    /// (devuelve `false`): su salida y la del turno se mezclarían.
+    fn send_silent(&mut self, cmd: &str, out: &mut Vec<ChatAction>) -> bool {
+        if self.state.busy {
+            return false;
+        }
         self.silent_from = Some(self.view.item_count());
         if let Some(e) = self.state.submit_silent(cmd) {
             self.apply(e, out);
         }
+        true
     }
 
     /// La ventana de `/usage`, `/config` o `/mcp` sobre el chat. Esc o «Cerrar» la cierran.
     fn modal_ui(&mut self, ui: &mut egui::Ui, theme: &Theme, pal: &Palette, out: &mut Vec<ChatAction>) {
+        let busy = self.state.busy;
         let Some(m) = self.modal.as_mut() else { return };
         if let Some(Err(rx)) = &m.current
             && let Ok(values) = rx.try_recv()
@@ -564,7 +574,7 @@ impl ChatPane {
                                     }
                                 });
                             }
-                            if ui.add_enabled(!choice.trim().is_empty() && !m.waiting, egui::Button::new("Aplicar")).clicked() {
+                            if ui.add_enabled(!choice.trim().is_empty() && !m.waiting && !busy, egui::Button::new("Aplicar")).on_disabled_hover_text("Espera a que Claude acabe el turno").clicked() {
                                 apply = Some(format!("/config {key}={}", choice.trim()));
                             }
                             ui.end_row();
@@ -597,11 +607,11 @@ impl ChatPane {
         if close || r.should_close() {
             self.modal = None;
         }
-        if let Some(cmd) = apply {
-            if let Some(m) = self.modal.as_mut() {
-                m.waiting = true;
-            }
-            self.send_silent(&cmd, out);
+        if let Some(cmd) = apply
+            && self.send_silent(&cmd, out)
+            && let Some(m) = self.modal.as_mut()
+        {
+            m.waiting = true;
         }
     }
 
@@ -609,7 +619,7 @@ impl ChatPane {
     /// comando `!` que siga en marcha; si no, corta el turno. Devuelve `true` si cortó el turno.
     pub fn escape(&mut self) -> bool {
         // La imagen ampliada y la ventana de una orden se cierran con Esc.
-        if self.zoom.take().is_some() || self.modal.take().is_some() {
+        if self.zoom.take().is_some() || self.modal.take().is_some() || self.view.images.get_mut().close_zoom() {
             return false;
         }
         if let Some(p) = self.popup.take() {
@@ -891,9 +901,11 @@ impl ChatPane {
         self.skin = look.skin;
         let pose = crate::mascot::pose(self.state.busy, self.state.permission.is_some(), self.ended_at, std::time::Instant::now());
         self.view.pose = pose;
-        // Las mascotas solo piden redibujar mientras se mueven; quietas, nada.
-        if pose != crate::mascot::Pose::Idle && matches!(look.skin, crate::skins::Skin::Retro | crate::skins::Skin::Pixel) {
-            ui.ctx().request_repaint_after(crate::mascot::FRAME);
+        // Las mascotas solo piden redibujar mientras se mueven (`mascot::repaint_after`); quietas, nada.
+        if matches!(look.skin, crate::skins::Skin::Retro | crate::skins::Skin::Pixel)
+            && let Some(after) = crate::mascot::repaint_after(pose)
+        {
+            ui.ctx().request_repaint_after(after);
         }
         if look.skin == crate::skins::Skin::Retro {
             // Líneas de barrido cada 3 px, debajo de todo lo demás, y el marco del monitor.
@@ -1312,6 +1324,47 @@ mod tests {
         tx.send((Update { appended: items, agent: Some(stats::Agent::Claude), ..Default::default() }, Reader::new(stats::Agent::Claude))).unwrap();
         pane.poll();
         assert!(matches!(pane.view.items().last(), Some(Item::Reply { .. })), "{:?}", pane.view.items());
+    }
+
+    /// Un chat sin proceso `claude` con el historial `items` inyectado (sin leer disco).
+    fn pane_with_history(items: Vec<crate::conversation::Item>) -> (ChatPane, std::sync::mpsc::Sender<(crate::conversation::Update, crate::conversation::Reader)>) {
+        let mut pane = ChatPane::new("no-existe-0003".into(), String::new(), launch(None, false), || {});
+        let (tx, rx) = std::sync::mpsc::channel();
+        pane.history = Some(rx);
+        let _ = items;
+        (pane, tx)
+    }
+
+    #[test]
+    fn una_orden_antes_del_historial_no_oculta_la_conversacion() {
+        use crate::conversation::{Item, Reader, Update};
+        let (mut pane, tx) = pane_with_history(vec![]);
+        let mut out = vec![];
+        pane.open_modal("usage", &mut out);
+        let items = vec![Item::User { text: "hola".into(), at_ms: 0 }, Item::Reply { text: "qué tal".into(), at_ms: 0 }];
+        tx.send((Update { appended: items, agent: Some(stats::Agent::Claude), ..Default::default() }, Reader::new(stats::Agent::Claude))).unwrap();
+        pane.poll();
+        assert!(!pane.view.is_hidden(0) && !pane.view.is_hidden(1), "el historial se ve");
+        assert_eq!(pane.silent_from, Some(2), "lo que oculta empieza tras el historial");
+    }
+
+    #[test]
+    fn una_orden_de_ventana_no_se_envia_con_un_turno_en_marcha() {
+        let (mut pane, _tx) = pane_with_history(vec![]);
+        pane.state.busy = true;
+        let mut out = vec![];
+        assert!(!pane.send_silent("/config autoCompact=false", &mut out));
+        assert_eq!(pane.silent_from, None);
+    }
+
+    #[test]
+    fn esc_cierra_la_imagen_de_un_mensaje() {
+        let ctx = egui::Context::default();
+        let (mut pane, _tx) = pane_with_history(vec![]);
+        let tex = ctx.load_texture("t", egui::ColorImage::new([2, 2], vec![egui::Color32::RED; 4]), Default::default());
+        pane.view.images.get_mut().open_zoom(tex);
+        assert!(!pane.escape(), "no corta el turno");
+        assert!(!pane.view.images.get_mut().has_zoom(), "cierra la imagen");
     }
 
     #[test]

@@ -34,11 +34,10 @@ pub fn image_cache_dir() -> Option<PathBuf> {
 /// El nombre sale de su contenido: la misma imagen no se escribe dos veces. `None` si no es base64 o no se escribe.
 pub fn cache_image(dir: &std::path::Path, b64: &str, media_type: &str) -> Option<PathBuf> {
     use base64::Engine;
-    use std::hash::{Hash, Hasher};
     let data = base64::engine::general_purpose::STANDARD.decode(b64).ok()?;
-    // `DefaultHasher::new` usa claves fijas: el mismo contenido da el mismo nombre en cada arranque.
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    data.hash(&mut h);
+    // FNV-1a de 64 bits: el mismo contenido da el mismo nombre siempre, también tras cambiar de versión de Rust
+    // (el algoritmo de `DefaultHasher` no está garantizado).
+    let h = data.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ *b as u64).wrapping_mul(0x0100_0000_01b3));
     let ext = match media_type {
         "image/png" => "png",
         "image/jpeg" => "jpg",
@@ -46,12 +45,25 @@ pub fn cache_image(dir: &std::path::Path, b64: &str, media_type: &str) -> Option
         "image/webp" => "webp",
         _ => "img",
     };
-    let path = dir.join(format!("{:016x}.{ext}", h.finish()));
+    let path = dir.join(format!("{h:016x}.{ext}"));
     if !path.exists() {
         std::fs::create_dir_all(dir).ok()?;
-        std::fs::write(&path, &data).ok()?;
+        // A un temporal y después `rename`: un cierre a mitad no deja una imagen a medias con el nombre final.
+        let tmp = dir.join(format!("{h:016x}.{}.tmp", std::process::id()));
+        std::fs::write(&tmp, &data).ok()?;
+        std::fs::rename(&tmp, &path).ok()?;
     }
     Some(path)
+}
+
+/// Borra de `dir` las imágenes de más de `max_age`: se vuelven a copiar si se abre otra vez su sesión.
+pub fn prune_images(dir: &std::path::Path, max_age: std::time::Duration, now: std::time::SystemTime) {
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let old = e.metadata().and_then(|m| m.modified()).is_ok_and(|t| now.duration_since(t).is_ok_and(|age| age > max_age));
+        if old {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
 }
 
 /// Rutas de ficheros que existen si todo `text` son ficheros, uno por línea: URIs `file://` (lo que pega Dolphin al
@@ -288,8 +300,21 @@ mod tests {
         assert_eq!(p.extension().unwrap(), "png");
         assert_eq!(std::fs::read(&p).unwrap(), [1, 2]);
         assert_eq!(cache_image(&dir, "AQI=", "image/png").unwrap(), p, "la misma imagen, el mismo fichero");
+        assert_eq!(p.file_name().unwrap(), "082f2407b4e8902a.png", "nombre estable entre versiones de Rust (FNV-1a de 64 bits)");
         assert_eq!(cache_image(&dir, "AQI=", "image/jpeg").unwrap().extension().unwrap(), "jpg");
         assert!(cache_image(&dir, "no es base64!", "image/png").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn la_cache_de_imagenes_se_limpia_por_fecha() {
+        let dir = std::env::temp_dir().join(format!("oxido-prune-img-{}", std::process::id()));
+        let p = cache_image(&dir, "AQI=", "image/png").unwrap();
+        let now = std::time::SystemTime::now();
+        prune_images(&dir, std::time::Duration::from_secs(3600), now);
+        assert!(p.exists(), "reciente: se queda");
+        prune_images(&dir, std::time::Duration::from_secs(3600), now + std::time::Duration::from_secs(7200));
+        assert!(!p.exists(), "vieja: se borra");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -553,8 +553,10 @@ impl Sidebar {
             let for_new = list.iter().find(|a| self.default_account == Some(a.number));
             for_new.or_else(|| list.iter().find(|a| a.active)).or(list.first())
         });
+        // El uso que trajo un chat de esa cuenta manda también en la línea plegada (como en `account_ui`).
+        let merged = account.and_then(|a| Some(merge_limits(&a.limits, self.live_usage.get(&a.number)?)));
         let (name, color, limits): (&str, _, &[crate::usage::Limit]) = match (account, &self.usage.claude, &self.usage.codex) {
-            (Some(a), _, _) => (a.short(), pal.agent(Agent::Claude), &a.limits),
+            (Some(a), _, _) => (a.short(), pal.agent(Agent::Claude), merged.as_deref().unwrap_or(&a.limits)),
             (None, Some(u), _) => ("Claude", pal.agent(Agent::Claude), &u.limits),
             (None, None, Some(u)) => ("Codex", pal.agent(Agent::Codex), &u.limits),
             (None, None, None) => ("", pal.weak, &[]),
