@@ -10,7 +10,7 @@ use egui::text::LayoutJob;
 use egui::{Align2, CursorIcon, FontId, Frame, Label, RichText, ScrollArea, Sense, Stroke, Vec2, vec2};
 
 use crate::config::Theme;
-use crate::conversation::{self, Feed, Item, ToolKind};
+use crate::conversation::{self, Feed, Item, ToolKind, Update};
 use crate::markdown::{self, Block};
 use crate::themes::{Palette, mix, scale::{RADIUS, S1, S2, S3, SMALL, TEXT}};
 use crate::viewer::{block_ui, rgb};
@@ -46,7 +46,12 @@ pub struct ConversationView {
     loaded: bool,
     /// El hilo encontró el transcript de la sesión.
     found: bool,
-    feed: Feed,
+    /// Hilo lector del transcript; `None` en el chat, que recibe los mensajes con `push`.
+    feed: Option<Feed>,
+    /// Texto que el modelo está escribiendo (chat). Se pinta tras el último ítem si no está vacío.
+    pub draft: String,
+    /// Alto de `draft` en el último frame que se pintó.
+    draft_h: f32,
     items: Vec<Item>,
     rows: Vec<Row>,
     /// Dónde empieza cada fila (n + 1 valores); se recalcula con `dirty`.
@@ -113,14 +118,23 @@ fn clock(at_ms: u64) -> String {
 impl ConversationView {
     /// Abre la vista de `session` y lanza el hilo que lee su transcript. `wake` avisa a la interfaz.
     pub fn new(session: String, title: String, agent: Option<stats::Agent>, wake: impl Fn() + Send + 'static) -> ConversationView {
-        let feed = conversation::watch(session.clone(), wake);
+        let mut v = ConversationView::detached(session.clone(), title);
+        v.agent = agent;
+        v.feed = Some(conversation::watch(session, wake));
+        v
+    }
+
+    /// Vista sin hilo lector, para el chat: los mensajes llegan con `push`.
+    pub fn detached(session: String, title: String) -> ConversationView {
         ConversationView {
             session,
             title,
-            agent,
+            agent: Some(stats::Agent::Claude),
             loaded: false,
             found: false,
-            feed,
+            feed: None,
+            draft: String::new(),
+            draft_h: 0.0,
             items: vec![],
             rows: vec![],
             offsets: vec![0.0],
@@ -137,33 +151,59 @@ impl ConversationView {
         &self.session
     }
 
+    #[allow(dead_code)] // lo usa el chat (tarea 5)
+    pub fn set_session(&mut self, session: String) {
+        self.session = session;
+    }
+
+    #[allow(dead_code)] // lo usa el chat (tarea 5)
+    pub fn items(&self) -> &[Item] {
+        &self.items
+    }
+
     /// Aplica lo que llegó del hilo lector. Devuelve si llegó algo.
     pub fn poll(&mut self) -> bool {
         let mut got = false;
-        while let Ok(update) = self.feed.rx.try_recv() {
+        while let Some(update) = self.feed.as_ref().and_then(|f| f.rx.try_recv().ok()) {
             got = true;
-            self.loaded = true;
-            if let Some(a) = update.agent {
-                self.agent = Some(a);
-                self.found = true;
-            }
-            let before = self.items.len();
-            let changed: Vec<usize> = update.changed.iter().map(|(i, _)| *i).collect();
-            conversation::apply(&mut self.items, update);
-            // Un ítem que cambia vuelve a parsearse al pintarlo; su alto se vuelve a medir.
-            for i in changed {
-                if let Some(r) = self.rows.get_mut(i) {
-                    r.blocks = None;
-                    r.measured = false;
-                }
-            }
-            self.rows.extend(self.items[before..].iter().map(|i| new_row(i, self.width)));
-            self.dirty = true;
-        }
-        if got && !self.at_end {
-            self.unseen = true;
+            self.push(update);
         }
         got
+    }
+
+    /// Aplica un `Update` (del hilo lector o del chat).
+    pub fn push(&mut self, update: Update) {
+        self.loaded = true;
+        if let Some(a) = update.agent {
+            self.agent = Some(a);
+            self.found = true;
+        }
+        let before = self.items.len();
+        let changed: Vec<usize> = update.changed.iter().map(|(i, _)| *i).collect();
+        conversation::apply(&mut self.items, update);
+        // Un ítem que cambia vuelve a parsearse al pintarlo; su alto se vuelve a medir.
+        for i in changed {
+            if let Some(r) = self.rows.get_mut(i) {
+                r.blocks = None;
+                r.measured = false;
+            }
+        }
+        self.rows.extend(self.items[before..].iter().map(|i| new_row(i, self.width)));
+        self.dirty = true;
+        if !self.at_end {
+            self.unseen = true;
+        }
+    }
+
+    /// Vacía la conversación (`/clear` en el chat).
+    #[allow(dead_code)] // lo usa el chat (tarea 5)
+    pub fn clear(&mut self) {
+        self.items.clear();
+        self.rows.clear();
+        self.open.clear();
+        self.offsets = vec![0.0];
+        self.draft.clear();
+        self.dirty = false;
     }
 
     /// Pasa a respuesta el último comentario del turno (ver `conversation::close_turn`). Solo para Claude:
@@ -192,11 +232,12 @@ impl ConversationView {
             }
             self.dirty = true;
         }
-        if self.items.is_empty() {
-            ui.weak(match (self.loaded, self.found) {
-                (false, _) => "Cargando…",
-                (true, false) => "Esta sesión aún no tiene transcript",
-                (true, true) => "Aún no hay mensajes en esta sesión",
+        if self.items.is_empty() && self.draft.is_empty() {
+            ui.weak(match (self.loaded, self.found, self.feed.is_none()) {
+                (false, ..) => "Cargando…",
+                (true, _, true) => "Escribe un mensaje para empezar",
+                (true, false, false) => "Esta sesión aún no tiene transcript",
+                (true, true, false) => "Aún no hay mensajes en esta sesión",
             });
             return None;
         }
@@ -208,7 +249,7 @@ impl ConversationView {
         let mut action = None;
         let mut remeasured = false;
         let agent = self.agent;
-        let Self { items, rows, offsets, open, .. } = self;
+        let Self { items, rows, offsets, open, draft, draft_h, .. } = self;
         let out = area.show_viewport(ui, |ui, viewport| {
             if keys != Vec2::ZERO {
                 ui.scroll_with_delta_animation(keys, egui::style::ScrollAnimation::none());
@@ -229,6 +270,16 @@ impl ConversationView {
                 rows[i].measured = true;
             }
             ui.add_space(offsets[offsets.len() - 1] - offsets[range.end]);
+            // El texto en curso va al final y se pinta solo si el final se ve; si no, ocupa su último alto.
+            if draft.is_empty() {
+                *draft_h = 0.0;
+            } else if range.end == items.len() {
+                let top = ui.cursor().min.y;
+                paint_draft(ui, &Ctx { theme, pal, agent }, draft);
+                *draft_h = ui.cursor().min.y - top;
+            } else {
+                ui.add_space(*draft_h);
+            }
         });
         if remeasured {
             self.dirty = true;
@@ -280,6 +331,17 @@ fn markdown_body(ui: &mut egui::Ui, ctx: &Ctx, i: usize, text: &str, row: &mut R
         ui.add_space(S1);
     }
     link.filter(|u| u.starts_with("http://") || u.starts_with("https://")).map(ConvAction::OpenUrl)
+}
+
+/// Texto que el modelo está escribiendo: como un `Reply`, sin Markdown (se parsea cuando llega entero).
+fn paint_draft(ui: &mut egui::Ui, ctx: &Ctx, text: &str) {
+    let color = ctx.agent.map_or(ctx.pal.weak, |a| ctx.pal.agent(a));
+    let r = Frame::NONE.inner_margin(egui::Margin { left: S3 as i8, ..Default::default() }).show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        ui.add(Label::new(RichText::new(text).size(TEXT).color(rgb(ctx.theme.foreground))).wrap());
+    });
+    ui.painter().vline(r.response.rect.left() + S1 / 2.0, r.response.rect.y_range(), Stroke::new(2.0, color));
+    ui.add_space(S2);
 }
 
 /// Icono dibujado con la fuente monoespaciada: es la única de egui con `●`, `┊`, `▸` y `▾`.
@@ -500,6 +562,17 @@ fn line_row(ui: &mut egui::Ui, ctx: &Ctx, icon: &str, name: &str, summary: &str,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn push_sin_hilo() {
+        use crate::conversation::Update;
+        let mut v = ConversationView::detached("s".into(), String::new());
+        v.push(Update { appended: vec![Item::User { text: "hola".into(), at_ms: 1 }], ..Default::default() });
+        v.push(Update { changed: vec![(0, Item::User { text: "hola!".into(), at_ms: 1 })], ..Default::default() });
+        assert_eq!(v.items(), [Item::User { text: "hola!".into(), at_ms: 1 }]);
+        v.clear();
+        assert!(v.items().is_empty());
+    }
 
     #[test]
     fn filas_visibles() {
