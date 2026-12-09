@@ -68,6 +68,8 @@ pub struct ConversationView {
     hidden: HashSet<usize>,
     /// Miniaturas de las imágenes de los mensajes (chat).
     pub images: std::cell::RefCell<ImageCache>,
+    /// Pose de la mascota del turno en curso (la pone el chat).
+    pub pose: crate::mascot::Pose,
     /// Skin del chat (`skins::look`): colores y forma de los mensajes del usuario. Solo con `bubbles`.
     pub look: Option<crate::skins::Look>,
     /// Carpeta contra la que se resuelven las rutas relativas de los mensajes (chat). Sin ella, no hay enlaces a rutas.
@@ -184,6 +186,7 @@ impl ConversationView {
             bubbles: false,
             images: Default::default(),
             hidden: HashSet::new(),
+            pose: crate::mascot::Pose::Idle,
             look: None,
             cwd: None,
             scroll_top: 0.0,
@@ -336,6 +339,7 @@ impl ConversationView {
         let mut remeasured = false;
         let (agent, bubbles, cwd, look) = (self.agent, self.bubbles, self.cwd.as_deref(), self.look);
         let images = bubbles.then_some(&self.images);
+        let (pose, last, time) = (self.pose, self.items.len().saturating_sub(1), ui.input(|i| i.time));
         let Self { items, rows, offsets, open, draft, pending, runs, draft_h, first_visible, groups, open_groups, hidden, .. } = self;
         let mut toggled = None;
         let out = area.show_viewport(ui, |ui, viewport| {
@@ -348,7 +352,7 @@ impl ConversationView {
             ui.add_space(offsets[range.start]);
             for i in range.clone() {
                 let top = ui.cursor().min.y;
-                let ctx = Ctx { theme, pal, agent, bubbles, cwd, look, images };
+                let ctx = Ctx { theme, pal, agent, bubbles, cwd, look, images, pose, last, time };
                 // Los comandos `!` lanzados antes del ítem `i` van delante de él, dentro de su fila (y de su alto).
                 for run in runs.iter_mut().filter(|r| r.before == i) {
                     paint_run(ui, &ctx, run);
@@ -383,7 +387,7 @@ impl ConversationView {
                 *draft_h = 0.0;
             } else if range.end == items.len() {
                 let top = ui.cursor().min.y;
-                let ctx = Ctx { theme, pal, agent, bubbles, cwd, look, images };
+                let ctx = Ctx { theme, pal, agent, bubbles, cwd, look, images, pose, last, time };
                 for run in runs.iter_mut().filter(|r| r.before >= items.len()) {
                     paint_run(ui, &ctx, run);
                 }
@@ -501,6 +505,10 @@ struct Ctx<'a> {
     look: Option<crate::skins::Look>,
     /// Miniaturas de las imágenes de los mensajes (solo en el chat).
     images: Option<&'a std::cell::RefCell<ImageCache>>,
+    /// Pose del muñeco del turno en curso (skin «Píxel»), el ítem que la lleva (el último) y la hora de egui.
+    pose: crate::mascot::Pose,
+    last: usize,
+    time: f64,
 }
 
 /// Una miniatura leída en un hilo: su ruta y la imagen (`None` si no se pudo leer).
@@ -752,6 +760,21 @@ fn paint_run(ui: &mut egui::Ui, ctx: &Ctx, run: &mut RunRow) {
 /// Mensaje del usuario ya enviado que Claude aún no ha devuelto: burbuja como la de `User`, sin Markdown y con
 /// «enviando…».
 fn paint_pending(ui: &mut egui::Ui, ctx: &Ctx, text: &str) {
+    if let Some(l) = ctx.look.filter(|l| l.skin == crate::skins::Skin::Pixel) {
+        let max = bubble_width(ui, text, ui.available_width() * 0.8);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+            ui.set_max_width(max);
+            let r = pixel_frame(rgb(l.user_bg), egui::Color32::from_rgb(0xa5, 0x94, 0xff)).show(ui, |ui| {
+                ui.vertical(|ui| {
+                    ui.add(Label::new(RichText::new("enviando…").size(SMALL).color(rgb(l.user_fg).gamma_multiply(0.7))).selectable(false));
+                    ui.add(Label::new(RichText::new(text).size(TEXT).color(rgb(l.user_fg))).wrap());
+                });
+            });
+            pixel_corners(ui, r.response.rect, rgb(l.bg));
+        });
+        ui.add_space(S2);
+        return;
+    }
     let (fill, _, radius, right, _) = ctx.user_style();
     let max = if right { ui.available_width() * 0.8 } else { ui.available_width() };
     let layout = if right { egui::Layout::right_to_left(egui::Align::Min) } else { egui::Layout::left_to_right(egui::Align::Min) };
@@ -772,6 +795,21 @@ fn paint_pending(ui: &mut egui::Ui, ctx: &Ctx, text: &str) {
 
 /// Texto que el modelo está escribiendo: como un `Reply`, sin Markdown (se parsea cuando llega entero).
 fn paint_draft(ui: &mut egui::Ui, ctx: &Ctx, text: &str) {
+    if let Some(l) = ctx.look.filter(|l| l.skin == crate::skins::Skin::Pixel) {
+        let max = ui.available_width() * 0.82;
+        ui.with_layout(egui::Layout::left_to_right(egui::Align::Min), |ui| {
+            ui.set_max_width(max);
+            let r = pixel_frame(egui::Color32::from_rgb(0x2b, 0x29, 0x45), rgb(l.accent)).show(ui, |ui| {
+                ui.vertical(|ui| {
+                    pixel_header(ui, ctx, "CLAUDE", ctx.pose, 0);
+                    ui.add(Label::new(RichText::new(text).size(TEXT).color(rgb(ctx.theme.foreground))).wrap());
+                });
+            });
+            pixel_corners(ui, r.response.rect, rgb(l.bg));
+        });
+        ui.add_space(S2);
+        return;
+    }
     let color = ctx.agent.map_or(ctx.pal.weak, |a| ctx.pal.agent(a));
     let r = Frame::NONE.inner_margin(egui::Margin { left: S3 as i8, ..Default::default() }).show(ui, |ui| {
         ui.set_min_width(ui.available_width());
@@ -779,6 +817,48 @@ fn paint_draft(ui: &mut egui::Ui, ctx: &Ctx, text: &str) {
     });
     ui.painter().vline(r.response.rect.left() + S1 / 2.0, r.response.rect.y_range(), Stroke::new(2.0, color));
     ui.add_space(S2);
+}
+
+/// Ancho de una burbuja para `text`: el de su línea más larga en una sola fila más los márgenes, como mucho `max` (y
+/// lo justo para la cabecera con la hora y «Copiar»).
+fn bubble_width(ui: &egui::Ui, text: &str, max: f32) -> f32 {
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let font = FontId::new(TEXT, font.family);
+    let widest = text
+        .lines()
+        .take(50)
+        .map(|l| ui.fonts_mut(|f| f.layout_no_wrap(l.to_string(), font.clone(), egui::Color32::WHITE).size().x))
+        .fold(0.0, f32::max);
+    (widest + S2 * 2.0 + S3).clamp(120.0, max.max(120.0))
+}
+
+/// Caja de la skin «Píxel»: fondo, borde de 3 px y sin redondeo (las esquinas escalonadas las pinta `pixel_corners`).
+fn pixel_frame(fill: egui::Color32, border: egui::Color32) -> Frame {
+    Frame::NONE.fill(fill).stroke(Stroke::new(3.0, border)).inner_margin(egui::Margin::symmetric(S3 as i8, S2 as i8))
+}
+
+/// Esquinas escalonadas de 3 px: un cuadrado del color del fondo en cada esquina de `rect`.
+fn pixel_corners(ui: &egui::Ui, rect: egui::Rect, bg: egui::Color32) {
+    let p = 3.0;
+    let r = rect.expand(1.5);
+    for c in [r.left_top(), r.right_top() - vec2(p, 0.0), r.left_bottom() - vec2(0.0, p), r.right_bottom() - vec2(p, p)] {
+        ui.painter().rect_filled(egui::Rect::from_min_size(c, vec2(p, p)), 0.0, bg);
+    }
+}
+
+/// Cabecera de una burbuja de «Píxel»: el muñeco (animado si `pose` no es `Idle`), el nombre en letra de píxeles y la
+/// hora.
+fn pixel_header(ui: &mut egui::Ui, ctx: &Ctx, name: &str, pose: crate::mascot::Pose, at_ms: u64) {
+    let accent = ctx.look.map_or(ctx.pal.claude, |l| rgb(l.accent));
+    let s = 2.0;
+    let (rect, _) = ui.allocate_exact_size(vec2(14.0 * s + S2 + crate::pixel_font::width(name, s) + 60.0, 9.0 * s + S2), Sense::hover());
+    let top = rect.min + vec2(0.0, S2);
+    crate::mascot::paint_sprite(ui.painter(), top, s, pose, ctx.time);
+    let x = crate::pixel_font::paint(ui.painter(), top + vec2(14.0 * s + S2, 0.0), name, s, accent);
+    let at = clock(at_ms);
+    if !at.is_empty() {
+        ui.painter().text(top + vec2(14.0 * s + S2 * 2.0 + x, 2.0), egui::Align2::LEFT_TOP, at, FontId::proportional(SMALL), ctx.pal.weak);
+    }
 }
 
 /// Icono dibujado con la fuente monoespaciada: es la única de egui con `●`, `┊`, `▸` y `▾`.
@@ -815,12 +895,17 @@ fn paint_row(ui: &mut egui::Ui, ctx: &Ctx, i: usize, item: &Item, row: &mut Row,
             .inner
         }
         Item::User { text, at_ms } if ctx.bubbles => {
-            // Burbuja a la derecha, como mucho el 80 % del ancho, con el fondo de la skin.
+            // Burbuja a la derecha, tan ancha como su texto (como mucho el 80 %), con el fondo de la skin.
             let (fill, _, radius, _, _) = ctx.user_style();
-            let max = ui.available_width() * 0.8;
+            let max = bubble_width(ui, text, ui.available_width() * 0.8);
+            let pixel = ctx.look.filter(|l| l.skin == crate::skins::Skin::Pixel);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
                 ui.set_max_width(max);
-                Frame::NONE.fill(fill).corner_radius(radius).inner_margin(S2 as i8).show(ui, |ui| {
+                let frame = match pixel {
+                    Some(l) => pixel_frame(rgb(l.user_bg), egui::Color32::from_rgb(0xa5, 0x94, 0xff)),
+                    None => Frame::NONE.fill(fill).corner_radius(radius).inner_margin(S2 as i8),
+                };
+                let r = frame.show(ui, |ui| {
                     ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
                         ui.horizontal(|ui| {
                             let at = clock(*at_ms);
@@ -832,8 +917,11 @@ fn paint_row(ui: &mut egui::Ui, ctx: &Ctx, i: usize, item: &Item, row: &mut Row,
                         markdown_body(ui, ctx, i, text, row)
                     })
                     .inner
-                })
-                .inner
+                });
+                if let Some(l) = pixel {
+                    pixel_corners(ui, r.response.rect, rgb(l.bg));
+                }
+                r.inner
             })
             .inner
         }
@@ -854,12 +942,35 @@ fn paint_row(ui: &mut egui::Ui, ctx: &Ctx, i: usize, item: &Item, row: &mut Row,
                 Some(stats::Agent::Codex) => "Codex",
                 None => "Agente",
             };
+            let skin = ctx.look.map(|l| l.skin);
+            if let Some(l) = ctx.look.filter(|l| l.skin == crate::skins::Skin::Pixel) {
+                // «Píxel»: burbuja a la izquierda con borde del color de Claude, el muñeco y «CLAUDE» en letra de píxeles.
+                let pose = if i == ctx.last { ctx.pose } else { crate::mascot::Pose::Idle };
+                let max = ui.available_width() * 0.82;
+                let r = ui.with_layout(egui::Layout::left_to_right(egui::Align::Min), |ui| {
+                    ui.set_max_width(max);
+                    let r = pixel_frame(egui::Color32::from_rgb(0x2b, 0x29, 0x45), rgb(l.accent)).show(ui, |ui| {
+                        ui.vertical(|ui| {
+                            pixel_header(ui, ctx, "CLAUDE", pose, *at_ms);
+                            ui.horizontal(|ui| copy_button(ui, pal, i, text));
+                            markdown_body(ui, ctx, i, text, row)
+                        })
+                        .inner
+                    });
+                    pixel_corners(ui, r.response.rect, rgb(l.bg));
+                    r.inner
+                });
+                return r.inner;
+            }
             let r = Frame::NONE.inner_margin(egui::Margin { left: S3 as i8, ..Default::default() }).show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = S1;
                     ui.add(Label::new(glyph("●", SMALL, color)).selectable(false));
-                    ui.add(Label::new(RichText::new(name).size(SMALL).strong().color(color)).selectable(false));
+                    // «Terminal de siempre»: solo el `●`, como la consola.
+                    if skin != Some(crate::skins::Skin::Terminal) {
+                        ui.add(Label::new(RichText::new(name).size(SMALL).strong().color(color)).selectable(false));
+                    }
                     let at = clock(*at_ms);
                     if !at.is_empty() {
                         ui.add(Label::new(RichText::new(format!("· {at}")).size(SMALL).color(pal.weak)).selectable(false));
@@ -1187,7 +1298,7 @@ mod tests {
                 ..Default::default()
             };
             let mut out = ctx.run_ui(input, |ui| {
-                let c = Ctx { theme: &theme, pal: &pal, agent: None, bubbles: true, cwd: Some(&repo), look: None, images: None };
+                let c = Ctx { theme: &theme, pal: &pal, agent: None, bubbles: true, cwd: Some(&repo), look: None, images: None, pose: crate::mascot::Pose::Idle, last: 0, time: 0.0 };
                 if let Some(a) = markdown_body(ui, &c, 0, text, &mut row) {
                     action = Some(a);
                 }

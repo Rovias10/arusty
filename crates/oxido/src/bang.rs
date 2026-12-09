@@ -228,7 +228,8 @@ mod tests {
     fn el_segundo_esc_usa_sigkill() {
         // La shell misma (y su `sleep`) ignoran SIGTERM.
         let run = spawn("exec sh -c \"trap '' TERM; sleep 30\"", false, Path::new("/tmp"), || {}).unwrap();
-        std::thread::sleep(Duration::from_millis(300));
+        // Con la máquina cargada, la shell tarda en poner su `trap`: antes, SIGTERM sí la mataría.
+        std::thread::sleep(Duration::from_millis(1000));
         run.kill();
         std::thread::sleep(Duration::from_millis(500));
         assert!(!run.done(), "SIGTERM no basta");

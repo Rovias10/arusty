@@ -94,6 +94,10 @@ pub struct ChatPane {
     /// Ficheros del proyecto para `@` (`attach::project_files`), leídos en un hilo la primera vez.
     files: Option<Vec<String>>,
     files_rx: Option<mpsc::Receiver<Vec<String>>>,
+    /// Cuándo acabó el último turno: la mascota celebra un rato (`mascot::DONE_FOR`).
+    ended_at: Option<std::time::Instant>,
+    /// Skin con que se pintó el último frame.
+    skin: crate::skins::Skin,
     /// Ventana de `/usage`, `/config` o `/mcp`, si está abierta.
     modal: Option<LocalModal>,
     /// Índice desde el que los ítems que llegan son la salida de una orden de la ventana: no se pintan en la lista.
@@ -237,6 +241,8 @@ impl ChatPane {
             runs: vec![],
             modal: None,
             silent_from: None,
+            ended_at: None,
+            skin: crate::skins::Skin::Moderno,
             files: None,
             files_rx: None,
             attachments: vec![],
@@ -325,6 +331,7 @@ impl ChatPane {
         // El último texto del turno pasa a respuesta (`conversation::close_turn`), como en la vista «Conversación».
         if ended {
             self.view.close_turn();
+            self.ended_at = Some(std::time::Instant::now());
         }
         // La salida de una orden de la ventana no se pinta en la lista: va a la ventana.
         if let Some(from) = self.silent_from {
@@ -881,6 +888,24 @@ impl ChatPane {
         let pal = crate::themes::palette(&theme);
         let (theme, pal) = (&theme, &pal);
         ui.painter().rect_filled(ui.max_rect(), 0.0, rgb(look.bg));
+        self.skin = look.skin;
+        let pose = crate::mascot::pose(self.state.busy, self.state.permission.is_some(), self.ended_at, std::time::Instant::now());
+        self.view.pose = pose;
+        // Las mascotas solo piden redibujar mientras se mueven; quietas, nada.
+        if pose != crate::mascot::Pose::Idle && matches!(look.skin, crate::skins::Skin::Retro | crate::skins::Skin::Pixel) {
+            ui.ctx().request_repaint_after(crate::mascot::FRAME);
+        }
+        if look.skin == crate::skins::Skin::Retro {
+            // Líneas de barrido cada 3 px, debajo de todo lo demás, y el marco del monitor.
+            let r = ui.max_rect();
+            let line = egui::Color32::from_rgba_unmultiplied(0x8d, 0xff, 0xb0, 10);
+            let mut y = r.top();
+            while y < r.bottom() {
+                ui.painter().hline(r.x_range(), y, Stroke::new(1.0, line));
+                y += 3.0;
+            }
+            ui.painter().rect_stroke(r.shrink(2.0), 14.0, Stroke::new(4.0, egui::Color32::from_rgb(0x1c, 0x2b, 0x20)), egui::StrokeKind::Inside);
+        }
         if look.mono {
             for font in ui.style_mut().text_styles.values_mut() {
                 font.family = egui::FontFamily::Monospace;
@@ -1000,6 +1025,13 @@ impl ChatPane {
         if has_focus && ui.input_mut(take_plain_enter) {
             self.send_input(out);
         }
+        // «Píxel»: antes de que exista la burbuja del turno, una línea con el muñeco andando y «PENSANDO…».
+        if self.skin == crate::skins::Skin::Pixel && self.state.busy && self.state.draft.is_empty() && self.state.permission.is_none() {
+            let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 9.0 * 2.0 + S2), egui::Sense::hover());
+            let t = ui.input(|i| i.time);
+            crate::mascot::paint_sprite(ui.painter(), rect.min, 2.0, crate::mascot::Pose::Thinking, t);
+            crate::pixel_font::paint(ui.painter(), rect.min + vec2(14.0 * 2.0 + S2, 2.0), "PENSANDO…", 2.0, pal.claude);
+        }
         self.take_pasted(ui, has_focus);
         self.attachments_row(ui, pal);
         let mut action = None;
@@ -1072,6 +1104,8 @@ impl ChatPane {
                 "auto" => ("modo auto".to_string(), pal.ok),
                 m => (format!("modo {m}"), pal.wait),
             };
+            // «Terminal de siempre»: como la línea de estado de la consola.
+            let label = if self.skin == crate::skins::Skin::Terminal { format!("» {label}") } else { label };
             if ui.add(egui::Button::new(RichText::new(label).size(SMALL).color(color)).small()).on_hover_text("Cambiar el modo de permisos (Shift+Tab)").clicked() {
                 self.set_mode(next_mode(&mode));
             }
@@ -1085,6 +1119,14 @@ impl ChatPane {
                 ui.label(small("cargando…"));
             } else if self.state.busy {
                 ui.label(RichText::new("trabajando…").size(SMALL).color(pal.claude));
+            }
+            // «Retro CRT»: la mascota a la derecha, en su sitio, sin tapar nada.
+            if self.skin == crate::skins::Skin::Retro {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let (rect, _) = ui.allocate_exact_size(Vec2::splat(28.0), egui::Sense::hover());
+                    let pose = crate::mascot::pose(self.state.busy, self.state.permission.is_some(), self.ended_at, std::time::Instant::now());
+                    crate::mascot::paint_sun(ui.painter(), rect.center(), 14.0, pose, ui.input(|i| i.time));
+                });
             }
         });
     }
