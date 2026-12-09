@@ -59,6 +59,8 @@ pub enum ChatAction {
     Interrupted,
     /// Una orden `/` de consola: el panel pasa a la consola de la misma sesión.
     ToConsole,
+    /// Uso del plan de la cuenta del chat, al día.
+    Usage(Vec<crate::usage::Limit>),
     /// Arrancó el proceso `claude` con este PID.
     Started(u32),
     /// El panel pasa a esta sesión (`/clear`).
@@ -330,6 +332,7 @@ impl ChatPane {
             Effect::ToConsole => out.push(ChatAction::ToConsole),
             Effect::SetModel(m) => self.set_model(&m),
             Effect::SetMode(m) => self.set_mode(&m),
+            Effect::Usage(limits) => out.push(ChatAction::Usage(limits)),
         }
     }
 

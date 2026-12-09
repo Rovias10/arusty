@@ -1397,6 +1397,12 @@ impl App {
                 ChatAction::Answered => {
                     self.live.on_key(&session, crate::live::LiveKey::Answer, crate::live::now_ms());
                 }
+                ChatAction::Usage(limits) => {
+                    let account = pane.account_number;
+                    if let Some(sb) = self.sidebar.as_mut() {
+                        sb.set_live_usage(account, limits);
+                    }
+                }
                 ChatAction::ToConsole => {
                     self.toggle_chat(id, false);
                     return self.redraw();

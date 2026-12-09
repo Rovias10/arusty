@@ -63,6 +63,9 @@ pub enum SidebarAction {
 }
 
 pub struct Sidebar {
+    /// Uso del plan que trajo el último turno de un chat, por número de cuenta de `cswap`: manda sobre el de
+    /// `cswap list`, que puede llegar viejo («dato viejo») o sin la sesión de 5 h.
+    live_usage: HashMap<u32, Vec<crate::usage::Limit>>,
     sessions: Vec<Session>,
     rx: mpsc::Receiver<Vec<Session>>,
     store: Option<Store>,
@@ -204,6 +207,7 @@ impl Sidebar {
             sessions_version: 0,
             usage: UsageData::default(),
             usage_rx,
+            live_usage: HashMap::new(),
             usage_ctl,
             default_account,
             usage_open,
@@ -263,6 +267,15 @@ impl Sidebar {
     }
 
     /// Guarda el texto de cada sesión. Devuelve si cambió algo, para no redibujar sin motivo.
+    /// Uso del plan que trajo un chat de la cuenta `account` (`None`: la global de Claude Code). Devuelve `false` si
+    /// aún no se conocen las cuentas y no se sabe cuál es la global.
+    pub fn set_live_usage(&mut self, account: Option<u32>, limits: Vec<crate::usage::Limit>) -> bool {
+        let number = account.or_else(|| self.usage.accounts.as_ref()?.iter().find(|a| a.active).map(|a| a.number));
+        let Some(n) = number else { return false };
+        self.live_usage.insert(n, limits);
+        true
+    }
+
     pub fn set_resources(&mut self, by_session: HashMap<String, String>) -> bool {
         let changed = self.resources != by_session;
         self.resources = by_session;
@@ -575,6 +588,14 @@ impl Sidebar {
 
     /// Una cuenta de `cswap`: nombre con su menú, plan, marcas y límites.
     fn account_ui(&mut self, ui: &mut egui::Ui, a: &crate::accounts::Account, now: SystemTime, pal: &Palette) -> Option<SidebarAction> {
+        let live;
+        let a = match self.live_usage.get(&a.number) {
+            Some(l) => {
+                live = crate::accounts::Account { limits: merge_limits(&a.limits, l), stale: false, ..a.clone() };
+                &live
+            }
+            None => a,
+        };
         let mut action = None;
         let for_new = self.default_account == Some(a.number) || (self.default_account.is_none() && a.active);
         ui.horizontal(|ui| {
@@ -1224,9 +1245,26 @@ pub fn new_session_id() -> String {
     std::fs::read_to_string("/proc/sys/kernel/random/uuid").map(|s| s.trim().to_string()).unwrap_or_default()
 }
 
+/// Los límites de `base` (de `cswap`) con los de `live` (los que trajo el último turno de un chat) en su lugar, por
+/// nombre. Un límite de `live` que no está en `base` se añade.
+fn merge_limits(base: &[crate::usage::Limit], live: &[crate::usage::Limit]) -> Vec<crate::usage::Limit> {
+    let mut out: Vec<_> = base.iter().map(|b| live.iter().find(|l| l.label == b.label).unwrap_or(b).clone()).collect();
+    out.extend(live.iter().filter(|l| !base.iter().any(|b| b.label == l.label)).cloned());
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn el_uso_del_chat_manda_sobre_el_de_cswap() {
+        let l = |label: &str, percent| crate::usage::Limit { label: label.into(), percent, resets_at: None };
+        let base = [l("Sesión (5 h)", 0.0), l("Semanal (7 días)", 5.0), l("Fable (7 días)", 0.0)];
+        let merged = merge_limits(&base, &[l("Sesión (5 h)", 4.0), l("Semanal (7 días)", 17.0)]);
+        assert_eq!(merged.iter().map(|x| x.percent).collect::<Vec<_>>(), [4.0, 17.0, 0.0], "los del chat sustituyen; el resto se queda");
+        assert_eq!(merge_limits(&[], &[l("Sesión (5 h)", 4.0)]).len(), 1, "sin datos de cswap, los del chat");
+    }
     use std::time::{Duration, SystemTime};
 
     fn session(title: &str, project: &str) -> Session {

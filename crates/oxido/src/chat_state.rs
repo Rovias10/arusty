@@ -31,6 +31,8 @@ pub enum Effect {
     SetModel(String),
     /// `/plan`: pasar al modo «plan».
     SetMode(String),
+    /// Uso del plan de la cuenta, al día (`rate_limit_event`).
+    Usage(Vec<crate::usage::Limit>),
 }
 
 /// El `input` de `AskUserQuestion` con `answers` (pregunta → etiqueta elegida o texto libre) añadido: así se contesta
@@ -168,6 +170,7 @@ impl ChatState {
                 out.push(Effect::ClearView);
             }
             Event::Mode(mode) => self.mode = mode,
+            Event::Usage(limits) => out.push(Effect::Usage(limits)),
             Event::Exited { stderr } => {
                 self.exited = Some(stderr);
                 (self.busy, self.permission) = (false, None);

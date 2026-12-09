@@ -96,6 +96,8 @@ pub enum Event {
     Reset,
     /// Cambió el modo de permisos (`system/status` con `permissionMode`).
     Mode(String),
+    /// Uso del plan de la cuenta (`rate_limit_event`): sesión de 5 h y semana, al día.
+    Usage(Vec<crate::usage::Limit>),
     /// Mensajes completos de la conversación. El texto parcial de `Delta` acumulado hasta aquí sobra.
     Items(Update),
     /// Un trozo del texto que el modelo está escribiendo.
@@ -141,6 +143,25 @@ impl Protocol {
             }),
             "system" if v["subtype"] == "status" => v["permissionMode"].as_str().map(|m| Event::Mode(m.to_string())),
             // La conversación empieza de cero: los índices de `Update::changed` también.
+            "rate_limit_event" => {
+                // Ventanas del plan: `five_hour` y `seven_day` (y las que añada Claude Code, con su nombre).
+                let windows = v["rate_limit_info"]["unifiedWindows"].as_object()?;
+                let order = |k: &str| match k {
+                    "five_hour" => (0, crate::usage::SESSION_5H.to_string()),
+                    "seven_day" => (1, crate::usage::WEEKLY.to_string()),
+                    other => (2, other.replace('_', " ")),
+                };
+                let mut limits: Vec<(u8, crate::usage::Limit)> = windows
+                    .iter()
+                    .map(|(k, w)| {
+                        let (rank, label) = order(k);
+                        let resets_at = w["resetsAt"].as_u64().map(|s| std::time::UNIX_EPOCH + Duration::from_secs(s));
+                        (rank, crate::usage::Limit { label, percent: (w["utilization"].as_f64().unwrap_or(0.0) * 100.0) as f32, resets_at })
+                    })
+                    .collect();
+                limits.sort_by_key(|(rank, _)| *rank);
+                (!limits.is_empty()).then(|| Event::Usage(limits.into_iter().map(|(_, l)| l).collect()))
+            }
             "conversation_reset" => {
                 self.reader = Reader::new(stats::Agent::Claude);
                 Some(Event::Reset)
@@ -452,6 +473,19 @@ mod tests {
         let Some(Event::Items(u)) = p.feed(&REPLAY.replace("u1", "u9")) else { panic!("se esperaba el mensaje") };
         assert!(u.changed.is_empty(), "un ítem de antes de /clear no cambia: {:?}", u.changed);
         assert_eq!(u.appended.len(), 1);
+    }
+
+    // Capturado el 2026-12-09 con Claude Code 2.1.337.
+    const RATE: &str = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":1796841600,"rateLimitType":"five_hour","unifiedWindows":{"five_hour":{"utilization":0.04,"resetsAt":1796841600,"status":"allowed"},"seven_day":{"utilization":0.17,"resetsAt":1797098400,"status":"allowed"}}},"session_id":"s1"}"#;
+
+    #[test]
+    fn el_uso_del_plan_llega_con_cada_turno() {
+        let mut p = Protocol::default();
+        let Some(Event::Usage(limits)) = p.feed(RATE) else { panic!("se esperaba el uso") };
+        assert_eq!(limits.len(), 2);
+        assert_eq!((limits[0].label.as_str(), limits[0].percent.round()), (crate::usage::SESSION_5H, 4.0));
+        assert_eq!((limits[1].label.as_str(), limits[1].percent.round()), (crate::usage::WEEKLY, 17.0));
+        assert_eq!(limits[0].resets_at, Some(std::time::UNIX_EPOCH + Duration::from_secs(1_796_841_600)));
     }
 
     #[test]
