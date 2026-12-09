@@ -1,3 +1,372 @@
-//! Panel de chat: la conversación con Claude sin consola. Provisional hasta la tarea 5 del plan del chat.
+//! Panel de chat: la conversación con Claude sin consola. La lógica está en `chat_state`; aquí se pinta con egui
+//! y se lleva el motor (`chat::Chat`), que arranca con el primer mensaje.
 
-pub struct ChatPane;
+use crate::accounts;
+use crate::chat::{self, Answer, Chat, Event, Permission};
+use crate::chat_state::{ChatState, Effect, Outgoing};
+use crate::config::Theme;
+use crate::conversation::{self, Reader, Update};
+use crate::conversation_view::{ConvAction, ConversationView};
+use crate::layout::PaneId;
+use crate::resources;
+use crate::themes::Palette;
+use crate::themes::scale::{RADIUS, S1, S2, S3, SMALL, TEXT};
+use crate::viewer::rgb;
+use egui::{Frame, Key, Label, Margin, Modifiers, RichText, ScrollArea, Stroke, TextEdit, Vec2};
+use std::path::PathBuf;
+use std::sync::{Arc, mpsc};
+
+/// Cómo lanzar `claude` para este chat. El argv se construye en cada arranque (`launch_argv`).
+#[derive(Clone, Debug)]
+pub struct Launch {
+    /// `claude`, o el de `OXIDO_CLAUDE` (pruebas).
+    pub program: String,
+    /// Cuenta de `cswap`; `None`: la global.
+    pub account: Option<u32>,
+    /// Lanzar en su scope de systemd (`resources::scoped`).
+    pub scope: bool,
+    pub cwd: PathBuf,
+}
+
+/// Programa y argumentos de un arranque. `fresh`: sesión nueva (`chat::new_args`); si no, `--resume`.
+pub fn launch_argv(l: &Launch, session: &str, fresh: bool) -> (String, Vec<String>) {
+    let args = if fresh { chat::new_args(session) } else { chat::args(Some(session)) };
+    let mut argv = accounts::claude_argv(l.account, &args.iter().map(String::as_str).collect::<Vec<_>>());
+    if l.account.is_none() {
+        argv[0] = l.program.clone();
+    }
+    let (program, args) = argv.split_first().map(|(p, a)| (p.clone(), a.to_vec())).unwrap_or_default();
+    if l.scope { resources::scoped(&program, &args) } else { (program, args) }
+}
+
+/// Lo que `App` tiene que saber de un chat.
+pub enum ChatAction {
+    /// Clic en la conversación (abrir Cambios, el mapa de agentes, una URL).
+    Conv(ConvAction),
+    /// Claude pide permiso.
+    Asked(Permission),
+    /// El usuario contestó el permiso.
+    Answered,
+    /// Arrancó el proceso `claude` con este PID.
+    Started(u32),
+    /// El panel pasa a esta sesión (`/clear`).
+    Linked(String),
+}
+
+pub struct ChatPane {
+    pub state: ChatState,
+    /// Aviso fijo sobre el cuadro de escribir (sesión que puede seguir abierta en otra parte).
+    pub notice: Option<String>,
+    engine: Option<Chat>,
+    /// Historial que se está leyendo; al llegar da el `Reader` con que arranca el motor.
+    history: Option<mpsc::Receiver<(Update, Reader)>>,
+    reader: Option<Reader>,
+    /// Mensajes que esperan a que arranque el motor.
+    outbox: Vec<Outgoing>,
+    view: ConversationView,
+    input: String,
+    /// Texto de «Qué hacer en su lugar» de la tarjeta de permiso.
+    deny: String,
+    launch: Launch,
+    /// La sesión aún no existe: el primer arranque usa `--session-id`.
+    fresh: bool,
+    wake: Arc<dyn Fn() + Send + Sync>,
+}
+
+pub fn input_id(pane: PaneId) -> egui::Id {
+    egui::Id::unique(("chat-escribir", pane))
+}
+
+impl ChatPane {
+    /// Lee el historial de `session` en un hilo; el proceso `claude` arranca al enviar el primer mensaje.
+    /// `fresh`: sesión nueva, sin transcript.
+    pub fn new(session: String, title: String, fresh: bool, launch: Launch, wake: impl Fn() + Send + Sync + 'static) -> ChatPane {
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(wake);
+        let w = wake.clone();
+        ChatPane {
+            history: Some(chat::load_history(session.clone(), move || w())),
+            view: ConversationView::detached(session.clone(), title),
+            state: ChatState::new(session),
+            notice: None,
+            engine: None,
+            reader: None,
+            outbox: vec![],
+            input: String::new(),
+            deny: String::new(),
+            launch,
+            fresh,
+            wake,
+        }
+    }
+
+    pub fn pid(&self) -> Option<u32> {
+        self.engine.as_ref().map(Chat::pid)
+    }
+
+    /// Corta el turno en curso. `false` si no había ninguno.
+    pub fn interrupt(&mut self) -> bool {
+        match self.engine.as_mut() {
+            Some(e) if self.state.busy => e.interrupt().is_ok(),
+            _ => false,
+        }
+    }
+
+    /// Aplica lo que llegó del historial y del motor.
+    pub fn poll(&mut self) -> Vec<ChatAction> {
+        let mut out = vec![];
+        if let Some(rx) = &self.history
+            && let Ok((update, reader)) = rx.try_recv()
+        {
+            self.history = None;
+            self.view.push(update);
+            self.reader = Some(reader);
+            if !self.outbox.is_empty() {
+                self.start(&mut out);
+            }
+        }
+        let mut effects = vec![];
+        while let Some(e) = self.engine.as_ref().and_then(|c| c.rx.try_recv().ok()) {
+            if matches!(e, Event::Exited { .. }) {
+                // El proceso ya salió: soltarlo solo cierra su entrada.
+                self.engine = None;
+            }
+            effects.extend(self.state.on_event(e));
+        }
+        for e in effects {
+            self.apply(e, &mut out);
+        }
+        out
+    }
+
+    fn apply(&mut self, e: Effect, out: &mut Vec<ChatAction>) {
+        match e {
+            Effect::Show(u) => self.view.push(u),
+            Effect::ClearView => self.view.clear(),
+            Effect::Linked(id) => {
+                self.view.set_session(id.clone());
+                out.push(ChatAction::Linked(id));
+            }
+            Effect::Asked(p) => out.push(ChatAction::Asked(p)),
+            Effect::Send(o) => self.deliver(o, out),
+            Effect::Draft => self.view.draft.clone_from(&self.state.draft),
+        }
+    }
+
+    fn deliver(&mut self, o: Outgoing, out: &mut Vec<ChatAction>) {
+        let Some(engine) = &self.engine else {
+            self.outbox.push(o);
+            self.start(out);
+            return;
+        };
+        let sent = match &o {
+            Outgoing::Text(t) => engine.send(t),
+            Outgoing::Blocks(b) => engine.send_blocks(b),
+        };
+        if let Err(e) = sent {
+            let effects = self.state.on_event(Event::Exited { stderr: e.to_string() });
+            self.engine = None;
+            for e in effects {
+                self.apply(e, out);
+            }
+        }
+    }
+
+    /// Arranca el motor con el `Reader` del historial y le pasa lo que espera en `outbox`. Sin `Reader` (el proceso
+    /// anterior salió y se llevó el suyo), vuelve a leer el historial y arranca al llegar.
+    fn start(&mut self, out: &mut Vec<ChatAction>) {
+        if self.engine.is_some() || self.history.is_some() {
+            return;
+        }
+        let Some(reader) = self.reader.take() else {
+            self.view.clear();
+            let w = self.wake.clone();
+            self.history = Some(chat::load_history(self.state.session.clone(), move || w()));
+            return;
+        };
+        let (program, argv) = launch_argv(&self.launch, &self.state.session, self.fresh);
+        let w = self.wake.clone();
+        match Chat::spawn(&program, &argv, &self.launch.cwd, reader, move || w()) {
+            Ok(engine) => {
+                self.fresh = false;
+                self.notice = None;
+                out.push(ChatAction::Started(engine.pid()));
+                self.engine = Some(engine);
+                for o in std::mem::take(&mut self.outbox) {
+                    self.deliver(o, out);
+                }
+            }
+            Err(e) => {
+                self.outbox.clear();
+                let effects = self.state.on_event(Event::Exited { stderr: format!("No se pudo lanzar {program}: {e}") });
+                for e in effects {
+                    self.apply(e, out);
+                }
+            }
+        }
+    }
+
+    fn send_input(&mut self, out: &mut Vec<ChatAction>) {
+        let text = std::mem::take(&mut self.input);
+        if let Some(e) = self.state.submit(&text) {
+            self.apply(e, out);
+        } else if text.trim().is_empty() {
+            self.input = text;
+        }
+    }
+
+    fn answer(&mut self, answer: Answer, out: &mut Vec<ChatAction>) {
+        let Some(id) = self.state.answered() else { return };
+        if let Some(e) = &self.engine {
+            let _ = e.answer(&id, &answer);
+        }
+        self.deny.clear();
+        out.push(ChatAction::Answered);
+    }
+
+    /// Pinta el panel. `focused`: es el panel con foco (el cuadro de escribir toma el teclado).
+    pub fn ui(&mut self, ui: &mut egui::Ui, pane: PaneId, theme: &Theme, pal: &Palette, focused: bool) -> Vec<ChatAction> {
+        let mut out = vec![];
+        let max_input = ui.available_height() / 3.0;
+        egui::Panel::bottom(("chat-abajo", pane))
+            .resizable(false)
+            .frame(Frame::NONE.inner_margin(Margin::symmetric(S3 as i8, S2 as i8)))
+            .show(ui, |ui| self.composer(ui, pane, theme, pal, focused, max_input, &mut out));
+        egui::CentralPanel::default().frame(Frame::NONE.inner_margin(Margin::symmetric(S3 as i8, S2 as i8))).show(ui, |ui| {
+            self.view.bubbles = true;
+            if let Some(a) = self.view.ui(ui, theme, pal, Vec2::ZERO) {
+                out.push(ChatAction::Conv(a));
+            }
+        });
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn composer(&mut self, ui: &mut egui::Ui, pane: PaneId, theme: &Theme, pal: &Palette, focused: bool, max_input: f32, out: &mut Vec<ChatAction>) {
+        let fg = rgb(theme.foreground);
+        if let Some(stderr) = &self.state.exited {
+            let tail: String = stderr.lines().rev().take(6).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
+            Frame::NONE.stroke(Stroke::new(1.0, pal.alert)).corner_radius(RADIUS).inner_margin(S2 as i8).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.label(RichText::new("Claude se ha cerrado. Escribe para reanudar la sesión.").color(pal.alert).size(TEXT));
+                if !tail.trim().is_empty() {
+                    ui.label(RichText::new(tail).monospace().size(SMALL).color(pal.weak));
+                }
+            });
+            ui.add_space(S1);
+        }
+        if let Some(n) = &self.notice {
+            ui.label(RichText::new(n.as_str()).size(SMALL).color(pal.wait));
+            ui.add_space(S1);
+        }
+        if let Some(p) = self.state.permission.clone() {
+            self.permission_card(ui, &p, pal, out);
+            ui.add_space(S1);
+        }
+        for q in &self.state.queue {
+            let text = match q {
+                Outgoing::Text(t) => t.as_str(),
+                Outgoing::Blocks(_) => "[adjuntos]",
+            };
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("en cola").size(SMALL).color(pal.wait));
+                ui.add(Label::new(RichText::new(text).size(SMALL).color(pal.weak)).truncate());
+            });
+        }
+        let id = input_id(pane);
+        let has_focus = ui.memory(|m| m.has_focus(id));
+        // Enter envía y Shift+Enter salta de línea: Enter se quita de la entrada antes de que lo vea el campo.
+        if has_focus && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
+            self.send_input(out);
+        }
+        let edit = Frame::NONE.fill(pal.bar_bg).stroke(Stroke::new(1.0, if has_focus { pal.claude } else { pal.border })).corner_radius(RADIUS).inner_margin(S2 as i8).show(ui, |ui| {
+            ScrollArea::vertical().id_salt(("chat-campo", pane)).max_height(max_input).stick_to_bottom(true).show(ui, |ui| {
+                ui.add(
+                    TextEdit::multiline(&mut self.input)
+                        .id(id)
+                        .frame(Frame::NONE)
+                        .desired_rows(1)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("Escribe a Claude · Enter envía · Shift+Enter, otra línea")
+                        .text_color(fg),
+                )
+            })
+            .inner
+        });
+        let resp = edit.inner;
+        if focused && !has_focus && ui.memory(|m| m.focused().is_none()) {
+            resp.request_focus();
+        } else if !focused && has_focus {
+            ui.memory_mut(|m| m.surrender_focus(id));
+        }
+        ui.add_space(S1);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = S2;
+            let small = |t: &str| RichText::new(t).size(SMALL).color(pal.weak);
+            if !self.state.model.is_empty() {
+                ui.label(small(&self.state.model));
+            }
+            if !self.state.mode.is_empty() {
+                ui.label(small(&format!("modo {}", self.state.mode)));
+            }
+            if self.history.is_some() {
+                ui.label(small("cargando…"));
+            } else if self.state.busy {
+                ui.label(RichText::new("trabajando… · Esc interrumpe").size(SMALL).color(pal.claude));
+            }
+        });
+    }
+
+    fn permission_card(&mut self, ui: &mut egui::Ui, p: &Permission, pal: &Palette, out: &mut Vec<ChatAction>) {
+        Frame::NONE.stroke(Stroke::new(1.0, pal.wait)).corner_radius(RADIUS).inner_margin(S2 as i8).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.label(RichText::new(format!("Claude pide permiso: {}", p.tool)).strong().size(TEXT).color(pal.wait));
+            let summary = conversation::summary(&p.tool, &p.input);
+            if !summary.is_empty() {
+                ui.add(Label::new(RichText::new(summary).monospace().size(SMALL)).wrap());
+            }
+            if let Some(d) = &p.description {
+                ui.add(Label::new(RichText::new(d.as_str()).size(SMALL).color(pal.weak)).wrap());
+            }
+            ui.add_space(S1);
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Permitir").clicked() {
+                    self.answer(Answer::Allow { input: p.input.clone(), permissions: None }, out);
+                }
+                let always = p.suggestions.as_array().is_some_and(|a| !a.is_empty());
+                if always && ui.button("Permitir siempre en esta sesión").clicked() {
+                    self.answer(Answer::Allow { input: p.input.clone(), permissions: Some(p.suggestions.clone()) }, out);
+                }
+                if ui.button("Denegar").clicked() {
+                    let message = if self.deny.trim().is_empty() { "El usuario lo ha denegado".to_string() } else { self.deny.clone() };
+                    self.answer(Answer::Deny { message }, out);
+                }
+            });
+            ui.add(TextEdit::singleline(&mut self.deny).hint_text("Qué hacer en su lugar (al denegar)").desired_width(f32::INFINITY));
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn launch(account: Option<u32>, scope: bool) -> Launch {
+        Launch { program: "claude-falso".into(), account, scope, cwd: "/tmp".into() }
+    }
+
+    #[test]
+    fn argv_de_cada_arranque() {
+        let (p, a) = launch_argv(&launch(None, false), "s1", true);
+        assert_eq!(p, "claude-falso");
+        assert!(a.windows(2).any(|w| w == ["--session-id", "s1"]));
+        let (p, a) = launch_argv(&launch(None, false), "s1", false);
+        assert_eq!(p, "claude-falso");
+        assert!(a.ends_with(&["--resume".to_string(), "s1".to_string()]));
+        let (p, a) = launch_argv(&launch(Some(2), false), "s1", false);
+        assert_eq!(p, "cswap");
+        assert_eq!(&a[..3], ["run", "2", "--"]);
+        let (p, a) = launch_argv(&launch(None, true), "s1", false);
+        assert_eq!(p, "systemd-run");
+        assert!(a.iter().any(|x| x == "claude-falso"));
+    }
+}

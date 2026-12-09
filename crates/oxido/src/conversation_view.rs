@@ -52,6 +52,8 @@ pub struct ConversationView {
     pub draft: String,
     /// Alto de `draft` en el último frame que se pintó.
     draft_h: f32,
+    /// Mensajes del usuario en burbuja a la derecha (chat, skin «Óxido moderno»).
+    pub bubbles: bool,
     items: Vec<Item>,
     rows: Vec<Row>,
     /// Dónde empieza cada fila (n + 1 valores); se recalcula con `dirty`.
@@ -135,6 +137,7 @@ impl ConversationView {
             feed: None,
             draft: String::new(),
             draft_h: 0.0,
+            bubbles: false,
             items: vec![],
             rows: vec![],
             offsets: vec![0.0],
@@ -151,12 +154,12 @@ impl ConversationView {
         &self.session
     }
 
-    #[allow(dead_code)] // lo usa el chat (tarea 5)
+    #[allow(dead_code)] // lo usa el chat (tarea 6)
     pub fn set_session(&mut self, session: String) {
         self.session = session;
     }
 
-    #[allow(dead_code)] // lo usa el chat (tarea 5)
+    #[cfg(test)]
     pub fn items(&self) -> &[Item] {
         &self.items
     }
@@ -196,7 +199,6 @@ impl ConversationView {
     }
 
     /// Vacía la conversación (`/clear` en el chat).
-    #[allow(dead_code)] // lo usa el chat (tarea 5)
     pub fn clear(&mut self) {
         self.items.clear();
         self.rows.clear();
@@ -248,7 +250,7 @@ impl ConversationView {
         }
         let mut action = None;
         let mut remeasured = false;
-        let agent = self.agent;
+        let (agent, bubbles) = (self.agent, self.bubbles);
         let Self { items, rows, offsets, open, draft, draft_h, .. } = self;
         let out = area.show_viewport(ui, |ui, viewport| {
             if keys != Vec2::ZERO {
@@ -259,7 +261,7 @@ impl ConversationView {
             ui.add_space(offsets[range.start]);
             for i in range.clone() {
                 let top = ui.cursor().min.y;
-                let ctx = Ctx { theme, pal, agent };
+                let ctx = Ctx { theme, pal, agent, bubbles };
                 if let Some(a) = paint_row(ui, &ctx, i, &items[i], &mut rows[i], open) {
                     action = Some(a);
                 }
@@ -275,7 +277,7 @@ impl ConversationView {
                 *draft_h = 0.0;
             } else if range.end == items.len() {
                 let top = ui.cursor().min.y;
-                paint_draft(ui, &Ctx { theme, pal, agent }, draft);
+                paint_draft(ui, &Ctx { theme, pal, agent, bubbles }, draft);
                 *draft_h = ui.cursor().min.y - top;
             } else {
                 ui.add_space(*draft_h);
@@ -317,6 +319,7 @@ struct Ctx<'a> {
     theme: &'a Theme,
     pal: &'a Palette,
     agent: Option<stats::Agent>,
+    bubbles: bool,
 }
 
 /// Cuerpo en Markdown de un `User` o un `Reply`; se parsea la primera vez.
@@ -353,6 +356,26 @@ fn paint_row(ui: &mut egui::Ui, ctx: &Ctx, i: usize, item: &Item, row: &mut Row,
     let fg = ctx.theme.foreground;
     let pal = ctx.pal;
     match item {
+        Item::User { text, at_ms } if ctx.bubbles => {
+            // Burbuja a la derecha, como mucho el 80 % del ancho; el fondo, el magenta del tema sobre el fondo.
+            let fill = rgb(mix(ctx.theme.background, ctx.theme.ansi[5], 0.22));
+            let max = ui.available_width() * 0.8;
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                ui.set_max_width(max);
+                Frame::NONE.fill(fill).corner_radius(RADIUS * 2.0).inner_margin(S2 as i8).show(ui, |ui| {
+                    ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                        let at = clock(*at_ms);
+                        if !at.is_empty() {
+                            ui.add(Label::new(RichText::new(at).size(SMALL).color(pal.weak)).selectable(false));
+                        }
+                        markdown_body(ui, ctx, i, text, row)
+                    })
+                    .inner
+                })
+                .inner
+            })
+            .inner
+        }
         Item::User { text, at_ms } => {
             let r = Frame::NONE.fill(pal.bar_bg).corner_radius(RADIUS).inner_margin(S2 as i8).show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
