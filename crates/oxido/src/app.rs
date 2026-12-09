@@ -1385,6 +1385,9 @@ impl App {
                 ChatAction::Answered => {
                     self.live.on_key(&session, crate::live::LiveKey::Answer, crate::live::now_ms());
                 }
+                ChatAction::Interrupted => {
+                    self.live.on_key(&session, crate::live::LiveKey::Interrupt, crate::live::now_ms());
+                }
                 // El permiso llega por el protocolo, no por un hook: se aplica como el hook `PermissionRequest`, así
                 // salen el estado «permiso», la notificación y `Ctrl+Shift+Espacio`.
                 ChatAction::Asked(p) => {

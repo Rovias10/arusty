@@ -53,6 +53,8 @@ pub enum ChatAction {
     Asked(Permission),
     /// El usuario contestó el permiso.
     Answered,
+    /// El usuario cortó el turno con el botón «Detener».
+    Interrupted,
     /// Arrancó el proceso `claude` con este PID.
     Started(u32),
     /// El panel pasa a esta sesión (`/clear`).
@@ -135,6 +137,7 @@ impl ChatPane {
         {
             self.history = None;
             self.fresh = update.agent.is_none();
+            self.state.remember(&update);
             self.view.push(update);
             self.reader = Some(reader);
             if !self.outbox.is_empty() {
@@ -157,6 +160,7 @@ impl ChatPane {
         if ended {
             self.view.close_turn();
         }
+        self.view.pending.clone_from(&self.state.pending);
         out
     }
 
@@ -241,6 +245,7 @@ impl ChatPane {
         if let Some(e) = self.state.submit(text) {
             self.apply(e, &mut out);
         }
+        self.view.pending.clone_from(&self.state.pending);
         out
     }
 
@@ -304,6 +309,21 @@ impl ChatPane {
         }
         let id = input_id(pane);
         let has_focus = ui.memory(|m| m.has_focus(id));
+        // ↑ y ↓ recuperan los mensajes anteriores con el cuadro vacío o con uno ya recuperado; si no, mueven el cursor.
+        for (key, up) in [(Key::ArrowUp, true), (Key::ArrowDown, false)] {
+            if !has_focus || !ui.input(|i| i.key_pressed(key) && i.modifiers.is_none()) {
+                continue;
+            }
+            let recalled = if up { self.state.history_prev(&self.input) } else { self.state.history_next(&self.input) };
+            if let Some(text) = recalled {
+                ui.input_mut(|i| i.consume_key(Modifiers::NONE, key));
+                let end = text.chars().count();
+                self.input = text;
+                let mut st = egui::text_edit::TextEditState::load(ui.ctx(), id).unwrap_or_default();
+                st.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(end))));
+                st.store(ui.ctx(), id);
+            }
+        }
         // Enter envía y Shift+Enter salta de línea: Enter se quita de la entrada antes de que lo vea el campo.
         if has_focus && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
             self.send_input(out);
@@ -343,7 +363,10 @@ impl ChatPane {
             if self.history.is_some() {
                 ui.label(small("cargando…"));
             } else if self.state.busy {
-                ui.label(RichText::new("trabajando… · Esc interrumpe").size(SMALL).color(pal.claude));
+                ui.label(RichText::new("trabajando…").size(SMALL).color(pal.claude));
+                if ui.small_button("Detener").on_hover_text("Corta la respuesta (Esc)").clicked() && self.interrupt() {
+                    out.push(ChatAction::Interrupted);
+                }
             }
         });
     }

@@ -43,6 +43,11 @@ pub struct ChatState {
     pub draft: String,
     /// El proceso salió: el final de su stderr.
     pub exited: Option<String>,
+    /// Mensajes enviados que Claude aún no ha devuelto: se pintan al momento, al final de la lista.
+    pub pending: Vec<String>,
+    /// Mensajes del usuario de la sesión, para recuperarlos con ↑ y ↓; `hist_pos` es el que está en el cuadro.
+    history: Vec<String>,
+    hist_pos: Option<usize>,
 }
 
 impl ChatState {
@@ -61,6 +66,14 @@ impl ChatState {
                 (self.model, self.mode, self.commands) = (model, mode, commands);
             }
             Event::Items(u) => {
+                self.remember(&u);
+                for item in &u.appended {
+                    if let crate::conversation::Item::User { text, .. } = item
+                        && let Some(i) = self.pending.iter().position(|p| p.trim() == text.trim())
+                    {
+                        self.pending.remove(i);
+                    }
+                }
                 out.push(Effect::Show(u));
                 self.clear_draft(&mut out);
             }
@@ -75,17 +88,22 @@ impl ChatState {
             Event::TurnEnd { .. } => {
                 // Un permiso pendiente se pierde con el turno (Esc): su petición ya no existe.
                 (self.busy, self.permission) = (false, None);
+                self.pending.clear();
                 self.clear_draft(&mut out);
                 if !self.queue.is_empty() {
                     let next = self.queue.remove(0);
                     out.push(self.send(next));
                 }
             }
-            Event::Reset => out.push(Effect::ClearView),
+            Event::Reset => {
+                self.pending.clear();
+                out.push(Effect::ClearView);
+            }
             Event::Mode(mode) => self.mode = mode,
             Event::Exited { stderr } => {
                 self.exited = Some(stderr);
                 (self.busy, self.permission) = (false, None);
+                self.pending.clear();
                 self.clear_draft(&mut out);
             }
             Event::Control { .. } | Event::Unsupported(_) => {}
@@ -102,7 +120,45 @@ impl ChatState {
 
     fn send(&mut self, o: Outgoing) -> Effect {
         (self.busy, self.exited) = (true, None);
+        if let Outgoing::Text(t) = &o {
+            self.pending.push(t.clone());
+        }
         Effect::Send(o)
+    }
+
+    /// Guarda los mensajes del usuario de `u` (historial al abrir o los que devuelve Claude) para ↑ y ↓.
+    pub fn remember(&mut self, u: &Update) {
+        for item in &u.appended {
+            if let crate::conversation::Item::User { text, .. } = item
+                && self.history.last() != Some(text)
+            {
+                self.history.push(text.clone());
+            }
+        }
+    }
+
+    /// ↑ en el cuadro de escribir: el mensaje anterior. Solo con el cuadro vacío o con un mensaje ya recuperado
+    /// sin tocar: nunca pisa lo que el usuario está escribiendo.
+    pub fn history_prev(&mut self, current: &str) -> Option<String> {
+        let pos = match self.hist_pos {
+            Some(p) if self.history.get(p).map(String::as_str) == Some(current) => p.checked_sub(1)?,
+            None if current.is_empty() => self.history.len().checked_sub(1)?,
+            _ => return None,
+        };
+        self.hist_pos = Some(pos);
+        Some(self.history[pos].clone())
+    }
+
+    /// ↓: el mensaje siguiente; pasado el último, el cuadro vuelve a quedar vacío.
+    pub fn history_next(&mut self, current: &str) -> Option<String> {
+        let p = self.hist_pos.filter(|&p| self.history.get(p).map(String::as_str) == Some(current))?;
+        if p + 1 < self.history.len() {
+            self.hist_pos = Some(p + 1);
+            Some(self.history[p + 1].clone())
+        } else {
+            self.hist_pos = None;
+            Some(String::new())
+        }
     }
 
     /// Texto del cuadro de escribir. Vacío o solo espacios: nada. Libre: `Send`. Trabajando: a la cola.
@@ -111,6 +167,7 @@ impl ChatState {
         if text.trim().is_empty() {
             return None;
         }
+        self.hist_pos = None;
         self.queue.push(Outgoing::Text(text.to_string()));
         if self.busy {
             return None;
@@ -213,6 +270,46 @@ mod tests {
         s.on_event(Event::Permission(perm()));
         s.on_event(turn_end(true));
         assert!(s.permission.is_none(), "tras Esc la tarjeta no puede seguir");
+    }
+
+    fn user_items(texts: &[&str]) -> Event {
+        Event::Items(Update { appended: texts.iter().map(|t| Item::User { text: t.to_string(), at_ms: 0 }).collect(), ..Default::default() })
+    }
+
+    #[test]
+    fn el_mensaje_enviado_sale_al_momento() {
+        let mut s = ChatState::new("s".into());
+        s.submit("hola");
+        assert_eq!(s.pending, ["hola"], "se pinta antes de que Claude lo devuelva");
+        s.submit("otro");
+        assert_eq!(s.pending, ["hola"], "el de la cola aún no se ha enviado");
+        s.on_event(user_items(&["hola"]));
+        assert!(s.pending.is_empty(), "al volver de Claude ya está en la lista");
+        s.on_event(turn_end(false));
+        assert_eq!(s.pending, ["otro"]);
+        s.on_event(Event::Exited { stderr: String::new() });
+        assert!(s.pending.is_empty());
+    }
+
+    #[test]
+    fn flechas_recuperan_mensajes_anteriores() {
+        let mut s = ChatState::new("s".into());
+        s.on_event(user_items(&["uno", "dos"]));
+        assert_eq!(s.history_prev(""), Some("dos".to_string()));
+        assert_eq!(s.history_prev("dos"), Some("uno".to_string()));
+        assert_eq!(s.history_prev("uno"), None, "no hay más antiguos");
+        assert_eq!(s.history_next("uno"), Some("dos".to_string()));
+        assert_eq!(s.history_next("dos"), Some(String::new()), "pasado el último, el cuadro vuelve a estar vacío");
+        assert_eq!(s.history_prev("escribiendo algo"), None, "con texto propio en el cuadro, ↑ no lo pisa");
+    }
+
+    #[test]
+    fn un_mensaje_repetido_no_se_duplica_en_el_historial() {
+        let mut s = ChatState::new("s".into());
+        s.remember(&Update { appended: vec![Item::User { text: "a".into(), at_ms: 0 }], ..Default::default() });
+        s.on_event(user_items(&["a"]));
+        assert_eq!(s.history_prev(""), Some("a".to_string()));
+        assert_eq!(s.history_prev("a"), None);
     }
 
     #[test]

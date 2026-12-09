@@ -50,7 +50,9 @@ pub struct ConversationView {
     feed: Option<Feed>,
     /// Texto que el modelo está escribiendo (chat). Se pinta tras el último ítem si no está vacío.
     pub draft: String,
-    /// Alto de `draft` en el último frame que se pintó.
+    /// Mensajes del usuario enviados que Claude aún no ha devuelto (chat): se pintan tras los ítems.
+    pub pending: Vec<String>,
+    /// Alto de `pending` y `draft` en el último frame que se pintó.
     draft_h: f32,
     /// Mensajes del usuario en burbuja a la derecha (chat, skin «Óxido moderno»).
     pub bubbles: bool,
@@ -136,6 +138,7 @@ impl ConversationView {
             found: false,
             feed: None,
             draft: String::new(),
+            pending: vec![],
             draft_h: 0.0,
             bubbles: false,
             items: vec![],
@@ -233,7 +236,7 @@ impl ConversationView {
             }
             self.dirty = true;
         }
-        if self.items.is_empty() && self.draft.is_empty() {
+        if self.items.is_empty() && self.draft.is_empty() && self.pending.is_empty() {
             ui.weak(match (self.loaded, self.found, self.feed.is_none()) {
                 (false, ..) => "Cargando…",
                 (true, _, true) => "Escribe un mensaje para empezar",
@@ -250,7 +253,7 @@ impl ConversationView {
         let mut action = None;
         let mut remeasured = false;
         let (agent, bubbles) = (self.agent, self.bubbles);
-        let Self { items, rows, offsets, open, draft, draft_h, .. } = self;
+        let Self { items, rows, offsets, open, draft, pending, draft_h, .. } = self;
         let out = area.show_viewport(ui, |ui, viewport| {
             if keys != Vec2::ZERO {
                 ui.scroll_with_delta_animation(keys, egui::style::ScrollAnimation::none());
@@ -271,12 +274,19 @@ impl ConversationView {
                 rows[i].measured = true;
             }
             ui.add_space(offsets[offsets.len() - 1] - offsets[range.end]);
-            // El texto en curso va al final y se pinta solo si el final se ve; si no, ocupa su último alto.
-            if draft.is_empty() {
+            // Los mensajes por confirmar y el texto en curso van al final y se pintan solo si el final se ve; si no,
+            // ocupan su último alto.
+            if draft.is_empty() && pending.is_empty() {
                 *draft_h = 0.0;
             } else if range.end == items.len() {
                 let top = ui.cursor().min.y;
-                paint_draft(ui, &Ctx { theme, pal, agent, bubbles }, draft);
+                let ctx = Ctx { theme, pal, agent, bubbles };
+                for text in pending.iter() {
+                    paint_pending(ui, &ctx, text);
+                }
+                if !draft.is_empty() {
+                    paint_draft(ui, &ctx, draft);
+                }
                 *draft_h = ui.cursor().min.y - top;
             } else {
                 ui.add_space(*draft_h);
@@ -333,6 +343,23 @@ fn markdown_body(ui: &mut egui::Ui, ctx: &Ctx, i: usize, text: &str, row: &mut R
         ui.add_space(S1);
     }
     link.filter(|u| u.starts_with("http://") || u.starts_with("https://")).map(ConvAction::OpenUrl)
+}
+
+/// Mensaje del usuario ya enviado que Claude aún no ha devuelto: burbuja como la de `User`, sin Markdown y con
+/// «enviando…».
+fn paint_pending(ui: &mut egui::Ui, ctx: &Ctx, text: &str) {
+    let fill = rgb(mix(ctx.theme.background, ctx.theme.ansi[5], 0.22));
+    let max = ui.available_width() * 0.8;
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+        ui.set_max_width(max);
+        Frame::NONE.fill(fill).corner_radius(RADIUS * 2.0).inner_margin(S2 as i8).show(ui, |ui| {
+            ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                ui.add(Label::new(RichText::new("enviando…").size(SMALL).color(ctx.pal.weak)).selectable(false));
+                ui.add(Label::new(RichText::new(text).size(TEXT).color(rgb(ctx.theme.foreground))).wrap());
+            });
+        });
+    });
+    ui.add_space(S2);
 }
 
 /// Texto que el modelo está escribiendo: como un `Reply`, sin Markdown (se parsea cuando llega entero).
