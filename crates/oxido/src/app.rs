@@ -1411,8 +1411,18 @@ impl App {
                 }
                 ChatAction::Conv(ConvAction::AgentMap) => self.open_agent_map(session),
                 ChatAction::Conv(ConvAction::OpenUrl(url)) => links::open(links::Target::Url(url), None),
-                ChatAction::Conv(ConvAction::ShowInFolder(path)) => links::show_in_folder(path),
-                ChatAction::Conv(ConvAction::OpenFile(path, line)) => self.open_viewer(path, line),
+                ChatAction::Conv(ConvAction::ShowInFolder(path)) => {
+                    if std::env::var_os("OXIDO_DEBUG_LIVE").is_some() {
+                        eprintln!("chat: abrir la carpeta de {}", path.display());
+                    }
+                    links::show_in_folder(path)
+                }
+                ChatAction::Conv(ConvAction::OpenFile(path, line)) => {
+                    if std::env::var_os("OXIDO_DEBUG_LIVE").is_some() {
+                        eprintln!("chat: abrir en el visor {}", path.display());
+                    }
+                    self.open_viewer(path, line)
+                }
             }
         }
         self.redraw();

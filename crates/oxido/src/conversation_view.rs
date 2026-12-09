@@ -472,7 +472,13 @@ fn markdown_body(ui: &mut egui::Ui, ctx: &Ctx, i: usize, text: &str, row: &mut R
         }
         ui.add_space(if code { S2 } else { S1 });
     }
-    link_action(&link?, ui.input(|i| i.modifiers.shift))
+    let link = link?;
+    let shift = ui.input(|i| i.modifiers.shift);
+    // Diagnóstico (`OXIDO_DEBUG_LIVE`, lo pone `scripts/probar.sh`): qué enlace y si llegó el Shift.
+    if std::env::var_os("OXIDO_DEBUG_LIVE").is_some() {
+        eprintln!("chat: clic en el enlace {link:?} con shift={shift}");
+    }
+    link_action(&link, shift)
 }
 
 /// Qué hace un clic en un enlace de un mensaje. Las URLs `http(s)` van al navegador. Lo demás solo se acepta como
@@ -914,6 +920,41 @@ mod tests {
         });
         out.textures_delta.clear();
         v.scroll_top
+    }
+
+    /// Clic en (`x`, `y`) con `modifiers` sobre un mensaje que es solo `text`, en un egui sin ventana. Devuelve la
+    /// acción del frame en que se suelta el botón.
+    fn click_message(text: &str, modifiers: egui::Modifiers) -> Option<ConvAction> {
+        let ctx = egui::Context::default();
+        let theme = Theme::default();
+        let pal = crate::themes::palette(&theme);
+        let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut row = new_row(&Item::Reply { text: text.into(), at_ms: 0 }, 400.0);
+        let pos = egui::pos2(6.0, 8.0);
+        let press = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers };
+        let mut action = None;
+        for events in [vec![egui::Event::ModifiersChanged(modifiers), egui::Event::PointerMoved(pos)], vec![press(true)], vec![press(false)], vec![]] {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 300.0))),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                let c = Ctx { theme: &theme, pal: &pal, agent: None, bubbles: true, cwd: Some(&repo) };
+                if let Some(a) = markdown_body(ui, &c, 0, text, &mut row) {
+                    action = Some(a);
+                }
+            });
+            out.textures_delta.clear();
+        }
+        action
+    }
+
+    #[test]
+    fn shift_clic_en_una_ruta_abre_su_carpeta() {
+        let text = "crates/oxido/Cargo.toml";
+        assert!(matches!(click_message(text, egui::Modifiers::NONE), Some(ConvAction::OpenFile(..))), "clic: el visor");
+        assert!(matches!(click_message(text, egui::Modifiers::SHIFT), Some(ConvAction::ShowInFolder(_))), "Shift+clic: su carpeta");
     }
 
     #[test]
