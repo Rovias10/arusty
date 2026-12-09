@@ -17,6 +17,13 @@ while IFS= read -r line; do
     n=$((n + 1))
     printf '{"type":"system","subtype":"init","session_id":"%s","model":"falso","permissionMode":"auto","slash_commands":["compact","clear"]}\n' "$session"
     printf '{"type":"user","message":{"role":"user","content":"mensaje %s"},"session_id":"%s","parent_tool_use_id":null,"isReplay":true,"uuid":"u%s","timestamp":"2026-12-09T10:00:00.000Z"}\n' "$n" "$session" "$n"
+    # Con «pregunta» en el mensaje, hace una pregunta (AskUserQuestion) y espera la respuesta.
+    case "$line" in *pregunta*)
+        printf '{"type":"control_request","request_id":"q%s","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","input":{"questions":[{"question":"¿Qué tema usamos?","header":"Tema","multiSelect":false,"options":[{"label":"Claro","description":"Fondo blanco","preview":"**Claro**: texto `negro` sobre blanco"},{"label":"Oscuro","description":"Fondo negro"}]}]},"permission_suggestions":[],"tool_use_id":"q%s"}}\n' "$n" "$n"
+        while IFS= read -r answer; do
+            case "$answer" in *control_response*) break ;; esac
+        done ;;
+    esac
     # Con «permiso» en el mensaje, pide permiso para Write y espera la respuesta antes de seguir.
     case "$line" in *permiso*)
         printf '{"type":"control_request","request_id":"p%s","request":{"subtype":"can_use_tool","tool_name":"Write","input":{"file_path":"/tmp/prueba.txt","content":"x"},"description":"Crear prueba.txt","permission_suggestions":[{"type":"setMode","mode":"acceptEdits","destination":"session"}],"tool_use_id":"t%s"}}\n' "$n" "$n"

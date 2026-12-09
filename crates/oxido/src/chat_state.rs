@@ -28,6 +28,15 @@ pub enum Effect {
     Draft,
 }
 
+/// El `input` de `AskUserQuestion` con `answers` (pregunta → etiqueta elegida o texto libre) añadido: así se contesta
+/// el permiso con `Answer::Allow`.
+pub fn question_answer(input: &serde_json::Value, picks: &[(String, String)]) -> serde_json::Value {
+    let mut out = input.clone();
+    let answers: serde_json::Map<String, serde_json::Value> = picks.iter().map(|(q, a)| (q.clone(), a.clone().into())).collect();
+    out["answers"] = answers.into();
+    out
+}
+
 /// Modos de permisos en el orden en que los recorre `Shift+Tab`.
 pub const MODES: [&str; 4] = ["auto", "default", "acceptEdits", "plan"];
 
@@ -184,6 +193,13 @@ impl ChatState {
         Some(self.send(next))
     }
 
+    /// Quita de la cola el mensaje `index` (✕ en la cola). Un índice que no existe no hace nada.
+    pub fn unqueue(&mut self, index: usize) {
+        if index < self.queue.len() {
+            self.queue.remove(index);
+        }
+    }
+
     /// Quita el permiso pendiente y devuelve su id; `None` si no había.
     pub fn answered(&mut self) -> Option<String> {
         self.permission.take().map(|p| p.id)
@@ -318,6 +334,26 @@ mod tests {
         s.on_event(user_items(&["a"]));
         assert_eq!(s.history_prev(""), Some("a".to_string()));
         assert_eq!(s.history_prev("a"), None);
+    }
+
+    #[test]
+    fn respuesta_a_una_pregunta() {
+        let input = json!({"questions": [{"question": "¿Color?", "options": [{"label": "Rojo"}]}]});
+        let out = question_answer(&input, &[("¿Color?".into(), "Rojo".into())]);
+        assert_eq!(out["answers"]["¿Color?"], "Rojo");
+        assert_eq!(out["questions"], input["questions"], "el resto del input no cambia");
+    }
+
+    #[test]
+    fn quitar_de_la_cola() {
+        let mut s = ChatState::new("s".into());
+        s.submit("a");
+        s.submit("b");
+        s.submit("c");
+        s.unqueue(0);
+        assert_eq!(s.queue, [Outgoing::Text("c".into())]);
+        s.unqueue(5);
+        assert_eq!(s.queue.len(), 1, "un índice que no existe no hace nada");
     }
 
     #[test]

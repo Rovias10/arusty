@@ -3,7 +3,7 @@
 
 use crate::accounts;
 use crate::chat::{self, Answer, Chat, Event, Permission};
-use crate::chat_state::{ChatState, Effect, Outgoing, next_mode};
+use crate::chat_state::{self, ChatState, Effect, Outgoing, next_mode};
 use crate::config::Theme;
 use crate::conversation::{self, Reader, Update};
 use crate::conversation_view::{ConvAction, ConversationView};
@@ -78,6 +78,8 @@ pub struct ChatPane {
     input: String,
     /// Texto de «Qué hacer en su lugar» de la tarjeta de permiso.
     deny: String,
+    /// Respuestas en curso a la pregunta de Claude (`AskUserQuestion`) que está en pantalla.
+    question: Option<Question>,
     launch: Launch,
     /// La sesión no tiene transcript: el arranque usa `--session-id` y no `--resume`. Lo decide el historial.
     fresh: bool,
@@ -152,6 +154,7 @@ impl ChatPane {
             pending_model: None,
             input: String::new(),
             deny: String::new(),
+            question: None,
             launch,
             fresh: false,
             started: false,
@@ -372,22 +375,35 @@ impl ChatPane {
             ui.label(RichText::new(n.as_str()).size(SMALL).color(pal.wait));
             ui.add_space(S1);
         }
+        let id = input_id(pane);
+        let has_focus = ui.memory(|m| m.has_focus(id));
+        // Con el cuadro vacío, 1, 2, 3… contestan la tarjeta en pantalla en vez de escribirse.
+        let digit = if has_focus && self.input.is_empty() && self.state.permission.is_some() { take_digit(ui) } else { None };
         if let Some(p) = self.state.permission.clone() {
-            self.permission_card(ui, &p, pal, out);
+            if p.tool == "AskUserQuestion" {
+                self.question_card(ui, &p, theme, pal, digit, out);
+            } else {
+                self.permission_card(ui, &p, pal, digit, out);
+            }
             ui.add_space(S1);
         }
-        for q in &self.state.queue {
+        let mut unqueue = None;
+        for (k, q) in self.state.queue.iter().enumerate() {
             let text = match q {
                 Outgoing::Text(t) => t.as_str(),
                 Outgoing::Blocks(_) => "[adjuntos]",
             };
             ui.horizontal(|ui| {
+                if close_button(ui, pal).on_hover_text("Quitar de la cola").clicked() {
+                    unqueue = Some(k);
+                }
                 ui.label(RichText::new("en cola").size(SMALL).color(pal.wait));
                 ui.add(Label::new(RichText::new(text).size(SMALL).color(pal.weak)).truncate());
             });
         }
-        let id = input_id(pane);
-        let has_focus = ui.memory(|m| m.has_focus(id));
+        if let Some(k) = unqueue {
+            self.state.unqueue(k);
+        }
         // `Shift+Tab` cambia el modo de permisos, como en la consola.
         if has_focus && ui.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::Tab)) {
             self.set_mode(next_mode(&self.state.mode));
@@ -504,7 +520,7 @@ impl ChatPane {
         });
     }
 
-    fn permission_card(&mut self, ui: &mut egui::Ui, p: &Permission, pal: &Palette, out: &mut Vec<ChatAction>) {
+    fn permission_card(&mut self, ui: &mut egui::Ui, p: &Permission, pal: &Palette, digit: Option<u8>, out: &mut Vec<ChatAction>) {
         Frame::NONE.stroke(Stroke::new(1.0, pal.wait)).corner_radius(RADIUS).inner_margin(S2 as i8).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.label(RichText::new(format!("Claude pide permiso: {}", p.tool)).strong().size(TEXT).color(pal.wait));
@@ -517,14 +533,14 @@ impl ChatPane {
             }
             ui.add_space(S1);
             ui.horizontal_wrapped(|ui| {
-                if ui.button("Permitir").clicked() {
+                if ui.button("1  Permitir").clicked() || digit == Some(1) {
                     self.answer(Answer::Allow { input: p.input.clone(), permissions: None }, out);
                 }
                 let always = p.suggestions.as_array().is_some_and(|a| !a.is_empty());
-                if always && ui.button("Permitir siempre en esta sesión").clicked() {
+                if always && (ui.button("2  Permitir siempre en esta sesión").clicked() || digit == Some(2)) {
                     self.answer(Answer::Allow { input: p.input.clone(), permissions: Some(p.suggestions.clone()) }, out);
                 }
-                if ui.button("Denegar").clicked() {
+                if ui.button("3  Denegar").clicked() || digit == Some(3) {
                     let message = if self.deny.trim().is_empty() { "El usuario lo ha denegado".to_string() } else { self.deny.clone() };
                     self.answer(Answer::Deny { message }, out);
                 }
@@ -532,6 +548,129 @@ impl ChatPane {
             ui.add(TextEdit::singleline(&mut self.deny).hint_text("Qué hacer en su lugar (al denegar)").desired_width(f32::INFINITY));
         });
     }
+
+    /// Tarjeta de una pregunta de Claude (`AskUserQuestion`): cada opción con su número (clic o tecla) y su vista
+    /// previa en Markdown, y un campo para otra respuesta. Una sola pregunta de una opción se contesta con el clic; si
+    /// no, con «Responder» cuando todas tienen respuesta.
+    fn question_card(&mut self, ui: &mut egui::Ui, p: &Permission, theme: &Theme, pal: &Palette, digit: Option<u8>, out: &mut Vec<ChatAction>) {
+        let questions = p.input["questions"].as_array().cloned().unwrap_or_default();
+        if self.question.as_ref().is_none_or(|q| q.id != p.id) {
+            self.question = Some(Question::new(&p.id, &questions));
+        }
+        let Some(mut q) = self.question.take() else { return };
+        let mut send = false;
+        Frame::NONE.stroke(Stroke::new(1.0, pal.claude)).corner_radius(RADIUS).inner_margin(S2 as i8).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.label(RichText::new("Claude pregunta").strong().size(TEXT).color(pal.claude));
+            // La tecla de número va a la primera pregunta sin contestar.
+            let target = (0..questions.len()).find(|&k| q.picks[k].is_empty() && q.other[k].trim().is_empty());
+            for (k, item) in questions.iter().enumerate() {
+                ui.add_space(S1);
+                if let Some(h) = item["header"].as_str() {
+                    ui.label(RichText::new(h).size(SMALL).color(pal.weak));
+                }
+                ui.add(Label::new(RichText::new(item["question"].as_str().unwrap_or_default()).size(TEXT)).wrap());
+                let multi = item["multiSelect"].as_bool().unwrap_or(false);
+                for (n, opt) in item["options"].as_array().into_iter().flatten().enumerate() {
+                    let label = opt["label"].as_str().unwrap_or_default();
+                    let chosen = q.picks[k].contains(&n);
+                    let key = target == Some(k) && digit == Some(n as u8 + 1);
+                    if ui.selectable_label(chosen, RichText::new(format!("{}  {label}", n + 1)).size(TEXT)).clicked() || key {
+                        q.pick(k, n, multi);
+                        send |= questions.len() == 1 && !multi;
+                    }
+                    if let Some(d) = opt["description"].as_str() {
+                        ui.add(Label::new(RichText::new(d).size(SMALL).color(pal.weak)).wrap());
+                    }
+                    if let Some(blocks) = q.previews.get(k).and_then(|v| v.get(n)).and_then(Option::as_ref) {
+                        Frame::NONE.fill(pal.bar_bg).corner_radius(RADIUS).inner_margin(S2 as i8).show(ui, |ui| {
+                            for (b, block) in blocks.iter().enumerate() {
+                                crate::viewer::block_ui(ui, (k << 20) | (n << 10) | b, block, None, SMALL, theme, true);
+                            }
+                        });
+                    }
+                }
+                ui.add(TextEdit::singleline(&mut q.other[k]).hint_text("Otra respuesta").desired_width(f32::INFINITY));
+            }
+            ui.add_space(S1);
+            ui.horizontal(|ui| {
+                let ready = (0..questions.len()).all(|k| !q.picks[k].is_empty() || !q.other[k].trim().is_empty());
+                send |= ui.add_enabled(ready, egui::Button::new("Responder")).clicked();
+                if ui.button("No contestar").clicked() {
+                    self.answer(Answer::Deny { message: "El usuario no ha contestado la pregunta".into() }, out);
+                }
+            });
+        });
+        if send && self.state.permission.is_some() {
+            let picks = q.answers(&questions);
+            self.answer(Answer::Allow { input: chat_state::question_answer(&p.input, &picks), permissions: None }, out);
+        } else if self.state.permission.is_some() {
+            self.question = Some(q);
+        }
+    }
+}
+
+/// Respuestas en curso a una pregunta de Claude: opciones elegidas y texto libre por pregunta, y la vista previa de
+/// cada opción ya parseada (se parsea una vez, al llegar la pregunta).
+struct Question {
+    id: String,
+    picks: Vec<Vec<usize>>,
+    other: Vec<String>,
+    previews: Vec<Vec<Option<Vec<crate::markdown::Block>>>>,
+}
+
+impl Question {
+    fn new(id: &str, questions: &[serde_json::Value]) -> Question {
+        let previews = questions
+            .iter()
+            .map(|q| q["options"].as_array().into_iter().flatten().map(|o| o["preview"].as_str().map(crate::markdown::parse)).collect())
+            .collect();
+        Question { id: id.into(), picks: vec![vec![]; questions.len()], other: vec![String::new(); questions.len()], previews }
+    }
+
+    fn pick(&mut self, k: usize, n: usize, multi: bool) {
+        let p = &mut self.picks[k];
+        match (multi, p.iter().position(|&x| x == n)) {
+            (true, Some(i)) => {
+                p.remove(i);
+            }
+            (true, None) => p.push(n),
+            (false, _) => *p = vec![n],
+        }
+    }
+
+    /// Pregunta → respuesta: el texto libre si lo hay; si no, las etiquetas elegidas separadas por comas.
+    fn answers(&self, questions: &[serde_json::Value]) -> Vec<(String, String)> {
+        questions
+            .iter()
+            .enumerate()
+            .map(|(k, q)| {
+                let labels: Vec<&str> = self.picks[k].iter().filter_map(|&n| q["options"][n]["label"].as_str()).collect();
+                let answer = if self.other[k].trim().is_empty() { labels.join(", ") } else { self.other[k].trim().to_string() };
+                (q["question"].as_str().unwrap_or_default().to_string(), answer)
+            })
+            .collect()
+    }
+}
+
+/// Quita de la entrada de este frame un número del 1 al 9 tecleado y lo devuelve.
+fn take_digit(ui: &mut egui::Ui) -> Option<u8> {
+    ui.input_mut(|i| {
+        let pos = i.events.iter().position(|e| matches!(e, egui::Event::Text(t) if t.len() == 1 && t.as_bytes()[0].is_ascii_digit() && t != "0"))?;
+        let egui::Event::Text(t) = i.events.remove(pos) else { return None };
+        Some(t.as_bytes()[0] - b'0')
+    })
+}
+
+/// Botón pequeño con una ✕ dibujada con líneas (las fuentes de egui no la tienen).
+fn close_button(ui: &mut egui::Ui, pal: &Palette) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(SMALL + 2.0), egui::Sense::click());
+    let color = if resp.hovered() { pal.alert } else { pal.weak };
+    let r = rect.shrink(4.0);
+    let stroke = Stroke::new(1.5, color);
+    ui.painter().line_segment([r.left_top(), r.right_bottom()], stroke);
+    ui.painter().line_segment([r.right_top(), r.left_bottom()], stroke);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 #[cfg(test)]
