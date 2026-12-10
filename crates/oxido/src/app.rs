@@ -1514,6 +1514,7 @@ impl App {
             SidebarAction::AgentMap(s) => self.open_agent_map(s.id),
             SidebarAction::Changes(s) => self.open_changes(s.id),
             SidebarAction::Conversation(s) => self.open_conversation(s.id),
+            SidebarAction::Hide => self.sidebar_visible = false,
         }
     }
 
@@ -1725,16 +1726,19 @@ impl App {
             let open: Vec<String> =
                 layout::pane_order(&self.tabs, self.active).iter().filter_map(|id| self.panes.get(id)?.session_id.clone()).collect();
             let focused = self.focused_pane().and_then(|p| p.session_id.clone());
-            let fill = self.palette.bar_bg;
             let mut action = None;
             let chrome = crate::skins::chrome(self.chat_skin, &self.config.theme, &self.palette);
+            // «Clásico» pinta franjas de borde a borde y su propio fondo: la barra no lleva margen lateral.
+            let classic = chrome.skin == crate::skins::Skin::Clasico;
+            let fill = if classic { color(chrome.side_bg) } else { self.palette.bar_bg };
+            let margin = egui::Margin::symmetric(if classic { 0 } else { S2 as i8 }, S1 as i8);
             let t = Instant::now();
             if let Some(sb) = self.sidebar.as_mut() {
                 egui::Panel::left("sesiones")
                     .resizable(true)
                     .default_size(270.0)
                     .size_range(220.0..=560.0)
-                    .frame(egui::Frame::NONE.fill(fill).inner_margin(egui::Margin::symmetric(S2 as i8, S1 as i8)))
+                    .frame(egui::Frame::NONE.fill(fill).inner_margin(margin))
                     .show(ui, |ui| action = sb.ui(ui, &open, focused.as_deref(), &self.live, &self.palette, &chrome));
             }
             self.stage_ms[0] = crate::profile::ms(t);
