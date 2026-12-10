@@ -1659,10 +1659,22 @@ impl App {
             if classic {
                 ui.spacing_mut().item_spacing.x = 0.0;
                 ui.spacing_mut().button_padding = egui::vec2(S2, S1);
-                ui.visuals_mut().override_text_color = Some(band_fg);
+                let v = ui.visuals_mut();
+                v.override_text_color = Some(band_fg);
+                // Sin botones rellenos: «Apariencia» es texto sobre la franja, con el mismo relleno en todos los estados.
+                for w in [&mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] {
+                    w.weak_bg_fill = Color32::TRANSPARENT;
+                    w.bg_fill = Color32::TRANSPARENT;
+                    w.bg_stroke = Stroke::NONE;
+                }
             }
+            // En «Clásico» `«`, `+` y las pestañas llevan el mismo relleno (`button_padding`) y ningún marco.
+            let plain = |text: &str| {
+                let b = egui::Button::new(text);
+                if classic { b.fill(Color32::TRANSPARENT).stroke(Stroke::NONE).corner_radius(0.0) } else { b.frame(false) }
+            };
             let (icon, tip) = if self.sidebar_visible { ("«", "Ocultar la barra lateral (Ctrl+Shift+B)") } else { ("»", "Mostrar la barra lateral (Ctrl+Shift+B)") };
-            if ui.add(egui::Button::new(icon).frame(false)).on_hover_text(tip).clicked() {
+            if ui.add(plain(icon)).on_hover_text(tip).clicked() {
                 self.sidebar_visible = !self.sidebar_visible;
             }
             for (i, tab) in self.tabs.iter().enumerate() {
@@ -1673,7 +1685,7 @@ impl App {
                     let (bg, fg) = if active { (band_fg, band_bg) } else { (Color32::TRANSPARENT, band_fg) };
                     let text = egui::RichText::new(tmux_label(i, &self.tab_title(tab), active)).monospace().size(TEXT).color(fg);
                     let button = egui::Button::new((egui::Atom::custom(dot_id, egui::vec2(S2, S2)), text)).sense(egui::Sense::click_and_drag());
-                    let button = if active { button.fill(bg).corner_radius(0.0) } else { button.frame(false) };
+                    let button = button.fill(bg).stroke(Stroke::NONE).corner_radius(0.0);
                     (button.atom_ui(ui), fg)
                 } else {
                     let (bg, fg) = if i == self.active {
@@ -1747,7 +1759,7 @@ impl App {
                     }
                 }
             }
-            new_tab = ui.add(egui::Button::new("+").frame(false)).on_hover_text("Ctrl+Shift+T").clicked();
+            new_tab = ui.add(plain("+")).on_hover_text("Ctrl+Shift+T").clicked();
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 self.appearance_menu(ui);
                 if let Some(text) = &summary {
