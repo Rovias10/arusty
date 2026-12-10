@@ -265,8 +265,8 @@ mod tests {
     }
 
     #[test]
-    fn plan_real_sin_panico() {
-        let t = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/superpowers/plans/2026-12-03-estado-en-vivo.md")).unwrap();
+    fn documento_largo_sin_panico() {
+        let t = "# Plan\n\n> **Para agentes:** paso a paso.\n\n## Tarea 1\n\n- [ ] **Paso 1:** test\n\n  ```rust\n  fn f() {}\n  ```\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n1. uno\n   - dos\n\n---\n\n<details>x</details>\n".repeat(50);
         let b = parse(&t);
         assert!(matches!(b.first(), Some(Block::Heading(1, _))));
     }

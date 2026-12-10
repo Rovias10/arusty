@@ -1,6 +1,5 @@
 //! Motor del modo chat: Claude Code sin consola, hablando en JSON por stdin y stdout (`stream-json`), como la
 //! extensión de VS Code. `Protocol` traduce cada línea de salida en `Event` (puro); `Chat` lleva el proceso.
-//! Diseño y protocolo capturado: `docs/superpowers/specs/2026-12-08-modo-chat-design.md`.
 
 use crate::agents::{Finder, read_lines};
 use crate::conversation::{Reader, Update};

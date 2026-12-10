@@ -68,7 +68,7 @@ pub struct Look {
 }
 
 /// El `Look` de `skin` con el tema `theme`. «Óxido moderno» y «Terminal de siempre» salen del tema; «Retro CRT» y
-/// «Píxel» llevan sus colores (los de los bocetos, `docs/superpowers/specs/2026-12-09-modo-chat-skins.html`).
+/// «Píxel» llevan sus propios colores.
 pub fn look(skin: Skin, theme: &Theme, pal: &Palette) -> Look {
     let rgb = |c: egui::Color32| [c.r(), c.g(), c.b()];
     let (bg, fg) = (theme.background, theme.foreground);
