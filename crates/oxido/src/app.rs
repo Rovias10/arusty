@@ -221,7 +221,7 @@ fn tmux_label(index: usize, title: &str, active: bool) -> String {
 }
 
 /// Contexto máximo del modelo: 1 M con el sufijo `[1m]`, 200 k si no.
-fn context_max(model: &str) -> u64 {
+pub(crate) fn context_max(model: &str) -> u64 {
     if model.ends_with("[1m]") { 1_000_000 } else { 200_000 }
 }
 
@@ -1654,7 +1654,8 @@ impl App {
         let (band_bg, band_fg) = (color(chrome.band_bg), color(chrome.band_fg));
         // Texto de la barra: en «Retro» la franja es el color del vídeo inverso, no el de la barra.
         let bar_fg = if retro { color(chrome.fg) } else { band_fg };
-        let summary = if classic && !terminal { self.focused_chat_summary() } else { None };
+        // El resumen del chat solo en «Clásico»: el chat de «Retro» lo lleva en su cabecera y el de «Terminal» no lo pide.
+        let summary = if classic && !terminal && !retro { self.focused_chat_summary() } else { None };
         let mut select = None;
         let mut close = None;
         let mut new_tab = false;

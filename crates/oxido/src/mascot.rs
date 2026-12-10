@@ -29,6 +29,16 @@ pub fn pose(busy: bool, permission: bool, ended_at: Option<Instant>, now: Instan
     }
 }
 
+/// El rótulo de la pose bajo el sol de «Retro CRT».
+pub fn pose_label(pose: Pose) -> &'static str {
+    match pose {
+        Pose::Idle => "EN ESPERA",
+        Pose::Thinking => "PENSANDO",
+        Pose::Waiting => "ESPERANDO",
+        Pose::Done => "HECHO",
+    }
+}
+
 /// Repintado mientras la mascota se mueve (unos 30 por segundo).
 pub const FRAME: Duration = Duration::from_millis(33);
 
@@ -222,7 +232,7 @@ pub fn paint_character(p: &egui::Painter, rect: egui::Rect, model: &str, effort:
 
 /// Todos los muñecos (modelo × esfuerzo) en una ventana, quietos y pensando. Solo para `OXIDO_MUNECOS`.
 pub fn gallery(ctx: &egui::Context) {
-    egui::Area::new(egui::Id::new("galeria-munecos")).fixed_pos(egui::pos2(20.0, 40.0)).order(egui::Order::Foreground).show(ctx, |ui| {
+    egui::Area::new(egui::Id::unique("galeria-munecos")).fixed_pos(egui::pos2(20.0, 40.0)).order(egui::Order::Foreground).show(ctx, |ui| {
         let (rect, _) = ui.allocate_exact_size(egui::vec2(7.0 * 90.0, 5.0 * 80.0), egui::Sense::hover());
         ui.painter().rect_filled(rect, 0.0, egui::Color32::from_rgb(0x1d, 0x1b, 0x2e));
         for (row, model) in ["haiku", "sonnet", "opus", "fable", "default"].iter().enumerate() {
@@ -344,6 +354,14 @@ mod tests {
         assert_eq!(repaint_after(Pose::Done), Some(FRAME));
         assert_eq!(repaint_after(Pose::Waiting), Some(Duration::from_millis(500)), "un permiso puede esperar horas");
         assert_eq!(repaint_after(Pose::Idle), None);
+    }
+
+    #[test]
+    fn rotulos_de_pose() {
+        assert_eq!(pose_label(Pose::Idle), "EN ESPERA");
+        assert_eq!(pose_label(Pose::Thinking), "PENSANDO");
+        assert_eq!(pose_label(Pose::Waiting), "ESPERANDO");
+        assert_eq!(pose_label(Pose::Done), "HECHO");
     }
 
     #[test]

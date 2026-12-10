@@ -111,6 +111,8 @@ pub struct ChatPane {
     effort_due: bool,
     /// Trama de puntos del fondo de «Píxel»: una textura de 12×12 repetida.
     dots: Option<egui::TextureHandle>,
+    /// Alto del cuadro de escribir de «Retro CRT» en el último frame, sin el relleno que lo sube hasta `SUN_H`.
+    composer_h: f32,
     /// Ventana de `/usage`, `/config` o `/mcp`, si está abierta.
     modal: Option<LocalModal>,
     /// Índice desde el que los ítems que llegan son la salida de una orden de la ventana: no se pintan en la lista.
@@ -220,6 +222,26 @@ const THUMB_SHOWN: f32 = 48.0;
 
 /// Lado del botón de enviar o detener, dentro del cuadro de escribir.
 const SEND_BUTTON: f32 = 22.0;
+
+/// «Retro CRT»: el sol mide `SUN_SCALE` veces el que llevaba la barra inferior (radio `SUN_BASE`). Ocupa una columna a
+/// la derecha del cuadro de escribir, con su rótulo debajo.
+const SUN_BASE: f32 = 14.0;
+const SUN_SCALE: f32 = 3.0;
+const SUN_R: f32 = SUN_BASE * SUN_SCALE;
+const SUN_COL: f32 = SUN_R * 2.0 + S3;
+/// Alto del sol con su rótulo y el espacio entre ambos: el cuadro de escribir de «Retro CRT» no baja de aquí.
+const SUN_H: f32 = SUN_R * 2.0 + S1 + SMALL * 1.5;
+
+/// Porcentaje del contexto del modelo que ocupan `tokens`.
+fn context_pct(model: &str, tokens: u64) -> u64 {
+    tokens * 100 / crate::app::context_max(model)
+}
+
+/// `▓▓░░░ 41%`: `cells` celdas, llenas en proporción a `pct`.
+fn ctx_meter(pct: u64, cells: usize) -> String {
+    let on = ((pct.min(100) as usize * cells + 50) / 100).min(cells);
+    format!("{}{} {pct}%", "▓".repeat(on), "░".repeat(cells - on))
+}
 
 /// Tabla de atajos del chat (`CHAT_KEYS`), para la ventana «?».
 fn keys_grid(ui: &mut egui::Ui, pal: &Palette) {
@@ -353,6 +375,7 @@ impl ChatPane {
             effort_set: None,
             effort_due: false,
             dots: None,
+            composer_h: 0.0,
             files: None,
             files_rx: None,
             attachments: vec![],
@@ -1039,6 +1062,7 @@ impl ChatPane {
         let (theme, pal) = (&theme, &pal);
         ui.painter().rect_filled(ui.max_rect(), 0.0, rgb(look.bg));
         self.skin = look.skin;
+        self.view.look = Some(*look);
         let pose = crate::mascot::pose(self.state.busy, self.state.permission.is_some(), self.ended_at, std::time::Instant::now());
         self.view.pose = pose;
         if self.view.character.0 != self.state.model || self.view.character.1 != self.effort {
@@ -1051,6 +1075,8 @@ impl ChatPane {
             ui.ctx().request_repaint_after(after);
         }
         if look.skin == crate::skins::Skin::Retro {
+            // Las rayas entre el encabezado, la lista y el cuadro de escribir, del verde oscuro del boceto.
+            ui.visuals_mut().widgets.noninteractive.bg_stroke = Stroke::new(1.0, crate::skins::retro::RULE);
             // Líneas de barrido cada 3 px, debajo de todo lo demás, y el marco del monitor.
             let r = ui.max_rect();
             crate::skins::paint_scanlines(ui.painter(), r);
@@ -1074,20 +1100,74 @@ impl ChatPane {
             }
         }
         let max_input = ui.available_height() / 3.0;
-        egui::Panel::bottom(("chat-abajo", pane))
-            .resizable(false)
-            .frame(Frame::NONE.inner_margin(Margin::symmetric(S3 as i8, S2 as i8)))
-            .show(ui, |ui| self.composer(ui, pane, (theme, pal), focused, max_input, info, &mut out));
+        let retro = look.skin == crate::skins::Skin::Retro;
+        if retro {
+            self.retro_header(ui, pane, look, info);
+        }
+        // «Retro CRT»: a la derecha del cuadro de escribir queda la columna del sol.
+        let margin = Margin { left: S3 as i8, right: (S3 + if retro { SUN_COL } else { 0.0 }) as i8, top: S2 as i8, bottom: S2 as i8 };
+        egui::Panel::bottom(("chat-abajo", pane)).resizable(false).frame(Frame::NONE.inner_margin(margin)).show(ui, |ui| {
+            // El sol y su rótulo no caben en un cuadro de escribir bajo: el relleno sube su contenido hasta `SUN_H`.
+            let pad = if retro { (SUN_H - self.composer_h).max(0.0) } else { 0.0 };
+            ui.add_space(pad);
+            self.composer(ui, pane, (theme, pal), focused, max_input, info, &mut out);
+            if retro {
+                let h = ui.min_rect().height() - pad;
+                if (h - self.composer_h).abs() > 0.5 {
+                    self.composer_h = h;
+                    ui.ctx().request_repaint();
+                }
+            }
+        });
+        if retro {
+            Self::paint_sun(ui, look, pose);
+        }
         self.modal_ui(ui, theme, pal, &mut out);
         egui::CentralPanel::default().frame(Frame::NONE.inner_margin(Margin::symmetric(S3 as i8, S2 as i8))).show(ui, |ui| {
             self.view.bubbles = true;
             self.view.busy = self.state.busy;
-            self.view.look = Some(*look);
             if let Some(a) = self.view.ui(ui, theme, pal, Vec2::ZERO) {
                 out.push(ChatAction::Conv(a));
             }
         });
         out
+    }
+
+    /// Cabecera de «Retro CRT»: `ÓXIDO//OS 0.9` en vídeo inverso, la sesión, la carpeta, el modo y el contexto.
+    fn retro_header(&self, ui: &mut egui::Ui, pane: PaneId, look: &crate::skins::Look, info: &ChatInfo) {
+        use crate::skins::retro;
+        let (green, dim) = (rgb(look.fg), rgb(look.weak));
+        let folder = self.view.cwd.as_deref().map(|p| {
+            let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+            p.strip_prefix(&home).map_or_else(|_| p.display().to_string(), |rest| format!("~/{}", rest.display()))
+        });
+        let mode = if self.state.mode.is_empty() { "--" } else { self.state.mode.as_str() };
+        let ctx = info.context.map_or("--".to_string(), |c| format!("{}%", context_pct(&self.state.model, c)));
+        let session: String = self.state.session.chars().take(8).collect();
+        let parts = [
+            (" ÓXIDO//OS 0.9 ".to_string(), retro::ON_GREEN, Some(green)),
+            (format!("SESIÓN {session}"), green, None),
+            (folder.unwrap_or_default(), dim, None),
+            (format!("MODO {mode}"), green, None),
+            (format!("CTX {ctx}"), dim, None),
+        ];
+        egui::Panel::top(("chat-cabecera", pane)).resizable(false).frame(Frame::NONE.inner_margin(Margin { left: S3 as i8, right: S3 as i8, top: S2 as i8, bottom: S1 as i8 })).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = S3;
+                for (text, color, fill) in parts.into_iter().filter(|p| !p.0.is_empty()) {
+                    let text = RichText::new(text.to_uppercase()).monospace().size(SMALL).color(color);
+                    ui.add(Label::new(if let Some(f) = fill { text.background_color(f) } else { text }).selectable(false).truncate());
+                }
+            });
+        });
+    }
+
+    /// El sol de «Retro CRT» en la esquina de abajo a la derecha, con el rótulo de su pose debajo.
+    fn paint_sun(ui: &egui::Ui, look: &crate::skins::Look, pose: crate::mascot::Pose) {
+        let r = ui.max_rect();
+        let cx = r.right() - S3 - SUN_R;
+        let label = ui.painter().text(egui::pos2(cx, r.bottom() - S2), egui::Align2::CENTER_BOTTOM, crate::mascot::pose_label(pose), egui::FontId::monospace(SMALL), rgb(look.accent));
+        crate::mascot::paint_sun(ui.painter(), egui::pos2(cx, label.top() - S1 - SUN_R), SUN_R, pose, ui.input(|i| i.time));
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1203,11 +1283,17 @@ impl ChatPane {
                 let text = format!("{}… {secs} S", verb.to_uppercase());
                 crate::pixel_font::paint(ui.painter(), rect.min + vec2(44.0 + S2, rect.height() / 2.0 - 8.0), &text, 2.0, pal.claude);
             } else {
-                // «Clásico»: ámbar, como la línea de estado del boceto.
-                let color = if self.skin == crate::skins::Skin::Clasico { pal.wait } else { pal.claude };
+                // «Clásico» y «Retro CRT»: ámbar, como la línea de estado del boceto (en mayúsculas en «Retro CRT»).
+                let color = match self.view.look.filter(|l| l.skin == crate::skins::Skin::Retro) {
+                    Some(l) => rgb(l.accent),
+                    None if self.skin == crate::skins::Skin::Clasico => pal.wait,
+                    None => pal.claude,
+                };
+                let line = format!("{verb}… {secs} s");
+                let line = if self.skin == crate::skins::Skin::Retro { line.to_uppercase() } else { line };
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("●").monospace().color(color));
-                    ui.label(RichText::new(format!("{verb}… {secs} s")).color(color));
+                    ui.label(RichText::new(line).color(color));
                     ui.label(RichText::new("· Esc para parar").size(SMALL).color(pal.weak));
                 });
                 ui.add_space(S1);
@@ -1219,8 +1305,12 @@ impl ChatPane {
         let mut action = None;
         let pixel = self.skin == crate::skins::Skin::Pixel;
         let classic = self.skin == crate::skins::Skin::Clasico;
+        // «Retro CRT»: sin cuadro; el prompt `TÚ>` y el texto en ámbar sobre una raya.
+        let retro = self.view.look.filter(|l| l.skin == crate::skins::Skin::Retro);
         let blue = rgb(crate::skins::blue(theme));
-        let input_frame = if classic {
+        let input_frame = if retro.is_some() {
+            Frame::NONE.inner_margin(Margin { top: S1 as i8, bottom: S1 as i8, ..Default::default() })
+        } else if classic {
             // «Clásico»: borde fino del azul del tema, sin fondo ni esquinas.
             Frame::NONE.stroke(Stroke::new(1.0, if has_focus { blue } else { blue.gamma_multiply(0.6) })).inner_margin(S2 as i8)
         } else if pixel {
@@ -1234,6 +1324,9 @@ impl ChatPane {
                 if classic {
                     ui.label(RichText::new(">").monospace().size(TEXT).color(blue));
                 }
+                if let Some(l) = retro {
+                    ui.label(RichText::new("TÚ>").monospace().size(TEXT).color(rgb(l.accent)));
+                }
                 // En «Clásico» el envío y la parada van en la línea de teclas de abajo.
                 let w = ui.available_width() - if classic { 0.0 } else { SEND_BUTTON + S2 };
                 let resp = ScrollArea::vertical().id_salt(("chat-campo", pane)).max_height(max_input).max_width(w).stick_to_bottom(true).show(ui, |ui| {
@@ -1245,8 +1338,8 @@ impl ChatPane {
                             .desired_width(w)
                             // `Tab` no saca el foco del campo.
                             .lock_focus(true)
-                            .hint_text("Escribe a Claude · Enter envía · Shift+Enter, otra línea")
-                            .text_color(fg),
+                            .hint_text(if retro.is_some() { "Enter envía · Shift+Enter: otra línea" } else { "Escribe a Claude · Enter envía · Shift+Enter, otra línea" })
+                            .text_color(retro.map_or(fg, |l| rgb(l.accent))),
                     )
                 })
                 .inner;
@@ -1254,12 +1347,16 @@ impl ChatPane {
                 // pastillas, como «ENVIAR».
                 let (busy, empty) = (self.state.busy, self.input.trim().is_empty() && self.attachments.is_empty());
                 if pixel || classic {
-                } else if busy {
-                    if send_button(ui, pal, true, true).on_hover_text("Detener la respuesta (Esc)").clicked() {
-                        action = Some(true);
+                } else {
+                    // «Retro CRT»: el botón con el ámbar, el rojo y el verde atenuado de su boceto.
+                    let pal = &retro.map_or(*pal, |l| Palette { claude: rgb(l.accent), alert: crate::skins::retro::BAD, weak: rgb(l.weak), ..*pal });
+                    if busy {
+                        if send_button(ui, pal, true, true).on_hover_text("Detener la respuesta (Esc)").clicked() {
+                            action = Some(true);
+                        }
+                    } else if send_button(ui, pal, false, !empty).on_hover_text("Enviar (Enter)").clicked() && !empty {
+                        action = Some(false);
                     }
-                } else if send_button(ui, pal, false, !empty).on_hover_text("Enviar (Enter)").clicked() && !empty {
-                    action = Some(false);
                 }
                 resp
             })
@@ -1271,6 +1368,10 @@ impl ChatPane {
             _ => {}
         }
         let resp = edit.inner;
+        // Con el relleno del sol, la raya del panel queda lejos del texto: se pinta otra encima del cuadro.
+        if retro.is_some() && self.composer_h < SUN_H {
+            ui.painter().hline(edit.response.rect.x_range(), edit.response.rect.top(), Stroke::new(1.0, crate::skins::retro::RULE));
+        }
         if pixel {
             crate::conversation_view::pixel_corners(ui, edit.response.rect, rgb(theme.background), if has_focus { crate::conversation_view::pix::USER_BORDER } else { crate::conversation_view::pix::INPUT_BORDER });
         }
@@ -1285,6 +1386,11 @@ impl ChatPane {
             ui.spacing_mut().item_spacing.x = S2;
             if self.skin == crate::skins::Skin::Pixel {
                 self.pixel_pills(ui, pal, info, out);
+                return;
+            }
+            if let Some(l) = self.view.look.filter(|l| l.skin == crate::skins::Skin::Retro) {
+                // Con el ancho justo, la barra baja a otra línea en vez de meterse bajo el sol.
+                ui.horizontal_wrapped(|ui| self.retro_bar(ui, pal, info, &l, out));
                 return;
             }
             let small = |t: &str| RichText::new(t).size(SMALL).color(pal.weak);
@@ -1363,17 +1469,71 @@ impl ChatPane {
             } else if self.state.busy {
                 ui.label(RichText::new("trabajando…").size(SMALL).color(pal.claude));
             }
-            // «Retro CRT»: la mascota a la derecha, en su sitio, sin tapar nada.
-            if self.skin == crate::skins::Skin::Retro {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let (rect, _) = ui.allocate_exact_size(Vec2::splat(28.0), egui::Sense::hover());
-                    let pose = crate::mascot::pose(self.state.busy, self.state.permission.is_some(), self.ended_at, std::time::Instant::now());
-                    crate::mascot::paint_sun(ui.painter(), rect.center(), 14.0, pose, ui.input(|i| i.time));
-                });
-            }
         });
         if classic {
             self.classic_keys(ui, id, theme, pal, out);
+        }
+    }
+
+    /// Barra inferior de «Retro CRT», como el boceto: `[⇧⇥] MODO: AUTO  MODELO: …  CTX ▓▓░░░ 41%` a la izquierda (el
+    /// esfuerzo, la cuenta y la ayuda de atajos también) y `@ FICHEROS · / ÓRDENES` a la derecha.
+    fn retro_bar(&mut self, ui: &mut egui::Ui, pal: &Palette, info: &ChatInfo, look: &crate::skins::Look, out: &mut Vec<ChatAction>) {
+        let (green, dim) = (rgb(look.fg), rgb(look.weak));
+        ui.spacing_mut().item_spacing.x = S3;
+        // Un rótulo que no cabe pasa entero a la línea siguiente, no se parte.
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+        let w = &mut ui.visuals_mut().widgets;
+        w.inactive.weak_bg_fill = egui::Color32::TRANSPARENT;
+        w.inactive.bg_stroke = Stroke::NONE;
+        let item = |t: String, c| RichText::new(t.to_uppercase()).monospace().size(SMALL).color(c);
+        let mode = self.state.mode.clone();
+        let label = item(format!("[⇧⇥] MODO: {}", if mode.is_empty() { "--" } else { mode.as_str() }), green);
+        if ui.add(Label::new(label).sense(egui::Sense::click()).selectable(false)).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Cambiar el modo de permisos (Shift+Tab)").clicked() {
+            self.set_mode(next_mode(&mode));
+        }
+        let model = if self.state.model.is_empty() { "--".to_string() } else { self.state.model.trim_start_matches("claude-").replace('-', " ") };
+        let mut chosen = None;
+        ui.menu_button(item(format!("MODELO: {model}"), dim), |ui| {
+            for m in MODELS {
+                if ui.button(*m).clicked() {
+                    chosen = Some(*m);
+                    ui.close();
+                }
+            }
+        })
+        .response
+        .on_hover_text("Cambiar el modelo");
+        if let Some(m) = chosen {
+            self.set_model(m);
+        }
+        let mut effort = None;
+        ui.menu_button(item(format!("ESFUERZO: {}", if self.effort.is_empty() { "--" } else { self.effort.as_str() }), dim), |ui| {
+            for e in EFFORTS {
+                if ui.selectable_label(self.effort == e, e).clicked() {
+                    effort = Some(e);
+                    ui.close();
+                }
+            }
+        })
+        .response
+        .on_hover_text("Cambiar el esfuerzo (/effort)");
+        if let Some(e) = effort {
+            self.set_effort(e, out);
+        }
+        if let Some(a) = info.account {
+            ui.add(Label::new(item(format!("CUENTA: {a}"), dim)).selectable(false));
+        }
+        let meter = info.context.map_or("--".to_string(), |c| ctx_meter(context_pct(&self.state.model, c), 5));
+        ui.add(Label::new(item(format!("CTX {meter}"), dim)).selectable(false));
+        ui.menu_button(item("[?]".into(), dim), |ui| keys_grid(ui, pal)).response.on_hover_text("Atajos del chat");
+        if self.history.is_some() {
+            ui.add(Label::new(item("cargando…".into(), dim)).selectable(false));
+        }
+        let help = "@ FICHEROS · / ÓRDENES";
+        let width = ui.fonts_mut(|f| f.layout_no_wrap(help.into(), egui::FontId::monospace(SMALL), dim).size().x);
+        // Solo si cabe: en un panel estrecho taparía lo demás.
+        if ui.available_width() > width + S2 {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.add(Label::new(item(help.into(), dim)).selectable(false)));
         }
     }
 
@@ -1681,6 +1841,16 @@ fn working_verb(secs: u64) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn medidor_de_contexto() {
+        assert_eq!(super::ctx_meter(41, 5), "▓▓░░░ 41%");
+        assert_eq!(super::ctx_meter(0, 5), "░░░░░ 0%");
+        assert_eq!(super::ctx_meter(100, 5), "▓▓▓▓▓ 100%");
+        assert_eq!(super::ctx_meter(250, 5), "▓▓▓▓▓ 250%", "pasarse del tope no desborda el medidor");
+        assert_eq!(super::context_pct("opus", 100_000), 50);
+        assert_eq!(super::context_pct("opus[1m]", 100_000), 10);
+    }
+
     #[test]
     fn el_verbo_cambia_cada_pocos_segundos() {
         use super::{VERB_SECS, WORKING_VERBS, working_verb};

@@ -213,6 +213,20 @@ pub fn look(skin: Skin, theme: &Theme, pal: &Palette) -> Look {
     }
 }
 
+/// Colores de «Retro CRT» que no salen de `Look` (los de su boceto).
+pub mod retro {
+    use egui::Color32;
+    /// Texto sobre el ámbar y sobre el verde (etiquetas y cabecera en vídeo inverso).
+    pub const ON_AMBER: Color32 = Color32::from_rgb(0x1a, 0x0f, 0x00);
+    pub const ON_GREEN: Color32 = Color32::from_rgb(0x07, 0x11, 0x0a);
+    /// Lo que falla o se borra.
+    pub const BAD: Color32 = Color32::from_rgb(0xff, 0x6b, 0x6b);
+    /// Rayas entre secciones.
+    pub const RULE: Color32 = Color32::from_rgb(0x1f, 0x3a, 0x28);
+    /// Fondo de la línea del mensaje fijo.
+    pub const PIN_BG: Color32 = Color32::from_rgb(0x0b, 0x14, 0x0e);
+}
+
 /// Líneas de barrido de «Retro CRT»: una cada `SCAN_STEP` px, verde casi transparente. Estáticas: no piden redibujar.
 pub fn paint_scanlines(p: &egui::Painter, r: egui::Rect) {
     const SCAN_STEP: f32 = 3.0;

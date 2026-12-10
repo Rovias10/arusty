@@ -1855,7 +1855,7 @@ mod tests {
         let ctx = egui::Context::default();
         ctx.run_ui(Default::default(), |_| {}).textures_delta.clear();
         let font = egui::FontId::monospace(TEXT);
-        for c in ['▮', '▯', '─', '●', '○', '▌', '⇧', '█', '░', 'Ú', 'Ó'] {
+        for c in ['▮', '▯', '─', '●', '○', '▌', '⇧', '█', '░', 'Ú', 'Ó', '▓', '↑', '↓', '›', '⇥'] {
             assert!(ctx.fonts_mut(|f| f.has_glyph(&font, c)), "falta {c} en la letra monoespaciada");
         }
     }

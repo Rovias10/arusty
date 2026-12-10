@@ -399,8 +399,8 @@ impl ConversationView {
         let character = (self.character.0.as_str(), self.character.1.as_str());
         let Self { items, rows, offsets, open, draft, pending, runs, draft_h, first_visible, groups, open_groups, hidden, .. } = self;
         let mut toggled = None;
-        // «Clásico»: una línea tras el último ítem de cada turno acabado.
-        let ends = if bubbles && look.is_some_and(|l| l.skin == crate::skins::Skin::Clasico) { turn_ends(items, !self.busy || !pending.is_empty()) } else { vec![] };
+        // «Clásico» y «Retro CRT»: una línea tras el último ítem de cada turno acabado.
+        let ends = if bubbles && look.is_some_and(|l| matches!(l.skin, crate::skins::Skin::Clasico | crate::skins::Skin::Retro)) { turn_ends(items, !self.busy || !pending.is_empty()) } else { vec![] };
         let out = area.show_viewport(ui, |ui, viewport| {
             if keys != Vec2::ZERO {
                 ui.scroll_with_delta_animation(keys, egui::style::ScrollAnimation::none());
@@ -434,7 +434,7 @@ impl ConversationView {
                     ui.add_space(S2);
                 }
                 if let Ok(k) = ends.binary_search_by_key(&i, |e| e.0) {
-                    end_of_turn(ui, pal, ends[k].1);
+                    end_of_turn(ui, &ctx, ends[k].1);
                 }
                 let h = ui.cursor().min.y - top;
                 remeasured |= (h - rows[i].h).abs() > 0.5;
@@ -526,29 +526,59 @@ impl ConversationView {
     fn pinned_line(&mut self, ui: &mut egui::Ui, list: egui::Rect, i: usize, pal: &Palette) {
         let Item::User { text, .. } = &self.items[i] else { return };
         let pixel = self.look.is_some_and(|l| l.skin == crate::skins::Skin::Pixel);
+        let retro = self.look.filter(|l| l.skin == crate::skins::Skin::Retro);
         let first = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim().to_string();
+        // «Retro CRT»: dónde quedaron `[↑]` y `[↓]` (el clic en ellos salta; en el resto de la línea, sube a este mensaje).
+        let mut nav: Option<[egui::Rect; 2]> = None;
         let r = egui::Area::new(ui.scope_id().with("fijo"))
             .order(egui::Order::Foreground)
             .fixed_pos(list.left_top())
             .show(ui.ctx(), |ui| {
-                // «Píxel»: barra morada con borde, como el boceto.
+                // «Píxel»: barra morada con borde, como el boceto. «Retro CRT»: raya ámbar debajo.
                 let frame = if pixel {
                     Frame::NONE.fill(pix::PIN_BG).stroke(Stroke::new(3.0, pix::USER_BORDER)).inner_margin(egui::Margin::symmetric(S2 as i8, S1 as i8))
+                } else if retro.is_some() {
+                    Frame::NONE.fill(crate::skins::retro::PIN_BG).inner_margin(egui::Margin::symmetric(S2 as i8, S1 as i8))
                 } else {
                     Frame::NONE.fill(pal.bar_bg).stroke(Stroke::new(1.0, pal.border)).corner_radius(if self.look.is_some_and(|l| l.skin == crate::skins::Skin::Clasico) { 0.0 } else { RADIUS }).inner_margin(egui::Margin::symmetric(S2 as i8, S1 as i8))
                 };
-                frame.show(ui, |ui| {
+                let shown = frame.show(ui, |ui| {
                     ui.set_width(list.width() - S2 * 2.0);
-                    ui.add(Label::new(RichText::new(format!("Tú: {first}")).size(SMALL).color(pal.weak)).truncate().selectable(false));
-                })
-                .response
-                .interact(Sense::click())
-                .on_hover_cursor(CursorIcon::PointingHand)
-                .on_hover_text("Clic: subir a tu mensaje · ↑/↓: anterior o siguiente")
+                    let Some(l) = retro else {
+                        ui.add(Label::new(RichText::new(format!("Tú: {first}")).size(SMALL).color(pal.weak)).truncate().selectable(false));
+                        return;
+                    };
+                    let (amber, dim) = (rgb(l.accent), rgb(l.weak));
+                    let mono = |t: &str, c| RichText::new(t.to_string()).monospace().size(SMALL).color(c);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let down = ui.add(Label::new(mono("[↓]", dim)).selectable(false)).rect;
+                        let up = ui.add(Label::new(mono("[↑]", dim)).selectable(false)).rect;
+                        nav = Some([up, down]);
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.add(Label::new(mono("▌TÚ", amber)).selectable(false));
+                            ui.add(Label::new(mono(&first, amber)).truncate().selectable(false));
+                        });
+                    });
+                });
+                if let Some(l) = retro {
+                    let rect = shown.response.rect;
+                    ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, rgb(l.accent)));
+                }
+                shown
+                    .response
+                    .interact(Sense::click())
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .on_hover_text("Clic: subir a tu mensaje · ↑/↓: anterior o siguiente")
             })
             .inner;
         if r.clicked() {
-            self.jump_to = Some(i);
+            // `[↑]` y `[↓]` llaman a lo mismo que `Alt+↑` y `Alt+↓`.
+            let at = r.interact_pointer_pos();
+            match nav.and_then(|[up, down]| at.map(|p| (up.contains(p), down.contains(p)))) {
+                Some((true, _)) => self.jump_user(true),
+                Some((_, true)) => self.jump_user(false),
+                _ => self.jump_to = Some(i),
+            }
         } else if r.hovered() {
             for (key, up) in [(egui::Key::ArrowUp, true), (egui::Key::ArrowDown, false)] {
                 if ui.input_mut(|inp| inp.consume_key(egui::Modifiers::NONE, key))
@@ -673,9 +703,22 @@ impl Ctx<'_> {
         self.bubbles && self.look.is_some_and(|l| l.skin == crate::skins::Skin::Clasico)
     }
 
-    /// Radio de los recuadros de la lista: recto en «Clásico».
+    /// El chat con la skin «Retro CRT»: etiquetas `TÚ`/`CLAUDE›`, herramientas en mayúsculas y `── FIN DEL TURNO ──`.
+    fn retro(&self) -> bool {
+        self.bubbles && self.look.is_some_and(|l| l.skin == crate::skins::Skin::Retro)
+    }
+
+    /// Radio de los recuadros de la lista: recto en «Clásico» y «Retro CRT».
     fn radius(&self) -> f32 {
-        if self.classic() { 0.0 } else { RADIUS }
+        if self.classic() || self.retro() { 0.0 } else { RADIUS }
+    }
+
+    /// Colores de lo que sale bien y lo que falla: los del tema o, en «Retro CRT», el verde y el rojo de su boceto.
+    fn marks(&self) -> (egui::Color32, egui::Color32) {
+        match self.look.filter(|_| self.retro()) {
+            Some(l) => (rgb(l.fg), crate::skins::retro::BAD),
+            None => (self.pal.ok, self.pal.alert),
+        }
     }
 
     /// El tema con el texto del mensaje del usuario de «Clásico» (un tono cálido) en lugar del texto normal.
@@ -716,7 +759,7 @@ fn markdown_body(ui: &mut egui::Ui, ctx: &Ctx, i: usize, text: &str, row: &mut R
             ui.add_space(S1);
         }
         // La separación entre bloques va dentro de `block_ui`; el identificador de las tablas no se repite entre filas.
-        if let Some(url) = block_ui(ui, i << 16 | b & 0xffff, block, None, TEXT, ctx.theme, true, ctx.classic()) {
+        if let Some(url) = block_ui(ui, i << 16 | b & 0xffff, block, None, TEXT, ctx.theme, true, ctx.classic() || ctx.retro()) {
             link = Some(url);
         }
         ui.add_space(if code { S2 } else { S1 });
@@ -838,10 +881,11 @@ pub struct RunRow {
 fn paint_run(ui: &mut egui::Ui, ctx: &Ctx, run: &mut RunRow) {
     let pal = ctx.pal;
     let Ok(state) = run.state.lock() else { return };
+    let (ok, bad) = ctx.marks();
     let mark = match state.code {
         None => (Mark::Pending, pal.weak),
-        Some(0) => (Mark::Ok, pal.ok),
-        Some(_) => (Mark::Err, pal.alert),
+        Some(0) => (Mark::Ok, ok),
+        Some(_) => (Mark::Err, bad),
     };
     let who = if run.shared { "fish · Claude lo verá" } else { "fish · solo tú" };
     let click = line_row(ui, ctx, "", who, &run.cmd, Some(mark), Some(run.open), true, "");
@@ -885,6 +929,13 @@ fn paint_pending(ui: &mut egui::Ui, ctx: &Ctx, text: &str) {
         ui.add_space(S2);
         return;
     }
+    if ctx.retro() {
+        retro_head(ui, ctx, "TÚ", 0, true, "enviando…", None);
+        let theme = ctx.user_theme();
+        ui.add(Label::new(RichText::new(text).size(TEXT).color(rgb(theme.foreground))).wrap());
+        ui.add_space(S2);
+        return;
+    }
     if ctx.classic() {
         classic_head(ui, ctx, "TÚ", ctx.theme.ansi[3], 0, "enviando…", None);
         let theme = ctx.user_theme();
@@ -924,6 +975,12 @@ fn paint_draft(ui: &mut egui::Ui, ctx: &Ctx, text: &str) {
             });
             pixel_corners(ui, r.response.rect, rgb(l.bg), rgb(l.accent));
         });
+        ui.add_space(S2);
+        return;
+    }
+    if ctx.retro() {
+        retro_head(ui, ctx, "CLAUDE›", 0, false, "", None);
+        ui.add(Label::new(RichText::new(text).size(TEXT).color(rgb(ctx.theme.foreground))).wrap());
         ui.add_space(S2);
         return;
     }
@@ -1031,16 +1088,38 @@ fn classic_head(ui: &mut egui::Ui, ctx: &Ctx, who: &str, fill: crate::config::Rg
     ui.add_space(S1);
 }
 
-/// `── fin del turno · 18 s ──────` a todo el ancho (solo «Clásico»). Se dibuja con líneas: así no depende de que la
-/// fuente tenga `─`.
-fn end_of_turn(ui: &mut egui::Ui, pal: &Palette, secs: u64) {
+/// Cabecera de un mensaje de «Retro CRT»: `TÚ hh:mm` sobre ámbar (`user`) o `CLAUDE› hh:mm` atenuado, `extra`
+/// («enviando…») y «Copiar» si hay texto que copiar.
+fn retro_head(ui: &mut egui::Ui, ctx: &Ctx, who: &str, at_ms: u64, user: bool, extra: &str, copy: Option<(usize, &str)>) {
+    let Some(l) = ctx.look else { return };
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = S2;
+        let at = clock(at_ms);
+        let label = [who, at.as_str(), extra].iter().filter(|t| !t.is_empty()).copied().collect::<Vec<_>>().join(" ");
+        let text = if user {
+            RichText::new(format!(" {label} ")).color(crate::skins::retro::ON_AMBER).background_color(rgb(l.accent))
+        } else {
+            RichText::new(label).color(rgb(l.weak))
+        };
+        ui.add(Label::new(text.monospace().size(SMALL)).selectable(false));
+        if let Some((i, text)) = copy {
+            copy_button(ui, ctx.pal, i, text);
+        }
+    });
+}
+
+/// `── fin del turno · 18 s ──────` a todo el ancho («Clásico» y «Retro CRT», esta en mayúsculas). Se dibuja con
+/// líneas: así no depende de que la fuente tenga `─`.
+fn end_of_turn(ui: &mut egui::Ui, ctx: &Ctx, secs: u64) {
+    let color = if ctx.retro() { ctx.look.map_or(ctx.pal.weak, |l| rgb(l.weak)) } else { ctx.pal.weak };
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), TEXT * 1.5), Sense::hover());
     let text = if secs == 0 { "fin del turno".to_string() } else { format!("fin del turno · {secs} s") };
-    let g = ui.painter().layout_no_wrap(text, FontId::monospace(SMALL), pal.weak);
-    let (mid, stroke) = (rect.center().y, Stroke::new(1.0, pal.weak.gamma_multiply(0.5)));
+    let text = if ctx.retro() { text.to_uppercase() } else { text };
+    let g = ui.painter().layout_no_wrap(text, FontId::monospace(SMALL), color);
+    let (mid, stroke) = (rect.center().y, Stroke::new(1.0, color.gamma_multiply(0.5)));
     let x = rect.left() + S3 * 2.0 + S1;
     ui.painter().hline(rect.left() + S1..=x - S1, mid, stroke);
-    ui.painter().galley(egui::pos2(x, mid - g.size().y / 2.0), g.clone(), pal.weak);
+    ui.painter().galley(egui::pos2(x, mid - g.size().y / 2.0), g.clone(), color);
     ui.painter().hline(x + g.size().x + S1..=rect.right() - S1, mid, stroke);
 }
 
@@ -1054,13 +1133,29 @@ fn paint_row(ui: &mut egui::Ui, ctx: &Ctx, i: usize, item: &Item, head: bool, ro
     let fg = ctx.theme.foreground;
     let pal = ctx.pal;
     match item {
+        Item::User { text, at_ms } if ctx.retro() => {
+            // «Retro CRT»: etiqueta `TÚ` sobre ámbar, raya ámbar a la izquierda y el texto en ámbar.
+            let theme = ctx.user_theme();
+            let r = Frame::NONE.inner_margin(egui::Margin { left: S3 as i8, ..Default::default() }).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                retro_head(ui, ctx, "TÚ", *at_ms, true, "", Some((i, text)));
+                markdown_body(ui, &Ctx { theme: &theme, ..*ctx }, i, text, row)
+            });
+            let accent = ctx.look.map_or(pal.claude, |l| rgb(l.accent));
+            ui.painter().vline(r.response.rect.left() + S1 / 2.0, r.response.rect.y_range(), Stroke::new(2.0, accent));
+            r.inner
+        }
         Item::User { text, at_ms } if ctx.classic() => {
             classic_head(ui, ctx, "TÚ", ctx.theme.ansi[3], *at_ms, "", Some((i, text)));
             let theme = ctx.user_theme();
             markdown_body(ui, &Ctx { theme: &theme, ..*ctx }, i, text, row)
         }
-        Item::Reply { text, at_ms } | Item::Note { text, at_ms, author: None } if ctx.classic() => {
+        Item::Reply { text, at_ms } | Item::Note { text, at_ms, author: None } if ctx.classic() || ctx.retro() => {
             if !head {
+                return markdown_body(ui, ctx, i, text, row);
+            }
+            if ctx.retro() {
+                retro_head(ui, ctx, "CLAUDE›", *at_ms, false, "", Some((i, text)));
                 return markdown_body(ui, ctx, i, text, row);
             }
             let name = match ctx.agent {
@@ -1250,10 +1345,11 @@ fn paint_row(ui: &mut egui::Ui, ctx: &Ctx, i: usize, item: &Item, head: bool, ro
                 None => summary.clone(),
             };
             let summary = summary.as_str();
+            let (ok, bad) = ctx.marks();
             let mark = match (result, error) {
                 (None, _) => (Mark::Pending, pal.weak),
-                (Some(_), false) => (Mark::Ok, pal.ok),
-                (Some(_), true) => (Mark::Err, pal.alert),
+                (Some(_), false) => (Mark::Ok, ok),
+                (Some(_), true) => (Mark::Err, bad),
             };
             // Todas las herramientas se despliegan. En una edición y en un subagente, el clic en el nombre abre
             // los cambios o el mapa y solo la flecha despliega.
@@ -1290,8 +1386,8 @@ fn paint_row(ui: &mut egui::Ui, ctx: &Ctx, i: usize, item: &Item, head: bool, ro
                     let mut job = LayoutJob::default();
                     for line in e.diff.lines() {
                         let color = match line.as_bytes().first() {
-                            Some(b'+') => pal.ok,
-                            Some(b'-') => pal.alert,
+                            Some(b'+') => ok,
+                            Some(b'-') => bad,
                             _ => pal.weak,
                         };
                         job.append(line, 0.0, egui::TextFormat::simple(mono.clone(), color));
@@ -1306,7 +1402,7 @@ fn paint_row(ui: &mut egui::Ui, ctx: &Ctx, i: usize, item: &Item, head: bool, ro
                     Some(r) => r,
                     None => "Sin resultado todavía",
                 };
-                let color = if *error { pal.alert } else { rgb(fg) };
+                let color = if *error { bad } else { rgb(fg) };
                 Frame::NONE.fill(pal.bar_bg).corner_radius(ctx.radius()).inner_margin(S2 as i8).show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
                     ui.add(Label::new(RichText::new(body).monospace().size(SMALL).color(color)).wrap());
@@ -1365,13 +1461,17 @@ fn line_row(ui: &mut egui::Ui, ctx: &Ctx, icon: &str, name: &str, summary: &str,
         p.galley(egui::pos2(*x, mid - g.size().y / 2.0), g.clone(), color);
         *x += g.size().x;
     };
-    // «Clásico»: sin icono; la marca va delante, como `[ OK ]`, y el nombre en letra monoespaciada.
-    let classic = ctx.classic();
+    // «Clásico» y «Retro CRT»: sin icono; la marca va delante, como `[ OK ]`, y el nombre en letra monoespaciada (en
+    // mayúsculas en «Retro CRT»).
+    let retro = ctx.retro();
+    let classic = ctx.classic() || retro;
+    let name = if retro { name.to_uppercase() } else { name.to_string() };
     let name_color = if icon == "┊" { pal.weak } else { rgb(fg) };
     let mut mark = mark;
     if classic {
         if let Some((m, color)) = mark.take() {
-            let color = if matches!(m, Mark::Pending) { pal.wait } else { color };
+            let wait = ctx.look.filter(|_| retro).map_or(pal.wait, |l| rgb(l.accent));
+            let color = if matches!(m, Mark::Pending) { wait } else { color };
             text(p, tool_mark(m), FontId::monospace(SMALL), color, &mut x);
             x += S2;
         }
@@ -1382,7 +1482,7 @@ fn line_row(ui: &mut egui::Ui, ctx: &Ctx, icon: &str, name: &str, summary: &str,
     if classic {
         text(p, &format!("{name:<7}"), FontId::monospace(TEXT), name_color, &mut x);
     } else {
-        text(p, name, FontId::proportional(TEXT), name_color, &mut x);
+        text(p, &name, FontId::proportional(TEXT), name_color, &mut x);
     }
     // De derecha a izquierda: el chevron y la marca, y lo que sobra es para el resumen.
     let mut right = rect.right() - S1;
