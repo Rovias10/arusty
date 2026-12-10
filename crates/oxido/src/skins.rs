@@ -213,6 +213,17 @@ pub fn look(skin: Skin, theme: &Theme, pal: &Palette) -> Look {
     }
 }
 
+/// Líneas de barrido de «Retro CRT»: una cada `SCAN_STEP` px, verde casi transparente. Estáticas: no piden redibujar.
+pub fn paint_scanlines(p: &egui::Painter, r: egui::Rect) {
+    const SCAN_STEP: f32 = 3.0;
+    let line = egui::Color32::from_rgba_unmultiplied(0x8d, 0xff, 0xb0, 10);
+    let mut y = r.top();
+    while y < r.bottom() {
+        p.hline(r.x_range(), y, egui::Stroke::new(1.0, line));
+        y += SCAN_STEP;
+    }
+}
+
 /// Texto de una cabecera en vídeo inverso sobre `fill`: el primero de fondo del tema, texto del tema, negro y blanco
 /// que llega a 4,5:1.
 pub fn on_fill(fill: Rgb, theme: &Theme) -> Rgb {

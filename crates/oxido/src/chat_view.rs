@@ -1053,12 +1053,7 @@ impl ChatPane {
         if look.skin == crate::skins::Skin::Retro {
             // Líneas de barrido cada 3 px, debajo de todo lo demás, y el marco del monitor.
             let r = ui.max_rect();
-            let line = egui::Color32::from_rgba_unmultiplied(0x8d, 0xff, 0xb0, 10);
-            let mut y = r.top();
-            while y < r.bottom() {
-                ui.painter().hline(r.x_range(), y, Stroke::new(1.0, line));
-                y += 3.0;
-            }
+            crate::skins::paint_scanlines(ui.painter(), r);
             ui.painter().rect_stroke(r.shrink(2.0), 14.0, Stroke::new(4.0, egui::Color32::from_rgb(0x1c, 0x2b, 0x20)), egui::StrokeKind::Inside);
         }
         if look.skin == crate::skins::Skin::Pixel {
