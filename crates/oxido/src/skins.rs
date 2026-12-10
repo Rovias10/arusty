@@ -98,7 +98,8 @@ pub fn chrome(skin: Skin, theme: &Theme, _pal: &Palette) -> Chrome {
                 focus_fg: on(fg, &[focus_bg]),
                 accent: on(crate::themes::CLAUDE, &both),
                 wait: on(theme.ansi[3], &both),
-                run: on(theme.ansi[2], &both),
+                // Clásico pinta «corriendo» en el naranja de Claude, como el boceto; Terminal, en el verde del tema.
+                run: if classic { on(crate::themes::CLAUDE, &both) } else { on(theme.ansi[2], &both) },
                 closed: on(mix(bg, fg, 0.55), &both),
                 row_h: if classic { 44.0 } else { 46.0 },
                 header_h: if classic { 22.0 } else { 28.0 },

@@ -422,7 +422,8 @@ impl Sidebar {
         action = action.or(footer.inner);
 
         if self.choosing_projects {
-            self.projects_ui(ui);
+            let margin = egui::Margin::symmetric(classic.map_or(0, |_| S2 as i8), 0);
+            egui::Frame::NONE.inner_margin(margin).show(ui, |ui| self.projects_ui(ui));
             return action.or_else(|| self.confirm_ui(ui));
         }
         if self.dirty {
@@ -993,7 +994,7 @@ impl Sidebar {
         let cwd = self.selected_cwd.clone().filter(|p| p.is_dir()).unwrap_or_else(home);
         let mut action = None;
         if let Some(c) = self.classic {
-            return self.classic_footer_ui(ui, &c, &cwd);
+            return self.classic_footer_ui(ui, &c, &cwd, pal);
         }
         ui.add_space(S1);
         ui.horizontal(|ui| {
@@ -1023,7 +1024,7 @@ impl Sidebar {
     }
 
     /// Pie de «Clásico»: los botones y «Proyectos» como texto clicable y debajo la línea de teclas de htop.
-    fn classic_footer_ui(&mut self, ui: &mut egui::Ui, c: &Chrome, cwd: &Path) -> Option<SidebarAction> {
+    fn classic_footer_ui(&mut self, ui: &mut egui::Ui, c: &Chrome, cwd: &Path, pal: &Palette) -> Option<SidebarAction> {
         let mut action = None;
         let link = |ui: &mut egui::Ui, text: String, color: Rgb, hint: &str| {
             ui.add(egui::Label::new(RichText::new(text).color(rgb(color))).sense(egui::Sense::click()).selectable(false))
@@ -1037,7 +1038,7 @@ impl Sidebar {
             if link(ui, "Claude".into(), c.accent, &hint).clicked() {
                 action = Some(SidebarAction::New { cwd: cwd.to_path_buf(), agent: Agent::Claude, account: self.default_account });
             }
-            if link(ui, "Codex".into(), c.run, &hint).clicked() {
+            if link(ui, "Codex".into(), [pal.codex.r(), pal.codex.g(), pal.codex.b()], &hint).clicked() {
                 action = Some(SidebarAction::New { cwd: cwd.to_path_buf(), agent: Agent::Codex, account: None });
             }
             if link(ui, "fish".into(), c.fg, &hint).clicked() {
