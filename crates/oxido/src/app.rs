@@ -508,7 +508,7 @@ impl App {
                 });
             }
             ui.separator();
-            ui.label(egui::RichText::new("Skin del chat").strong());
+            ui.label(egui::RichText::new("Skin").strong());
             for skin in crate::skins::ALL {
                 if ui.selectable_label(self.chat_skin == skin, skin.label()).clicked() {
                     self.chat_skin = skin;

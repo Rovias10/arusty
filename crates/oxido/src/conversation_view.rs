@@ -62,7 +62,7 @@ pub struct ConversationView {
     pub runs: Vec<RunRow>,
     /// Alto de `pending` y `draft` en el último frame que se pintó.
     draft_h: f32,
-    /// Chat: mensajes del usuario en burbuja a la derecha (skin «Óxido moderno») y el del turno fijo arriba al bajar.
+    /// Chat: mensajes del usuario en burbuja a la derecha (skin «Clásico») y el del turno fijo arriba al bajar.
     pub bubbles: bool,
     /// Filas que no se pintan: la salida de una orden que el chat enseña en su ventana (`/usage`, `/config`…).
     hidden: HashSet<usize>,
@@ -616,7 +616,7 @@ impl ImageCache {
 
 impl Ctx<'_> {
     /// Fondo, texto, radio, si va a la derecha y prefijo del mensaje del usuario en el chat: los de la skin o, sin
-    /// ella, los de «Óxido moderno».
+    /// ella, los de «Clásico».
     fn user_style(&self) -> (egui::Color32, egui::Color32, f32, bool, &'static str) {
         match self.look {
             Some(l) => (rgb(l.user_bg), rgb(l.user_fg), l.radius, l.user_right, l.user_prefix),

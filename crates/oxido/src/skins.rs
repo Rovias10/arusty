@@ -6,8 +6,9 @@ use crate::themes::{Palette, mix};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Skin {
-    /// Burbujas a la derecha para el usuario; Claude a todo el ancho. Colores del tema.
-    Moderno,
+    /// Como htop o Midnight Commander: franjas de color, texto monoespaciado. Burbujas a la derecha para el usuario
+    /// en el chat; Claude a todo el ancho. Colores del tema.
+    Clasico,
     /// El aspecto de la consola de Claude Code: letra monoespaciada, `>` con fondo gris para el usuario, `●` para
     /// Claude. Colores del tema.
     Terminal,
@@ -17,17 +18,17 @@ pub enum Skin {
     Pixel,
 }
 
-pub const ALL: [Skin; 4] = [Skin::Moderno, Skin::Terminal, Skin::Retro, Skin::Pixel];
+pub const ALL: [Skin; 4] = [Skin::Clasico, Skin::Terminal, Skin::Retro, Skin::Pixel];
 
 impl Skin {
-    /// La skin guardada en `settings`; una desconocida es «Óxido moderno».
+    /// La skin guardada en `settings`; una desconocida (también `moderno`, el nombre antiguo) es «Clásico».
     pub fn from_setting(key: &str) -> Skin {
-        ALL.into_iter().find(|s| s.key() == key).unwrap_or(Skin::Moderno)
+        ALL.into_iter().find(|s| s.key() == key).unwrap_or(Skin::Clasico)
     }
 
     pub fn key(self) -> &'static str {
         match self {
-            Skin::Moderno => "moderno",
+            Skin::Clasico => "clasico",
             Skin::Terminal => "terminal",
             Skin::Retro => "retro",
             Skin::Pixel => "pixel",
@@ -36,11 +37,113 @@ impl Skin {
 
     pub fn label(self) -> &'static str {
         match self {
-            Skin::Moderno => "Óxido moderno",
+            Skin::Clasico => "Clásico",
             Skin::Terminal => "Terminal de siempre",
             Skin::Retro => "Retro CRT",
             Skin::Pixel => "Píxel",
         }
+    }
+}
+
+/// Colores y medidas de la barra lateral y de la barra de pestañas de cada skin. Colores en `Rgb`, como `Look`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[allow(dead_code)] // la barra lateral y las pestañas lo usarán en las siguientes entregas
+pub struct Chrome {
+    pub skin: Skin,
+    /// Fondo de la barra lateral y texto normal.
+    pub side_bg: Rgb,
+    pub fg: Rgb,
+    /// Texto secundario (horas, estado, caché).
+    pub weak: Rgb,
+    /// Franjas de sección y de la barra de pestañas: fondo y texto.
+    pub band_bg: Rgb,
+    pub band_fg: Rgb,
+    /// Fila o pestaña con el foco: fondo y texto.
+    pub focus_bg: Rgb,
+    pub focus_fg: Rgb,
+    /// Color de Claude y estados de sesión (esperando, corriendo, cerrada).
+    pub accent: Rgb,
+    pub wait: Rgb,
+    pub run: Rgb,
+    pub closed: Rgb,
+    /// Alto de una fila de sesión y de una cabecera de sección.
+    pub row_h: f32,
+    pub header_h: f32,
+    /// Todo el texto de la barra en letra monoespaciada.
+    pub mono: bool,
+}
+
+/// El `Chrome` de `skin` con el tema `theme`. «Clásico» y «Terminal de siempre» salen del tema; «Retro CRT» y
+/// «Píxel» llevan los colores de sus bocetos.
+#[allow(dead_code)]
+pub fn chrome(skin: Skin, theme: &Theme, _pal: &Palette) -> Chrome {
+    let weak_of = |bg: Rgb| {
+        let toward = if crate::themes::is_light(theme) { [0, 0, 0] } else { theme.foreground };
+        crate::themes::readable(mix(theme.background, theme.foreground, 0.55), &[bg], toward, 4.5)
+    };
+    match skin {
+        Skin::Clasico | Skin::Terminal => {
+            let toward = if crate::themes::is_light(theme) { [0, 0, 0] } else { [255, 255, 255] };
+            let (bg, fg, blue) = (theme.background, theme.foreground, theme.ansi[4]);
+            let classic = skin == Skin::Clasico;
+            let side_bg = if classic { mix(bg, fg, 0.04) } else { bg };
+            let focus_bg = if classic { mix(side_bg, blue, 0.45) } else { mix(bg, fg, 0.10) };
+            // Franja de Clásico: el azul del tema mezclado con el fondo; el texto se aclara u oscurece hasta ser legible.
+            let band_bg = if classic { mix(side_bg, blue, 0.30) } else { side_bg };
+            let on = |c: Rgb, bgs: &[Rgb]| crate::themes::readable(c, bgs, toward, 4.5);
+            let both = [side_bg, focus_bg];
+            Chrome {
+                skin,
+                side_bg,
+                fg: on(fg, &both),
+                weak: weak_of(side_bg),
+                band_bg,
+                band_fg: on(fg, &[band_bg]),
+                focus_bg,
+                focus_fg: on(fg, &[focus_bg]),
+                accent: on(crate::themes::CLAUDE, &both),
+                wait: on(theme.ansi[3], &both),
+                run: on(theme.ansi[2], &both),
+                closed: weak_of(side_bg),
+                row_h: if classic { 44.0 } else { 46.0 },
+                header_h: if classic { 22.0 } else { 28.0 },
+                mono: true,
+            }
+        }
+        Skin::Retro => Chrome {
+            skin,
+            side_bg: [0x07, 0x0b, 0x08],
+            fg: [0x8d, 0xff, 0xb0],
+            weak: [0x3f, 0x8f, 0x5c],
+            band_bg: [0x8d, 0xff, 0xb0],
+            band_fg: [0x07, 0x11, 0x0a],
+            focus_bg: [0x14, 0x24, 0x18],
+            focus_fg: [0xff, 0xb3, 0x47],
+            accent: [0xff, 0xb3, 0x47],
+            wait: [0xff, 0xb3, 0x47],
+            run: [0x8d, 0xff, 0xb0],
+            closed: [0x3f, 0x8f, 0x5c],
+            row_h: 46.0,
+            header_h: 30.0,
+            mono: true,
+        },
+        Skin::Pixel => Chrome {
+            skin,
+            side_bg: [0x1d, 0x1b, 0x2f],
+            fg: [0xe8, 0xe6, 0xff],
+            weak: [0x9a, 0x95, 0xc8],
+            band_bg: [0x24, 0x22, 0x3a],
+            band_fg: [0xa5, 0x94, 0xff],
+            focus_bg: [0x2b, 0x29, 0x45],
+            focus_fg: [0xe8, 0xe6, 0xff],
+            accent: [0xe8, 0x83, 0x4a],
+            wait: [0xff, 0xd3, 0x4a],
+            run: [0xe8, 0x83, 0x4a],
+            closed: [0x3d, 0x3a, 0x5c],
+            row_h: 60.0,
+            header_h: 30.0,
+            mono: true,
+        },
     }
 }
 
@@ -67,7 +170,7 @@ pub struct Look {
     pub radius: f32,
 }
 
-/// El `Look` de `skin` con el tema `theme`. «Óxido moderno» y «Terminal de siempre» salen del tema; «Retro CRT» y
+/// El `Look` de `skin` con el tema `theme`. «Clásico» y «Terminal de siempre» salen del tema; «Retro CRT» y
 /// «Píxel» llevan sus propios colores.
 pub fn look(skin: Skin, theme: &Theme, pal: &Palette) -> Look {
     let rgb = |c: egui::Color32| [c.r(), c.g(), c.b()];
@@ -76,7 +179,7 @@ pub fn look(skin: Skin, theme: &Theme, pal: &Palette) -> Look {
     let toward = if crate::themes::is_light(theme) { [0, 0, 0] } else { [255, 255, 255] };
     let readable = |c: Rgb, on: Rgb| crate::themes::readable(c, &[on], toward, 4.5);
     match skin {
-        Skin::Moderno => {
+        Skin::Clasico => {
             let user_bg = mix(bg, theme.ansi[5], 0.22);
             Look { skin, bg, fg, weak: rgb(pal.weak), accent: rgb(pal.claude), user_bg, user_fg: readable(fg, user_bg), user_right: true, user_prefix: "", mono: false, radius: 8.0 }
         }
@@ -120,9 +223,37 @@ mod tests {
     #[test]
     fn skin_guardada() {
         assert_eq!(Skin::from_setting("retro"), Skin::Retro);
-        assert_eq!(Skin::from_setting("x"), Skin::Moderno);
+        assert_eq!(Skin::from_setting("x"), Skin::Clasico);
         for s in ALL {
             assert_eq!(Skin::from_setting(s.key()), s);
+        }
+    }
+
+    #[test]
+    fn moderno_guardado_es_clasico() {
+        assert_eq!(Skin::from_setting("moderno"), Skin::Clasico);
+        assert_eq!(Skin::from_setting("x"), Skin::Clasico);
+        assert_eq!(Skin::Clasico.key(), "clasico");
+    }
+
+    #[test]
+    fn barra_legible_en_los_ocho_temas() {
+        for name in crate::themes::NAMES {
+            let t = crate::themes::by_name(name).unwrap();
+            let p = crate::themes::palette(&t);
+            for skin in ALL {
+                let c = chrome(skin, &t, &p);
+                for (fg, bg, what) in [
+                    (c.fg, c.side_bg, "texto"),
+                    (c.band_fg, c.band_bg, "franja"),
+                    (c.focus_fg, c.focus_bg, "foco"),
+                    (c.wait, c.side_bg, "espera"),
+                    (c.run, c.side_bg, "corriendo"),
+                ] {
+                    assert!(crate::themes::contrast(fg, bg) >= 4.5, "{name} {skin:?}: {what}");
+                }
+                assert!(crate::themes::contrast(c.weak, c.side_bg) >= 3.0, "{name} {skin:?}: atenuado");
+            }
         }
     }
 

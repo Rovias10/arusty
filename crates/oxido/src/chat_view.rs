@@ -348,7 +348,7 @@ impl ChatPane {
             silent_from: None,
             ended_at: None,
             busy_since: None,
-            skin: crate::skins::Skin::Moderno,
+            skin: crate::skins::Skin::Clasico,
             effort: configured_effort(),
             effort_set: None,
             effort_due: false,
@@ -1023,7 +1023,7 @@ impl ChatPane {
     pub fn ui(&mut self, ui: &mut egui::Ui, pane: PaneId, theme: &Theme, look: &crate::skins::Look, focused: bool, info: &ChatInfo) -> Vec<ChatAction> {
         let mut out = vec![];
         // El chat se pinta con un tema derivado: el fondo y el texto de la skin. Así el Markdown, las herramientas y el
-        // cuadro de escribir la siguen sin tocar cada widget. En «Óxido moderno» es el mismo tema.
+        // cuadro de escribir la siguen sin tocar cada widget. En «Clásico» es el mismo tema.
         let mut theme = theme.clone();
         (theme.background, theme.foreground) = (look.bg, look.fg);
         let pal = crate::themes::palette(&theme);
