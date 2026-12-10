@@ -77,17 +77,14 @@ pub struct Chrome {
 /// «Píxel» llevan los colores de sus bocetos.
 #[allow(dead_code)]
 pub fn chrome(skin: Skin, theme: &Theme, _pal: &Palette) -> Chrome {
-    let weak_of = |bg: Rgb| {
-        let toward = if crate::themes::is_light(theme) { [0, 0, 0] } else { theme.foreground };
-        crate::themes::readable(mix(theme.background, theme.foreground, 0.55), &[bg], toward, 4.5)
-    };
     match skin {
         Skin::Clasico | Skin::Terminal => {
             let toward = if crate::themes::is_light(theme) { [0, 0, 0] } else { [255, 255, 255] };
             let (bg, fg, blue) = (theme.background, theme.foreground, theme.ansi[4]);
             let classic = skin == Skin::Clasico;
             let side_bg = if classic { mix(bg, fg, 0.04) } else { bg };
-            let focus_bg = if classic { mix(side_bg, blue, 0.45) } else { mix(bg, fg, 0.10) };
+            // Fila con el foco en vídeo inverso: el color de selección del tema (Clásico) o un 10 % de texto (Terminal).
+            let focus_bg = if classic { theme.selection_bg } else { mix(bg, fg, 0.10) };
             // Franja de Clásico: el azul del tema mezclado con el fondo; el texto se aclara u oscurece hasta ser legible.
             let band_bg = if classic { mix(side_bg, blue, 0.30) } else { side_bg };
             let on = |c: Rgb, bgs: &[Rgb]| crate::themes::readable(c, bgs, toward, 4.5);
@@ -96,7 +93,7 @@ pub fn chrome(skin: Skin, theme: &Theme, _pal: &Palette) -> Chrome {
                 skin,
                 side_bg,
                 fg: on(fg, &both),
-                weak: weak_of(side_bg),
+                weak: on(mix(bg, fg, 0.55), &both),
                 band_bg,
                 band_fg: on(fg, &[band_bg]),
                 focus_bg,
@@ -104,7 +101,7 @@ pub fn chrome(skin: Skin, theme: &Theme, _pal: &Palette) -> Chrome {
                 accent: on(crate::themes::CLAUDE, &both),
                 wait: on(theme.ansi[3], &both),
                 run: on(theme.ansi[2], &both),
-                closed: weak_of(side_bg),
+                closed: on(mix(bg, fg, 0.55), &both),
                 row_h: if classic { 44.0 } else { 46.0 },
                 header_h: if classic { 22.0 } else { 28.0 },
                 mono: true,
@@ -114,7 +111,7 @@ pub fn chrome(skin: Skin, theme: &Theme, _pal: &Palette) -> Chrome {
             skin,
             side_bg: [0x07, 0x0b, 0x08],
             fg: [0x8d, 0xff, 0xb0],
-            weak: [0x3f, 0x8f, 0x5c],
+            weak: [0x4a, 0xa5, 0x6b],
             band_bg: [0x8d, 0xff, 0xb0],
             band_fg: [0x07, 0x11, 0x0a],
             focus_bg: [0x14, 0x24, 0x18],
@@ -122,7 +119,7 @@ pub fn chrome(skin: Skin, theme: &Theme, _pal: &Palette) -> Chrome {
             accent: [0xff, 0xb3, 0x47],
             wait: [0xff, 0xb3, 0x47],
             run: [0x8d, 0xff, 0xb0],
-            closed: [0x3f, 0x8f, 0x5c],
+            closed: [0x4a, 0xa5, 0x6b],
             row_h: 46.0,
             header_h: 30.0,
             mono: true,
@@ -243,16 +240,15 @@ mod tests {
             let p = crate::themes::palette(&t);
             for skin in ALL {
                 let c = chrome(skin, &t, &p);
-                for (fg, bg, what) in [
-                    (c.fg, c.side_bg, "texto"),
-                    (c.band_fg, c.band_bg, "franja"),
-                    (c.focus_fg, c.focus_bg, "foco"),
-                    (c.wait, c.side_bg, "espera"),
-                    (c.run, c.side_bg, "corriendo"),
-                ] {
-                    assert!(crate::themes::contrast(fg, bg) >= 4.5, "{name} {skin:?}: {what}");
+                let mut pairs = vec![(c.band_fg, c.band_bg, "franja"), (c.focus_fg, c.focus_bg, "foco")];
+                // Estos textos se pintan sobre la barra y sobre la fila con el foco.
+                for (fg, what) in [(c.fg, "texto"), (c.weak, "atenuado"), (c.wait, "espera"), (c.run, "corriendo")] {
+                    pairs.push((fg, c.side_bg, what));
+                    pairs.push((fg, c.focus_bg, what));
                 }
-                assert!(crate::themes::contrast(c.weak, c.side_bg) >= 3.0, "{name} {skin:?}: atenuado");
+                for (fg, bg, what) in pairs {
+                    assert!(crate::themes::contrast(fg, bg) >= 4.5, "{name} {skin:?}: {what} sobre {bg:?}");
+                }
             }
         }
     }

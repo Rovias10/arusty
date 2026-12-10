@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Capturas de las cuatro skins de Óxido (barra lateral, pestañas y un chat abierto) sobre una instancia aislada
 # (scripts/probar.sh), con el tema que haya en su base de datos. Sirve para comparar antes y después de un cambio.
-# No lee ni escribe en ~/.claude, ~/.codex ni ~/.local/share/oxido. El chat habla con scripts/claude-falso.sh.
+# No escribe en ~/.claude, ~/.codex ni ~/.local/share/oxido: Óxido usa los XDG_* de probar.sh y el chat el fixture
+# de CLAUDE_CONFIG_DIR. Pero la barra lateral de la instancia aislada sí lista las sesiones reales de ~/.claude.
+# El chat habla con scripts/claude-falso.sh.
 # Uso: [ETIQUETA=x] [MS=6000] scripts/skins.sh [skin…]   (sin argumentos: las de `skins::ALL`)
 # Deja las capturas en /tmp/claude-1000/skins/<AAAA-MM-DD-HHMMSS>[-ETIQUETA]/<skin>.png.
 # La última línea que imprime es esa carpeta. Sale con 1 si falta alguna captura.
