@@ -768,8 +768,18 @@ impl Sidebar {
             let p = ui.painter();
             arrow_in(p, egui::pos2(rect.min.x + S2, rect.center().y), open, weak);
             let name = if active { label.to_string() } else { label.to_lowercase() };
-            let text = if n > 0 { format!("{name} ({n})") } else { name };
-            let end = p.text(egui::pos2(rect.min.x + S2 * 2.0, rect.center().y), egui::Align2::LEFT_CENTER, text, egui::FontId::monospace(TEXT), fg);
+            let font = egui::FontId::monospace(TEXT);
+            let count = if n > 0 { format!(" ({n})") } else { String::new() };
+            let count_w = p.layout_no_wrap(count.clone(), font.clone(), fg).size().x;
+            // El nombre se recorta con «…» para que queden el recuento y un tramo de línea (`S3`).
+            let x = rect.min.x + S2 * 2.0;
+            let mut job = egui::text::LayoutJob::simple_singleline(name, font.clone(), fg);
+            let max_width = (rect.max.x - S2 - S3 - count_w - x).max(0.0);
+            job.wrap = egui::text::TextWrapping { max_width, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+            let galley = p.layout_job(job);
+            let name_end = x + galley.size().x;
+            p.galley(egui::pos2(x, rect.center().y - galley.size().y / 2.0), galley, fg);
+            let end = p.text(egui::pos2(name_end, rect.center().y), egui::Align2::LEFT_CENTER, count, font, fg);
             let line = [egui::pos2(end.max.x + S1, rect.center().y), egui::pos2(rect.max.x - S2, rect.center().y)];
             if line[0].x < line[1].x {
                 p.line_segment(line, egui::Stroke::new(1.0, weak));
