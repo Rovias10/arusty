@@ -7,7 +7,8 @@ use crate::input::{self, Mods};
 use crate::layout::{self, Dir, PaneId, Tab};
 use crate::links;
 use crate::chat_view::{ChatAction, ChatPane, Launch};
-use crate::conversation_view::ConvAction;
+use crate::conversation_view::{pix, ConvAction};
+use crate::skins::PIXEL_BORDER;
 use crate::pane::{Body, Pane, PaneEvent};
 use crate::render::{TermCallback, TermResources};
 use crate::restore::{self, SavedPane};
@@ -1644,16 +1645,17 @@ impl App {
     }
 
     fn tab_bar(&mut self, ui: &mut egui::Ui, chrome: &crate::skins::Chrome) {
-        let theme = self.config.theme.clone();
         // «Clásico» y «Terminal»: pestañas como la barra de estado de tmux. «Clásico» sobre la franja del tema y la
         // activa en vídeo inverso; «Terminal» sobre el fondo del tema y la activa en el color de acento.
         // «Retro»: sobre su fondo, en mayúsculas y con la activa en vídeo inverso verde.
+        // «Píxel»: cada pestaña, y también `«` y `+`, es una caja de borde grueso; la activa, con el borde claro.
         let terminal = chrome.skin == crate::skins::Skin::Terminal;
         let retro = chrome.skin == crate::skins::Skin::Retro;
+        let pixel = chrome.skin == crate::skins::Skin::Pixel;
         let classic = chrome.skin == crate::skins::Skin::Clasico || terminal || retro;
         let (band_bg, band_fg) = (color(chrome.band_bg), color(chrome.band_fg));
         // Texto de la barra: en «Retro» la franja es el color del vídeo inverso, no el de la barra.
-        let bar_fg = if retro { color(chrome.fg) } else { band_fg };
+        let bar_fg = if retro || pixel { color(chrome.fg) } else { band_fg };
         // El resumen del chat solo en «Clásico»: el chat de «Retro» lo lleva en su cabecera y el de «Terminal» no lo pide.
         let summary = if classic && !terminal && !retro { self.focused_chat_summary() } else { None };
         let mut select = None;
@@ -1663,9 +1665,10 @@ impl App {
         let mut moved = None;
         let mut rects = Vec::with_capacity(self.tabs.len());
         ui.horizontal_centered(|ui| {
-            if classic {
-                ui.spacing_mut().item_spacing.x = 0.0;
-                ui.spacing_mut().button_padding = egui::vec2(S2, S1);
+            if classic || pixel {
+                // Las cajas de «Píxel» ya suman su borde al alto del botón: sin relleno vertical caben en la barra.
+                ui.spacing_mut().item_spacing.x = if pixel { S1 } else { 0.0 };
+                ui.spacing_mut().button_padding = egui::vec2(S2, if pixel { 0.0 } else { S1 });
                 let v = ui.visuals_mut();
                 v.override_text_color = Some(bar_fg);
                 // Sin botones rellenos: «Apariencia» es texto sobre la franja, con el mismo relleno en todos los estados.
@@ -1678,7 +1681,11 @@ impl App {
             // En «Clásico» `«`, `+` y las pestañas llevan el mismo relleno (`button_padding`) y ningún marco.
             let plain = |text: &str| {
                 let b = egui::Button::new(text);
-                if classic { b.fill(Color32::TRANSPARENT).stroke(Stroke::NONE).corner_radius(0.0) } else { b.frame(false) }
+                if pixel {
+                    b.fill(pix::TOOL_BG).stroke(Stroke::new(PIXEL_BORDER, pix::TOOL_BORDER)).corner_radius(0.0)
+                } else {
+                    b.fill(Color32::TRANSPARENT).stroke(Stroke::NONE).corner_radius(0.0)
+                }
             };
             let (icon, tip) = if self.sidebar_visible { ("«", "Ocultar la barra lateral (Ctrl+Shift+B)") } else { ("»", "Mostrar la barra lateral (Ctrl+Shift+B)") };
             if ui.add(plain(icon)).on_hover_text(tip).clicked() {
@@ -1686,7 +1693,16 @@ impl App {
             }
             for (i, tab) in self.tabs.iter().enumerate() {
                 let dot_id = egui::IdSalt::new("punto");
-                let (r, fg) = if classic {
+                let (r, fg) = if pixel {
+                    let (bg, border, fg) = if i == self.active {
+                        (color(chrome.focus_bg), pix::USER_BORDER, color(chrome.fg))
+                    } else {
+                        (pix::TOOL_BG, pix::TOOL_BORDER, color(chrome.weak))
+                    };
+                    let text = egui::RichText::new(cut(&self.tab_title(tab), 28)).monospace().size(TEXT).color(fg);
+                    let button = egui::Button::new((egui::Atom::custom(dot_id, egui::vec2(S2, S2)), text)).sense(egui::Sense::click_and_drag());
+                    (button.fill(bg).stroke(Stroke::new(PIXEL_BORDER, border)).corner_radius(0.0).atom_ui(ui), fg)
+                } else {
                     // Texto monoespaciado sin marco; la activa, en vídeo inverso.
                     let active = i == self.active;
                     let (bg, fg) = match (active, terminal, retro) {
@@ -1701,19 +1717,6 @@ impl App {
                     let button = egui::Button::new((egui::Atom::custom(dot_id, egui::vec2(S2, S2)), text)).sense(egui::Sense::click_and_drag());
                     let button = button.fill(bg).stroke(Stroke::NONE).corner_radius(0.0);
                     (button.atom_ui(ui), fg)
-                } else {
-                    let (bg, fg) = if i == self.active {
-                        (theme.active_tab_bg, theme.active_tab_fg)
-                    } else {
-                        (theme.inactive_tab_bg, theme.inactive_tab_fg)
-                    };
-                    let text = egui::RichText::new(cut(&self.tab_title(tab), 28)).color(color(fg));
-                    let r = egui::Button::new((egui::Atom::custom(dot_id, egui::vec2(S2, S2)), text))
-                        .fill(color(bg))
-                        .corner_radius(RADIUS)
-                        .sense(egui::Sense::click_and_drag())
-                        .atom_ui(ui);
-                    (r, color(fg))
                 };
                 // Punto de estado de todos los paneles de la pestaña, dentro de ella a la izquierda del texto.
                 if let (Some(dot), Some(rect)) = (self.tab_dot(tab), r.rect(dot_id)) {
@@ -1769,7 +1772,7 @@ impl App {
                         let x = if to < from { r.left() } else { r.right() };
                         let w = S1 / 2.0;
                         let line = egui::Rect::from_min_max(egui::pos2(x - w / 2.0, r.top()), egui::pos2(x + w / 2.0, r.bottom()));
-                        ui.painter().rect_filled(line, 0.0, if classic { bar_fg } else { self.palette.selection });
+                        ui.painter().rect_filled(line, 0.0, if pixel { pix::USER_BORDER } else { bar_fg });
                     }
                 }
             }
@@ -1807,10 +1810,9 @@ impl App {
                 layout::pane_order(&self.tabs, self.active).iter().filter_map(|id| self.panes.get(id)?.session_id.clone()).collect();
             let focused = self.focused_pane().and_then(|p| p.session_id.clone());
             let mut action = None;
-            // «Clásico», «Terminal» y «Retro» pintan de borde a borde y su propio fondo: la barra no lleva margen lateral.
-            let classic = !matches!(chrome.skin, crate::skins::Skin::Pixel);
-            let fill = if classic { color(chrome.side_bg) } else { self.palette.bar_bg };
-            let margin = egui::Margin::symmetric(if classic { 0 } else { S2 as i8 }, S1 as i8);
+            // Todas las skins pintan de borde a borde y su propio fondo: la barra no lleva margen lateral.
+            let fill = color(chrome.side_bg);
+            let margin = egui::Margin::symmetric(0, S1 as i8);
             let t = Instant::now();
             if let Some(sb) = self.sidebar.as_mut() {
                 egui::Panel::left("sesiones")
@@ -1848,8 +1850,7 @@ impl App {
         // la barra lateral y el visor llegan hasta arriba.
         let tabs_fill = match chrome.skin {
             crate::skins::Skin::Clasico | crate::skins::Skin::Terminal => color(chrome.band_bg),
-            crate::skins::Skin::Retro => color(chrome.side_bg),
-            crate::skins::Skin::Pixel => color(self.config.theme.inactive_tab_bg).gamma_multiply(0.6),
+            crate::skins::Skin::Retro | crate::skins::Skin::Pixel => color(chrome.side_bg),
         };
         egui::Panel::top("pestanas")
             .exact_size(30.0)

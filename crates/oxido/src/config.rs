@@ -33,10 +33,6 @@ pub struct Theme {
     pub foreground: Rgb,
     pub cursor: Rgb,
     pub selection_bg: Rgb,
-    pub active_tab_bg: Rgb,
-    pub active_tab_fg: Rgb,
-    pub inactive_tab_bg: Rgb,
-    pub inactive_tab_fg: Rgb,
 }
 
 /// Paleta de `~/.config/kitty/themes/noctalia.conf`, la que el usuario tenía en kitty.
@@ -65,10 +61,6 @@ impl Default for Theme {
             foreground: [0xf8, 0xf8, 0xf2],
             cursor: [0xf8, 0xf8, 0xf2],
             selection_bg: [0x44, 0x47, 0x5a],
-            active_tab_bg: [0xbd, 0x93, 0xf9],
-            active_tab_fg: [0x28, 0x2a, 0x36],
-            inactive_tab_bg: [0x44, 0x47, 0x5a],
-            inactive_tab_fg: [0xd6, 0xd8, 0xe0],
         }
     }
 }

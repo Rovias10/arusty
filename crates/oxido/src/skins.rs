@@ -3,6 +3,7 @@
 
 use crate::config::{Rgb, Theme};
 use crate::themes::{Palette, mix};
+use crate::viewer::rgb;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Skin {
@@ -17,6 +18,9 @@ pub enum Skin {
     /// Pixel art: esquinas escalonadas y rótulos en letra de píxeles. Colores propios.
     Pixel,
 }
+
+/// Fondo de «Píxel» (barra, pestañas y chat) y color de los puntos de su trama.
+const PIXEL_BG: Rgb = [0x1d, 0x1b, 0x2f];
 
 pub const ALL: [Skin; 4] = [Skin::Clasico, Skin::Terminal, Skin::Retro, Skin::Pixel];
 
@@ -124,7 +128,7 @@ pub fn chrome(skin: Skin, theme: &Theme, _pal: &Palette) -> Chrome {
         },
         Skin::Pixel => Chrome {
             skin,
-            side_bg: [0x1d, 0x1b, 0x2f],
+            side_bg: PIXEL_BG,
             fg: [0xe8, 0xe6, 0xff],
             weak: [0x9a, 0x95, 0xc8],
             band_bg: [0x24, 0x22, 0x3a],
@@ -135,6 +139,7 @@ pub fn chrome(skin: Skin, theme: &Theme, _pal: &Palette) -> Chrome {
             wait: [0xff, 0xd3, 0x4a],
             run: [0xe8, 0x83, 0x4a],
             closed: [0x3d, 0x3a, 0x5c],
+            // La caja de la fila (`sidebar::pixel_rect`) mide esto menos la sombra y el hueco entre filas.
             row_h: 60.0,
             header_h: 30.0,
             mono: true,
@@ -199,7 +204,7 @@ pub fn look(skin: Skin, theme: &Theme, pal: &Palette) -> Look {
         },
         Skin::Pixel => Look {
             skin,
-            bg: [0x1d, 0x1b, 0x2f],
+            bg: PIXEL_BG,
             fg: [0xe8, 0xe6, 0xff],
             weak: [0x9a, 0x95, 0xc8],
             accent: [0xe8, 0x83, 0x4a],
@@ -225,6 +230,49 @@ pub mod retro {
     pub const RULE: Color32 = Color32::from_rgb(0x1f, 0x3a, 0x28);
     /// Fondo de la línea del mensaje fijo.
     pub const PIN_BG: Color32 = Color32::from_rgb(0x0b, 0x14, 0x0e);
+}
+
+/// Grosor del borde de las cajas de «Píxel» y desplazamiento de su sombra.
+pub const PIXEL_BORDER: f32 = 3.0;
+pub const PIXEL_SHADOW: f32 = 3.0;
+/// Bloque de las barras de vida de «Píxel» (ancho y alto) y hueco entre bloques.
+pub const PIXEL_BLOCK: egui::Vec2 = egui::vec2(9.0, 7.0);
+pub const PIXEL_BLOCK_GAP: f32 = 2.0;
+/// Tamaño de cada punto de la letra de píxeles en los rótulos de la barra.
+pub const PIXEL_PX: f32 = 2.0;
+/// Lado de la baldosa de la trama de puntos de «Píxel».
+const DOT_TILE: usize = 12;
+
+/// Caja de «Píxel»: sombra dura de `PIXEL_SHADOW` px abajo a la derecha (si `shadow`), relleno y borde de
+/// `PIXEL_BORDER` px dentro de `rect`.
+pub fn paint_pixel_box(p: &egui::Painter, rect: egui::Rect, fill: egui::Color32, border: egui::Color32, shadow: bool) {
+    if shadow {
+        p.rect_filled(rect.translate(egui::Vec2::splat(PIXEL_SHADOW)), 0.0, crate::conversation_view::pix::SHADOW);
+    }
+    p.rect_filled(rect, 0.0, fill);
+    p.rect_stroke(rect, 0.0, egui::Stroke::new(PIXEL_BORDER, border), egui::StrokeKind::Inside);
+}
+
+/// La textura de la trama de puntos de «Píxel» (una baldosa de 12×12 que se repite). Se crea una vez por contexto y
+/// se guarda en su memoria: pedirla en cada frame no vuelve a subirla a la GPU.
+pub fn dots_texture(ctx: &egui::Context) -> egui::TextureHandle {
+    let id = egui::Id::NULL.with("puntos-pixel");
+    if let Some(tex) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(id)) {
+        return tex;
+    }
+    let (n, bg, dot) = (DOT_TILE, rgb(PIXEL_BG), crate::conversation_view::pix::DOT);
+    let pixels = (0..n * n).map(|k| if matches!((k % n, k / n), (5 | 6, 5 | 6)) { dot } else { bg }).collect();
+    let options = egui::TextureOptions { wrap_mode: egui::TextureWrapMode::Repeat, ..egui::TextureOptions::NEAREST };
+    let tex = ctx.load_texture("puntos-pixel", egui::ColorImage::new([n, n], pixels), options);
+    ctx.data_mut(|d| d.insert_temp(id, tex.clone()));
+    tex
+}
+
+/// Pinta la trama de puntos en `rect`: un solo rectángulo con la textura repetida.
+pub fn paint_dots(ctx: &egui::Context, p: &egui::Painter, rect: egui::Rect) {
+    let tile = DOT_TILE as f32;
+    let uv = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(rect.width() / tile, rect.height() / tile));
+    p.image(dots_texture(ctx).id(), rect, uv, egui::Color32::WHITE);
 }
 
 /// Líneas de barrido de «Retro CRT»: una cada `SCAN_STEP` px, verde casi transparente. Estáticas: no piden redibujar.
@@ -286,11 +334,23 @@ mod tests {
                     pairs.push((fg, c.side_bg, what));
                     pairs.push((fg, c.focus_bg, what));
                 }
+                // Las cajas de «Píxel» (filas, usuario y pie) llevan `band_bg`.
+                if skin == Skin::Pixel {
+                    for fg in [c.fg, c.weak, c.wait, c.run, c.accent] {
+                        pairs.push((fg, c.band_bg, "caja"));
+                    }
+                }
                 for (fg, bg, what) in pairs {
                     assert!(crate::themes::contrast(fg, bg) >= 4.5, "{name} {skin:?}: {what} sobre {bg:?}");
                 }
             }
         }
+    }
+
+    #[test]
+    fn la_trama_de_puntos_se_crea_una_vez() {
+        let ctx = egui::Context::default();
+        assert_eq!(dots_texture(&ctx).id(), dots_texture(&ctx).id());
     }
 
     #[test]

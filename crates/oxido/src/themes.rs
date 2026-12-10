@@ -1,7 +1,7 @@
 //! Temas predefinidos y colores de egui derivados del tema.
 //! Los valores salen de la paleta oficial de cada tema para terminal (kitty o alacritty).
-//! Excepciones, para que el texto se lea: la selección usa un gris de la paleta en vez del color de
-//! acento (aquí la selección no cambia el color del texto), y alguna pestaña usa otro color de la paleta.
+//! Excepción, para que el texto se lea: la selección usa un gris de la paleta en vez del color de
+//! acento (aquí la selección no cambia el color del texto).
 
 use crate::config::{Rgb, Theme};
 
@@ -13,18 +13,14 @@ const fn hex(v: u32) -> Rgb {
     [(v >> 16) as u8, (v >> 8) as u8, v as u8]
 }
 
-/// `ansi`, fondo, texto, cursor, selección y pestañas (activa fondo/texto, inactiva fondo/texto).
-fn build(ansi: [u32; 16], bg: u32, fg: u32, cursor: u32, sel: u32, tabs: [u32; 4]) -> Theme {
+/// `ansi`, fondo, texto, cursor y selección.
+fn build(ansi: [u32; 16], bg: u32, fg: u32, cursor: u32, sel: u32) -> Theme {
     Theme {
         ansi: ansi.map(hex),
         background: hex(bg),
         foreground: hex(fg),
         cursor: hex(cursor),
         selection_bg: hex(sel),
-        active_tab_bg: hex(tabs[0]),
-        active_tab_fg: hex(tabs[1]),
-        inactive_tab_bg: hex(tabs[2]),
-        inactive_tab_fg: hex(tabs[3]),
     }
 }
 
@@ -42,9 +38,7 @@ pub fn by_name(name: &str) -> Option<Theme> {
             0xd8dee9,
             0xd8dee9,
             0x434c5e,
-            [0x88c0d0, 0x2e3440, 0x3b4252, 0xd8dee9],
         ),
-        // Pestaña inactiva: el texto oficial (#545c7e) no llega a 4,5:1; se usa `color7`.
         "Tokyo Night" => build(
             [
                 0x15161e, 0xf7768e, 0x9ece6a, 0xe0af68, 0x7aa2f7, 0xbb9af7, 0x7dcfff, 0xa9b1d6, //
@@ -54,7 +48,6 @@ pub fn by_name(name: &str) -> Option<Theme> {
             0xc0caf5,
             0xc0caf5,
             0x283457,
-            [0x7aa2f7, 0x16161e, 0x292e42, 0xa9b1d6],
         ),
         // Selección: `surface2` en vez de `rosewater`.
         "Catppuccin Mocha" => build(
@@ -66,7 +59,6 @@ pub fn by_name(name: &str) -> Option<Theme> {
             0xcdd6f4,
             0xf5e0dc,
             0x585b70,
-            [0xcba6f7, 0x11111b, 0x181825, 0xcdd6f4],
         ),
         "Gruvbox Dark" => build(
             [
@@ -77,7 +69,6 @@ pub fn by_name(name: &str) -> Option<Theme> {
             0xebdbb2,
             0xebdbb2,
             0x504945,
-            [0xfabd2f, 0x282828, 0x3c3836, 0xebdbb2],
         ),
         "One Dark" => build(
             [
@@ -88,9 +79,8 @@ pub fn by_name(name: &str) -> Option<Theme> {
             0xabb2bf,
             0x528bff,
             0x3e4451,
-            [0x61afef, 0x282c34, 0x3e4451, 0xabb2bf],
         ),
-        // Selección: `surface2`. Pestaña inactiva: `crust`, porque `overlay0` no llega a 4,5:1.
+        // Selección: `surface2`.
         "Catppuccin Latte" => build(
             [
                 0x5c5f77, 0xd20f39, 0x40a02b, 0xdf8e1d, 0x1e66f5, 0xea76cb, 0x179299, 0xacb0be, //
@@ -100,7 +90,6 @@ pub fn by_name(name: &str) -> Option<Theme> {
             0x4c4f69,
             0xdc8a78,
             0xacb0be,
-            [0x8839ef, 0xeff1f5, 0xdce0e8, 0x4c4f69],
         ),
         // Texto: `base01`. El oficial, `base00`, se queda en 4,1:1 sobre `base3`.
         "Solarized Light" => build(
@@ -112,7 +101,6 @@ pub fn by_name(name: &str) -> Option<Theme> {
             0x586e75,
             0x586e75,
             0xeee8d5,
-            [0x586e75, 0xfdf6e3, 0xeee8d5, 0x073642],
         ),
         _ => return None,
     })
@@ -317,14 +305,12 @@ mod tests {
     }
 
     #[test]
-    fn texto_y_pestanas_tienen_contraste_wcag_aa() {
+    fn el_texto_tiene_contraste_wcag_aa() {
         for n in NAMES {
             let t = by_name(n).unwrap();
             // La selección es un fondo de paso: basta con 3:1.
             for (que, a, b, min) in [
                 ("texto", t.foreground, t.background, 4.5),
-                ("pestaña activa", t.active_tab_fg, t.active_tab_bg, 4.5),
-                ("pestaña inactiva", t.inactive_tab_fg, t.inactive_tab_bg, 4.5),
                 ("texto sobre selección", t.foreground, t.selection_bg, 3.0),
             ] {
                 let r = contrast(a, b);

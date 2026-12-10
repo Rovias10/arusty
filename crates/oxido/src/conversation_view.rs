@@ -1048,6 +1048,9 @@ pub(crate) mod pix {
     pub const GREEN: Color32 = Color32::from_rgb(0x2f, 0xbf, 0x6a);
     pub const RED: Color32 = Color32::from_rgb(0xd9, 0x45, 0x5a);
     pub const DOT: Color32 = Color32::from_rgb(0x2e, 0x2b, 0x4a);
+    /// Sombra de las cajas de la barra y fondo del botón «Nueva sesión».
+    pub const SHADOW: Color32 = Color32::from_rgb(0x0e, 0x0d, 0x18);
+    pub const BUTTON: Color32 = Color32::from_rgb(0x5a, 0x45, 0xc4);
 }
 
 /// Cabecera de una burbuja de «Píxel»: el muñeco (animado si `pose` no es `Idle`), el nombre en letra de píxeles y la

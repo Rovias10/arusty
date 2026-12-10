@@ -109,8 +109,6 @@ pub struct ChatPane {
     effort_set: Option<String>,
     /// Hay que enviar `/effort` al proceso en marcha en cuanto no trabaje.
     effort_due: bool,
-    /// Trama de puntos del fondo de «Píxel»: una textura de 12×12 repetida.
-    dots: Option<egui::TextureHandle>,
     /// Alto del cuadro de escribir de «Retro CRT» en el último frame, sin el relleno que lo sube hasta `SUN_H`.
     composer_h: f32,
     /// Ventana de `/usage`, `/config` o `/mcp`, si está abierta.
@@ -374,7 +372,6 @@ impl ChatPane {
             effort: configured_effort(),
             effort_set: None,
             effort_due: false,
-            dots: None,
             composer_h: 0.0,
             files: None,
             files_rx: None,
@@ -1083,16 +1080,8 @@ impl ChatPane {
             ui.painter().rect_stroke(r.shrink(2.0), 14.0, Stroke::new(4.0, egui::Color32::from_rgb(0x1c, 0x2b, 0x20)), egui::StrokeKind::Inside);
         }
         if look.skin == crate::skins::Skin::Pixel {
-            // Trama de puntos cada 12 px, como el boceto: una textura repetida, un solo rectángulo por frame.
-            let tex = self.dots.get_or_insert_with(|| {
-                let (n, bg, dot) = (12usize, rgb(look.bg), crate::conversation_view::pix::DOT);
-                let pixels = (0..n * n).map(|k| if matches!((k % n, k / n), (5 | 6, 5 | 6)) { dot } else { bg }).collect();
-                let options = egui::TextureOptions { wrap_mode: egui::TextureWrapMode::Repeat, ..egui::TextureOptions::NEAREST };
-                ui.ctx().load_texture("puntos-pixel", egui::ColorImage::new([n, n], pixels), options)
-            });
-            let r = ui.max_rect();
-            let uv = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(r.width() / 12.0, r.height() / 12.0));
-            ui.painter().image(tex.id(), r, uv, egui::Color32::WHITE);
+            // Trama de puntos cada 12 px, como el boceto.
+            crate::skins::paint_dots(ui.ctx(), ui.painter(), ui.max_rect());
         }
         if look.mono {
             for font in ui.style_mut().text_styles.values_mut() {
