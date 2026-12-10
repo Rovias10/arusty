@@ -1727,6 +1727,7 @@ impl App {
             let focused = self.focused_pane().and_then(|p| p.session_id.clone());
             let fill = self.palette.bar_bg;
             let mut action = None;
+            let chrome = crate::skins::chrome(self.chat_skin, &self.config.theme, &self.palette);
             let t = Instant::now();
             if let Some(sb) = self.sidebar.as_mut() {
                 egui::Panel::left("sesiones")
@@ -1734,7 +1735,7 @@ impl App {
                     .default_size(270.0)
                     .size_range(220.0..=560.0)
                     .frame(egui::Frame::NONE.fill(fill).inner_margin(egui::Margin::symmetric(S2 as i8, S1 as i8)))
-                    .show(ui, |ui| action = sb.ui(ui, &open, focused.as_deref(), &self.live, &self.palette));
+                    .show(ui, |ui| action = sb.ui(ui, &open, focused.as_deref(), &self.live, &self.palette, &chrome));
             }
             self.stage_ms[0] = crate::profile::ms(t);
             if let Some(a) = action {

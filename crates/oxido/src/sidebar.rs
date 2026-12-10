@@ -21,9 +21,6 @@ const REFRESH: Duration = Duration::from_secs(2);
 const OPEN_GROUPS: usize = 6;
 /// «Archivar las de más de 5 días» en el menú de cada proyecto.
 const OLD_DAYS: u64 = 5;
-/// Alto de una fila de sesión (dos líneas) y de una cabecera. `offsets` los suma para pintar solo lo visible.
-const SESSION_H: f32 = 40.0;
-const HEADER_H: f32 = 24.0;
 /// Ancho de la barra del color del agente en la fila del panel con foco.
 const FOCUS_BAR: f32 = 3.0;
 
@@ -117,6 +114,8 @@ pub struct Sidebar {
     items: Vec<Item>,
     /// `offsets(&items)`: se reconstruye junto a `items`.
     offsets: Vec<f32>,
+    /// Alto de una fila de sesión y de una cabecera (`Chrome::row_h`, `header_h`); `offsets` los suma. Cambiarlos reconstruye la lista.
+    heights: (f32, f32),
     dirty: bool,
 }
 
@@ -220,7 +219,22 @@ impl Sidebar {
             open: vec![],
             items: vec![],
             offsets: vec![0.0],
+            heights: (40.0, 24.0),
             dirty: true,
+        }
+    }
+
+    /// Sidebar para tests: sin base de datos propia (los hilos de lectura no se usan).
+    #[cfg(test)]
+    fn for_test() -> Sidebar {
+        Sidebar::new(std::env::temp_dir().join("oxido-sidebar-test.db"), || {})
+    }
+
+    /// Fija los altos de la skin; si cambian, la lista se reconstruye.
+    fn set_heights(&mut self, row_h: f32, header_h: f32) {
+        if self.heights != (row_h, header_h) {
+            self.heights = (row_h, header_h);
+            self.dirty = true;
         }
     }
 
@@ -307,8 +321,9 @@ impl Sidebar {
 
     /// Pinta la barra. `open`: sesiones que ya tienen un panel en Óxido, con la del panel con foco primero.
     /// `focused`: sesión del panel con foco; su fila lleva la barra del color del agente.
-    pub fn ui(&mut self, ui: &mut egui::Ui, open: &[String], focused: Option<&str>, live: &LiveStates, pal: &Palette) -> Option<SidebarAction> {
+    pub fn ui(&mut self, ui: &mut egui::Ui, open: &[String], focused: Option<&str>, live: &LiveStates, pal: &Palette, chrome: &crate::skins::Chrome) -> Option<SidebarAction> {
         self.poll();
+        self.set_heights(chrome.row_h, chrome.header_h);
         if self.open != open {
             self.open = open.to_vec();
             self.dirty = true;
@@ -366,7 +381,7 @@ impl Sidebar {
             let expanded = self.expanded.as_ref().unwrap_or(&none);
             self.items =
                 build_items(&self.sessions, &self.archived, &self.query, expanded, &self.shown, &self.aliases, &self.status, self.archived_open, &self.open);
-            self.offsets = offsets(&self.items);
+            self.offsets = offsets(&self.items, self.heights.0, self.heights.1);
             self.dirty = false;
         }
         let now = SystemTime::now();
@@ -546,7 +561,7 @@ impl Sidebar {
         action
     }
 
-    /// «Cuenta y uso» plegado: una línea de `HEADER_H` con la flecha, el nombre y dos barras (5 h y semanal)
+    /// «Cuenta y uso» plegado: una línea de `Chrome::header_h` con la flecha, el nombre y dos barras (5 h y semanal)
     /// con su porcentaje. Entera responde al clic.
     fn usage_line(&self, ui: &mut egui::Ui, now: SystemTime, pal: &Palette) -> egui::Response {
         let account = self.usage.accounts.as_deref().filter(|a| !a.is_empty()).and_then(|list| {
@@ -561,7 +576,7 @@ impl Sidebar {
             (None, None, Some(u)) => ("Codex", pal.agent(Agent::Codex), &u.limits),
             (None, None, None) => ("", pal.weak, &[]),
         };
-        let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), HEADER_H), egui::Sense::click());
+        let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), self.heights.1), egui::Sense::click());
         arrow(ui, egui::pos2(rect.min.x + S2, rect.center().y), false);
         let font = egui::FontId::proportional(SMALL);
         let mut job = egui::text::LayoutJob::simple_singleline(name.to_string(), font.clone(), color);
@@ -658,7 +673,7 @@ impl Sidebar {
     /// Cabecera de un proyecto: flecha, nombre en mayúsculas pequeñas y, si `n > 0`, ese número en texto débil.
     /// Clic: plegar o desplegar. egui no tiene versalitas; mayúsculas en letra pequeña es la aproximación.
     fn header_ui(&self, ui: &mut egui::Ui, label: &str, n: usize, open: bool, pal: &Palette) -> egui::Response {
-        let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), HEADER_H), egui::Sense::click());
+        let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), self.heights.1), egui::Sense::click());
         arrow(ui, egui::pos2(rect.min.x + S2, rect.center().y), open);
         let font = egui::FontId::proportional(SMALL);
         let galley = ui.painter().layout_no_wrap(label.to_uppercase(), font.clone(), pal.weak);
@@ -676,7 +691,7 @@ impl Sidebar {
     fn row_ui(&mut self, ui: &mut egui::Ui, s: &Session, open: bool, focused: bool, now: SystemTime, pal: &Palette) -> Option<SidebarAction> {
         let tint = pal.agent(s.agent);
         let width = ui.available_width();
-        let (rect, response) = ui.allocate_exact_size(egui::vec2(width, SESSION_H), egui::Sense::click());
+        let (rect, response) = ui.allocate_exact_size(egui::vec2(width, self.heights.0), egui::Sense::click());
         // `response.hovered()` se apaga cuando el ratón pasa al botón de la propia fila, y el botón desaparecía
         // antes de recibir el clic. El rectángulo sigue conteniendo el puntero.
         let pointer_in = ui.rect_contains_pointer(rect);
@@ -1089,18 +1104,18 @@ pub fn ago(now: SystemTime, t: SystemTime) -> String {
     }
 }
 
-fn item_height(item: &Item) -> f32 {
+fn item_height(item: &Item, row_h: f32, header_h: f32) -> f32 {
     match item {
-        Item::Row(_) => SESSION_H,
-        Item::Open(_) | Item::Header(..) | Item::Archived(..) => HEADER_H,
+        Item::Row(_) => row_h,
+        Item::Open(_) | Item::Header(..) | Item::Archived(..) => header_h,
     }
 }
 
 /// Dónde empieza cada elemento de la lista: n + 1 valores, de 0 al alto total.
-pub fn offsets(items: &[Item]) -> Vec<f32> {
+pub fn offsets(items: &[Item], row_h: f32, header_h: f32) -> Vec<f32> {
     std::iter::once(0.0)
         .chain(items.iter().scan(0.0, |y, item| {
-            *y += item_height(item);
+            *y += item_height(item, row_h, header_h);
             Some(*y)
         }))
         .collect()
@@ -1297,17 +1312,34 @@ mod tests {
     #[test]
     fn alturas_y_rango_visible() {
         let items = [Item::Open(1), Item::Row(0), Item::Header("a".into(), 1, true), Item::Row(1), Item::Row(2)];
-        let o = offsets(&items);
+        let o = offsets(&items, 40.0, 24.0);
         assert_eq!(o, [0.0, 24.0, 64.0, 88.0, 128.0, 168.0]);
         assert_eq!(visible(&o, 30.0, 90.0), 1..4);
         assert_eq!(visible(&o, 0.0, 24.0), 0..1);
     }
 
     #[test]
+    fn alturas_de_la_skin() {
+        let items = vec![Item::Open(1), Item::Row(0), Item::Row(1)];
+        assert_eq!(offsets(&items, 60.0, 30.0), vec![0.0, 30.0, 90.0, 150.0]);
+    }
+
+    #[test]
+    fn cambiar_las_alturas_marca_dirty() {
+        let mut sb = Sidebar::for_test();
+        sb.dirty = false;
+        sb.set_heights(60.0, 30.0);
+        assert!(sb.dirty);
+        sb.dirty = false;
+        sb.set_heights(60.0, 30.0);
+        assert!(!sb.dirty);
+    }
+
+    #[test]
     fn rango_visible_en_los_bordes() {
-        let o = offsets(&[Item::Row(0), Item::Row(1)]);
+        let o = offsets(&[Item::Row(0), Item::Row(1)], 40.0, 24.0);
         assert_eq!(visible(&o, 500.0, 600.0).len(), 0, "desplazada más allá del final");
-        assert_eq!(visible(&offsets(&[]), 0.0, 100.0), 0..0, "lista vacía");
+        assert_eq!(visible(&offsets(&[], 40.0, 24.0), 0.0, 100.0), 0..0, "lista vacía");
         assert_eq!(visible(&o, -10.0, 1.0), 0..1);
     }
 

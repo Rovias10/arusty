@@ -47,7 +47,6 @@ impl Skin {
 
 /// Colores y medidas de la barra lateral y de la barra de pestañas de cada skin. Colores en `Rgb`, como `Look`.
 #[derive(Clone, Copy, Debug, PartialEq)]
-#[allow(dead_code)] // la barra lateral y las pestañas lo usarán en las siguientes entregas
 pub struct Chrome {
     pub skin: Skin,
     /// Fondo de la barra lateral y texto normal.
@@ -75,7 +74,6 @@ pub struct Chrome {
 
 /// El `Chrome` de `skin` con el tema `theme`. «Clásico» y «Terminal de siempre» salen del tema; «Retro CRT» y
 /// «Píxel» llevan los colores de sus bocetos.
-#[allow(dead_code)]
 pub fn chrome(skin: Skin, theme: &Theme, _pal: &Palette) -> Chrome {
     match skin {
         Skin::Clasico | Skin::Terminal => {
