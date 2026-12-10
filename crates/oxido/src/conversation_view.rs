@@ -118,7 +118,6 @@ pub fn user_jump(items: &[Item], from: usize, up: bool) -> Option<usize> {
     if up { (0..from.min(items.len())).rev().find(user) } else { (from + 1..items.len()).find(user) }
 }
 
-/// Dónde empieza cada fila: n + 1 valores, de 0 al alto total.
 /// Fin de cada turno acabado: el índice de su último ítem y los segundos entre el mensaje del usuario y la última
 /// respuesta o nota del turno. El último turno solo cuenta con `last_closed` (Claude ya no trabaja en él).
 pub fn turn_ends(items: &[Item], last_closed: bool) -> Vec<(usize, u64)> {
@@ -157,6 +156,14 @@ pub fn tool_mark(mark: Mark) -> &'static str {
     }
 }
 
+/// El ítem `i` es el primer texto de Claude (`Reply` o `Note` sin autor) de su turno: el que lleva la cabecera
+/// «CLAUDE» en «Clásico». Los siguientes del mismo turno, tras una herramienta, no la repiten.
+pub fn first_claude_text(items: &[Item], i: usize) -> bool {
+    let text = |item: &Item| matches!(item, Item::Reply { .. } | Item::Note { author: None, .. });
+    items.get(i).is_some_and(text) && !items[..i].iter().rev().take_while(|it| !matches!(it, Item::User { .. })).any(text)
+}
+
+/// Dónde empieza cada fila: n + 1 valores, de 0 al alto total.
 fn offsets(heights: &[f32]) -> Vec<f32> {
     std::iter::once(0.0)
         .chain(heights.iter().scan(0.0, |y, h| {
@@ -393,7 +400,7 @@ impl ConversationView {
         let Self { items, rows, offsets, open, draft, pending, runs, draft_h, first_visible, groups, open_groups, hidden, .. } = self;
         let mut toggled = None;
         // «Clásico»: una línea tras el último ítem de cada turno acabado.
-        let ends = if bubbles && look.is_some_and(|l| l.skin == crate::skins::Skin::Clasico) { turn_ends(items, !self.busy) } else { vec![] };
+        let ends = if bubbles && look.is_some_and(|l| l.skin == crate::skins::Skin::Clasico) { turn_ends(items, !self.busy || !pending.is_empty()) } else { vec![] };
         let out = area.show_viewport(ui, |ui, viewport| {
             if keys != Vec2::ZERO {
                 ui.scroll_with_delta_animation(keys, egui::style::ScrollAnimation::none());
@@ -421,7 +428,7 @@ impl ConversationView {
                     ui.add_space(S2);
                 }
                 if !folded {
-                    if let Some(a) = paint_row(ui, &ctx, i, &items[i], &mut rows[i], open) {
+                    if let Some(a) = paint_row(ui, &ctx, i, &items[i], first_claude_text(items, i), &mut rows[i], open) {
                         action = Some(a);
                     }
                     ui.add_space(S2);
@@ -1042,7 +1049,8 @@ fn glyph(c: &str, size: f32, color: egui::Color32) -> RichText {
     RichText::new(c).font(FontId::monospace(size)).color(color)
 }
 
-fn paint_row(ui: &mut egui::Ui, ctx: &Ctx, i: usize, item: &Item, row: &mut Row, open: &mut HashSet<usize>) -> Option<ConvAction> {
+/// `head`: el ítem es el primer texto de Claude de su turno (`first_claude_text`), que en «Clásico» lleva cabecera.
+fn paint_row(ui: &mut egui::Ui, ctx: &Ctx, i: usize, item: &Item, head: bool, row: &mut Row, open: &mut HashSet<usize>) -> Option<ConvAction> {
     let fg = ctx.theme.foreground;
     let pal = ctx.pal;
     match item {
@@ -1051,7 +1059,10 @@ fn paint_row(ui: &mut egui::Ui, ctx: &Ctx, i: usize, item: &Item, row: &mut Row,
             let theme = ctx.user_theme();
             markdown_body(ui, &Ctx { theme: &theme, ..*ctx }, i, text, row)
         }
-        Item::Reply { text, at_ms } if ctx.classic() => {
+        Item::Reply { text, at_ms } | Item::Note { text, at_ms, author: None } if ctx.classic() => {
+            if !head {
+                return markdown_body(ui, ctx, i, text, row);
+            }
             let name = match ctx.agent {
                 Some(stats::Agent::Codex) => "CODEX",
                 Some(stats::Agent::Claude) => "CLAUDE",
@@ -1061,7 +1072,6 @@ fn paint_row(ui: &mut egui::Ui, ctx: &Ctx, i: usize, item: &Item, row: &mut Row,
             classic_head(ui, ctx, name, fill, *at_ms, ctx.character.0, Some((i, text)));
             markdown_body(ui, ctx, i, text, row)
         }
-        Item::Note { text, author: None, .. } if ctx.classic() => markdown_body(ui, ctx, i, text, row),
         Item::User { text, at_ms } if ctx.bubbles && !ctx.user_style().3 => {
             // Skins de consola: una línea a todo el ancho con el prefijo (`>`) y fondo propio.
             let (fill, _, radius, _, prefix) = ctx.user_style();
@@ -1443,6 +1453,23 @@ mod tests {
         ];
         assert_eq!(turn_ends(&items, false), vec![(1, 18)]);
         assert_eq!(turn_ends(&items, true), vec![(1, 18), (3, 41)]);
+    }
+
+    #[test]
+    fn cabecera_de_claude_una_vez_por_turno() {
+        let note = |t: &str| Item::Note { text: t.into(), author: None, at_ms: 0 };
+        let tool = Item::Tool { id: "t".into(), name: "Read".into(), summary: String::new(), kind: ToolKind::Plain, result: None, error: false, edit: None };
+        let items = vec![
+            Item::User { text: "a".into(), at_ms: 0 },
+            note("primero"),
+            tool.clone(),
+            Item::Reply { text: "final".into(), at_ms: 0 },
+            Item::User { text: "b".into(), at_ms: 0 },
+            tool,
+            Item::Reply { text: "otro".into(), at_ms: 0 },
+        ];
+        let heads: Vec<bool> = (0..items.len()).map(|i| first_claude_text(&items, i)).collect();
+        assert_eq!(heads, [false, true, false, false, false, false, true]);
     }
 
     #[test]
