@@ -1086,6 +1086,7 @@ impl ChatPane {
         self.modal_ui(ui, theme, pal, &mut out);
         egui::CentralPanel::default().frame(Frame::NONE.inner_margin(Margin::symmetric(S3 as i8, S2 as i8))).show(ui, |ui| {
             self.view.bubbles = true;
+            self.view.busy = self.state.busy;
             self.view.look = Some(*look);
             if let Some(a) = self.view.ui(ui, theme, pal, Vec2::ZERO) {
                 out.push(ChatAction::Conv(a));
@@ -1207,9 +1208,11 @@ impl ChatPane {
                 let text = format!("{}… {secs} S", verb.to_uppercase());
                 crate::pixel_font::paint(ui.painter(), rect.min + vec2(44.0 + S2, rect.height() / 2.0 - 8.0), &text, 2.0, pal.claude);
             } else {
+                // «Clásico»: ámbar, como la línea de estado del boceto.
+                let color = if self.skin == crate::skins::Skin::Clasico { pal.wait } else { pal.claude };
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("●").monospace().color(pal.claude));
-                    ui.label(RichText::new(format!("{verb}… {secs} s")).color(pal.claude));
+                    ui.label(RichText::new("●").monospace().color(color));
+                    ui.label(RichText::new(format!("{verb}… {secs} s")).color(color));
                     ui.label(RichText::new("· Esc para parar").size(SMALL).color(pal.weak));
                 });
                 ui.add_space(S1);
@@ -1220,7 +1223,12 @@ impl ChatPane {
         self.attachments_row(ui, pal);
         let mut action = None;
         let pixel = self.skin == crate::skins::Skin::Pixel;
-        let input_frame = if pixel {
+        let classic = self.skin == crate::skins::Skin::Clasico;
+        let blue = rgb(crate::skins::blue(theme));
+        let input_frame = if classic {
+            // «Clásico»: borde fino del azul del tema, sin fondo ni esquinas.
+            Frame::NONE.stroke(Stroke::new(1.0, if has_focus { blue } else { blue.gamma_multiply(0.6) })).inner_margin(S2 as i8)
+        } else if pixel {
             use crate::conversation_view::pix;
             Frame::NONE.fill(pix::TOOL_BG).stroke(Stroke::new(3.0, if has_focus { pix::USER_BORDER } else { pix::INPUT_BORDER })).inner_margin(egui::Margin::symmetric(S3 as i8, S2 as i8))
         } else {
@@ -1228,7 +1236,11 @@ impl ChatPane {
         };
         let edit = input_frame.show(ui, |ui| {
             ui.horizontal_top(|ui| {
-                let w = ui.available_width() - SEND_BUTTON - S2;
+                if classic {
+                    ui.label(RichText::new(">").monospace().size(TEXT).color(blue));
+                }
+                // En «Clásico» el envío y la parada van en la línea de teclas de abajo.
+                let w = ui.available_width() - if classic { 0.0 } else { SEND_BUTTON + S2 };
                 let resp = ScrollArea::vertical().id_salt(("chat-campo", pane)).max_height(max_input).max_width(w).stick_to_bottom(true).show(ui, |ui| {
                     ui.add(
                         TextEdit::multiline(&mut self.input)
@@ -1246,7 +1258,7 @@ impl ChatPane {
                 // A la derecha del cuadro: detener mientras Claude trabaja; si no, enviar. En «Píxel» van en la fila de
                 // pastillas, como «ENVIAR».
                 let (busy, empty) = (self.state.busy, self.input.trim().is_empty() && self.attachments.is_empty());
-                if pixel {
+                if pixel || classic {
                 } else if busy {
                     if send_button(ui, pal, true, true).on_hover_text("Detener la respuesta (Esc)").clicked() {
                         action = Some(true);
@@ -1281,6 +1293,19 @@ impl ChatPane {
                 return;
             }
             let small = |t: &str| RichText::new(t).size(SMALL).color(pal.weak);
+            // «Clásico»: texto monoespaciado clicable, sin fondo de botón y separado por «·».
+            let classic = self.skin == crate::skins::Skin::Clasico;
+            if classic {
+                ui.spacing_mut().item_spacing.x = S1;
+                let w = &mut ui.visuals_mut().widgets;
+                w.inactive.weak_bg_fill = egui::Color32::TRANSPARENT;
+                w.inactive.bg_stroke = Stroke::NONE;
+            }
+            let sep = |ui: &mut egui::Ui| {
+                if classic {
+                    ui.label(small("·"));
+                }
+            };
             // Pastillas: modelo (clic: elegir otro), modo (clic o Shift+Tab: el siguiente), cuenta y contexto usado.
             let model = if self.state.model.is_empty() { "modelo" } else { self.state.model.as_str() };
             let mut chosen = None;
@@ -1297,6 +1322,7 @@ impl ChatPane {
             if let Some(m) = chosen {
                 self.set_model(m);
             }
+            sep(ui);
             // Hasta el primer `init` el modo no se sabe: una sesión reanudada conserva el suyo, que puede no ser «auto».
             let mode = self.state.mode.clone();
             let (label, color) = match mode.as_str() {
@@ -1309,6 +1335,7 @@ impl ChatPane {
             if ui.add(egui::Button::new(RichText::new(label).size(SMALL).color(color)).small()).on_hover_text("Cambiar el modo de permisos (Shift+Tab)").clicked() {
                 self.set_mode(next_mode(&mode));
             }
+            sep(ui);
             let mut effort = None;
             let shown = if self.effort.is_empty() { "esfuerzo".to_string() } else { format!("esfuerzo {}", self.effort) };
             ui.menu_button(small(&shown), |ui| {
@@ -1324,11 +1351,16 @@ impl ChatPane {
             if let Some(e) = effort {
                 self.set_effort(e, out);
             }
-            ui.menu_button(small("?"), |ui| keys_grid(ui, pal)).response.on_hover_text("Atajos del chat");
+            // En «Clásico», la ayuda es `? Ayuda` de la línea de teclas.
+            if !classic {
+                ui.menu_button(small("?"), |ui| keys_grid(ui, pal)).response.on_hover_text("Atajos del chat");
+            }
             if let Some(a) = info.account {
+                sep(ui);
                 ui.label(small(a));
             }
             if let Some(c) = info.context {
+                sep(ui);
                 ui.label(small(&format!("{} k de contexto", c / 1000)));
             }
             if self.history.is_some() {
@@ -1345,6 +1377,59 @@ impl ChatPane {
                 });
             }
         });
+        if classic {
+            self.classic_keys(ui, id, theme, pal, out);
+        }
+    }
+
+    /// Línea de teclas de «Clásico», como la de Midnight Commander: cada tecla con su acción actual, clicable.
+    /// `Intro` envía, `Esc` para el turno, `⇧⇥` cambia el modo, `@` y `/` abren sus menús y `?` enseña los atajos.
+    fn classic_keys(&mut self, ui: &mut egui::Ui, id: egui::Id, theme: &Theme, pal: &Palette, out: &mut Vec<ChatAction>) {
+        use crate::skins::{Skin, chrome};
+        const KEYS: [(&str, &str); 6] = [("Intro", "Enviar"), ("Esc", "Parar"), ("⇧⇥", "Modo"), ("@", "Ficheros"), ("/", "Órdenes"), ("?", "Ayuda")];
+        let c = chrome(Skin::Clasico, theme, pal);
+        let font = egui::FontId::monospace(SMALL);
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), TEXT * 1.5), egui::Sense::hover());
+        // Cada celda ocupa lo que su texto, repartiendo el ancho en esa proporción.
+        let weights = KEYS.map(|(key, label)| (key.chars().count() + label.chars().count() + 2) as f32);
+        let unit = rect.width() / weights.iter().sum::<f32>();
+        ui.add_space(S1);
+        let mut clicked = None;
+        let mut left = rect.left();
+        for (k, (key, label)) in KEYS.iter().enumerate() {
+            let cell = egui::Rect::from_min_size(egui::pos2(left, rect.top()), vec2(weights[k] * unit, rect.height()));
+            left = cell.right();
+            let resp = ui.interact(cell, id.with(("tecla", k)), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+            let p = ui.painter_at(cell);
+            let g = p.layout_no_wrap(key.to_string(), font.clone(), rgb(c.fg));
+            p.galley(egui::pos2(cell.left() + S1, cell.center().y - g.size().y / 2.0), g.clone(), rgb(c.fg));
+            let band = egui::Rect::from_min_max(egui::pos2(cell.left() + g.size().x + S1 * 2.0, cell.top()), egui::pos2(cell.right() - S1, cell.bottom()));
+            p.rect_filled(band, 0.0, rgb(if resp.hovered() { c.focus_bg } else { c.band_bg }));
+            let (fg, g) = if resp.hovered() { (c.focus_fg, p.layout_no_wrap(label.to_string(), font.clone(), rgb(c.focus_fg))) } else { (c.band_fg, p.layout_no_wrap(label.to_string(), font.clone(), rgb(c.band_fg))) };
+            p.with_clip_rect(band).galley(egui::pos2(band.left() + S1, band.center().y - g.size().y / 2.0), g, rgb(fg));
+            if *key == "?" {
+                egui::Popup::menu(&resp).show(|ui| keys_grid(ui, pal));
+            } else if resp.clicked() {
+                clicked = Some(k);
+            }
+        }
+        match clicked {
+            Some(0) if !self.input.trim().is_empty() || !self.attachments.is_empty() => self.send_input(out),
+            Some(1) if self.interrupt() => out.push(ChatAction::Interrupted),
+            Some(2) => self.set_mode(next_mode(&self.state.mode.clone())),
+            // `/` solo abre su menú al principio del mensaje: con texto escrito no hace nada.
+            Some(k @ (3 | 4)) if k == 3 || self.input.is_empty() => {
+                let (sep, trigger) = if k == 3 { (!self.input.is_empty() && !self.input.ends_with(char::is_whitespace), "@") } else { (false, "/") };
+                self.input.push_str(&format!("{}{trigger}", if sep { " " } else { "" }));
+                let end = self.input.chars().count();
+                let mut st = egui::text_edit::TextEditState::load(ui.ctx(), id).unwrap_or_default();
+                st.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(end))));
+                st.store(ui.ctx(), id);
+                ui.memory_mut(|m| m.request_focus(id));
+                ui.ctx().request_repaint();
+            }
+            _ => {}
+        }
     }
 
     /// Fila de pastillas de «Píxel», como el boceto: modelo (menú), modo, cuenta y contexto en letra de píxeles y, a la
@@ -1491,7 +1576,7 @@ impl ChatPane {
                     if let Some(blocks) = q.previews.get(k).and_then(|v| v.get(n)).and_then(Option::as_ref) {
                         Frame::NONE.fill(pal.bar_bg).corner_radius(RADIUS).inner_margin(S2 as i8).show(ui, |ui| {
                             for (b, block) in blocks.iter().enumerate() {
-                                crate::viewer::block_ui(ui, (k << 20) | (n << 10) | b, block, None, SMALL, theme, true);
+                                crate::viewer::block_ui(ui, (k << 20) | (n << 10) | b, block, None, SMALL, theme, true, false);
                             }
                         });
                     }

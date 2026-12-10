@@ -176,8 +176,10 @@ pub fn look(skin: Skin, theme: &Theme, pal: &Palette) -> Look {
     let readable = |c: Rgb, on: Rgb| crate::themes::readable(c, &[on], toward, 4.5);
     match skin {
         Skin::Clasico => {
-            let user_bg = mix(bg, theme.ansi[5], 0.22);
-            Look { skin, bg, fg, weak: rgb(pal.weak), accent: rgb(pal.claude), user_bg, user_fg: readable(fg, user_bg), user_right: true, user_prefix: "", mono: false, radius: 8.0 }
+            // Mensajes a todo el ancho sobre el fondo del chat; el del usuario, en un tono cálido (el amarillo del
+            // tema mezclado con el texto). `user_bg` es el fondo del chat: la cabecera «TÚ» lleva `ansi[3]`.
+            let warm = mix(theme.ansi[3], fg, 0.5);
+            Look { skin, bg, fg, weak: rgb(pal.weak), accent: rgb(pal.claude), user_bg: bg, user_fg: readable(warm, bg), user_right: false, user_prefix: "", mono: true, radius: 0.0 }
         }
         Skin::Terminal => {
             let user_bg = mix(bg, fg, 0.10);
@@ -210,6 +212,21 @@ pub fn look(skin: Skin, theme: &Theme, pal: &Palette) -> Look {
             radius: 0.0,
         },
     }
+}
+
+/// Texto de una cabecera en vídeo inverso sobre `fill`: el primero de fondo del tema, texto del tema, negro y blanco
+/// que llega a 4,5:1.
+pub fn on_fill(fill: Rgb, theme: &Theme) -> Rgb {
+    [theme.background, theme.foreground, [0, 0, 0], [255, 255, 255]]
+        .into_iter()
+        .find(|&c| crate::themes::contrast(c, fill) >= 4.5)
+        .unwrap_or([255, 255, 255])
+}
+
+/// El azul del tema de «Clásico» legible sobre el fondo del chat: borde del cuadro de escribir y prompt `>`.
+pub fn blue(theme: &Theme) -> Rgb {
+    let toward = if crate::themes::is_light(theme) { [0, 0, 0] } else { [255, 255, 255] };
+    crate::themes::readable(theme.ansi[4], &[theme.background], toward, 4.5)
 }
 
 #[cfg(test)]
@@ -263,6 +280,19 @@ mod tests {
                 assert!(crate::themes::contrast(l.user_fg, l.user_bg) >= 4.5, "{name} {skin:?}: mensaje del usuario");
                 assert!(crate::themes::contrast(l.weak, l.bg) >= 3.0, "{name} {skin:?}: texto secundario");
             }
+        }
+    }
+
+    #[test]
+    fn cabeceras_de_clasico_legibles_en_los_ocho_temas() {
+        for name in crate::themes::NAMES {
+            let t = crate::themes::by_name(name).unwrap();
+            let p = crate::themes::palette(&t);
+            let l = look(Skin::Clasico, &t, &p);
+            for fill in [t.ansi[3], l.accent] {
+                assert!(crate::themes::contrast(on_fill(fill, &t), fill) >= 4.5, "{name}: cabecera sobre {fill:?}");
+            }
+            assert!(crate::themes::contrast(blue(&t), l.bg) >= 4.5, "{name}: azul del prompt");
         }
     }
 }

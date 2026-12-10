@@ -1056,7 +1056,9 @@ pub(crate) fn copy_button(ui: &mut egui::Ui, id: egui::Id, text: &str, size: f32
 /// Un bloque de Markdown. `code` son las líneas preparadas de un `Block::Code`; sin ellas se pintan las del
 /// propio bloque, sin resaltar. Con `wrap`, un bloque de código parte las líneas largas al ancho de la vista
 /// (la conversación no tiene desplazamiento horizontal). Devuelve el enlace pulsado.
-pub(crate) fn block_ui(ui: &mut egui::Ui, i: usize, block: &Block, code: Option<&(Vec<String>, Vec<Toks>)>, size: f32, theme: &Theme, wrap: bool) -> Option<String> {
+/// `outline`: los bloques de código van con un borde fino y sin fondo (la skin «Clásico» del chat).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn block_ui(ui: &mut egui::Ui, i: usize, block: &Block, code: Option<&(Vec<String>, Vec<Toks>)>, size: f32, theme: &Theme, wrap: bool, outline: bool) -> Option<String> {
     let mono = FontId::monospace(size);
     let (bg, fg) = (theme.background, theme.foreground);
     match block {
@@ -1093,7 +1095,9 @@ pub(crate) fn block_ui(ui: &mut egui::Ui, i: usize, block: &Block, code: Option<
             r.inner
         }
         Block::Code { text, .. } => {
-            let frame = egui::Frame::NONE.fill(rgb(mix(bg, fg, 0.06))).corner_radius(RADIUS).inner_margin(S2 as i8).show(ui, |ui| {
+            let base = egui::Frame::NONE.inner_margin(S2 as i8);
+            let base = if outline { base.stroke(Stroke::new(1.0, rgb(mix(bg, fg, 0.25)))) } else { base.fill(rgb(mix(bg, fg, 0.06))).corner_radius(RADIUS) };
+            let frame = base.show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 let mut job = LayoutJob::default();
                 let plain;
@@ -1178,7 +1182,7 @@ fn markdown_ui(ui: &mut egui::Ui, blocks: &[Block], code: &[(Vec<String>, Vec<To
                 continue;
             }
             let top = ui.cursor().min.y;
-            let clicked = block_ui(ui, i, block, code.get(i), size, theme, false);
+            let clicked = block_ui(ui, i, block, code.get(i), size, theme, false, false);
             if let Some(url) = clicked {
                 link = link_action(&url, doc);
             }

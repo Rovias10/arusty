@@ -64,6 +64,8 @@ pub struct ConversationView {
     draft_h: f32,
     /// Chat: mensajes del usuario en burbuja a la derecha (skin «Clásico») y el del turno fijo arriba al bajar.
     pub bubbles: bool,
+    /// El chat tiene un turno en curso: el último turno no se da por acabado (`turn_ends`).
+    pub busy: bool,
     /// Filas que no se pintan: la salida de una orden que el chat enseña en su ventana (`/usage`, `/config`…).
     hidden: HashSet<usize>,
     /// Miniaturas de las imágenes de los mensajes (chat).
@@ -117,6 +119,44 @@ pub fn user_jump(items: &[Item], from: usize, up: bool) -> Option<usize> {
 }
 
 /// Dónde empieza cada fila: n + 1 valores, de 0 al alto total.
+/// Fin de cada turno acabado: el índice de su último ítem y los segundos entre el mensaje del usuario y la última
+/// respuesta o nota del turno. El último turno solo cuenta con `last_closed` (Claude ya no trabaja en él).
+pub fn turn_ends(items: &[Item], last_closed: bool) -> Vec<(usize, u64)> {
+    let secs = |from: u64, to: u64| if from == 0 { 0 } else { to.saturating_sub(from) / 1000 };
+    let mut out = vec![];
+    // `at_ms` del mensaje que abrió el turno y el último `at_ms` visto en él.
+    let mut turn: Option<(u64, u64)> = None;
+    for (i, item) in items.iter().enumerate() {
+        match item {
+            Item::User { at_ms, .. } => {
+                if let Some((from, to)) = turn {
+                    out.push((i - 1, secs(from, to)));
+                }
+                turn = Some((*at_ms, *at_ms));
+            }
+            Item::Reply { at_ms, .. } | Item::Note { at_ms, .. } if *at_ms > 0 => {
+                if let Some((_, to)) = turn.as_mut() {
+                    *to = *at_ms;
+                }
+            }
+            _ => {}
+        }
+    }
+    if let (true, Some((from, to))) = (last_closed, turn) {
+        out.push((items.len() - 1, secs(from, to)));
+    }
+    out
+}
+
+/// La marca de una herramienta en «Clásico», como la de un arranque de Linux.
+pub fn tool_mark(mark: Mark) -> &'static str {
+    match mark {
+        Mark::Ok => "[ OK ]",
+        Mark::Pending => "[ .. ]",
+        Mark::Err => "[FAIL]",
+    }
+}
+
 fn offsets(heights: &[f32]) -> Vec<f32> {
     std::iter::once(0.0)
         .chain(heights.iter().scan(0.0, |y, h| {
@@ -186,6 +226,7 @@ impl ConversationView {
             runs: vec![],
             draft_h: 0.0,
             bubbles: false,
+            busy: false,
             images: Default::default(),
             hidden: HashSet::new(),
             pose: crate::mascot::Pose::Idle,
@@ -351,6 +392,8 @@ impl ConversationView {
         let character = (self.character.0.as_str(), self.character.1.as_str());
         let Self { items, rows, offsets, open, draft, pending, runs, draft_h, first_visible, groups, open_groups, hidden, .. } = self;
         let mut toggled = None;
+        // «Clásico»: una línea tras el último ítem de cada turno acabado.
+        let ends = if bubbles && look.is_some_and(|l| l.skin == crate::skins::Skin::Clasico) { turn_ends(items, !self.busy) } else { vec![] };
         let out = area.show_viewport(ui, |ui, viewport| {
             if keys != Vec2::ZERO {
                 ui.scroll_with_delta_animation(keys, egui::style::ScrollAnimation::none());
@@ -382,6 +425,9 @@ impl ConversationView {
                         action = Some(a);
                     }
                     ui.add_space(S2);
+                }
+                if let Ok(k) = ends.binary_search_by_key(&i, |e| e.0) {
+                    end_of_turn(ui, pal, ends[k].1);
                 }
                 let h = ui.cursor().min.y - top;
                 remeasured |= (h - rows[i].h).abs() > 0.5;
@@ -482,7 +528,7 @@ impl ConversationView {
                 let frame = if pixel {
                     Frame::NONE.fill(pix::PIN_BG).stroke(Stroke::new(3.0, pix::USER_BORDER)).inner_margin(egui::Margin::symmetric(S2 as i8, S1 as i8))
                 } else {
-                    Frame::NONE.fill(pal.bar_bg).stroke(Stroke::new(1.0, pal.border)).corner_radius(RADIUS).inner_margin(egui::Margin::symmetric(S2 as i8, S1 as i8))
+                    Frame::NONE.fill(pal.bar_bg).stroke(Stroke::new(1.0, pal.border)).corner_radius(if self.look.is_some_and(|l| l.skin == crate::skins::Skin::Clasico) { 0.0 } else { RADIUS }).inner_margin(egui::Margin::symmetric(S2 as i8, S1 as i8))
                 };
                 frame.show(ui, |ui| {
                     ui.set_width(list.width() - S2 * 2.0);
@@ -615,6 +661,25 @@ impl ImageCache {
 }
 
 impl Ctx<'_> {
+    /// El chat con la skin «Clásico»: cabeceras en vídeo inverso, mensajes a todo el ancho y `[ OK ]` en las herramientas.
+    fn classic(&self) -> bool {
+        self.bubbles && self.look.is_some_and(|l| l.skin == crate::skins::Skin::Clasico)
+    }
+
+    /// Radio de los recuadros de la lista: recto en «Clásico».
+    fn radius(&self) -> f32 {
+        if self.classic() { 0.0 } else { RADIUS }
+    }
+
+    /// El tema con el texto del mensaje del usuario de «Clásico» (un tono cálido) en lugar del texto normal.
+    fn user_theme(&self) -> Theme {
+        let mut t = self.theme.clone();
+        if let Some(l) = self.look {
+            t.foreground = l.user_fg;
+        }
+        t
+    }
+
     /// Fondo, texto, radio, si va a la derecha y prefijo del mensaje del usuario en el chat: los de la skin o, sin
     /// ella, los de «Clásico».
     fn user_style(&self) -> (egui::Color32, egui::Color32, f32, bool, &'static str) {
@@ -644,7 +709,7 @@ fn markdown_body(ui: &mut egui::Ui, ctx: &Ctx, i: usize, text: &str, row: &mut R
             ui.add_space(S1);
         }
         // La separación entre bloques va dentro de `block_ui`; el identificador de las tablas no se repite entre filas.
-        if let Some(url) = block_ui(ui, i << 16 | b & 0xffff, block, None, TEXT, ctx.theme, true) {
+        if let Some(url) = block_ui(ui, i << 16 | b & 0xffff, block, None, TEXT, ctx.theme, true, ctx.classic()) {
             link = Some(url);
         }
         ui.add_space(if code { S2 } else { S1 });
@@ -813,6 +878,13 @@ fn paint_pending(ui: &mut egui::Ui, ctx: &Ctx, text: &str) {
         ui.add_space(S2);
         return;
     }
+    if ctx.classic() {
+        classic_head(ui, ctx, "TÚ", ctx.theme.ansi[3], 0, "enviando…", None);
+        let theme = ctx.user_theme();
+        ui.add(Label::new(RichText::new(text).size(TEXT).color(rgb(theme.foreground))).wrap());
+        ui.add_space(S2);
+        return;
+    }
     let (fill, _, radius, right, _) = ctx.user_style();
     let max = if right { ui.available_width() * 0.8 } else { ui.available_width() };
     let layout = if right { egui::Layout::right_to_left(egui::Align::Min) } else { egui::Layout::left_to_right(egui::Align::Min) };
@@ -845,6 +917,12 @@ fn paint_draft(ui: &mut egui::Ui, ctx: &Ctx, text: &str) {
             });
             pixel_corners(ui, r.response.rect, rgb(l.bg), rgb(l.accent));
         });
+        ui.add_space(S2);
+        return;
+    }
+    if ctx.classic() {
+        classic_head(ui, ctx, "CLAUDE", ctx.look.map_or(ctx.theme.ansi[1], |l| l.accent), 0, ctx.character.0, None);
+        ui.add(Label::new(RichText::new(text).size(TEXT).color(rgb(ctx.theme.foreground))).wrap());
         ui.add_space(S2);
         return;
     }
@@ -926,6 +1004,39 @@ fn pixel_header(ui: &mut egui::Ui, ctx: &Ctx, name: &str, pose: crate::mascot::P
     }
 }
 
+/// Cabecera de un mensaje de «Clásico»: el nombre en vídeo inverso sobre `fill`, la hora, `extra` (el modelo, o
+/// «enviando…») y «Copiar» si hay texto que copiar.
+fn classic_head(ui: &mut egui::Ui, ctx: &Ctx, who: &str, fill: crate::config::Rgb, at_ms: u64, extra: &str, copy: Option<(usize, &str)>) {
+    ui.add_space(S1);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = S2;
+        let on = rgb(crate::skins::on_fill(fill, ctx.theme));
+        ui.add(Label::new(RichText::new(format!(" {who} ")).monospace().size(TEXT).color(on).background_color(rgb(fill))).selectable(false));
+        let at = clock(at_ms);
+        let line = [at.as_str(), extra].iter().filter(|t| !t.is_empty()).copied().collect::<Vec<_>>().join(" · ");
+        if !line.is_empty() {
+            ui.add(Label::new(RichText::new(line).monospace().size(SMALL).color(ctx.pal.weak)).selectable(false));
+        }
+        if let Some((i, text)) = copy {
+            copy_button(ui, ctx.pal, i, text);
+        }
+    });
+    ui.add_space(S1);
+}
+
+/// `── fin del turno · 18 s ──────` a todo el ancho (solo «Clásico»). Se dibuja con líneas: así no depende de que la
+/// fuente tenga `─`.
+fn end_of_turn(ui: &mut egui::Ui, pal: &Palette, secs: u64) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), TEXT * 1.5), Sense::hover());
+    let text = if secs == 0 { "fin del turno".to_string() } else { format!("fin del turno · {secs} s") };
+    let g = ui.painter().layout_no_wrap(text, FontId::monospace(SMALL), pal.weak);
+    let (mid, stroke) = (rect.center().y, Stroke::new(1.0, pal.weak.gamma_multiply(0.5)));
+    let x = rect.left() + S3 * 2.0 + S1;
+    ui.painter().hline(rect.left() + S1..=x - S1, mid, stroke);
+    ui.painter().galley(egui::pos2(x, mid - g.size().y / 2.0), g.clone(), pal.weak);
+    ui.painter().hline(x + g.size().x + S1..=rect.right() - S1, mid, stroke);
+}
+
 /// Icono dibujado con la fuente monoespaciada: es la única de egui con `●`, `┊`, `▸` y `▾`.
 fn glyph(c: &str, size: f32, color: egui::Color32) -> RichText {
     RichText::new(c).font(FontId::monospace(size)).color(color)
@@ -935,6 +1046,22 @@ fn paint_row(ui: &mut egui::Ui, ctx: &Ctx, i: usize, item: &Item, row: &mut Row,
     let fg = ctx.theme.foreground;
     let pal = ctx.pal;
     match item {
+        Item::User { text, at_ms } if ctx.classic() => {
+            classic_head(ui, ctx, "TÚ", ctx.theme.ansi[3], *at_ms, "", Some((i, text)));
+            let theme = ctx.user_theme();
+            markdown_body(ui, &Ctx { theme: &theme, ..*ctx }, i, text, row)
+        }
+        Item::Reply { text, at_ms } if ctx.classic() => {
+            let name = match ctx.agent {
+                Some(stats::Agent::Codex) => "CODEX",
+                Some(stats::Agent::Claude) => "CLAUDE",
+                None => "AGENTE",
+            };
+            let fill = ctx.look.map_or(ctx.theme.ansi[1], |l| l.accent);
+            classic_head(ui, ctx, name, fill, *at_ms, ctx.character.0, Some((i, text)));
+            markdown_body(ui, ctx, i, text, row)
+        }
+        Item::Note { text, author: None, .. } if ctx.classic() => markdown_body(ui, ctx, i, text, row),
         Item::User { text, at_ms } if ctx.bubbles && !ctx.user_style().3 => {
             // Skins de consola: una línea a todo el ancho con el prefijo (`>`) y fondo propio.
             let (fill, _, radius, _, prefix) = ctx.user_style();
@@ -1147,7 +1274,7 @@ fn paint_row(ui: &mut egui::Ui, ctx: &Ctx, i: usize, item: &Item, row: &mut Row,
             }
             if shown && let Some(e) = edit.as_deref().filter(|_| !*error) {
                 // Desplegada, una edición enseña su cambio.
-                Frame::NONE.fill(pal.bar_bg).corner_radius(RADIUS).inner_margin(S2 as i8).show(ui, |ui| {
+                Frame::NONE.fill(pal.bar_bg).corner_radius(ctx.radius()).inner_margin(S2 as i8).show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
                     let mono = FontId::monospace(SMALL);
                     let mut job = LayoutJob::default();
@@ -1170,7 +1297,7 @@ fn paint_row(ui: &mut egui::Ui, ctx: &Ctx, i: usize, item: &Item, row: &mut Row,
                     None => "Sin resultado todavía",
                 };
                 let color = if *error { pal.alert } else { rgb(fg) };
-                Frame::NONE.fill(pal.bar_bg).corner_radius(RADIUS).inner_margin(S2 as i8).show(ui, |ui| {
+                Frame::NONE.fill(pal.bar_bg).corner_radius(ctx.radius()).inner_margin(S2 as i8).show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
                     ui.add(Label::new(RichText::new(body).monospace().size(SMALL).color(color)).wrap());
                 });
@@ -1189,7 +1316,7 @@ fn toggle(open: &mut HashSet<usize>, i: usize) {
 /// Resultado de una herramienta. Las fuentes de egui no llegan a `✓` ni a `✗` y `✔` y `✖` salen como un
 /// cuadrado: se dibujan con líneas.
 #[derive(Clone, Copy)]
-enum Mark {
+pub enum Mark {
     Pending,
     Ok,
     Err,
@@ -1228,12 +1355,25 @@ fn line_row(ui: &mut egui::Ui, ctx: &Ctx, icon: &str, name: &str, summary: &str,
         p.galley(egui::pos2(*x, mid - g.size().y / 2.0), g.clone(), color);
         *x += g.size().x;
     };
-    if !icon.is_empty() {
+    // «Clásico»: sin icono; la marca va delante, como `[ OK ]`, y el nombre en letra monoespaciada.
+    let classic = ctx.classic();
+    let name_color = if icon == "┊" { pal.weak } else { rgb(fg) };
+    let mut mark = mark;
+    if classic {
+        if let Some((m, color)) = mark.take() {
+            let color = if matches!(m, Mark::Pending) { pal.wait } else { color };
+            text(p, tool_mark(m), FontId::monospace(SMALL), color, &mut x);
+            x += S2;
+        }
+    } else if !icon.is_empty() {
         text(p, icon, FontId::monospace(SMALL), pal.weak, &mut x);
         x += S1;
     }
-    let name_color = if icon == "┊" { pal.weak } else { rgb(fg) };
-    text(p, name, FontId::proportional(TEXT), name_color, &mut x);
+    if classic {
+        text(p, &format!("{name:<7}"), FontId::monospace(TEXT), name_color, &mut x);
+    } else {
+        text(p, name, FontId::proportional(TEXT), name_color, &mut x);
+    }
     // De derecha a izquierda: el chevron y la marca, y lo que sobra es para el resumen.
     let mut right = rect.right() - S1;
     // Desde aquí a la derecha cuenta como la flecha: es lo que despliega.
@@ -1292,6 +1432,25 @@ fn line_row(ui: &mut egui::Ui, ctx: &Ctx, icon: &str, name: &str, summary: &str,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn final_de_cada_turno() {
+        let items = vec![
+            Item::User { text: "a".into(), at_ms: 1_000 },
+            Item::Reply { text: "b".into(), at_ms: 19_000 },
+            Item::User { text: "c".into(), at_ms: 30_000 },
+            Item::Reply { text: "d".into(), at_ms: 71_000 },
+        ];
+        assert_eq!(turn_ends(&items, false), vec![(1, 18)]);
+        assert_eq!(turn_ends(&items, true), vec![(1, 18), (3, 41)]);
+    }
+
+    #[test]
+    fn marcas_de_herramienta() {
+        assert_eq!(tool_mark(Mark::Ok), "[ OK ]");
+        assert_eq!(tool_mark(Mark::Pending), "[ .. ]");
+        assert_eq!(tool_mark(Mark::Err), "[FAIL]");
+    }
 
     fn user() -> Item {
         Item::User { text: "u".into(), at_ms: 0 }
