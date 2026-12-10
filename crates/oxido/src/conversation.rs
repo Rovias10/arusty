@@ -408,9 +408,11 @@ impl Reader {
 
     fn user(&mut self, v: &Value, u: &mut Update) {
         let at = at_ms(v);
-        // Contexto que Claude Code escribe como mensaje de usuario sin serlo: ficheros de contexto (`isMeta`),
-        // el resumen de una compactación y los avisos de tareas (`origin.kind` distinto de `human`).
+        // Contexto que Claude Code escribe como mensaje de usuario sin serlo: ficheros de contexto y texto de una
+        // skill (`isMeta` en el transcript, `isSynthetic` en `stream-json`), el resumen de una compactación y los
+        // avisos de tareas (`origin.kind` distinto de `human`).
         let foreign = v["isMeta"].as_bool().unwrap_or(false)
+            || v["isSynthetic"].as_bool().unwrap_or(false)
             || v["isCompactSummary"].as_bool().unwrap_or(false)
             || v["origin"]["kind"].as_str().is_some_and(|k| k != "human");
         let content = &v["message"]["content"];
@@ -750,6 +752,14 @@ mod tests {
         ]);
         assert!(matches!(&items[..], [Item::User { .. }, Item::Note { .. }, Item::Interrupted]), "{items:?}");
         assert!(!close_turn(&mut items), "el comentario del turno interrumpido no pasa a respuesta");
+    }
+
+    #[test]
+    fn el_texto_de_una_skill_no_es_del_usuario() {
+        // Así llega en `stream-json` tras la herramienta Skill (capturado con Claude Code 2.1.337).
+        let skill = json!([{"type":"text","text":"Base directory for this skill: /x\n\n# Brainstorming"}]);
+        let items = run(&[user_line(json!("Hazlo"), json!({})), user_line(skill, json!({"isSynthetic":true}))]);
+        assert!(matches!(&items[..], [Item::User { text, .. }] if text == "Hazlo"), "{items:?}");
     }
 
     #[test]
