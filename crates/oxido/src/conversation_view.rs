@@ -395,6 +395,7 @@ impl ConversationView {
             if draft.is_empty() && pending.is_empty() && !tail_runs {
                 *draft_h = 0.0;
             } else if range.end == items.len() {
+                let before = *draft_h;
                 let top = ui.cursor().min.y;
                 let ctx = Ctx { theme, pal, agent, bubbles, cwd, look, images, pose, character, last, time };
                 for run in runs.iter_mut().filter(|r| r.before >= items.len()) {
@@ -407,6 +408,11 @@ impl ConversationView {
                     paint_draft(ui, &ctx, draft);
                 }
                 *draft_h = ui.cursor().min.y - top;
+                // `stick_to_bottom` baja la lista en el frame siguiente: sin pedirlo, el mensaje recién enviado queda
+                // bajo el borde hasta que Claude manda algo.
+                if (*draft_h - before).abs() > 0.5 {
+                    ui.ctx().request_repaint();
+                }
             } else {
                 ui.add_space(*draft_h);
             }

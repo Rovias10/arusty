@@ -86,6 +86,9 @@ pub struct App {
     /// `frame` saca `gfx` de `App` mientras pinta.
     cell_px: (f32, f32),
     scale: f32,
+    /// Zoom de egui (menú «Apariencia» → «Interfaz», `settings.ui_zoom`): chat, barra lateral y menús. La consola
+    /// no crece con él; su letra es `font_pt`.
+    zoom: f32,
     focused: bool,
     first_command: Vec<String>,
     /// Depuración: `OXIDO_SCREENSHOT=fichero.ppm:ms` guarda el contenido de la ventana pasados `ms`
@@ -203,6 +206,11 @@ fn layout_rect(r: Rect) -> layout::Rect {
     layout::Rect { x: r.min.x, y: r.min.y, w: r.width(), h: r.height() }
 }
 
+/// Zoom de la interfaz entre 80 % y 200 %, redondeado a décimas (los botones suman 0,1).
+fn clamp_zoom(z: f32) -> f32 {
+    if z.is_finite() { ((z * 10.0).round() / 10.0).clamp(0.8, 2.0) } else { 1.0 }
+}
+
 fn cut(s: &str, max: usize) -> String {
     if s.chars().count() <= max { s.to_string() } else { s.chars().take(max - 1).chain(['…']).collect() }
 }
@@ -224,11 +232,13 @@ pub fn run(mut config: Config, first_command: Vec<String>, db: PathBuf) -> Resul
             config.font_size = size;
         }
     }
+    let zoom = settings.as_ref().and_then(|s| s.get_setting("ui_zoom")?.parse().ok()).map_or(1.0, clamp_zoom);
     let chat_skin = crate::skins::Skin::from_setting(&settings.as_ref().and_then(|s| s.get_setting("chat_skin")).unwrap_or_default());
     let event_loop = EventLoop::<UserEvent>::with_user_event().build().map_err(|e| e.to_string())?;
     let palette = themes::palette(&config.theme);
     let mut app = App {
         chat_skin,
+        zoom,
         font_pt: config.font_size,
         config,
         proxy: event_loop.create_proxy(),
@@ -357,9 +367,23 @@ impl App {
         self.gfx.as_mut()?.renderer.callback_resources.get_mut::<TermResources>()
     }
 
+    /// Píxeles físicos por punto de egui: escala de la pantalla por el zoom de la interfaz.
+    fn ppp(&self) -> f32 {
+        self.scale * self.zoom
+    }
+
     /// Celda en puntos de egui.
     fn cell_pt(&self) -> (f32, f32) {
-        (self.cell_px.0 / self.scale, self.cell_px.1 / self.scale)
+        (self.cell_px.0 / self.ppp(), self.cell_px.1 / self.ppp())
+    }
+
+    fn set_zoom(&mut self, zoom: f32) {
+        self.zoom = clamp_zoom(zoom);
+        self.save_setting("ui_zoom", &self.zoom.to_string());
+        if let Some(g) = &self.gfx {
+            g.egui.set_zoom_factor(self.zoom);
+        }
+        self.redraw();
     }
 
     fn focused_pane(&self) -> Option<&Pane> {
@@ -464,6 +488,7 @@ impl App {
         let mut theme = None;
         let mut family = None;
         let mut size = 0.0;
+        let mut zoom = 0.0;
         let config = MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
         let (button, _) = MenuButton::new("Apariencia").config(config).ui(ui, |ui| {
             ui.label(egui::RichText::new("Tema").strong());
@@ -510,6 +535,17 @@ impl App {
                     size = 1.0;
                 }
             });
+            ui.separator();
+            ui.label(egui::RichText::new("Interfaz").strong()).on_hover_text("Chat, barra lateral y menús");
+            ui.horizontal(|ui| {
+                if ui.button(" - ").clicked() {
+                    zoom = -0.1;
+                }
+                ui.label(format!("{:.0} %", self.zoom * 100.0));
+                if ui.button(" + ").clicked() {
+                    zoom = 0.1;
+                }
+            });
         });
         // Depuración: `OXIDO_APARIENCIA=1` deja el menú abierto para verlo con `OXIDO_SCREENSHOT`.
         let popup = egui::Popup::default_response_id(&button);
@@ -526,6 +562,9 @@ impl App {
         }
         if let Some(f) = family {
             self.set_font_family(&f);
+        }
+        if zoom != 0.0 {
+            self.set_zoom(self.zoom + zoom);
         }
         if size != 0.0 {
             self.set_font_pt(self.font_pt + size);
@@ -1585,6 +1624,10 @@ impl App {
         let mut moved = None;
         let mut rects = Vec::with_capacity(self.tabs.len());
         ui.horizontal_centered(|ui| {
+            let (icon, tip) = if self.sidebar_visible { ("«", "Ocultar la barra lateral (Ctrl+Shift+B)") } else { ("»", "Mostrar la barra lateral (Ctrl+Shift+B)") };
+            if ui.add(egui::Button::new(icon).frame(false)).on_hover_text(tip).clicked() {
+                self.sidebar_visible = !self.sidebar_visible;
+            }
             for (i, tab) in self.tabs.iter().enumerate() {
                 let (bg, fg) = if i == self.active {
                     (theme.active_tab_bg, theme.active_tab_fg)
@@ -1687,7 +1730,9 @@ impl App {
             let t = Instant::now();
             if let Some(sb) = self.sidebar.as_mut() {
                 egui::Panel::left("sesiones")
-                    .exact_size(270.0)
+                    .resizable(true)
+                    .default_size(270.0)
+                    .size_range(220.0..=560.0)
                     .frame(egui::Frame::NONE.fill(fill).inner_margin(egui::Margin::symmetric(S2 as i8, S1 as i8)))
                     .show(ui, |ui| action = sb.ui(ui, &open, focused.as_deref(), &self.live, &self.palette));
             }
@@ -2455,6 +2500,9 @@ impl App {
         let egui = egui::Context::default();
         egui.set_visuals(themes::visuals(&self.config.theme));
         egui.all_styles_mut(themes::apply_scale);
+        // `Ctrl+=` y `Ctrl+-` son de la letra de la consola; el zoom de egui solo lo cambia el menú «Apariencia».
+        egui.options_mut(|o| o.zoom_with_keyboard = false);
+        egui.set_zoom_factor(self.zoom);
         let egui_state = egui_winit::State::new(
             egui.clone(),
             egui::ViewportId::ROOT,
@@ -2832,7 +2880,7 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
-                let s = self.scale;
+                let s = self.ppp();
                 self.mouse_move(Pos2::new(position.x as f32 / s, position.y as f32 / s));
             }
             WindowEvent::MouseInput { state, button, .. } => {
@@ -2908,5 +2956,17 @@ fn save_ppm(device: &wgpu::Device, queue: &wgpu::Queue, tex: &wgpu::Texture, for
     }
     if let Err(e) = std::fs::write(path, out) {
         eprintln!("aviso: no se pudo guardar la captura en {}: {e}", path.display());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn zoom_acotado_y_en_decimas() {
+        use super::clamp_zoom;
+        assert_eq!(clamp_zoom(1.0 + 0.1 + 0.1), 1.2);
+        assert_eq!(clamp_zoom(0.5), 0.8);
+        assert_eq!(clamp_zoom(3.0), 2.0);
+        assert_eq!(clamp_zoom(f32::NAN), 1.0);
     }
 }

@@ -99,6 +99,8 @@ pub struct ChatPane {
     files_rx: Option<mpsc::Receiver<Vec<String>>>,
     /// Cuándo acabó el último turno: la mascota celebra un rato (`mascot::DONE_FOR`).
     ended_at: Option<std::time::Instant>,
+    /// Cuándo empezó el turno en curso: la línea de estado cuenta los segundos (`working_line`).
+    busy_since: Option<std::time::Instant>,
     /// Skin con que se pintó el último frame.
     skin: crate::skins::Skin,
     /// Esfuerzo que enseña la pastilla: el de `effortLevel` en `~/.claude/settings.json` hasta que se elige otro.
@@ -345,6 +347,7 @@ impl ChatPane {
             modal: None,
             silent_from: None,
             ended_at: None,
+            busy_since: None,
             skin: crate::skins::Skin::Moderno,
             effort: configured_effort(),
             effort_set: None,
@@ -1180,13 +1183,29 @@ impl ChatPane {
         if has_focus && ui.input_mut(take_plain_enter) {
             self.send_input(out);
         }
-        // «Píxel»: antes de que exista la burbuja del turno, una línea con el muñeco andando y «PENSANDO…».
-        if self.skin == crate::skins::Skin::Pixel && self.state.busy && self.state.draft.is_empty() && self.state.permission.is_none() {
-            let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), egui::Sense::hover());
-            let t = ui.input(|i| i.time);
-            let at = egui::Rect::from_min_size(rect.min, vec2(44.0, rect.height()));
-            crate::mascot::paint_character(ui.painter(), at, &self.state.model, &self.effort, crate::mascot::Pose::Thinking, t);
-            crate::pixel_font::paint(ui.painter(), rect.min + vec2(44.0 + S2, rect.height() / 2.0 - 8.0), "PENSANDO…", 2.0, pal.claude);
+        // Con un turno en marcha, una línea con un verbo que cambia y los segundos, como la consola. En «Píxel», con el
+        // muñeco andando y en su letra.
+        let now = std::time::Instant::now();
+        self.busy_since = if self.state.busy { Some(*self.busy_since.get_or_insert(now)) } else { None };
+        if let Some(since) = self.busy_since.filter(|_| self.state.permission.is_none()) {
+            let secs = now.saturating_duration_since(since).as_secs();
+            let verb = working_verb(secs);
+            if self.skin == crate::skins::Skin::Pixel {
+                let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), egui::Sense::hover());
+                let t = ui.input(|i| i.time);
+                let at = egui::Rect::from_min_size(rect.min, vec2(44.0, rect.height()));
+                crate::mascot::paint_character(ui.painter(), at, &self.state.model, &self.effort, crate::mascot::Pose::Thinking, t);
+                let text = format!("{}… {secs} S", verb.to_uppercase());
+                crate::pixel_font::paint(ui.painter(), rect.min + vec2(44.0 + S2, rect.height() / 2.0 - 8.0), &text, 2.0, pal.claude);
+            } else {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("●").monospace().color(pal.claude));
+                    ui.label(RichText::new(format!("{verb}… {secs} s")).color(pal.claude));
+                    ui.label(RichText::new("· Esc para parar").size(SMALL).color(pal.weak));
+                });
+                ui.add_space(S1);
+            }
+            ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
         }
         self.take_pasted(ui, has_focus);
         self.attachments_row(ui, pal);
@@ -1561,8 +1580,27 @@ fn close_button(ui: &mut egui::Ui, pal: &Palette) -> egui::Response {
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
+
+/// Verbos de la línea de estado del turno: cambian cada `VERB_SECS` segundos, como los de la consola de Claude Code.
+const WORKING_VERBS: [&str; 10] =
+    ["Pensando", "Cavilando", "Rumiando", "Maquinando", "Hilando", "Barruntando", "Elucubrando", "Trasteando", "Tramando", "Cocinando"];
+const VERB_SECS: u64 = 4;
+
+fn working_verb(secs: u64) -> &'static str {
+    WORKING_VERBS[(secs / VERB_SECS) as usize % WORKING_VERBS.len()]
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn el_verbo_cambia_cada_pocos_segundos() {
+        use super::{VERB_SECS, WORKING_VERBS, working_verb};
+        assert_eq!(working_verb(0), "Pensando");
+        assert_eq!(working_verb(VERB_SECS - 1), "Pensando");
+        assert_ne!(working_verb(VERB_SECS), "Pensando");
+        assert_eq!(working_verb(VERB_SECS * WORKING_VERBS.len() as u64), "Pensando", "vuelve a empezar");
+    }
+
     use super::*;
 
     fn launch(account: Option<u32>, scope: bool) -> Launch {
