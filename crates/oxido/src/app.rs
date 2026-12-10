@@ -215,6 +215,25 @@ fn cut(s: &str, max: usize) -> String {
     if s.chars().count() <= max { s.to_string() } else { s.chars().take(max - 1).chain(['…']).collect() }
 }
 
+/// Rótulo de una pestaña de «Clásico», como la ventana de la barra de tmux: `1:título`, con `*` si es la activa.
+fn tmux_label(index: usize, title: &str, active: bool) -> String {
+    format!("{index}:{}{}", cut(title, 28), if active { "*" } else { "" })
+}
+
+/// Contexto máximo del modelo: 1 M con el sufijo `[1m]`, 200 k si no.
+fn context_max(model: &str) -> u64 {
+    if model.ends_with("[1m]") { 1_000_000 } else { 200_000 }
+}
+
+/// `<modelo> · <modo> · ctx <n>%` de un chat: el modelo sin `claude-` ni `[1m]` y con los guiones como espacios.
+/// Solo trae las partes que se conocen; `None` si no se conoce ninguna.
+fn chat_summary(model: &str, mode: &str, context: Option<u64>) -> Option<String> {
+    let name = model.strip_prefix("claude-").unwrap_or(model).trim_end_matches("[1m]").replace('-', " ");
+    let ctx = context.map(|c| format!("ctx {}%", c * 100 / context_max(model)));
+    let parts: Vec<String> = [Some(name), Some(mode.to_string()), ctx].into_iter().flatten().filter(|p| !p.is_empty()).collect();
+    (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
 /// `first_command`: comando de la primera pestaña (`Óxido -e …`). Vacío: la shell del usuario.
 /// `db`: base de datos de Óxido (sesiones archivadas y caché de títulos).
 pub fn run(mut config: Config, first_command: Vec<String>, db: PathBuf) -> Result<(), String> {
@@ -1616,8 +1635,20 @@ impl App {
         }
     }
 
-    fn tab_bar(&mut self, ui: &mut egui::Ui) {
+    /// Resumen del chat del panel con foco (`chat_summary`); `None` si ese panel no es un chat.
+    fn focused_chat_summary(&self) -> Option<String> {
+        let pane = self.focused_pane()?;
+        let chat = pane.chat()?;
+        let context = pane.session_id.as_deref().and_then(|s| self.sidebar.as_ref()?.session(s)?.cache.as_ref()).map(|c| c.context);
+        chat_summary(chat.model(), chat.mode(), context)
+    }
+
+    fn tab_bar(&mut self, ui: &mut egui::Ui, chrome: &crate::skins::Chrome) {
         let theme = self.config.theme.clone();
+        // «Clásico»: pestañas como la barra de estado de tmux, en la franja del tema.
+        let classic = chrome.skin == crate::skins::Skin::Clasico;
+        let (band_bg, band_fg) = (color(chrome.band_bg), color(chrome.band_fg));
+        let summary = if classic { self.focused_chat_summary() } else { None };
         let mut select = None;
         let mut close = None;
         let mut new_tab = false;
@@ -1625,23 +1656,39 @@ impl App {
         let mut moved = None;
         let mut rects = Vec::with_capacity(self.tabs.len());
         ui.horizontal_centered(|ui| {
+            if classic {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                ui.spacing_mut().button_padding = egui::vec2(S2, S1);
+                ui.visuals_mut().override_text_color = Some(band_fg);
+            }
             let (icon, tip) = if self.sidebar_visible { ("«", "Ocultar la barra lateral (Ctrl+Shift+B)") } else { ("»", "Mostrar la barra lateral (Ctrl+Shift+B)") };
             if ui.add(egui::Button::new(icon).frame(false)).on_hover_text(tip).clicked() {
                 self.sidebar_visible = !self.sidebar_visible;
             }
             for (i, tab) in self.tabs.iter().enumerate() {
-                let (bg, fg) = if i == self.active {
-                    (theme.active_tab_bg, theme.active_tab_fg)
-                } else {
-                    (theme.inactive_tab_bg, theme.inactive_tab_fg)
-                };
-                let text = egui::RichText::new(cut(&self.tab_title(tab), 28)).color(color(fg));
                 let dot_id = egui::IdSalt::new("punto");
-                let r = egui::Button::new((egui::Atom::custom(dot_id, egui::vec2(S2, S2)), text))
-                    .fill(color(bg))
-                    .corner_radius(RADIUS)
-                    .sense(egui::Sense::click_and_drag())
-                    .atom_ui(ui);
+                let (r, fg) = if classic {
+                    // Texto monoespaciado sin marco; la activa, en vídeo inverso.
+                    let active = i == self.active;
+                    let (bg, fg) = if active { (band_fg, band_bg) } else { (Color32::TRANSPARENT, band_fg) };
+                    let text = egui::RichText::new(tmux_label(i, &self.tab_title(tab), active)).monospace().size(TEXT).color(fg);
+                    let button = egui::Button::new((egui::Atom::custom(dot_id, egui::vec2(S2, S2)), text)).sense(egui::Sense::click_and_drag());
+                    let button = if active { button.fill(bg).corner_radius(0.0) } else { button.frame(false) };
+                    (button.atom_ui(ui), fg)
+                } else {
+                    let (bg, fg) = if i == self.active {
+                        (theme.active_tab_bg, theme.active_tab_fg)
+                    } else {
+                        (theme.inactive_tab_bg, theme.inactive_tab_fg)
+                    };
+                    let text = egui::RichText::new(cut(&self.tab_title(tab), 28)).color(color(fg));
+                    let r = egui::Button::new((egui::Atom::custom(dot_id, egui::vec2(S2, S2)), text))
+                        .fill(color(bg))
+                        .corner_radius(RADIUS)
+                        .sense(egui::Sense::click_and_drag())
+                        .atom_ui(ui);
+                    (r, color(fg))
+                };
                 // Punto de estado de todos los paneles de la pestaña, dentro de ella a la izquierda del texto.
                 if let (Some(dot), Some(rect)) = (self.tab_dot(tab), r.rect(dot_id)) {
                     let c = match dot {
@@ -1654,7 +1701,7 @@ impl App {
                     ui.painter().circle_filled(rect.center(), S2 / 2.0, c);
                     // Sobre el fondo de la pestaña activa el punto apenas se ve (1,02 a 1,16:1): lleva un borde del texto.
                     if i == self.active {
-                        ui.painter().circle_stroke(rect.center(), S2 / 2.0, egui::Stroke::new(1.0, color(fg)));
+                        ui.painter().circle_stroke(rect.center(), S2 / 2.0, egui::Stroke::new(1.0, fg));
                     }
                 }
                 let r = r.response;
@@ -1696,12 +1743,18 @@ impl App {
                         let x = if to < from { r.left() } else { r.right() };
                         let w = S1 / 2.0;
                         let line = egui::Rect::from_min_max(egui::pos2(x - w / 2.0, r.top()), egui::pos2(x + w / 2.0, r.bottom()));
-                        ui.painter().rect_filled(line, 0.0, self.palette.selection);
+                        ui.painter().rect_filled(line, 0.0, if classic { band_fg } else { self.palette.selection });
                     }
                 }
             }
             new_tab = ui.add(egui::Button::new("+").frame(false)).on_hover_text("Ctrl+Shift+T").clicked();
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| self.appearance_menu(ui));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                self.appearance_menu(ui);
+                if let Some(text) = &summary {
+                    ui.add_space(S2);
+                    ui.label(egui::RichText::new(text).monospace().size(TEXT).color(band_fg));
+                }
+            });
         });
         // Sin `moved` el arrastre sigue; con `moved` (al soltar) `moved` ya trae el destino.
         self.tab_drag = if moved.is_some() { None } else { drag };
@@ -1722,12 +1775,12 @@ impl App {
 
     fn ui(&mut self, ui: &mut egui::Ui) {
         let bg = color(self.config.theme.background);
+        let chrome = crate::skins::chrome(self.chat_skin, &self.config.theme, &self.palette);
         if self.sidebar_visible {
             let open: Vec<String> =
                 layout::pane_order(&self.tabs, self.active).iter().filter_map(|id| self.panes.get(id)?.session_id.clone()).collect();
             let focused = self.focused_pane().and_then(|p| p.session_id.clone());
             let mut action = None;
-            let chrome = crate::skins::chrome(self.chat_skin, &self.config.theme, &self.palette);
             // «Clásico» pinta franjas de borde a borde y su propio fondo: la barra no lleva margen lateral.
             let classic = chrome.skin == crate::skins::Skin::Clasico;
             let fill = if classic { color(chrome.side_bg) } else { self.palette.bar_bg };
@@ -1767,10 +1820,11 @@ impl App {
         }
         // Después de la barra lateral y del visor: así las pestañas solo ocupan el ancho de los paneles y
         // la barra lateral y el visor llegan hasta arriba.
+        let tabs_fill = if chrome.skin == crate::skins::Skin::Clasico { color(chrome.band_bg) } else { color(self.config.theme.inactive_tab_bg).gamma_multiply(0.6) };
         egui::Panel::top("pestanas")
             .exact_size(30.0)
-            .frame(egui::Frame::NONE.fill(color(self.config.theme.inactive_tab_bg).gamma_multiply(0.6)).inner_margin(egui::Margin::symmetric(S2 as i8, S1 as i8)))
-            .show(ui, |ui| self.tab_bar(ui));
+            .frame(egui::Frame::NONE.fill(tabs_fill).inner_margin(egui::Margin::symmetric(S2 as i8, S1 as i8)))
+            .show(ui, |ui| self.tab_bar(ui, &chrome));
         egui::CentralPanel::default().frame(egui::Frame::NONE.fill(bg)).show(ui, |ui| {
             let area = ui.max_rect();
             self.term_area = area;
@@ -2973,5 +3027,22 @@ mod tests {
         assert_eq!(clamp_zoom(0.5), 0.8);
         assert_eq!(clamp_zoom(3.0), 2.0);
         assert_eq!(clamp_zoom(f32::NAN), 1.0);
+    }
+
+    #[test]
+    fn rotulo_de_tmux() {
+        use super::tmux_label;
+        assert_eq!(tmux_label(1, "Apariencia", true), "1:Apariencia*");
+        assert_eq!(tmux_label(0, "fish", false), "0:fish");
+        assert_eq!(tmux_label(2, &"x".repeat(40), false).chars().count(), 2 + 28);
+    }
+
+    #[test]
+    fn resumen_del_chat() {
+        use super::chat_summary;
+        assert_eq!(chat_summary("claude-opus-5-5", "auto", Some(82_000)).as_deref(), Some("opus 5 5 · auto · ctx 41%"));
+        assert_eq!(chat_summary("claude-opus-5-5[1m]", "plan", Some(100_000)).as_deref(), Some("opus 5 5 · plan · ctx 10%"));
+        assert_eq!(chat_summary("sonnet", "", None).as_deref(), Some("sonnet"));
+        assert_eq!(chat_summary("", "", None), None);
     }
 }

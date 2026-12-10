@@ -746,6 +746,15 @@ impl ChatPane {
         }
     }
 
+    /// Modelo y modo de permisos que Claude Code dijo en su último `init` (vacíos hasta entonces).
+    pub fn model(&self) -> &str {
+        &self.state.model
+    }
+
+    pub fn mode(&self) -> &str {
+        &self.state.mode
+    }
+
     /// `Esc` con el cuadro de escribir enfocado: cierra el menú `@` o `/` si está abierto; si no, corta el último
     /// comando `!` que siga en marcha; si no, corta el turno. Devuelve `true` si cortó el turno.
     pub fn escape(&mut self) -> bool {
