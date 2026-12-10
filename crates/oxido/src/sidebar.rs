@@ -30,6 +30,8 @@ const FOCUS_BAR: f32 = 3.0;
 const CLASSIC_FOOTER_H: f32 = 76.0;
 /// Alto de la línea de teclas del pie de «Clásico».
 const KEYS_H: f32 = 18.0;
+/// Alto del pie de «Terminal»: una línea con los tres lanzadores y los proyectos.
+const TERMINAL_FOOTER_H: f32 = 36.0;
 
 /// Una fila de la lista plana: la cabecera de «Abiertas» (sesiones), la cabecera de un proyecto (nombre,
 /// sesiones activas, abierto), la cabecera de las archivadas (sesiones, abierta) o una sesión.
@@ -125,8 +127,8 @@ pub struct Sidebar {
     offsets: Vec<f32>,
     /// Alto de una fila de sesión y de una cabecera (`Chrome::row_h`, `header_h`); `offsets` los suma. Cambiarlos reconstruye la lista.
     heights: (f32, f32),
-    /// Los colores de «Clásico» en este frame; `None` con las otras skins, que pintan como siempre.
-    classic: Option<Chrome>,
+    /// Los colores de «Clásico» o «Terminal de siempre» en este frame; `None` con las otras skins, que pintan como siempre.
+    mono: Option<Chrome>,
     dirty: bool,
 }
 
@@ -242,7 +244,7 @@ impl Sidebar {
             offsets: vec![0.0],
             // El primer `ui` pone los altos de la skin; `dirty` ya está activo.
             heights: (0.0, 0.0),
-            classic: None,
+            mono: None,
             dirty: true,
         }
     }
@@ -347,9 +349,9 @@ impl Sidebar {
     pub fn ui(&mut self, ui: &mut egui::Ui, open: &[String], focused: Option<&str>, live: &LiveStates, pal: &Palette, chrome: &crate::skins::Chrome) -> Option<SidebarAction> {
         self.poll();
         self.set_heights(chrome.row_h, chrome.header_h);
-        self.classic = (chrome.skin == Skin::Clasico).then_some(*chrome);
-        let classic = self.classic;
-        if classic.is_some() {
+        self.mono = matches!(chrome.skin, Skin::Clasico | Skin::Terminal).then_some(*chrome);
+        let mono = self.mono;
+        if mono.is_some() {
             for font in ui.style_mut().text_styles.values_mut() {
                 font.family = egui::FontFamily::Monospace;
             }
@@ -377,18 +379,30 @@ impl Sidebar {
         }
         ui.add_space(S2);
         let mut action = self.usage_ui(ui, pal);
-        if classic.is_none() {
-            ui.horizontal(|ui| {
-                if ui.button("+ Nueva sesión").clicked() {
-                    self.new_menu = !self.new_menu;
-                }
-            });
+        match mono {
+            None => {
+                ui.horizontal(|ui| {
+                    if ui.button("+ Nueva sesión").clicked() {
+                        self.new_menu = !self.new_menu;
+                    }
+                });
+            }
+            // «Clásico» la tiene en la línea de teclas del pie; «Terminal», arriba como un enlace de texto.
+            Some(c) if c.skin == Skin::Terminal => {
+                ui.horizontal(|ui| {
+                    ui.add_space(S2);
+                    if link(ui, "+ nueva sesión".into(), c.fg, "Claude Code en uno de tus proyectos").clicked() {
+                        self.new_menu = !self.new_menu;
+                    }
+                });
+            }
+            Some(_) => {}
         }
         if self.new_menu {
-            let margin = egui::Margin::symmetric(classic.map_or(0, |_| S2 as i8), 0);
+            let margin = egui::Margin::symmetric(mono.map_or(0, |_| S2 as i8), 0);
             action = action.or(egui::Frame::NONE.inner_margin(margin).show(ui, |ui| self.new_menu_ui(ui)).inner);
         }
-        let search = match classic {
+        let search = match mono {
             // Sin caja, como el prompt de una terminal: «buscar: » y el campo sin marco.
             Some(c) => ui
                 .horizontal(|ui| {
@@ -412,9 +426,9 @@ impl Sidebar {
         }
         ui.add_space(S1);
 
-        let footer = match classic {
+        let footer = match mono {
             Some(c) => egui::Panel::bottom("pie-barra")
-                .exact_size(CLASSIC_FOOTER_H)
+                .exact_size(if c.skin == Skin::Terminal { TERMINAL_FOOTER_H } else { CLASSIC_FOOTER_H })
                 .frame(egui::Frame::NONE.fill(rgb(c.side_bg)))
                 .show(ui, |ui| self.footer_ui(ui, pal)),
             None => egui::Panel::bottom("pie-barra").exact_size(64.0).show(ui, |ui| self.footer_ui(ui, pal)),
@@ -422,7 +436,7 @@ impl Sidebar {
         action = action.or(footer.inner);
 
         if self.choosing_projects {
-            let margin = egui::Margin::symmetric(classic.map_or(0, |_| S2 as i8), 0);
+            let margin = egui::Margin::symmetric(mono.map_or(0, |_| S2 as i8), 0);
             egui::Frame::NONE.inner_margin(margin).show(ui, |ui| self.projects_ui(ui));
             return action.or_else(|| self.confirm_ui(ui));
         }
@@ -438,7 +452,7 @@ impl Sidebar {
         let items = std::mem::take(&mut self.items);
         let offsets = std::mem::take(&mut self.offsets);
         if items.is_empty() {
-            let margin = egui::Margin::symmetric(classic.map_or(0, |_| S2 as i8), 0);
+            let margin = egui::Margin::symmetric(mono.map_or(0, |_| S2 as i8), 0);
             let text = if self.sessions.is_empty() { "Leyendo sesiones…" } else { "Ninguna sesión coincide" };
             egui::Frame::NONE.inner_margin(margin).show(ui, |ui| ui.weak(text));
         }
@@ -592,7 +606,7 @@ impl Sidebar {
             return None;
         }
         // «Clásico» no deja margen a la barra (las franjas llegan a los bordes): las cuentas llevan el suyo.
-        let margin = egui::Margin::symmetric(self.classic.map_or(0, |_| S2 as i8), 0);
+        let margin = egui::Margin::symmetric(self.mono.map_or(0, |_| S2 as i8), 0);
         let action = egui::Frame::NONE
             .inner_margin(margin)
             .show(ui, |ui| {
@@ -636,9 +650,14 @@ impl Sidebar {
             (None, None, Some(u)) => ("Codex", pal.agent(Agent::Codex), &u.limits),
             (None, None, None) => ("", pal.weak, &[]),
         };
-        if let Some(c) = &self.classic {
+        if let Some(c) = &self.mono {
             let (five, week) = crate::usage::summary_limits(limits);
-            let response = classic_usage_line(ui, c, [("5h", five), ("7d", week)], now, pal);
+            let lines = [("5h", five), ("7d", week)];
+            let response = if c.skin == Skin::Terminal {
+                terminal_usage_line(ui, c, name, lines, now, pal)
+            } else {
+                classic_usage_line(ui, c, lines, now, pal)
+            };
             let tip = resets_tooltip(&[five, week], now);
             return if tip.is_empty() { response } else { response.on_hover_text(tip) };
         }
@@ -742,7 +761,22 @@ impl Sidebar {
     /// `active`: ese número cuenta sesiones activas de un proyecto.
     fn header_ui(&self, ui: &mut egui::Ui, label: &str, n: usize, open: bool, active: bool, pal: &Palette) -> egui::Response {
         let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), self.heights.1), egui::Sense::click());
-        if let Some(c) = &self.classic {
+        if let Some(c) = self.mono.as_ref().filter(|c| c.skin == Skin::Terminal) {
+            // `── abiertas (3) ────`: sin franja, la flecha de plegado, el nombre y una línea hasta el borde.
+            // Los rótulos fijos (`!active`) van en minúsculas; el nombre de un proyecto, como es.
+            let (fg, weak) = (rgb(c.fg), rgb(c.weak));
+            let p = ui.painter();
+            arrow_in(p, egui::pos2(rect.min.x + S2, rect.center().y), open, weak);
+            let name = if active { label.to_string() } else { label.to_lowercase() };
+            let text = if n > 0 { format!("{name} ({n})") } else { name };
+            let end = p.text(egui::pos2(rect.min.x + S2 * 2.0, rect.center().y), egui::Align2::LEFT_CENTER, text, egui::FontId::monospace(TEXT), fg);
+            let line = [egui::pos2(end.max.x + S1, rect.center().y), egui::pos2(rect.max.x - S2, rect.center().y)];
+            if line[0].x < line[1].x {
+                p.line_segment(line, egui::Stroke::new(1.0, weak));
+            }
+            return response;
+        }
+        if let Some(c) = &self.mono {
             let (bg, fg) = (rgb(c.band_bg), rgb(c.band_fg));
             let p = ui.painter();
             p.rect_filled(rect, 0.0, bg);
@@ -780,11 +814,15 @@ impl Sidebar {
         // antes de recibir el clic. El rectángulo sigue conteniendo el puntero.
         let pointer_in = ui.rect_contains_pointer(rect);
         let archived = self.archived.contains(&s.id);
-        let classic = self.classic;
-        if let Some(c) = &classic {
+        let mono = self.mono;
+        if let Some(c) = &mono {
             // Vídeo inverso: la fila con foco lleva `focus_bg` entera; la abierta o con el ratón encima, una parte.
             if focused {
                 ui.painter().rect_filled(rect, 0.0, rgb(c.focus_bg));
+                // «Terminal» marca el foco con una raya de acento a la izquierda, como el `▌` del boceto.
+                if c.skin == Skin::Terminal {
+                    ui.painter().rect_filled(egui::Rect::from_min_size(rect.min, egui::vec2(FOCUS_BAR, rect.height())), 0.0, rgb(c.accent));
+                }
             } else if pointer_in || open {
                 ui.painter().rect_filled(rect, 0.0, rgb(c.focus_bg).gamma_multiply(0.35));
             }
@@ -792,7 +830,7 @@ impl Sidebar {
             let fill = if open { ui.visuals().selection.bg_fill.gamma_multiply(0.35) } else { ui.visuals().widgets.hovered.bg_fill };
             ui.painter().rect_filled(rect, RADIUS, fill);
         }
-        if focused && classic.is_none() {
+        if focused && mono.is_none() {
             let bar = egui::Rect::from_min_size(rect.min, egui::vec2(FOCUS_BAR, rect.height()));
             let radius = egui::CornerRadius { nw: RADIUS as u8, sw: RADIUS as u8, ..Default::default() };
             ui.painter().rect_filled(bar, radius, tint);
@@ -806,7 +844,7 @@ impl Sidebar {
         let status = self.status.get(&s.id).cloned().unwrap_or(Status::NoData);
         let dot = egui::pos2(rect.min.x + S3, first.center().y);
         // «Clásico» pinta los puntos con los colores de estado de su `Chrome`; ● y ○ dibujados, no letras.
-        let (running, waiting, closed, no_data) = match &classic {
+        let (running, waiting, closed, no_data) = match &mono {
             Some(c) => (rgb(c.run), rgb(c.wait), rgb(c.closed), rgb(c.accent)),
             None => (tint, pal.wait, tint.gamma_multiply(0.6), tint),
         };
@@ -846,11 +884,11 @@ impl Sidebar {
         if pointer_in {
             archive_clicked = row.small_button(if archived { "Recuperar" } else { "Archivar" }).clicked();
         } else {
-            row.label(RichText::new(ago(now, s.last_activity)).color(classic.map_or(pal.weak, |c| rgb(c.weak))));
+            row.label(RichText::new(ago(now, s.last_activity)).color(mono.map_or(pal.weak, |c| rgb(c.weak))));
         }
         row.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
             let title = RichText::new(shown_title(s, &self.aliases));
-            let title = match &classic {
+            let title = match &mono {
                 Some(c) => title.color(rgb(if focused { c.focus_fg } else if archived { c.weak } else { c.fg })),
                 None if open => title.strong(),
                 None if archived => title.weak(),
@@ -864,7 +902,7 @@ impl Sidebar {
         let usage = self.resources.get(&s.id);
         if !text.is_empty() || cache.is_some() || usage.is_some() {
             let font = egui::TextStyle::Small.resolve(ui.style());
-            let color = match (tone, &classic) {
+            let color = match (tone, &mono) {
                 (Tone::Agent, Some(c)) => rgb(c.run),
                 (Tone::Wait, Some(c)) => rgb(c.wait),
                 (Tone::Weak, Some(c)) => rgb(c.weak),
@@ -872,7 +910,7 @@ impl Sidebar {
                 (Tone::Wait, None) => pal.wait,
                 (Tone::Weak, None) => pal.weak,
             };
-            let weak = classic.map_or(pal.weak, |c| rgb(c.weak));
+            let weak = mono.map_or(pal.weak, |c| rgb(c.weak));
             let mut job = egui::text::LayoutJob::default();
             job.append(&text, 0.0, egui::TextFormat::simple(font.clone(), color));
             if let Some(cache) = &cache {
@@ -993,30 +1031,63 @@ impl Sidebar {
     fn footer_ui(&mut self, ui: &mut egui::Ui, pal: &Palette) -> Option<SidebarAction> {
         let cwd = self.selected_cwd.clone().filter(|p| p.is_dir()).unwrap_or_else(home);
         let mut action = None;
-        if let Some(c) = self.classic {
-            return self.classic_footer_ui(ui, &c, &cwd, pal);
+        if let Some(c) = self.mono {
+            return if c.skin == Skin::Terminal { self.terminal_footer_ui(ui, &c, &cwd, pal) } else { self.classic_footer_ui(ui, &c, &cwd, pal) };
         }
         ui.add_space(S1);
         ui.horizontal(|ui| {
             let hint = format!("en {}", cwd.display());
-            if ui.button(RichText::new("Claude").color(pal.claude)).on_hover_text(&hint).clicked() {
-                action = Some(SidebarAction::New { cwd: cwd.clone(), agent: Agent::Claude, account: self.default_account });
-            }
-            if ui.button(RichText::new("Codex").color(pal.codex)).on_hover_text(&hint).clicked() {
-                action = Some(SidebarAction::New { cwd: cwd.clone(), agent: Agent::Codex, account: None });
-            }
-            if ui.button("fish").on_hover_text(&hint).clicked() {
-                action = Some(SidebarAction::Shell { cwd: cwd.clone() });
+            for (name, agent) in LAUNCHERS {
+                let text = match agent {
+                    Some(Agent::Claude) => RichText::new(name).color(pal.claude),
+                    Some(_) => RichText::new(name).color(pal.codex),
+                    None => RichText::new(name),
+                };
+                if ui.button(text).on_hover_text(&hint).clicked() {
+                    action = Some(self.launch(agent, &cwd));
+                }
             }
         });
         ui.horizontal(|ui| {
+            if ui.selectable_label(self.choosing_projects, self.projects_label()).on_hover_text("Elegir qué proyectos se ven").clicked() {
+                self.choosing_projects = !self.choosing_projects;
+            }
+        });
+        action
+    }
+
+    /// La acción de un lanzador del pie: Claude con la cuenta de las sesiones nuevas, Codex con la suya y `None`, fish.
+    fn launch(&self, agent: Option<Agent>, cwd: &Path) -> SidebarAction {
+        let cwd = cwd.to_path_buf();
+        match agent {
+            Some(Agent::Claude) => SidebarAction::New { cwd, agent: Agent::Claude, account: self.default_account },
+            Some(agent) => SidebarAction::New { cwd, agent, account: None },
+            None => SidebarAction::Shell { cwd },
+        }
+    }
+
+    /// `Proyectos (todos 38)` o `Proyectos (3/38)`.
+    fn projects_label(&self) -> String {
+        let total = self.projects().len();
+        if self.shown.is_empty() { format!("Proyectos (todos {total})") } else { format!("Proyectos ({}/{total})", self.shown.len()) }
+    }
+
+    /// Pie de «Terminal»: `[claude] [codex] [fish]  3/38` en una línea; `3/38` abre «Proyectos visibles».
+    fn terminal_footer_ui(&mut self, ui: &mut egui::Ui, c: &Chrome, cwd: &Path, pal: &Palette) -> Option<SidebarAction> {
+        let mut action = None;
+        ui.add_space(S1);
+        let hint = format!("en {}", cwd.display());
+        ui.horizontal(|ui| {
+            ui.add_space(S2);
+            for (name, agent) in LAUNCHERS {
+                if link(ui, format!("[{}]", name.to_lowercase()), launcher_color(c, agent, pal), &hint).clicked() {
+                    action = Some(self.launch(agent, cwd));
+                }
+            }
             let total = self.projects().len();
-            let label = if self.shown.is_empty() {
-                format!("Proyectos (todos {total})")
-            } else {
-                format!("Proyectos ({}/{total})", self.shown.len())
-            };
-            if ui.selectable_label(self.choosing_projects, label).on_hover_text("Elegir qué proyectos se ven").clicked() {
+            let shown = if self.shown.is_empty() { total } else { self.shown.len() };
+            let color = if self.choosing_projects { c.accent } else { c.weak };
+            if link(ui, format!("{shown}/{total}"), color, &self.projects_label()).clicked() {
                 self.choosing_projects = !self.choosing_projects;
             }
         });
@@ -1026,31 +1097,20 @@ impl Sidebar {
     /// Pie de «Clásico»: los botones y «Proyectos» como texto clicable y debajo la línea de teclas de htop.
     fn classic_footer_ui(&mut self, ui: &mut egui::Ui, c: &Chrome, cwd: &Path, pal: &Palette) -> Option<SidebarAction> {
         let mut action = None;
-        let link = |ui: &mut egui::Ui, text: String, color: Rgb, hint: &str| {
-            ui.add(egui::Label::new(RichText::new(text).color(rgb(color))).sense(egui::Sense::click()).selectable(false))
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text(hint)
-        };
         ui.add_space(S1);
         let hint = format!("en {}", cwd.display());
         ui.horizontal(|ui| {
             ui.add_space(S2);
-            if link(ui, "Claude".into(), c.accent, &hint).clicked() {
-                action = Some(SidebarAction::New { cwd: cwd.to_path_buf(), agent: Agent::Claude, account: self.default_account });
-            }
-            if link(ui, "Codex".into(), [pal.codex.r(), pal.codex.g(), pal.codex.b()], &hint).clicked() {
-                action = Some(SidebarAction::New { cwd: cwd.to_path_buf(), agent: Agent::Codex, account: None });
-            }
-            if link(ui, "fish".into(), c.fg, &hint).clicked() {
-                action = Some(SidebarAction::Shell { cwd: cwd.to_path_buf() });
+            for (name, agent) in LAUNCHERS {
+                if link(ui, name.into(), launcher_color(c, agent, pal), &hint).clicked() {
+                    action = Some(self.launch(agent, cwd));
+                }
             }
         });
         ui.horizontal(|ui| {
             ui.add_space(S2);
-            let total = self.projects().len();
-            let label = if self.shown.is_empty() { format!("Proyectos (todos {total})") } else { format!("Proyectos ({}/{total})", self.shown.len()) };
             let color = if self.choosing_projects { c.accent } else { c.fg };
-            if link(ui, label, color, "Elegir qué proyectos se ven").clicked() {
+            if link(ui, self.projects_label(), color, "Elegir qué proyectos se ven").clicked() {
                 self.choosing_projects = !self.choosing_projects;
             }
         });
@@ -1108,6 +1168,25 @@ impl Sidebar {
         }
         action
     }
+}
+
+/// Los tres lanzadores del pie: su nombre y el agente (`None`: la shell).
+const LAUNCHERS: [(&str, Option<Agent>); 3] = [("Claude", Some(Agent::Claude)), ("Codex", Some(Agent::Codex)), ("fish", None)];
+
+/// Color del lanzador de `agent` en las barras de texto: el acento de Claude, el de Codex o el texto normal.
+fn launcher_color(c: &Chrome, agent: Option<Agent>, pal: &Palette) -> Rgb {
+    match agent {
+        Some(Agent::Claude) => c.accent,
+        Some(_) => [pal.codex.r(), pal.codex.g(), pal.codex.b()],
+        None => c.fg,
+    }
+}
+
+/// Texto clicable de las barras de texto (sin botón ni marco), con la mano al pasar el ratón.
+fn link(ui: &mut egui::Ui, text: String, color: Rgb, hint: &str) -> egui::Response {
+    ui.add(egui::Label::new(RichText::new(text).color(rgb(color))).sense(egui::Sense::click()).selectable(false))
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(hint)
 }
 
 /// Celdas llenas y vacías de un medidor de `cells` celdas al `percent` % (0–100), redondeado a la celda más cercana.
@@ -1168,6 +1247,53 @@ fn classic_usage_line(
         let galley = ui.painter().layout_job(job);
         let y = rect.min.y + S1 / 2.0 + line_h * i as f32 + (line_h - galley.size().y) / 2.0;
         ui.painter().galley(egui::pos2(rect.min.x + S2, y), galley, fg);
+    }
+    response
+}
+
+/// Celdas del medidor de «Terminal».
+const TERMINAL_CELLS: usize = 10;
+
+/// «Cuenta y uso» plegado de «Terminal»: `cuenta <nombre>` y, por límite, `5h ▮▮▮▮▮▯▯▯▯▯ 48%`. Las celdas llenas
+/// llevan el color de gravedad y las vacías el atenuado.
+fn terminal_usage_line(
+    ui: &mut egui::Ui,
+    c: &Chrome,
+    name: &str,
+    lines: [(&str, Option<&crate::usage::Limit>); 2],
+    now: SystemTime,
+    pal: &Palette,
+) -> egui::Response {
+    let (weak, fg) = (rgb(c.weak), rgb(c.fg));
+    let font = egui::FontId::monospace(TEXT);
+    let line_h = TEXT + S2;
+    let rows = lines.iter().filter(|(_, l)| l.is_some()).count() + usize::from(!name.is_empty());
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), line_h * rows as f32 + S1), egui::Sense::click());
+    let mut y = rect.min.y + S1 / 2.0;
+    let mut paint = |ui: &egui::Ui, runs: Vec<(String, egui::Color32)>| {
+        let mut job = egui::text::LayoutJob::default();
+        for (text, color) in runs {
+            job.append(&text, 0.0, egui::TextFormat::simple(font.clone(), color));
+        }
+        let galley = ui.painter().layout_job(job);
+        ui.painter().galley(egui::pos2(rect.min.x + S2, y + (line_h - galley.size().y) / 2.0), galley, fg);
+        y += line_h;
+    };
+    if !name.is_empty() {
+        paint(ui, vec![("cuenta ".into(), weak), (name.into(), fg)]);
+    }
+    for (label, limit) in lines {
+        let Some(l) = limit else { continue };
+        let (full, empty) = meter(if expired(l, now) { 0.0 } else { l.percent }, TERMINAL_CELLS);
+        paint(
+            ui,
+            vec![
+                (format!("{label} "), weak),
+                ("▮".repeat(full), gravity(l.percent, pal)),
+                ("▯".repeat(empty), weak),
+                (format!(" {}", limit_percent(l, now).replace(' ', "")), fg),
+            ],
+        );
     }
     response
 }
@@ -1555,6 +1681,16 @@ mod tests {
         assert_eq!(meter(48.0, 20), (10, 10));
         assert_eq!(meter(0.0, 20), (0, 20));
         assert_eq!(meter(150.0, 20), (20, 0));
+    }
+
+    #[test]
+    fn la_letra_monoespaciada_trae_los_signos_de_terminal() {
+        let ctx = egui::Context::default();
+        ctx.run_ui(Default::default(), |_| {}).textures_delta.clear();
+        let font = egui::FontId::monospace(TEXT);
+        for c in ['▮', '▯', '─', '●', '○', '▌', '⇧'] {
+            assert!(ctx.fonts_mut(|f| f.has_glyph(&font, c)), "falta {c} en la letra monoespaciada");
+        }
     }
 
     #[test]

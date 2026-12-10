@@ -258,7 +258,7 @@ mod tests {
                 let c = chrome(skin, &t, &p);
                 let mut pairs = vec![(c.band_fg, c.band_bg, "franja"), (c.focus_fg, c.focus_bg, "foco")];
                 // Estos textos se pintan sobre la barra y sobre la fila con el foco.
-                for (fg, what) in [(c.fg, "texto"), (c.weak, "atenuado"), (c.wait, "espera"), (c.run, "corriendo")] {
+                for (fg, what) in [(c.fg, "texto"), (c.weak, "atenuado"), (c.wait, "espera"), (c.run, "corriendo"), (c.accent, "acento")] {
                     pairs.push((fg, c.side_bg, what));
                     pairs.push((fg, c.focus_bg, what));
                 }

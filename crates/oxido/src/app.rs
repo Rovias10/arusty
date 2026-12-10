@@ -1645,10 +1645,12 @@ impl App {
 
     fn tab_bar(&mut self, ui: &mut egui::Ui, chrome: &crate::skins::Chrome) {
         let theme = self.config.theme.clone();
-        // «Clásico»: pestañas como la barra de estado de tmux, en la franja del tema.
-        let classic = chrome.skin == crate::skins::Skin::Clasico;
+        // «Clásico» y «Terminal»: pestañas como la barra de estado de tmux. «Clásico» sobre la franja del tema y la
+        // activa en vídeo inverso; «Terminal» sobre el fondo del tema y la activa en el color de acento.
+        let terminal = chrome.skin == crate::skins::Skin::Terminal;
+        let classic = chrome.skin == crate::skins::Skin::Clasico || terminal;
         let (band_bg, band_fg) = (color(chrome.band_bg), color(chrome.band_fg));
-        let summary = if classic { self.focused_chat_summary() } else { None };
+        let summary = if classic && !terminal { self.focused_chat_summary() } else { None };
         let mut select = None;
         let mut close = None;
         let mut new_tab = false;
@@ -1682,7 +1684,11 @@ impl App {
                 let (r, fg) = if classic {
                     // Texto monoespaciado sin marco; la activa, en vídeo inverso.
                     let active = i == self.active;
-                    let (bg, fg) = if active { (band_fg, band_bg) } else { (Color32::TRANSPARENT, band_fg) };
+                    let (bg, fg) = match (active, terminal) {
+                        (true, true) => (Color32::TRANSPARENT, color(chrome.accent)),
+                        (true, false) => (band_fg, band_bg),
+                        (false, _) => (Color32::TRANSPARENT, band_fg),
+                    };
                     let text = egui::RichText::new(tmux_label(i, &self.tab_title(tab), active)).monospace().size(TEXT).color(fg);
                     let button = egui::Button::new((egui::Atom::custom(dot_id, egui::vec2(S2, S2)), text)).sense(egui::Sense::click_and_drag());
                     let button = button.fill(bg).stroke(Stroke::NONE).corner_radius(0.0);
@@ -1793,8 +1799,8 @@ impl App {
                 layout::pane_order(&self.tabs, self.active).iter().filter_map(|id| self.panes.get(id)?.session_id.clone()).collect();
             let focused = self.focused_pane().and_then(|p| p.session_id.clone());
             let mut action = None;
-            // «Clásico» pinta franjas de borde a borde y su propio fondo: la barra no lleva margen lateral.
-            let classic = chrome.skin == crate::skins::Skin::Clasico;
+            // «Clásico» y «Terminal» pintan de borde a borde y su propio fondo: la barra no lleva margen lateral.
+            let classic = matches!(chrome.skin, crate::skins::Skin::Clasico | crate::skins::Skin::Terminal);
             let fill = if classic { color(chrome.side_bg) } else { self.palette.bar_bg };
             let margin = egui::Margin::symmetric(if classic { 0 } else { S2 as i8 }, S1 as i8);
             let t = Instant::now();
@@ -1832,7 +1838,7 @@ impl App {
         }
         // Después de la barra lateral y del visor: así las pestañas solo ocupan el ancho de los paneles y
         // la barra lateral y el visor llegan hasta arriba.
-        let tabs_fill = if chrome.skin == crate::skins::Skin::Clasico { color(chrome.band_bg) } else { color(self.config.theme.inactive_tab_bg).gamma_multiply(0.6) };
+        let tabs_fill = if matches!(chrome.skin, crate::skins::Skin::Clasico | crate::skins::Skin::Terminal) { color(chrome.band_bg) } else { color(self.config.theme.inactive_tab_bg).gamma_multiply(0.6) };
         egui::Panel::top("pestanas")
             .exact_size(30.0)
             .frame(egui::Frame::NONE.fill(tabs_fill).inner_margin(egui::Margin::symmetric(S2 as i8, S1 as i8)))
