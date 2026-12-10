@@ -62,7 +62,8 @@ pub struct ConversationView {
     pub runs: Vec<RunRow>,
     /// Alto de `pending` y `draft` en el último frame que se pintó.
     draft_h: f32,
-    /// Chat: mensajes del usuario en burbuja a la derecha (skin «Clásico») y el del turno fijo arriba al bajar.
+    /// Chat: el mensaje del usuario del turno queda fijo arriba al bajar, hay «Exploró» y línea de fin de turno; los
+    /// mensajes del usuario van en burbuja a la derecha si `Look::user_right` (hoy solo «Píxel»).
     pub bubbles: bool,
     /// El chat tiene un turno en curso: el último turno no se da por acabado (`turn_ends`).
     pub busy: bool,
@@ -118,31 +119,36 @@ pub fn user_jump(items: &[Item], from: usize, up: bool) -> Option<usize> {
     if up { (0..from.min(items.len())).rev().find(user) } else { (from + 1..items.len()).find(user) }
 }
 
-/// Fin de cada turno acabado: el índice de su último ítem y los segundos entre el mensaje del usuario y la última
-/// respuesta o nota del turno. El último turno solo cuenta con `last_closed` (Claude ya no trabaja en él).
-pub fn turn_ends(items: &[Item], last_closed: bool) -> Vec<(usize, u64)> {
+/// Fin de cada turno acabado: el índice de su último ítem visible y los segundos entre el mensaje del usuario y la
+/// última respuesta o nota del turno. El último turno solo cuenta con `last_closed` (Claude ya no trabaja en él).
+/// Los ítems de `hidden` (la salida de `/usage`, `/config`…) no abren, cierran ni alargan un turno.
+pub fn turn_ends(items: &[Item], hidden: &HashSet<usize>, last_closed: bool) -> Vec<(usize, u64)> {
     let secs = |from: u64, to: u64| if from == 0 { 0 } else { to.saturating_sub(from) / 1000 };
     let mut out = vec![];
-    // `at_ms` del mensaje que abrió el turno y el último `at_ms` visto en él.
-    let mut turn: Option<(u64, u64)> = None;
-    for (i, item) in items.iter().enumerate() {
+    // `at_ms` del mensaje que abrió el turno, el último `at_ms` visto en él y su último ítem visible.
+    let mut turn: Option<(u64, u64, usize)> = None;
+    for (i, item) in items.iter().enumerate().filter(|(i, _)| !hidden.contains(i)) {
         match item {
             Item::User { at_ms, .. } => {
-                if let Some((from, to)) = turn {
-                    out.push((i - 1, secs(from, to)));
+                if let Some((from, to, last)) = turn {
+                    out.push((last, secs(from, to)));
                 }
-                turn = Some((*at_ms, *at_ms));
+                turn = Some((*at_ms, *at_ms, i));
+                continue;
             }
             Item::Reply { at_ms, .. } | Item::Note { at_ms, .. } if *at_ms > 0 => {
-                if let Some((_, to)) = turn.as_mut() {
+                if let Some((_, to, _)) = turn.as_mut() {
                     *to = *at_ms;
                 }
             }
             _ => {}
         }
+        if let Some((_, _, last)) = turn.as_mut() {
+            *last = i;
+        }
     }
-    if let (true, Some((from, to))) = (last_closed, turn) {
-        out.push((items.len() - 1, secs(from, to)));
+    if let (true, Some((from, to, last))) = (last_closed, turn) {
+        out.push((last, secs(from, to)));
     }
     out
 }
@@ -400,7 +406,7 @@ impl ConversationView {
         let Self { items, rows, offsets, open, draft, pending, runs, draft_h, first_visible, groups, open_groups, hidden, .. } = self;
         let mut toggled = None;
         // «Clásico» y «Retro CRT»: una línea tras el último ítem de cada turno acabado.
-        let ends = if bubbles && look.is_some_and(|l| matches!(l.skin, crate::skins::Skin::Clasico | crate::skins::Skin::Retro)) { turn_ends(items, !self.busy || !pending.is_empty()) } else { vec![] };
+        let ends = if bubbles && look.is_some_and(|l| matches!(l.skin, crate::skins::Skin::Clasico | crate::skins::Skin::Retro)) { turn_ends(items, hidden, !self.busy || !pending.is_empty()) } else { vec![] };
         let out = area.show_viewport(ui, |ui, viewport| {
             if keys != Vec2::ZERO {
                 ui.scroll_with_delta_animation(keys, egui::style::ScrollAnimation::none());
@@ -433,7 +439,7 @@ impl ConversationView {
                     }
                     ui.add_space(S2);
                 }
-                if let Ok(k) = ends.binary_search_by_key(&i, |e| e.0) {
+                if let Some(k) = ends.binary_search_by_key(&i, |e| e.0).ok().filter(|_| !hidden.contains(&i)) {
                     end_of_turn(ui, &ctx, ends[k].1);
                 }
                 let h = ui.cursor().min.y - top;
@@ -731,7 +737,7 @@ impl Ctx<'_> {
     }
 
     /// Fondo, texto, radio, si va a la derecha y prefijo del mensaje del usuario en el chat: los de la skin o, sin
-    /// ella, los de «Clásico».
+    /// ella (el visor), la burbuja a la derecha de antes de las skins.
     fn user_style(&self) -> (egui::Color32, egui::Color32, f32, bool, &'static str) {
         match self.look {
             Some(l) => (rgb(l.user_bg), rgb(l.user_fg), l.radius, l.user_right, l.user_prefix),
@@ -1554,8 +1560,27 @@ mod tests {
             Item::User { text: "c".into(), at_ms: 30_000 },
             Item::Reply { text: "d".into(), at_ms: 71_000 },
         ];
-        assert_eq!(turn_ends(&items, false), vec![(1, 18)]);
-        assert_eq!(turn_ends(&items, true), vec![(1, 18), (3, 41)]);
+        let none = HashSet::new();
+        assert_eq!(turn_ends(&items, &none, false), vec![(1, 18)]);
+        assert_eq!(turn_ends(&items, &none, true), vec![(1, 18), (3, 41)]);
+    }
+
+    #[test]
+    fn los_items_ocultos_no_tocan_los_turnos() {
+        // Turno 1 (0-1); `/usage` oculto (2-3) mucho después; turno 2 (4-5).
+        let items = vec![
+            Item::User { text: "a".into(), at_ms: 1_000 },
+            Item::Reply { text: "b".into(), at_ms: 19_000 },
+            Item::User { text: "/usage".into(), at_ms: 1_800_000 },
+            Item::Reply { text: "uso".into(), at_ms: 1_801_000 },
+            Item::User { text: "c".into(), at_ms: 1_900_000 },
+            Item::Reply { text: "d".into(), at_ms: 1_920_000 },
+        ];
+        let hidden: HashSet<usize> = [2, 3].into();
+        assert_eq!(turn_ends(&items, &hidden, true), vec![(1, 18), (5, 20)]);
+        // La respuesta oculta tras el último ítem visible no alarga el turno ni mueve su final.
+        let hidden: HashSet<usize> = [3].into();
+        assert_eq!(turn_ends(&items[..4], &hidden, true), vec![(1, 18), (2, 0)]);
     }
 
     #[test]

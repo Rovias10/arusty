@@ -7,8 +7,8 @@ use crate::viewer::rgb;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Skin {
-    /// Como htop o Midnight Commander: franjas de color, texto monoespaciado. Burbujas a la derecha para el usuario
-    /// en el chat; Claude a todo el ancho. Colores del tema.
+    /// Como htop o Midnight Commander: franjas de color, texto monoespaciado. Mensajes a todo el ancho, con la
+    /// cabecera «TÚ» para el usuario. Colores del tema.
     Clasico,
     /// El aspecto de la consola de Claude Code: letra monoespaciada, `>` con fondo gris para el usuario, `●` para
     /// Claude. Colores del tema.
@@ -72,8 +72,6 @@ pub struct Chrome {
     /// Alto de una fila de sesión y de una cabecera de sección.
     pub row_h: f32,
     pub header_h: f32,
-    /// Todo el texto de la barra en letra monoespaciada.
-    pub mono: bool,
 }
 
 /// El `Chrome` de `skin` con el tema `theme`. «Clásico» y «Terminal de siempre» salen del tema; «Retro CRT» y
@@ -106,7 +104,6 @@ pub fn chrome(skin: Skin, theme: &Theme, _pal: &Palette) -> Chrome {
                 closed: on(mix(bg, fg, 0.55), &both),
                 row_h: if classic { 44.0 } else { 46.0 },
                 header_h: if classic { 22.0 } else { 28.0 },
-                mono: true,
             }
         }
         Skin::Retro => Chrome {
@@ -124,7 +121,6 @@ pub fn chrome(skin: Skin, theme: &Theme, _pal: &Palette) -> Chrome {
             closed: [0x4a, 0xa5, 0x6b],
             row_h: 46.0,
             header_h: 30.0,
-            mono: true,
         },
         Skin::Pixel => Chrome {
             skin,
@@ -142,7 +138,6 @@ pub fn chrome(skin: Skin, theme: &Theme, _pal: &Palette) -> Chrome {
             // La caja de la fila (`sidebar::pixel_rect`) mide esto menos la sombra y el hueco entre filas.
             row_h: 60.0,
             header_h: 30.0,
-            mono: true,
         },
     }
 }

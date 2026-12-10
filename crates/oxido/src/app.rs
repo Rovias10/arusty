@@ -230,7 +230,7 @@ pub(crate) fn context_max(model: &str) -> u64 {
 /// Solo trae las partes que se conocen; `None` si no se conoce ninguna.
 fn chat_summary(model: &str, mode: &str, context: Option<u64>) -> Option<String> {
     let name = model.strip_prefix("claude-").unwrap_or(model).trim_end_matches("[1m]").replace('-', " ");
-    let ctx = context.map(|c| format!("ctx {}%", c * 100 / context_max(model)));
+    let ctx = context.map(|c| format!("ctx {}%", (c * 100 / context_max(model)).min(100)));
     let parts: Vec<String> = [Some(name), Some(mode.to_string()), ctx].into_iter().flatten().filter(|p| !p.is_empty()).collect();
     (!parts.is_empty()).then(|| parts.join(" · "))
 }
@@ -1779,9 +1779,13 @@ impl App {
             new_tab = ui.add(plain("+")).on_hover_text("Ctrl+Shift+T").clicked();
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 self.appearance_menu(ui);
+                // Solo si cabe en lo que dejan las pestañas: si no, se pintaría encima de ellas.
                 if let Some(text) = &summary {
-                    ui.add_space(S2);
-                    ui.label(egui::RichText::new(text).monospace().size(TEXT).color(bar_fg));
+                    let galley = ui.painter().layout_no_wrap(text.clone(), egui::FontId::monospace(TEXT), bar_fg);
+                    if galley.size().x + S2 <= ui.available_width() {
+                        ui.add_space(S2);
+                        ui.label(egui::RichText::new(text).monospace().size(TEXT).color(bar_fg));
+                    }
                 }
             });
         });
@@ -3074,6 +3078,7 @@ mod tests {
         assert_eq!(chat_summary("claude-opus-5-5", "auto", Some(82_000)).as_deref(), Some("opus 5 5 · auto · ctx 41%"));
         assert_eq!(chat_summary("claude-opus-5-5[1m]", "plan", Some(100_000)).as_deref(), Some("opus 5 5 · plan · ctx 10%"));
         assert_eq!(chat_summary("sonnet", "", None).as_deref(), Some("sonnet"));
+        assert_eq!(chat_summary("sonnet", "", Some(250_000)).as_deref(), Some("sonnet · ctx 100%"), "el porcentaje no pasa de 100");
         assert_eq!(chat_summary("", "", None), None);
     }
 }
