@@ -231,8 +231,8 @@ const SUN_COL: f32 = SUN_R * 2.0 + S3;
 const SUN_H: f32 = SUN_R * 2.0 + S1 + SMALL * 1.5;
 
 /// Porcentaje del contexto del modelo que ocupan `tokens`.
-fn context_pct(model: &str, tokens: u64) -> u64 {
-    tokens * 100 / crate::app::context_max(model)
+fn context_pct(tokens: u64) -> u64 {
+    tokens * 100 / crate::app::CONTEXT_MAX
 }
 
 /// `▓▓░░░ 41%`: `cells` celdas, llenas en proporción a `pct`.
@@ -1131,7 +1131,7 @@ impl ChatPane {
             p.strip_prefix(&home).map_or_else(|_| p.display().to_string(), |rest| format!("~/{}", rest.display()))
         });
         let mode = if self.state.mode.is_empty() { "--" } else { self.state.mode.as_str() };
-        let ctx = info.context.map_or("--".to_string(), |c| format!("{}%", context_pct(&self.state.model, c)));
+        let ctx = info.context.map_or("--".to_string(), |c| format!("{}%", context_pct(c)));
         let session: String = self.state.session.chars().take(8).collect();
         let parts = [
             (" ÓXIDO//OS 0.9 ".to_string(), retro::ON_GREEN, Some(green)),
@@ -1512,7 +1512,7 @@ impl ChatPane {
         if let Some(a) = info.account {
             ui.add(Label::new(item(format!("CUENTA: {a}"), dim)).selectable(false));
         }
-        let meter = info.context.map_or("--".to_string(), |c| ctx_meter(context_pct(&self.state.model, c), 5));
+        let meter = info.context.map_or("--".to_string(), |c| ctx_meter(context_pct(c), 5));
         ui.add(Label::new(item(format!("CTX {meter}"), dim)).selectable(false));
         ui.menu_button(item("[?]".into(), dim), |ui| keys_grid(ui, pal)).response.on_hover_text("Atajos del chat");
         if self.history.is_some() {
@@ -1836,8 +1836,7 @@ mod tests {
         assert_eq!(super::ctx_meter(0, 5), "░░░░░ 0%");
         assert_eq!(super::ctx_meter(100, 5), "▓▓▓▓▓ 100%");
         assert_eq!(super::ctx_meter(250, 5), "▓▓▓▓▓ 250%", "pasarse del tope no desborda el medidor");
-        assert_eq!(super::context_pct("opus", 100_000), 50);
-        assert_eq!(super::context_pct("opus[1m]", 100_000), 10);
+        assert_eq!(super::context_pct(100_000), 10);
     }
 
     #[test]
