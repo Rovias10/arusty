@@ -418,30 +418,36 @@ impl ConversationView {
             for i in range.clone() {
                 let top = ui.cursor().min.y;
                 let ctx = Ctx { theme, pal, agent, bubbles, cwd, look, images, pose, character, last, time };
-                // Los comandos `!` lanzados antes del ítem `i` van delante de él, dentro de su fila (y de su alto).
-                for run in runs.iter_mut().filter(|r| r.before == i) {
-                    paint_run(ui, &ctx, run);
-                }
-                // En el chat, un tramo de lecturas es una línea «Exploró»: la primera fila la pinta y, plegado, las
-                // demás no ocupan nada.
-                let group = bubbles.then(|| groups.get(groups.partition_point(|g| g.start <= i).checked_sub(1)?).filter(|g| g.contains(&i))).flatten();
-                let folded = group.is_some_and(|g| !open_groups.contains(&g.start)) || hidden.contains(&i);
-                if let Some(g) = group.filter(|g| g.start == i && !hidden.contains(&i)) {
-                    let label = format!("{} lecturas y búsquedas", g.len());
-                    if line_row(ui, &ctx, "", "Exploró", &label, None, Some(!folded), true, "") != Click::None {
-                        toggled = Some(g.clone());
+                // Cada fila con un id fijo por ítem: egui guarda la selección de texto por el id de cada etiqueta, y
+                // los ids automáticos (también los de `push_id`) dependen de qué fila se pinta primero, que cambia al
+                // desplazar la lista. Con ellos, la selección saltaba de fila o se borraba al arrastrar.
+                let row = egui::UiBuilder::new().scope_id(ui.scope_id().with(("fila", i)));
+                ui.scope_builder(row, |ui| {
+                    // Los comandos `!` lanzados antes del ítem `i` van delante de él, dentro de su fila (y de su alto).
+                    for run in runs.iter_mut().filter(|r| r.before == i) {
+                        paint_run(ui, &ctx, run);
                     }
-                    ui.add_space(S2);
-                }
-                if !folded {
-                    if let Some(a) = paint_row(ui, &ctx, i, &items[i], first_claude_text(items, i), &mut rows[i], open) {
-                        action = Some(a);
+                    // En el chat, un tramo de lecturas es una línea «Exploró»: la primera fila la pinta y, plegado,
+                    // las demás no ocupan nada.
+                    let group = bubbles.then(|| groups.get(groups.partition_point(|g| g.start <= i).checked_sub(1)?).filter(|g| g.contains(&i))).flatten();
+                    let folded = group.is_some_and(|g| !open_groups.contains(&g.start)) || hidden.contains(&i);
+                    if let Some(g) = group.filter(|g| g.start == i && !hidden.contains(&i)) {
+                        let label = format!("{} lecturas y búsquedas", g.len());
+                        if line_row(ui, &ctx, "", "Exploró", &label, None, Some(!folded), true, "") != Click::None {
+                            toggled = Some(g.clone());
+                        }
+                        ui.add_space(S2);
                     }
-                    ui.add_space(S2);
-                }
-                if let Some(k) = ends.binary_search_by_key(&i, |e| e.0).ok().filter(|_| !hidden.contains(&i)) {
-                    end_of_turn(ui, &ctx, ends[k].1);
-                }
+                    if !folded {
+                        if let Some(a) = paint_row(ui, &ctx, i, &items[i], first_claude_text(items, i), &mut rows[i], open) {
+                            action = Some(a);
+                        }
+                        ui.add_space(S2);
+                    }
+                    if let Some(k) = ends.binary_search_by_key(&i, |e| e.0).ok().filter(|_| !hidden.contains(&i)) {
+                        end_of_turn(ui, &ctx, ends[k].1);
+                    }
+                });
                 let h = ui.cursor().min.y - top;
                 remeasured |= (h - rows[i].h).abs() > 0.5;
                 rows[i].h = h;
@@ -1551,6 +1557,48 @@ fn line_row(ui: &mut egui::Ui, ctx: &Ctx, icon: &str, name: &str, summary: &str,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Arrastrar para seleccionar mientras la lista se desplaza una fila (llega texto, egui sigue al cursor): la
+    /// selección sigue viva si la fila donde empezó se sigue viendo.
+    #[test]
+    fn la_seleccion_sobrevive_si_la_lista_se_desplaza() {
+        use egui::{Event, OutputCommand, PointerButton, Pos2, RawInput, Rect};
+        let theme = crate::config::Theme::default();
+        let pal = crate::themes::palette(&theme);
+        let mut view = ConversationView::detached("s".into(), "t".into());
+        let items = (0..40).map(|n| Item::Reply { text: format!("respuesta {n} ").repeat(30), at_ms: 0 }).collect();
+        view.push(Update { appended: items, agent: Some(stats::Agent::Claude), ..Default::default() });
+        let ctx = egui::Context::default();
+        // Cada frame fija la primera fila visible en `top`, como si la lista se hubiera desplazado hasta ella, y
+        // devuelve el texto copiado si `events` trae `Event::Copy`.
+        let frame = |view: &mut ConversationView, top: usize, events: Vec<Event>| -> Option<String> {
+            view.jump_to = Some(top);
+            let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 800.0))), events, ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| {
+                view.ui(ui, &theme, &pal, Vec2::ZERO);
+            });
+            out.textures_delta.clear();
+            assert_eq!(view.first_visible, top);
+            out.platform_output.commands.into_iter().find_map(|c| match c {
+                OutputCommand::CopyText(t) => Some(t),
+                _ => None,
+            })
+        };
+        for _ in 0..4 {
+            frame(&mut view, 10, vec![]);
+        }
+        // Pulsar en la fila 10 y arrastrar hasta la 11, con el botón pulsado.
+        let (from, to) = (Pos2::new(40.0, 40.0), Pos2::new(120.0, 200.0));
+        let press = Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: true, modifiers: Default::default() };
+        frame(&mut view, 10, vec![Event::PointerMoved(from), press]);
+        frame(&mut view, 10, vec![Event::PointerMoved(to)]);
+        let before = frame(&mut view, 10, vec![Event::PointerMoved(to), Event::Copy]).expect("el arrastre selecciona texto");
+        // La lista sube una fila con el botón aún pulsado: la primera fila pintada pasa a ser la 9, y la 10 y la 11
+        // siguen a la vista.
+        frame(&mut view, 9, vec![Event::PointerMoved(to)]);
+        let moved = frame(&mut view, 9, vec![Event::PointerMoved(to), Event::Copy]);
+        assert!(moved.as_deref().is_some_and(|m| m.starts_with(&before[..20])), "la selección empieza donde empezó: {moved:?}");
+    }
 
     #[test]
     fn final_de_cada_turno() {
