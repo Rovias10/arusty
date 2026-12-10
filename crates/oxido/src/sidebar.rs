@@ -181,6 +181,16 @@ impl Sidebar {
             }
         });
         let store = Store::open(&db).map_err(|e| eprintln!("aviso: no se podrá archivar: {e}")).ok();
+        Sidebar::build(store, rx, usage_rx, usage_ctl)
+    }
+
+    /// Arma la barra con lo que ya tiene (la base de datos y los canales de los hilos); no lanza nada.
+    fn build(
+        store: Option<Store>,
+        rx: mpsc::Receiver<Vec<Session>>,
+        usage_rx: mpsc::Receiver<UsageData>,
+        usage_ctl: mpsc::Sender<()>,
+    ) -> Sidebar {
         let default_account = store.as_ref().and_then(|st| st.get_setting("account")).and_then(|v| v.parse().ok());
         let usage_open = store.as_ref().and_then(|st| st.get_setting("usage_open")).as_deref() == Some("1");
         let archived = store.as_ref().map(Store::archived).unwrap_or_default();
@@ -219,15 +229,16 @@ impl Sidebar {
             open: vec![],
             items: vec![],
             offsets: vec![0.0],
-            heights: (40.0, 24.0),
+            // El primer `ui` pone los altos de la skin; `dirty` ya está activo.
+            heights: (0.0, 0.0),
             dirty: true,
         }
     }
 
-    /// Sidebar para tests: sin base de datos propia (los hilos de lectura no se usan).
+    /// Sidebar para tests: sin hilos ni base de datos, con los canales desconectados.
     #[cfg(test)]
     fn for_test() -> Sidebar {
-        Sidebar::new(std::env::temp_dir().join("oxido-sidebar-test.db"), || {})
+        Sidebar::build(None, mpsc::channel().1, mpsc::channel().1, mpsc::channel().0)
     }
 
     /// Fija los altos de la skin; si cambian, la lista se reconstruye.
