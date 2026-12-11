@@ -178,6 +178,10 @@ impl ModulePane {
 
     /// `Esc`: corta el botón en marcha (SIGTERM y, la segunda vez, SIGKILL). `false` si no hay ninguno.
     pub fn escape(&mut self) -> bool {
+        // Con una confirmación abierta, `Esc` la cierra y no corta nada.
+        if self.form.take().is_some() {
+            return true;
+        }
         match &self.output {
             Some(Ok((_, run))) if self.held && !run.done() => {
                 run.kill();
@@ -230,9 +234,10 @@ impl ModulePane {
             ui.ctx().request_repaint_after(Duration::from_secs(1));
         }
         ui.separator();
+        // Con el `.toml` roto se ve el error y los últimos bloques buenos, atenuados.
+        let broken = s.module.is_err();
         if let Err(e) = &s.module {
             ui.label(RichText::new(e).color(rgb(look.error)));
-            return;
         }
         drop(s);
         let max_out = rect.height() / 3.0;
@@ -241,8 +246,7 @@ impl ModulePane {
         if let Some(e) = &s.error {
             ui.label(RichText::new(e).color(rgb(look.error)));
         }
-        // Con error, los últimos bloques buenos van atenuados.
-        let tone = |c: crate::config::Rgb| if s.error.is_some() { rgb(c).gamma_multiply(0.5) } else { rgb(c) };
+        let tone = |c: crate::config::Rgb| if broken || s.error.is_some() { rgb(c).gamma_multiply(0.5) } else { rgb(c) };
         let state = |st: State, normal: crate::config::Rgb| match st {
             State::Normal => tone(normal),
             State::Ok => tone(chrome.run),
@@ -276,9 +280,10 @@ impl ModulePane {
         self.poll();
         let buttons = match &self.shared().module {
             Ok(m) => m.buttons.clone(),
-            Err(_) => return,
+            Err(_) => vec![],
         };
-        if buttons.is_empty() {
+        // Sin botones (`.toml` roto) aún se pinta la salida del último.
+        if buttons.is_empty() && self.output.is_none() {
             return;
         }
         let busy = crate::modules::running(&self.path);
@@ -327,18 +332,20 @@ impl ModulePane {
             ui.add_space(S1);
         }
         let held = self.held;
-        ui.horizontal_wrapped(|ui| {
-            for (i, b) in buttons.iter().enumerate() {
-                if button(ui, look, &b.label, busy.is_none()).clicked() {
-                    next = Some(if b.fields.is_empty() { Next::Go(i, HashMap::new()) } else { Next::Open(i) });
+        if !buttons.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                for (i, b) in buttons.iter().enumerate() {
+                    if button(ui, look, &b.label, busy.is_none()).clicked() {
+                        next = Some(if b.fields.is_empty() { Next::Go(i, HashMap::new()) } else { Next::Open(i) });
+                    }
                 }
-            }
-            if let Some(label) = &busy
-                && !held
-            {
-                ui.label(RichText::new(caption(look, &format!("{label} corre en otro panel"))).color(rgb(look.weak)));
-            }
-        });
+                if let Some(label) = &busy
+                    && !held
+                {
+                    ui.label(RichText::new(caption(look, &format!("{label} corre en otro panel"))).color(rgb(look.weak)));
+                }
+            });
+        }
         match next {
             Some(Next::Open(i)) => {
                 // Cada campo empieza con su `defecto`; una lista sin un `defecto` válido, con su primera opción.
@@ -662,13 +669,14 @@ fn run(path: &Path, shared: &Mutex<Shared>, stop: &AtomicBool, now: &AtomicBool,
                 return;
             }
             let mut s = lock();
-            let before = (s.blocks.clone(), s.error.clone());
+            let before = (s.blocks.clone(), s.error.clone(), s.read_at.is_some());
             match result {
                 Ok(blocks) => (s.blocks, s.error) = (blocks, None),
                 Err(e) => s.error = Some(e),
             }
             (s.read_at, s.reading) = (Some(Instant::now()), false);
-            let changed = before != (s.blocks.clone(), s.error.clone());
+            // La primera lectura despierta aunque no cambie nada: la cabecera deja de decir «leyendo…».
+            let changed = before != (s.blocks.clone(), s.error.clone(), true);
             drop(s);
             if changed {
                 wake();
@@ -758,6 +766,19 @@ mod tests {
         std::fs::write(&path, format!("{texto}confirmr = true\n")).unwrap();
         espera(|| pane.shared().module.as_ref().is_err_and(|e| e.contains("confirmr")), Duration::from_secs(4));
         assert_eq!(pane.shared().blocks.len(), 1);
+        let mut pane = pane;
+        let text = pinta(&mut pane, crate::skins::Skin::Clasico);
+        assert!(text.contains("confirmr"), "falta el error en:\n{text}");
+        assert!(text.contains('3'), "faltan los bloques en:\n{text}");
+    }
+
+    #[test]
+    fn esc_cierra_la_confirmacion() {
+        let mut pane = ModulePane::idle(PathBuf::from("/x/m.toml"));
+        assert!(!pane.escape());
+        pane.form = Some(Form::Confirm("b".into(), vec!["true".into()], PathBuf::from("/")));
+        assert!(pane.escape());
+        assert!(pane.form.is_none());
     }
 
     fn textos(shape: &egui::Shape, out: &mut String) {

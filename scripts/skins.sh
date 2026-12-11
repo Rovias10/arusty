@@ -11,6 +11,8 @@
 # La última línea que imprime es esa carpeta. Sale con 1 si falta alguna captura.
 set -u
 command -v sqlite3 >/dev/null || { echo "falta sqlite3" >&2; exit 1; }
+# La ruta del módulo se resuelve antes del `cd`, para que valga una relativa al directorio del que se llama.
+[ -n "${MODULO:-}" ] && MODULO=$(realpath "$MODULO")
 cd "$(dirname "$0")/.."
 ROOT=$PWD
 BASE=/tmp/claude-1000/oxido-prueba
@@ -47,7 +49,7 @@ iso() { date -u -d "$1 minutes ago" +%FT%TZ; }
 ENVIAR=${ENVIAR-hola}
 ABRIR=(OXIDO_CHAT=g-corre)
 [ -n "$ENVIAR" ] && ABRIR+=("OXIDO_CHAT_ENVIAR=$ENVIAR")
-[ -n "${MODULO:-}" ] && ABRIR=("OXIDO_MODULO=$(realpath "$MODULO")")
+[ -n "${MODULO:-}" ] && ABRIR=("OXIDO_MODULO=$MODULO")
 FALTAN=0
 for skin in "${SKINS[@]}"; do
   echo "== $skin"
