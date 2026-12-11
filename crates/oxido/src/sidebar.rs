@@ -1732,6 +1732,96 @@ pub fn visible(offsets: &[f32], top: f32, bottom: f32) -> std::ops::Range<usize>
     start..end
 }
 
+/// Filas que se pintan: las visibles (`range`) más las que van hasta `anchor`, la fila donde empezó una selección de
+/// texto. egui borra la selección en cuanto deja de pintarse la fila donde empezó, y entre las dos tienen que pintarse
+/// todas para que «Copiar» lleve el texto entero.
+// ponytail: más de `SELECT_MAX` filas entre el ancla y la vista no se pintan y la selección se pierde.
+pub fn with_anchor(range: std::ops::Range<usize>, anchor: Option<usize>) -> std::ops::Range<usize> {
+    match anchor {
+        Some(a) if a < range.start && range.end - a <= SELECT_MAX => a..range.end,
+        Some(a) if a >= range.end && a + 1 - range.start <= SELECT_MAX => range.start..a + 1,
+        _ => range,
+    }
+}
+
+/// Abre el recorte de `ui` (el contenido de un `ScrollArea`) mientras dure una selección de texto. egui solo cuenta
+/// para la selección las etiquetas dentro del recorte y la borra en cuanto sale de él la etiqueta donde empezó.
+/// Devuelve lo que necesita `close_clip`: el recorte real y la primera forma pintada después.
+pub fn open_clip(ui: &mut egui::Ui) -> (egui::Rect, egui::layers::ShapeIdx) {
+    let clip = ui.clip_rect();
+    ui.set_clip_rect(egui::Rect::EVERYTHING);
+    (clip, ui.painter().add(egui::Shape::Noop))
+}
+
+/// Recorta a `clip` todas las formas que `ui` pintó desde `first` (`open_clip`) y le devuelve su recorte.
+pub fn close_clip(ui: &mut egui::Ui, (clip, first): (egui::Rect, egui::layers::ShapeIdx)) {
+    ui.set_clip_rect(clip);
+    let layer = ui.layer_id();
+    ui.ctx().graphics_mut(|g| {
+        let list = g.entry(layer);
+        for i in first.0..list.next_idx().0 {
+            list.mutate_shape(egui::layers::ShapeIdx(i), |s| s.clip_rect = s.clip_rect.intersect(clip));
+        }
+    });
+}
+
+/// Filas que, como mucho, se pintan de más para no perder una selección de texto (`with_anchor`).
+pub const SELECT_MAX: usize = 300;
+
+/// Fila donde empieza una selección de texto: `row_at` de la altura (en las coordenadas del contenido de `ui`) a la
+/// que se pulsa dentro de `ui`. Se olvida cuando no hay ni selección ni botón pulsado.
+pub fn track_anchor(ui: &egui::Ui, row_at: impl Fn(f32) -> Option<usize>, anchor: &mut Option<usize>) {
+    let (pressed, down, pos) = ui.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_down(), i.pointer.press_origin()));
+    if pressed && let Some(p) = pos.filter(|p| ui.clip_rect().contains(*p)) {
+        *anchor = row_at(p.y - ui.max_rect().min.y);
+    } else if !down && !ui.ctx().with_plugin::<egui::text_selection::LabelSelectionState, _>(|s| s.has_selection()).unwrap_or(false) {
+        *anchor = None;
+    }
+}
+
+/// Lo que necesita una lista que pinta solo sus filas visibles (`range`) para que una selección de texto siga al
+/// ratón: apunta la fila donde empieza (`track_anchor`), desplaza la lista si el ratón sale (`drag_scroll`) y abre el
+/// recorte (`open_clip`). Devuelve las filas que hay que pintar y lo que hay que pasar a `close_clip` tras pintarlas.
+/// Se llama dentro del `ScrollArea`, en la `ui` donde se pintan las filas.
+pub fn follow_selection(
+    ui: &mut egui::Ui,
+    anchor: &mut Option<usize>,
+    row_at: impl Fn(f32) -> Option<usize>,
+    range: std::ops::Range<usize>,
+) -> (std::ops::Range<usize>, Option<(egui::Rect, egui::layers::ShapeIdx)>) {
+    track_anchor(ui, row_at, anchor);
+    drag_scroll(ui, *anchor);
+    (with_anchor(range, *anchor), anchor.is_some().then(|| open_clip(ui)))
+}
+
+/// La fila de `offsets` (inicio de cada fila y fin de la última) que contiene la altura `y`.
+pub fn row_at(offsets: &[f32], y: f32) -> Option<usize> {
+    offsets.partition_point(|&o| o <= y).checked_sub(1).filter(|&i| i + 1 < offsets.len())
+}
+
+/// Con una selección de texto en curso (`anchor`) y el ratón pulsado por encima o por debajo de la lista, la desplaza
+/// hacia el ratón y pide otro frame: egui no lo hace solo. Se llama dentro del `ScrollArea`.
+pub fn drag_scroll(ui: &egui::Ui, anchor: Option<usize>) {
+    let selecting = || ui.ctx().with_plugin::<egui::text_selection::LabelSelectionState, _>(|s| s.has_selection()).unwrap_or(false);
+    let Some(p) = ui.input(|i| i.pointer.latest_pos().filter(|_| i.pointer.primary_down())) else { return };
+    if anchor.is_none() || !selecting() {
+        return;
+    }
+    let speed = drag_speed(p.y, ui.clip_rect().y_range());
+    if speed != 0.0 {
+        let dt = ui.input(|i| i.stable_dt).min(0.1);
+        ui.scroll_with_delta_animation(egui::Vec2::new(0.0, -speed * dt), egui::style::ScrollAnimation::none());
+        ui.ctx().request_repaint();
+    }
+}
+
+/// Puntos por segundo que baja (positivo) o sube (negativo) la lista con el ratón en `y`: crece con la distancia al
+/// borde de `view`, hasta 3000.
+fn drag_speed(y: f32, view: egui::Rangef) -> f32 {
+    let over = if y > view.max { y - view.max } else if y < view.min { y - view.min } else { 0.0 };
+    (over * 10.0).clamp(-3000.0, 3000.0)
+}
+
 /// Color de la segunda línea de una fila: el del agente, el de espera o el débil.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tone {

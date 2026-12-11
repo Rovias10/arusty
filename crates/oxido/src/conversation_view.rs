@@ -82,6 +82,8 @@ pub struct ConversationView {
     /// Desplazamiento y primera fila visible del último frame, para el mensaje fijo y los saltos.
     scroll_top: f32,
     first_visible: usize,
+    /// Fila donde empezó la selección de texto en curso (`sidebar::track_anchor`).
+    sel_anchor: Option<usize>,
     /// El próximo frame sube o baja hasta esta fila (clic en el mensaje fijo, `Alt+↑`/`Alt+↓`).
     jump_to: Option<usize>,
     items: Vec<Item>,
@@ -189,6 +191,7 @@ fn estimate(item: &Item, lines: usize, len: usize, width: f32) -> f32 {
     let line = TEXT * 1.4;
     let wrapped = lines.max((len as f32 * TEXT * 0.55 / width.max(50.0)).ceil() as usize).max(1) as f32;
     match item {
+        Item::Thinking { text } if text.is_empty() => 0.0,
         Item::User { .. } | Item::Reply { .. } => line + wrapped * line + S2 * 3.0,
         Item::Note { .. } => wrapped * line + S2,
         Item::Tool { .. } | Item::Thinking { .. } | Item::Interrupted => line + S2,
@@ -248,6 +251,7 @@ impl ConversationView {
             cwd: None,
             scroll_top: 0.0,
             first_visible: 0,
+            sel_anchor: None,
             jump_to: None,
             items: vec![],
             rows: vec![],
@@ -403,7 +407,7 @@ impl ConversationView {
         let images = bubbles.then_some(&self.images);
         let (pose, last, time) = (self.pose, self.items.len().saturating_sub(1), ui.input(|i| i.time));
         let character = (self.character.0.as_str(), self.character.1.as_str());
-        let Self { items, rows, offsets, open, draft, pending, runs, draft_h, first_visible, groups, open_groups, hidden, .. } = self;
+        let Self { items, rows, offsets, open, draft, pending, runs, draft_h, first_visible, groups, open_groups, hidden, sel_anchor, .. } = self;
         let mut toggled = None;
         // «Clásico» y «Retro CRT»: una línea tras el último ítem de cada turno acabado.
         let ends = if bubbles && look.is_some_and(|l| matches!(l.skin, crate::skins::Skin::Clasico | crate::skins::Skin::Retro)) { turn_ends(items, hidden, !self.busy || !pending.is_empty()) } else { vec![] };
@@ -414,6 +418,7 @@ impl ConversationView {
             ui.spacing_mut().item_spacing.y = 0.0;
             let range: Range<usize> = crate::sidebar::visible(offsets, viewport.min.y, viewport.max.y);
             *first_visible = range.start;
+            let (range, opened) = crate::sidebar::follow_selection(ui, sel_anchor, |y| crate::sidebar::row_at(offsets, y), range);
             ui.add_space(offsets[range.start]);
             for i in range.clone() {
                 let top = ui.cursor().min.y;
@@ -430,7 +435,9 @@ impl ConversationView {
                     // En el chat, un tramo de lecturas es una línea «Exploró»: la primera fila la pinta y, plegado,
                     // las demás no ocupan nada.
                     let group = bubbles.then(|| groups.get(groups.partition_point(|g| g.start <= i).checked_sub(1)?).filter(|g| g.contains(&i))).flatten();
-                    let folded = group.is_some_and(|g| !open_groups.contains(&g.start)) || hidden.contains(&i);
+                    // Claude Code guarda el pensamiento sin texto: esa fila no tendría nada que abrir y no se pinta.
+                    let empty = matches!(&items[i], Item::Thinking { text } if text.is_empty());
+                    let folded = group.is_some_and(|g| !open_groups.contains(&g.start)) || hidden.contains(&i) || empty;
                     if let Some(g) = group.filter(|g| g.start == i && !hidden.contains(&i)) {
                         let label = format!("{} lecturas y búsquedas", g.len());
                         if line_row(ui, &ctx, "", "Exploró", &label, None, Some(!folded), true, "") != Click::None {
@@ -480,6 +487,9 @@ impl ConversationView {
                 }
             } else {
                 ui.add_space(*draft_h);
+            }
+            if let Some(opened) = opened {
+                crate::sidebar::close_clip(ui, opened);
             }
         });
         if let Some(g) = toggled {
@@ -1557,6 +1567,69 @@ fn line_row(ui: &mut egui::Ui, ctx: &Ctx, icon: &str, name: &str, summary: &str,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Un pensamiento sin texto (Claude Code no guarda el texto) no ocupa sitio: no tendría nada que abrir.
+    #[test]
+    fn el_pensamiento_vacio_no_se_pinta() {
+        let theme = crate::config::Theme::default();
+        let pal = crate::themes::palette(&theme);
+        let mut view = ConversationView::detached("s".into(), "t".into());
+        let items = vec![Item::Reply { text: "uno".into(), at_ms: 0 }, Item::Thinking { text: String::new() }, Item::Thinking { text: "plan".into() }];
+        view.push(Update { appended: items, agent: Some(stats::Agent::Claude), ..Default::default() });
+        let ctx = egui::Context::default();
+        for _ in 0..2 {
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 800.0))), ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| {
+                view.ui(ui, &theme, &pal, Vec2::ZERO);
+            });
+            out.textures_delta.clear();
+        }
+        assert_eq!(view.rows[1].h, 0.0);
+        assert!(view.rows[2].h > 0.0, "con texto sí se pinta");
+    }
+
+    /// Arrastrar una selección por debajo de la lista la desplaza hacia abajo, y la selección sigue viva aunque la
+    /// fila donde empezó ya no se vea.
+    #[test]
+    fn arrastrar_bajo_la_lista_la_desplaza() {
+        use egui::{Event, OutputCommand, PointerButton, Pos2, RawInput, Rect};
+        let theme = crate::config::Theme::default();
+        let pal = crate::themes::palette(&theme);
+        let mut view = ConversationView::detached("s".into(), "t".into());
+        let items = (0..40).map(|n| Item::Reply { text: format!("respuesta {n} ").repeat(30), at_ms: 0 }).collect();
+        view.push(Update { appended: items, agent: Some(stats::Agent::Claude), ..Default::default() });
+        let ctx = egui::Context::default();
+        let frame = |view: &mut ConversationView, events: Vec<Event>, keys: Vec2| -> Option<String> {
+            let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 800.0))), events, ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| {
+                // La lista ocupa los 600 puntos de arriba; el ratón puede quedar debajo sin salir de la ventana.
+                let list = egui::UiBuilder::new().max_rect(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 600.0)));
+                ui.scope_builder(list, |ui| view.ui(ui, &theme, &pal, keys));
+            });
+            out.textures_delta.clear();
+            out.platform_output.commands.into_iter().find_map(|c| match c {
+                OutputCommand::CopyText(t) => Some(t),
+                _ => None,
+            })
+        };
+        // Subir hasta arriba como con la rueda: así la lista deja de seguir el final.
+        for _ in 0..4 {
+            frame(&mut view, vec![], vec2(0.0, 1e6));
+        }
+        let (from, below) = (Pos2::new(40.0, 40.0), Pos2::new(120.0, 700.0));
+        let press = Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: true, modifiers: Default::default() };
+        frame(&mut view, vec![Event::PointerMoved(from), press], Vec2::ZERO);
+        frame(&mut view, vec![Event::PointerMoved(below)], Vec2::ZERO);
+        // El ratón se queda quieto bajo la lista: sin eventos nuevos, los frames que pide la propia vista.
+        for _ in 0..120 {
+            frame(&mut view, vec![], Vec2::ZERO);
+        }
+        assert!(view.first_visible > 0, "la lista no se desplazó: primera fila {}", view.first_visible);
+        let copied = frame(&mut view, vec![Event::Copy], Vec2::ZERO).expect("la selección sigue viva");
+        // El clic cae a mitad de «respuesta 0»; la selección llega hasta las filas que han subido a la vista.
+        assert!(copied.starts_with("uesta 0 "), "la selección empieza donde empezó: {}", &copied[..40.min(copied.len())]);
+        assert!(copied.contains(&format!("respuesta {} ", view.first_visible + 1)), "la selección llega hasta la vista");
+    }
 
     /// Arrastrar para seleccionar mientras la lista se desplaza una fila (llega texto, egui sigue al cursor): la
     /// selección sigue viva si la fila donde empezó se sigue viendo.

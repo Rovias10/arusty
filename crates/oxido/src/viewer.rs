@@ -821,48 +821,46 @@ fn diff_rows(ui: &mut egui::Ui, blocks: &[&[DiffLine]], toks: &[Toks], salt: (us
     ui.scope(|ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
         ui.spacing_mut().interact_size.y = row_h;
-        ScrollArea::both().id_salt(("visor-diff", salt)).auto_shrink(false).show_rows(ui, row_h, rows, |ui, range| {
-            scroll_by(ui, keys);
-            for row in range {
-                // Fila → (bloque, línea dentro del bloque; `None` en la fila del título) e índice en `toks`.
-                let (mut rest, mut first) = (row, 0);
-                let mut at = None;
-                for (b, lines) in blocks.iter().enumerate() {
-                    let n = lines.len() + titled as usize;
-                    if rest < n {
-                        at = Some((b, rest.checked_sub(titled as usize)));
-                        break;
-                    }
-                    rest -= n;
-                    first += lines.len();
+        let area = ScrollArea::both().id_salt(("visor-diff", salt)).auto_shrink(false);
+        selectable_rows(ui, area, row_h, rows, keys, |ui, row| {
+            // Fila → (bloque, línea dentro del bloque; `None` en la fila del título) e índice en `toks`.
+            let (mut rest, mut first) = (row, 0);
+            let mut at = None;
+            for (b, lines) in blocks.iter().enumerate() {
+                let n = lines.len() + titled as usize;
+                if rest < n {
+                    at = Some((b, rest.checked_sub(titled as usize)));
+                    break;
                 }
-                let Some((b, i)) = at else { continue };
-                let Some(i) = i else {
-                    ui.add(Label::new(RichText::new(format!("cambio {} de {}", b + 1, blocks.len())).font(font.clone()).color(rgb(theme.ansi[4]))).selectable(false));
-                    continue;
-                };
-                let line = &blocks[b][i];
-                if let Some(bg) = diff_bg(line.kind, theme) {
-                    let clip = ui.clip_rect();
-                    ui.painter().rect_filled(egui::Rect::from_min_size(egui::pos2(clip.left(), ui.cursor().min.y), vec2(clip.width(), row_h)), 0.0, bg);
-                }
-                ui.horizontal(|ui| {
-                    if line.kind == LineKind::Gap {
-                        ui.add(Label::new(RichText::new(format!("{:>11}", "…")).font(font.clone()).color(number)).selectable(false));
-                        return;
-                    }
-                    let mark = match line.kind {
-                        LineKind::Add => '+',
-                        LineKind::Del => '-',
-                        _ => ' ',
-                    };
-                    let n = RichText::new(format!("{} {} {mark} ", num(line.old), num(line.new))).font(font.clone()).color(number);
-                    ui.add(Label::new(n).selectable(false));
-                    let mut job = LayoutJob::default();
-                    append_line(&mut job, &line.text, toks.get(first + i), font, theme);
-                    ui.add(Label::new(job).extend());
-                });
+                rest -= n;
+                first += lines.len();
             }
+            let Some((b, i)) = at else { return };
+            let Some(i) = i else {
+                ui.add(Label::new(RichText::new(format!("cambio {} de {}", b + 1, blocks.len())).font(font.clone()).color(rgb(theme.ansi[4]))).selectable(false));
+                return;
+            };
+            let line = &blocks[b][i];
+            if let Some(bg) = diff_bg(line.kind, theme) {
+                let clip = ui.clip_rect();
+                ui.painter().rect_filled(egui::Rect::from_min_size(egui::pos2(clip.left(), ui.cursor().min.y), vec2(clip.width(), row_h)), 0.0, bg);
+            }
+            ui.horizontal(|ui| {
+                if line.kind == LineKind::Gap {
+                    ui.add(Label::new(RichText::new(format!("{:>11}", "…")).font(font.clone()).color(number)).selectable(false));
+                    return;
+                }
+                let mark = match line.kind {
+                    LineKind::Add => '+',
+                    LineKind::Del => '-',
+                    _ => ' ',
+                };
+                let n = RichText::new(format!("{} {} {mark} ", num(line.old), num(line.new))).font(font.clone()).color(number);
+                ui.add(Label::new(n).selectable(false));
+                let mut job = LayoutJob::default();
+                append_line(&mut job, &line.text, toks.get(first + i), font, theme);
+                ui.add(Label::new(job).extend());
+            });
         });
     });
 }
@@ -904,6 +902,42 @@ fn key_scroll(ui: &egui::Ui, row_h: f32, page: f32) -> Vec2 {
         (ArrowLeft, vec2(4.0 * row_h, 0.0)),
     ];
     ui.input(|i| moves.iter().filter(|(k, _)| i.key_pressed(*k)).fold(Vec2::ZERO, |a, (_, v)| a + *v))
+}
+
+/// `ScrollArea::show_rows` (filas de alto fijo `row_h` sin espacio entre ellas) con una selección de texto que sigue
+/// al ratón aunque salga de la vista (`sidebar::follow_selection`). La fila donde empezó se guarda en la memoria de
+/// egui, con el id del contenido.
+fn selectable_rows(ui: &mut egui::Ui, area: ScrollArea, row_h: f32, total: usize, keys: Vec2, mut row: impl FnMut(&mut egui::Ui, usize)) {
+    area.show_viewport(ui, |ui, viewport| {
+        scroll_by(ui, keys);
+        ui.set_height(row_h * total as f32);
+        let first = ((viewport.min.y / row_h).floor() as usize).min(total);
+        let last = ((viewport.max.y / row_h).ceil() as usize + 1).min(total);
+        let id = ui.scope_id().with("ancla-seleccion");
+        let mut anchor = ui.data(|d| d.get_temp::<usize>(id));
+        let row_at = |y: f32| (y >= 0.0 && y < row_h * total as f32).then(|| (y / row_h) as usize);
+        crate::sidebar::track_anchor(ui, row_at, &mut anchor);
+        crate::sidebar::drag_scroll(ui, anchor);
+        let range = crate::sidebar::with_anchor(first..last, anchor);
+        let top = ui.max_rect().top();
+        let rect = egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), top + range.start as f32 * row_h..=top + range.end as f32 * row_h);
+        ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+            let opened = anchor.is_some().then(|| crate::sidebar::open_clip(ui));
+            ui.skip_ahead_auto_ids(range.start);
+            for i in range {
+                row(ui, i);
+            }
+            if let Some(opened) = opened {
+                crate::sidebar::close_clip(ui, opened);
+            }
+        });
+        ui.data_mut(|d| match anchor {
+            Some(a) => {
+                d.insert_temp(id, a);
+            }
+            None => d.remove::<usize>(id),
+        });
+    });
 }
 
 fn scroll_by(ui: &egui::Ui, keys: Vec2) {
@@ -949,22 +983,19 @@ fn code_rows(ui: &mut egui::Ui, lines: &[String], toks: &[Toks], mark: Option<u3
         // Filas pegadas y de alto fijo: `show_rows` calcula qué filas se ven con ese alto.
         ui.spacing_mut().item_spacing.y = 0.0;
         ui.spacing_mut().interact_size.y = row_h;
-        area.show_rows(ui, row_h, lines.len(), |ui, range| {
-            scroll_by(ui, keys);
-            for i in range {
-                if mark == Some(i as u32 + 1) {
-                    let clip = ui.clip_rect();
-                    let row = egui::Rect::from_min_size(egui::pos2(clip.left(), ui.cursor().min.y), vec2(clip.width(), row_h));
-                    ui.painter().rect_filled(row, 0.0, mark_bg);
-                }
-                ui.horizontal(|ui| {
-                    let n = RichText::new(format!("{:>digits$}", i + 1)).font(font.clone()).color(number);
-                    ui.add(Label::new(n).selectable(false));
-                    let mut job = LayoutJob::default();
-                    append_line(&mut job, &lines[i], toks.get(i), font, theme);
-                    ui.add(Label::new(job).extend());
-                });
+        selectable_rows(ui, area, row_h, lines.len(), keys, |ui, i| {
+            if mark == Some(i as u32 + 1) {
+                let clip = ui.clip_rect();
+                let row = egui::Rect::from_min_size(egui::pos2(clip.left(), ui.cursor().min.y), vec2(clip.width(), row_h));
+                ui.painter().rect_filled(row, 0.0, mark_bg);
             }
+            ui.horizontal(|ui| {
+                let n = RichText::new(format!("{:>digits$}", i + 1)).font(font.clone()).color(number);
+                ui.add(Label::new(n).selectable(false));
+                let mut job = LayoutJob::default();
+                append_line(&mut job, &lines[i], toks.get(i), font, theme);
+                ui.add(Label::new(job).extend());
+            });
         });
     });
 }
@@ -1197,6 +1228,42 @@ fn markdown_ui(ui: &mut egui::Ui, blocks: &[Block], code: &[(Vec<String>, Vec<To
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Arrastrar una selección por debajo del código lo desplaza, y la selección sigue viva aunque la línea donde
+    /// empezó ya no se vea.
+    #[test]
+    fn arrastrar_bajo_el_codigo_lo_desplaza() {
+        use egui::{Event, OutputCommand, PointerButton, Pos2, RawInput, Rect};
+        let theme = Theme::default();
+        let lines: Vec<String> = (0..300).map(|n| format!("linea {n:03} con texto")).collect();
+        let font = FontId::monospace(14.0);
+        let ctx = egui::Context::default();
+        let frame = |events: Vec<Event>| -> Option<String> {
+            let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 800.0))), events, ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| {
+                let list = egui::UiBuilder::new().max_rect(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 600.0)));
+                ui.scope_builder(list, |ui| code_rows(ui, &lines, &[], None, None, Vec2::ZERO, &font, &theme));
+            });
+            out.textures_delta.clear();
+            out.platform_output.commands.into_iter().find_map(|c| match c {
+                OutputCommand::CopyText(t) => Some(t),
+                _ => None,
+            })
+        };
+        for _ in 0..3 {
+            frame(vec![]);
+        }
+        let (from, below) = (Pos2::new(60.0, 5.0), Pos2::new(200.0, 700.0));
+        let press = Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: true, modifiers: Default::default() };
+        frame(vec![Event::PointerMoved(from), press]);
+        frame(vec![Event::PointerMoved(below)]);
+        for _ in 0..120 {
+            frame(vec![]);
+        }
+        let copied = frame(vec![Event::Copy]).expect("la selección sigue viva");
+        assert!(copied.contains("000 con texto"), "empieza en la primera línea: {}", &copied[..30.min(copied.len())]);
+        assert!(copied.contains("linea 080"), "llega más allá de lo que se veía al pulsar");
+    }
 
     #[test]
     fn copiar_avisa_un_rato() {
