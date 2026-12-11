@@ -1,6 +1,4 @@
 //! Panel de un módulo personal: un hilo ejecuta su `leer` cada `cada` segundos y deja los bloques en `Shared`.
-// TODO(tarea 5): quitar cuando app.rs use el módulo
-#![allow(dead_code)]
 
 use crate::modules::{Block, Module, State};
 use crate::viewer::rgb;
@@ -15,6 +13,7 @@ pub const LEER_TIMEOUT: Duration = Duration::from_secs(30);
 const STEP: Duration = Duration::from_millis(100);
 
 /// Ejecuta `leer` en `module.dir` y lee sus bloques. Lo corta si pasa de `timeout`.
+#[cfg(test)]
 pub fn read_once(module: &Module, timeout: Duration) -> Result<Vec<Block>, String> {
     read_until(module, timeout, &AtomicBool::new(false))
 }
@@ -106,6 +105,7 @@ impl ModulePane {
     }
 
     /// Lee ya, sin esperar a `cada`.
+    #[allow(dead_code)] // tarea 7
     pub fn refresh(&self) {
         self.now.store(true, Ordering::Relaxed);
     }

@@ -24,6 +24,9 @@ pub struct SavedPane {
     /// El panel era un chat. Falta en los estados guardados antes del chat: entonces es un terminal.
     #[serde(default)]
     pub chat: bool,
+    /// Nombre del `.toml` (sin extensión) si el panel era un módulo. Falta en los estados de antes.
+    #[serde(default)]
+    pub module: Option<String>,
 }
 
 /// Todo lo que Óxido guarda al cerrar: las pestañas con su árbol, la activa y los datos de cada panel.
@@ -110,7 +113,7 @@ mod tests {
     use stats::Agent;
 
     fn pane(id: u64, session: Option<&str>) -> SavedPane {
-        SavedPane { id, cwd: "/tmp".into(), session: session.map(String::from), agent: Agent::Claude, account: None, account_name: None, chat: false }
+        SavedPane { id, cwd: "/tmp".into(), session: session.map(String::from), agent: Agent::Claude, account: None, account_name: None, chat: false, module: None }
     }
 
     #[test]
@@ -122,6 +125,16 @@ mod tests {
         let back = parse(&serde_json::to_string(&saved).unwrap()).unwrap();
         assert_eq!(back.panes[1], chat);
         assert!(!back.panes[0].chat);
+    }
+
+    #[test]
+    fn panel_de_modulo_se_guarda_y_se_lee() {
+        let m = SavedPane { module: Some("contenedores".into()), ..pane(1, None) };
+        let back: SavedPane = serde_json::from_str(&serde_json::to_string(&m).unwrap()).unwrap();
+        assert_eq!(back, m);
+        let json = r#"{"version":1,"tabs":[{"root":{"Leaf":1},"focus":1}],"active":0,
+            "panes":[{"id":1,"cwd":"/tmp","session":null,"agent":"claude","account":null,"account_name":null,"chat":false}]}"#;
+        assert_eq!(parse(json).expect("estado guardado antes de los módulos").panes[0].module, None);
     }
 
     #[test]

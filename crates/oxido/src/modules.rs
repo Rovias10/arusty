@@ -1,7 +1,5 @@
 //! Módulos personales: lectura del `.toml` de un módulo y de la salida JSON de su `leer`.
 //! Módulo puro, sin egui.
-// TODO(tarea 5): quitar cuando app.rs use el módulo
-#![allow(dead_code)]
 
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -160,6 +158,12 @@ pub fn list(dir: &Path) -> Vec<(String, PathBuf)> {
     out
 }
 
+/// Módulos de la paleta: los que contienen `query` en «Módulo: <nombre>», sin distinguir mayúsculas.
+pub fn filter<'a>(list: &'a [(String, PathBuf)], query: &str) -> Vec<&'a (String, PathBuf)> {
+    let q = query.to_lowercase();
+    list.iter().filter(|(name, _)| format!("módulo: {}", name.to_lowercase()).contains(&q)).collect()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum State {
     Normal,
@@ -261,6 +265,7 @@ pub fn layout(blocks: &[Block], per_row: usize) -> Vec<Vec<usize>> {
 
 /// Argv final de un botón: cambia `{id}` por el valor del campo `id` (solo de campos declarados; otras llaves quedan
 /// igual). Cada valor entra entero en su elemento, sin shell. Un valor no se vuelve a sustituir.
+#[allow(dead_code)] // tarea 7
 pub fn argv(button: &Button, values: &HashMap<String, String>) -> Result<Vec<String>, String> {
     for f in &button.fields {
         let v = values.get(&f.id).ok_or_else(|| format!("falta el valor de «{}»", f.label))?;
@@ -307,6 +312,7 @@ fn running_map() -> std::sync::MutexGuard<'static, HashMap<PathBuf, String>> {
 }
 
 /// Reserva el botón del módulo; false si ya tiene uno en marcha.
+#[allow(dead_code)] // tarea 7
 pub fn claim(path: &Path, label: &str) -> bool {
     let mut m = running_map();
     if m.contains_key(path) {
@@ -316,11 +322,13 @@ pub fn claim(path: &Path, label: &str) -> bool {
     true
 }
 
+#[allow(dead_code)] // tarea 7
 pub fn release(path: &Path) {
     running_map().remove(path);
 }
 
 /// Etiqueta del botón en marcha de ese módulo.
+#[allow(dead_code)] // tarea 7
 pub fn running(path: &Path) -> Option<String> {
     running_map().get(path).cloned()
 }
@@ -328,6 +336,14 @@ pub fn running(path: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn filtro_de_la_paleta() {
+        let l = vec![("Contenedores".to_string(), PathBuf::from("/m/c.toml")), ("Disco".into(), "/m/d.toml".into())];
+        assert_eq!(filter(&l, "módulo: con").len(), 1);
+        assert_eq!(filter(&l, "").len(), 2);
+        assert_eq!(filter(&l, "DISCO")[0].0, "Disco");
+    }
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};
     use std::time::Duration;

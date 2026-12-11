@@ -1,5 +1,6 @@
 //! Un panel: su sesión, su proceso y su cuerpo. El cuerpo es un terminal (`TermPane`: un `Term` de
-//! `alacritty_terminal` con su proceso en un PTY y su hilo de E/S) o un chat (`chat_view::ChatPane`).
+//! `alacritty_terminal` con su proceso en un PTY y su hilo de E/S), un chat (`chat_view::ChatPane`) o un
+//! módulo (`module_view::ModulePane`).
 
 use crate::config::{Rgb, Theme};
 use crate::layout::PaneId;
@@ -98,6 +99,8 @@ pub struct TermPane {
 pub enum Body {
     Term(TermPane),
     Chat(Box<crate::chat_view::ChatPane>),
+    /// Módulo personal (`module_view::ModulePane`).
+    Module(Box<crate::module_view::ModulePane>),
     /// Entre chat y consola (`Ctrl+Shift+J`): el proceso anterior aún no ha salido.
     Switching,
 }
@@ -211,6 +214,12 @@ impl Pane {
         Pane::with_body(Body::Chat(Box::new(chat)), cwd, child_pid, "chat".into())
     }
 
+    /// Panel de un módulo: sin proceso ni sesión.
+    pub fn from_module(m: crate::module_view::ModulePane, cwd: &Path) -> Pane {
+        let label = m.name();
+        Pane::with_body(Body::Module(Box::new(m)), cwd, 0, label)
+    }
+
     fn with_body(body: Body, cwd: &Path, child_pid: u32, label: String) -> Pane {
         Pane {
             body,
@@ -244,6 +253,20 @@ impl Pane {
     pub fn chat_mut(&mut self) -> Option<&mut crate::chat_view::ChatPane> {
         match &mut self.body {
             Body::Chat(c) => Some(c),
+            _ => None,
+        }
+    }
+
+    pub fn module(&self) -> Option<&crate::module_view::ModulePane> {
+        match &self.body {
+            Body::Module(m) => Some(m),
+            _ => None,
+        }
+    }
+
+    pub fn module_mut(&mut self) -> Option<&mut crate::module_view::ModulePane> {
+        match &mut self.body {
+            Body::Module(m) => Some(m),
             _ => None,
         }
     }

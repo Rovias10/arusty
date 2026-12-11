@@ -55,6 +55,15 @@ pub enum UserEvent {
     Switch(PaneId),
     /// El hilo de «Copiar rápido» leyó `copiar.toml`.
     QuickCopy,
+    /// Un módulo tiene datos nuevos. Con 0 (ningún panel), el hilo de la paleta leyó la lista de módulos.
+    Module(PaneId),
+}
+
+/// Lo elegido en la paleta: una acción o un módulo (su `.toml`).
+#[derive(Clone)]
+enum PaletteChoice {
+    Action(Action),
+    Module(PathBuf),
 }
 
 /// La lista de «Copiar rápido» abierta. `items` lo rellena un hilo al abrirla: `None` mientras lee.
@@ -157,7 +166,9 @@ pub struct App {
     /// Paleta de órdenes (`Ctrl+Shift+P`): texto escrito y fila elegida. `None` con la paleta cerrada.
     palette_open: Option<(String, usize)>,
     /// Acción elegida en la paleta: se ejecuta al acabar el frame, con la ventana ya devuelta a `gfx`.
-    palette_run: Option<Action>,
+    palette_run: Option<PaletteChoice>,
+    /// Módulos de la carpeta (`modules::list`), para la paleta. Los rellena un hilo (`load_modules`).
+    modules: Arc<Mutex<Vec<(String, PathBuf)>>>,
     /// «Copiar rápido» (`Ctrl+Shift+Y`, botón «Copiar» de la barra de pestañas). `None` con la lista cerrada.
     quick_copy: Option<QuickCopy>,
     /// Botón «Copiar» de la barra de pestañas en el último frame: ancla de la lista, y un clic en él no la cierra
@@ -308,6 +319,7 @@ pub fn run(mut config: Config, first_command: Vec<String>, db: PathBuf) -> Resul
         debug_search: None,
         palette_open: None,
         palette_run: None,
+        modules: Default::default(),
         quick_copy: None,
         quick_copy_button: (Rect::NOTHING, None),
         next_live_check: Instant::now(),
@@ -930,8 +942,8 @@ impl App {
                     return;
                 }
                 let Some((id, rect)) = self.pane_at(pos) else { return };
-                // En un chat, el clic es de egui (texto, botones, el cuadro de escribir): solo le da el foco al panel.
-                if self.panes.get(&id).is_some_and(|p| p.chat().is_some()) {
+                // En un chat o un módulo, el clic es de egui (texto, botones, el cuadro de escribir): solo le da el foco al panel.
+                if self.panes.get(&id).is_some_and(|p| p.term().is_none()) {
                     if let Some(tab) = self.tabs.get_mut(self.active) {
                         tab.focus = id;
                     }
@@ -1308,6 +1320,7 @@ impl App {
                     account: p.account_number,
                     account_name: p.account.clone(),
                     chat: p.chat().is_some(),
+                    module: p.module().and_then(|m| Some(m.path().file_stem()?.to_string_lossy().into_owned())),
                 })
             })
             .collect();
@@ -1374,8 +1387,12 @@ impl App {
     /// Lanza un panel guardado. Una sesión que puede seguir abierta en otra parte pregunta antes de reanudarse
     /// (`restore::confirm`). Si su directorio ya no existe, abre la shell con el aviso.
     fn restore_pane(&mut self, saved: Option<SavedPane>, now: SystemTime) -> Option<PaneId> {
-        let p = saved.unwrap_or_else(|| SavedPane { id: 0, cwd: home(), session: None, agent: Agent::Claude, account: None, account_name: None, chat: false });
+        let p = saved.unwrap_or_else(|| SavedPane { id: 0, cwd: home(), session: None, agent: Agent::Claude, account: None, account_name: None, chat: false, module: None });
         let (cwd, notice) = restore::pane_cwd(&p);
+        // Un módulo vuelve como módulo; si su fichero ya no existe, el panel enseña el error.
+        if let Some(name) = &p.module {
+            return Some(self.new_module_pane(&crate::modules::dir().join(format!("{name}.toml")), &cwd));
+        }
         if let Some(msg) = notice {
             return self.spawn_pane(&cwd, &notice_argv(&msg));
         }
@@ -1484,6 +1501,11 @@ impl App {
                 (Switch::Chat, Some(rx))
             }
             crate::pane::Body::Switching => return,
+            // Un módulo no tiene sesión: no llega aquí, pero si llega, se queda como estaba.
+            module @ crate::pane::Body::Module(_) => {
+                pane.body = module;
+                return;
+            }
         };
         self.switching.insert(id, to);
         let proxy = Mutex::new(self.proxy.clone());
@@ -1972,7 +1994,7 @@ impl App {
             let area = ui.max_rect();
             self.term_area = area;
             let t = Instant::now();
-            self.paint_tab(ui, area);
+            self.paint_tab(ui, area, &chrome);
             self.stage_ms[1] = crate::profile::ms(t);
         });
         let t = Instant::now();
@@ -2030,7 +2052,42 @@ impl App {
             }
         } else {
             self.palette_open = Some((String::new(), 0));
+            self.load_modules();
         }
+    }
+
+    /// Lee la lista de módulos en un hilo (el hilo principal no hace E/S) y pide redibujar al acabar.
+    fn load_modules(&self) {
+        let (modules, proxy) = (self.modules.clone(), Mutex::new(self.proxy.clone()));
+        std::thread::spawn(move || {
+            let list = crate::modules::list(&crate::modules::dir());
+            if let Ok(mut m) = modules.lock() {
+                *m = list;
+            }
+            let _ = proxy.lock().map(|p| p.send_event(UserEvent::Module(0)));
+        });
+    }
+
+    /// Abre el módulo de `path` dividiendo en vertical el panel con foco, como `split`.
+    fn open_module(&mut self, path: &Path) {
+        let cwd = self.focused_cwd();
+        let id = self.new_module_pane(path, &cwd);
+        if let Some(tab) = self.tabs.get_mut(self.active) {
+            tab.split(Dir::Vertical, id);
+        }
+        self.redraw();
+    }
+
+    /// Crea el panel del módulo de `path`, fuera de las pestañas: lo coloca quien lo llama.
+    fn new_module_pane(&mut self, path: &Path, cwd: &Path) -> PaneId {
+        let id = self.next_id;
+        self.next_id += 1;
+        let proxy = Arc::new(Mutex::new(self.proxy.clone()));
+        let module = crate::module_view::ModulePane::new(path.to_path_buf(), move || {
+            let _ = proxy.lock().map(|p| p.send_event(UserEvent::Module(id)));
+        });
+        self.panes.insert(id, Pane::from_module(module, cwd));
+        id
     }
 
     /// Paleta de órdenes: campo de texto y, debajo, las acciones que lo cumplen con su atajo.
@@ -2042,7 +2099,14 @@ impl App {
             let none = egui::Modifiers::NONE;
             (i.consume_key(none, egui::Key::ArrowDown), i.consume_key(none, egui::Key::ArrowUp), i.consume_key(none, egui::Key::Enter))
         });
-        let mut entries = actions::filter(query);
+        // Acciones y después módulos: etiqueta, atajo y lo que se ejecuta.
+        let modules = self.modules.lock().unwrap_or_else(|e| e.into_inner());
+        let list = |q: &str| -> Vec<(String, String, PaletteChoice)> {
+            let acts = actions::filter(q).into_iter().map(|e| (e.label.to_string(), actions::chord_text(&e.chords[0]), PaletteChoice::Action(e.action)));
+            let mods = crate::modules::filter(&modules, q).into_iter().map(|(n, p)| (format!("Módulo: {n}"), String::new(), PaletteChoice::Module(p.clone())));
+            acts.chain(mods).collect()
+        };
+        let mut entries = list(query);
         if down {
             *sel += 1;
         }
@@ -2077,16 +2141,16 @@ impl App {
                             edit.request_focus();
                         }
                         if edit.changed() {
-                            entries = actions::filter(query);
+                            entries = list(query);
                             *sel = 0;
                         }
                         // Enter elige de la lista filtrada con el texto de este frame, no con la del anterior.
                         if enter {
-                            chosen = entries.get(*sel).map(|e| e.action);
+                            chosen = entries.get(*sel).map(|e| e.2.clone());
                         }
                         let row_h = TEXT + 2.0 * S1;
                         egui::ScrollArea::vertical().max_height(row_h * 10.0).auto_shrink([false, true]).show(ui, |ui| {
-                            for (i, en) in entries.iter().enumerate() {
+                            for (i, (label, chord, choice)) in entries.iter().enumerate() {
                                 let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), row_h), egui::Sense::click());
                                 if i == *sel {
                                     ui.painter().rect_filled(rect, RADIUS, ui.visuals().selection.bg_fill);
@@ -2095,15 +2159,16 @@ impl App {
                                     }
                                 }
                                 let font = egui::FontId::proportional(TEXT);
-                                ui.painter().text(rect.left_center() + Vec2::new(S2, 0.0), egui::Align2::LEFT_CENTER, en.label, font.clone(), ui.visuals().text_color());
-                                ui.painter().text(rect.right_center() - Vec2::new(S2, 0.0), egui::Align2::RIGHT_CENTER, actions::chord_text(&en.chords[0]), font, pal.weak);
+                                ui.painter().text(rect.left_center() + Vec2::new(S2, 0.0), egui::Align2::LEFT_CENTER, label, font.clone(), ui.visuals().text_color());
+                                ui.painter().text(rect.right_center() - Vec2::new(S2, 0.0), egui::Align2::RIGHT_CENTER, chord, font, pal.weak);
                                 if resp.clicked() {
-                                    chosen = Some(en.action);
+                                    chosen = Some(choice.clone());
                                 }
                             }
                         });
                     });
             });
+        drop(modules);
         if chosen.is_some() || outside {
             self.palette_run = chosen;
             self.palette_open = None;
@@ -2114,7 +2179,7 @@ impl App {
         }
     }
 
-    fn paint_tab(&mut self, ui: &mut egui::Ui, area: Rect) {
+    fn paint_tab(&mut self, ui: &mut egui::Ui, area: Rect, chrome: &crate::skins::Chrome) {
         let Some(tab) = self.tabs.get(self.active) else { return };
         let focus = tab.focus;
         let rects = tab.rects(layout::Rect { x: area.min.x, y: area.min.y, w: area.width(), h: area.height() });
@@ -2136,6 +2201,12 @@ impl App {
                 let look = crate::skins::look(self.chat_skin, theme, pal);
                 let actions = ui.scope_builder(egui::UiBuilder::new().id_salt(("chat", *id)).max_rect(outer), |ui| chat.ui(ui, *id, theme, &look, *id == focus, &info)).inner;
                 chat_actions.push((*id, actions));
+                self.pane_frame(ui, outer, area, *id != focus && rects.len() > 1);
+                continue;
+            }
+            if let Some(m) = self.panes.get_mut(id).and_then(Pane::module_mut) {
+                let look = crate::skins::look(self.chat_skin, &self.config.theme, &self.palette);
+                ui.scope_builder(egui::UiBuilder::new().id_salt(("modulo", *id)).max_rect(outer), |ui| m.ui(ui, &look, chrome, *id == focus));
                 self.pane_frame(ui, outer, area, *id != focus && rects.len() > 1);
                 continue;
             }
@@ -2444,10 +2515,12 @@ impl App {
         }
         self.gfx = Some(g);
         // La acción elegida en la paleta corre con la paleta cerrada y el foco soltado.
-        if let Some(a) = self.palette_run.take() {
-            self.run_action(a);
-            self.redraw();
+        match self.palette_run.take() {
+            Some(PaletteChoice::Action(a)) => self.run_action(a),
+            Some(PaletteChoice::Module(path)) => self.open_module(&path),
+            None => return,
         }
+        self.redraw();
     }
 
     /// Escucha el socket de los hooks en un hilo y manda cada evento al bucle principal.
@@ -2806,6 +2879,7 @@ impl ApplicationHandler<UserEvent> for App {
         }
         self.hook_socket = self.listen_hooks();
         self.spawn_tail_reader();
+        self.load_modules();
         let proxy = Mutex::new(self.proxy.clone());
         self.sidebar = Some(Sidebar::new(self.db.clone(), move || {
             let _ = proxy.lock().map(|p| p.send_event(UserEvent::Sessions));
@@ -2854,6 +2928,10 @@ impl ApplicationHandler<UserEvent> for App {
             let actions = self.panes.get_mut(&id).and_then(Pane::chat_mut).map(|c| c.send_text(&text)).unwrap_or_default();
             self.chat_actions(id, actions);
         }
+        // Depuración: `OXIDO_MODULO=<ruta a un .toml>` abre ese módulo dividiendo la primera pestaña.
+        if let Ok(path) = std::env::var("OXIDO_MODULO") {
+            self.open_module(&cwd.join(path));
+        }
         // Depuración: `OXIDO_PALETA=<texto>` abre la paleta de órdenes con ese texto.
         if let Ok(q) = std::env::var("OXIDO_PALETA") {
             self.palette_open = Some((q, 0));
@@ -2889,6 +2967,15 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Hook(e) => return self.on_hook(*e),
             UserEvent::Switch(id) => return self.finish_switch(id),
             UserEvent::QuickCopy => return self.redraw(),
+            UserEvent::Module(id) => {
+                // La pestaña lleva el `nombre` del módulo, que se conoce al leer su fichero.
+                if let Some(p) = self.panes.get_mut(&id)
+                    && let Some(name) = p.module().map(|m| m.name())
+                {
+                    p.label = name;
+                }
+                return self.redraw();
+            }
             UserEvent::Chat(id) => {
                 let actions = self.panes.get_mut(&id).and_then(Pane::chat_mut).map(ChatPane::poll).unwrap_or_default();
                 return self.chat_actions(id, actions);
