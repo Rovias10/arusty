@@ -14,7 +14,7 @@ use crate::resources;
 use crate::themes::Palette;
 use crate::themes::scale::{RADIUS, S1, S2, S3, SMALL, TEXT};
 use crate::skins::{Look, Skin};
-use crate::module_view::{button, title_ui};
+use crate::module_view::{button, button_with, title_ui};
 use crate::viewer::rgb;
 use egui::{Frame, Key, Label, Margin, Modifiers, RichText, ScrollArea, Stroke, TextEdit, Vec2, vec2};
 use std::path::PathBuf;
@@ -1715,23 +1715,32 @@ impl ChatPane {
         card(ui, (theme, pal, look), color, |ui| {
             ui.set_min_width(ui.available_width());
             card_title(ui, look, &format!("Claude pide permiso: {}", p.tool), color);
+            let retro = look.skin == Skin::Retro;
             let summary = conversation::summary(&p.tool, &p.input);
             if !summary.is_empty() {
-                ui.add(Label::new(RichText::new(summary).monospace().size(SMALL)).wrap());
+                let text = RichText::new(summary).monospace().size(SMALL);
+                ui.add(Label::new(if retro { text.color(crate::skins::retro::CMD) } else { text }).wrap());
             }
             if let Some(d) = &p.description {
-                ui.add(Label::new(RichText::new(d.as_str()).size(SMALL).color(pal.weak)).wrap());
+                ui.add(Label::new(RichText::new(d.as_str()).size(SMALL).color(if retro { crate::skins::retro::WHY } else { pal.weak })).wrap());
             }
             ui.add_space(S1);
+            // Como el boceto: en «Retro», «Permitir» relleno de ámbar; en «Píxel», «Permitir» verde y «Denegar» rojo.
+            use crate::conversation_view::pix;
+            let (yes, no) = match look.skin {
+                Skin::Retro => (Some((rgb(look.accent), crate::skins::retro::ON_AMBER)), None),
+                Skin::Pixel => (Some((pix::GREEN, egui::Color32::WHITE)), Some((pix::RED, egui::Color32::WHITE))),
+                _ => (None, None),
+            };
             ui.horizontal_wrapped(|ui| {
-                if button(ui, look, "1  Permitir", true).clicked() || digit == Some(1) {
+                if button_with(ui, look, "1  Permitir", true, yes).clicked() || digit == Some(1) {
                     self.answer(Answer::Allow { input: p.input.clone(), permissions: None }, out);
                 }
                 let always = p.suggestions.as_array().is_some_and(|a| !a.is_empty());
                 if always && (button(ui, look, "2  Permitir siempre en esta sesión", true).clicked() || digit == Some(2)) {
                     self.answer(Answer::Allow { input: p.input.clone(), permissions: Some(p.suggestions.clone()) }, out);
                 }
-                if button(ui, look, "3  Denegar", true).clicked() || digit == Some(3) {
+                if button_with(ui, look, "3  Denegar", true, no).clicked() || digit == Some(3) {
                     let message = if self.deny.trim().is_empty() { "El usuario lo ha denegado".to_string() } else { self.deny.clone() };
                     self.answer(Answer::Deny { message }, out);
                 }
@@ -1879,6 +1888,19 @@ fn card<R>(ui: &mut egui::Ui, (theme, pal, look): (&Theme, &Palette, &Look), bor
     let chrome = crate::skins::chrome(look.skin, theme, pal);
     let r = Frame::NONE.inner_margin(S3 as i8).show(ui, |ui| {
         crate::module_view::style(ui, look, &chrome);
+        if look.skin == Skin::Retro {
+            // Botones del boceto: borde y texto ámbar; al pasar el ratón, rellenos de ámbar.
+            let amber = rgb(look.accent);
+            let w = &mut ui.visuals_mut().widgets;
+            for v in [&mut w.inactive, &mut w.hovered, &mut w.active] {
+                v.bg_stroke.color = amber;
+                v.fg_stroke.color = amber;
+            }
+            for v in [&mut w.hovered, &mut w.active] {
+                v.weak_bg_fill = amber;
+                v.fg_stroke.color = crate::skins::retro::ON_AMBER;
+            }
+        }
         add(ui)
     });
     let rect = r.response.rect;

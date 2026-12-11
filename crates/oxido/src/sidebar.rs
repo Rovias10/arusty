@@ -399,6 +399,9 @@ impl Sidebar {
                 self.dirty = true;
             }
         }
+        if c.skin == Skin::Clasico {
+            self.classic_title_ui(ui, &c);
+        }
         ui.add_space(S2);
         if let Some(c) = &retro {
             self.retro_title_ui(ui, c);
@@ -616,6 +619,18 @@ impl Sidebar {
                 }
             }
         });
+    }
+
+    /// Franja de título de «Clásico», como la de htop: `Óxido` a la izquierda y `n/m sesiones` (paneles con sesión sobre
+    /// sesiones listadas) a la derecha.
+    fn classic_title_ui(&self, ui: &mut egui::Ui, c: &Chrome) {
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), c.header_h), egui::Sense::hover());
+        let font = egui::FontId::monospace(SMALL);
+        let p = ui.painter();
+        p.rect_filled(rect, 0.0, rgb(c.band_bg));
+        p.text(egui::pos2(rect.min.x + S2, rect.center().y), egui::Align2::LEFT_CENTER, "Óxido", font.clone(), rgb(c.band_fg));
+        let count = format!("{}/{} sesiones", self.open.len(), self.sessions.len());
+        p.text(egui::pos2(rect.max.x - S2, rect.center().y), egui::Align2::RIGHT_CENTER, count, font, rgb(c.band_fg));
     }
 
     /// Cabecera de «Retro»: `ÓXIDO//OS` en vídeo inverso, a la derecha `SESIONES n/m` (paneles con sesión sobre

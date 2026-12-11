@@ -560,20 +560,30 @@ pub(crate) fn style(ui: &mut egui::Ui, look: &Look, chrome: &crate::skins::Chrom
 /// Un botón con la skin: en «Píxel», una caja `paint_pixel_box` con la etiqueta en letra de píxeles; en las demás, un
 /// botón de egui (con `style`) con `caption`.
 pub(crate) fn button(ui: &mut egui::Ui, look: &Look, label: &str, enabled: bool) -> egui::Response {
+    button_with(ui, look, label, enabled, None)
+}
+
+/// `button` con un relleno y un color de texto propios (`fill`), como «Permitir» en las tarjetas de permiso.
+pub(crate) fn button_with(ui: &mut egui::Ui, look: &Look, label: &str, enabled: bool, fill: Option<(egui::Color32, egui::Color32)>) -> egui::Response {
     use crate::conversation_view::pix;
     use crate::skins::{PIXEL_BORDER, PIXEL_PX, PIXEL_SHADOW};
     use crate::themes::scale::{S1, S2};
     if look.skin != Skin::Pixel {
-        return ui.add_enabled(enabled, egui::Button::new(caption(look, label)));
+        let button = match fill {
+            Some((bg, fg)) => egui::Button::new(egui::RichText::new(caption(look, label)).color(fg)).fill(bg),
+            None => egui::Button::new(caption(look, label)),
+        };
+        return ui.add_enabled(enabled, button);
     }
+    let (bg, fg) = fill.unwrap_or((pix::TOOL_BG, rgb(if enabled { look.fg } else { look.weak })));
     let pad = egui::vec2(PIXEL_BORDER + S2, PIXEL_BORDER + S1);
     let size = egui::vec2(crate::pixel_font::width(label, PIXEL_PX), PIXEL_PX * 8.0) + pad * 2.0;
     let sense = if enabled { egui::Sense::click() } else { egui::Sense::hover() };
     let (slot, response) = ui.allocate_exact_size(size + egui::Vec2::splat(PIXEL_SHADOW), sense);
     let rect = egui::Rect::from_min_size(slot.min, size);
     let border = if enabled && response.hovered() { pix::USER_BORDER } else { pix::TOOL_BORDER };
-    crate::skins::paint_pixel_box(ui.painter(), rect, pix::TOOL_BG, border, true);
-    crate::pixel_font::paint(ui.painter(), rect.min + pad, label, PIXEL_PX, rgb(if enabled { look.fg } else { look.weak }));
+    crate::skins::paint_pixel_box(ui.painter(), rect, bg, border, true);
+    crate::pixel_font::paint(ui.painter(), rect.min + pad, label, PIXEL_PX, fg);
     if enabled { response.on_hover_cursor(egui::CursorIcon::PointingHand) } else { response }
 }
 

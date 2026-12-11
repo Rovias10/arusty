@@ -234,6 +234,9 @@ pub mod retro {
     pub const RULE: Color32 = Color32::from_rgb(0x1f, 0x3a, 0x28);
     /// Fondo de la línea del mensaje fijo.
     pub const PIN_BG: Color32 = Color32::from_rgb(0x0b, 0x14, 0x0e);
+    /// Tarjeta de permiso: la orden y el motivo.
+    pub const CMD: Color32 = Color32::from_rgb(0xff, 0xe0, 0xb0);
+    pub const WHY: Color32 = Color32::from_rgb(0xc9, 0x8a, 0x3a);
 }
 
 /// Grosor del borde de las cajas de «Píxel» y desplazamiento de su sombra.
