@@ -510,12 +510,12 @@ fn block_ui(
 }
 
 /// Un rótulo fijo con la skin: en mayúsculas en «Retro».
-fn caption(look: &Look, t: &str) -> String {
+pub(crate) fn caption(look: &Look, t: &str) -> String {
     if look.skin == Skin::Retro { t.to_uppercase() } else { t.to_string() }
 }
 
 /// Un título: en «Píxel», en la letra de píxeles (recortado al ancho); en las demás, texto con `caption`.
-fn title_ui(ui: &mut egui::Ui, look: &Look, t: &str, color: egui::Color32) {
+pub(crate) fn title_ui(ui: &mut egui::Ui, look: &Look, t: &str, color: egui::Color32) {
     use crate::skins::PIXEL_PX;
     if t.is_empty() {
         return;
@@ -531,7 +531,7 @@ fn title_ui(ui: &mut egui::Ui, look: &Look, t: &str, color: egui::Color32) {
 
 /// Letra y widgets del panel con la skin: monoespaciada, botones y campos sin relleno con borde fino del atenuado y,
 /// en «Retro» y «Píxel» (fondo fijo), los colores de su barra lateral para que un tema claro no deje texto oscuro.
-fn style(ui: &mut egui::Ui, look: &Look, chrome: &crate::skins::Chrome) {
+pub(crate) fn style(ui: &mut egui::Ui, look: &Look, chrome: &crate::skins::Chrome) {
     if look.mono {
         for font in ui.style_mut().text_styles.values_mut() {
             font.family = egui::FontFamily::Monospace;
@@ -553,7 +553,7 @@ fn style(ui: &mut egui::Ui, look: &Look, chrome: &crate::skins::Chrome) {
 
 /// Un botón con la skin: en «Píxel», una caja `paint_pixel_box` con la etiqueta en letra de píxeles; en las demás, un
 /// botón de egui (con `style`) con `caption`.
-fn button(ui: &mut egui::Ui, look: &Look, label: &str, enabled: bool) -> egui::Response {
+pub(crate) fn button(ui: &mut egui::Ui, look: &Look, label: &str, enabled: bool) -> egui::Response {
     use crate::conversation_view::pix;
     use crate::skins::{PIXEL_BORDER, PIXEL_PX, PIXEL_SHADOW};
     use crate::themes::scale::{S1, S2};

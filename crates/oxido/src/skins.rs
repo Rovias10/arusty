@@ -245,11 +245,18 @@ const DOT_TILE: usize = 12;
 /// Caja de «Píxel»: sombra dura de `PIXEL_SHADOW` px abajo a la derecha (si `shadow`), relleno y borde de
 /// `PIXEL_BORDER` px dentro de `rect`.
 pub fn paint_pixel_box(p: &egui::Painter, rect: egui::Rect, fill: egui::Color32, border: egui::Color32, shadow: bool) {
+    p.add(pixel_box(rect, fill, border, shadow));
+}
+
+/// La caja de `paint_pixel_box` como una forma, para pintarla detrás de un contenido ya puesto (`Painter::set`).
+pub fn pixel_box(rect: egui::Rect, fill: egui::Color32, border: egui::Color32, shadow: bool) -> egui::Shape {
+    let mut shapes = vec![];
     if shadow {
-        p.rect_filled(rect.translate(egui::Vec2::splat(PIXEL_SHADOW)), 0.0, crate::conversation_view::pix::SHADOW);
+        shapes.push(egui::Shape::rect_filled(rect.translate(egui::Vec2::splat(PIXEL_SHADOW)), 0.0, crate::conversation_view::pix::SHADOW));
     }
-    p.rect_filled(rect, 0.0, fill);
-    p.rect_stroke(rect, 0.0, egui::Stroke::new(PIXEL_BORDER, border), egui::StrokeKind::Inside);
+    shapes.push(egui::Shape::rect_filled(rect, 0.0, fill));
+    shapes.push(egui::Shape::rect_stroke(rect, 0.0, egui::Stroke::new(PIXEL_BORDER, border), egui::StrokeKind::Inside));
+    egui::Shape::Vec(shapes)
 }
 
 /// La textura de la trama de puntos de «Píxel» (una baldosa de 12×12 que se repite). Se crea una vez por contexto y

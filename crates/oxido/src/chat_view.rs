@@ -13,6 +13,8 @@ use crate::layout::PaneId;
 use crate::resources;
 use crate::themes::Palette;
 use crate::themes::scale::{RADIUS, S1, S2, S3, SMALL, TEXT};
+use crate::skins::{Look, Skin};
+use crate::module_view::{button, title_ui};
 use crate::viewer::rgb;
 use egui::{Frame, Key, Label, Margin, Modifiers, RichText, ScrollArea, Stroke, TextEdit, Vec2, vec2};
 use std::path::PathBuf;
@@ -678,7 +680,7 @@ impl ChatPane {
     }
 
     /// La ventana de `/usage`, `/config` o `/mcp` sobre el chat. Esc o «Cerrar» la cierran.
-    fn modal_ui(&mut self, ui: &mut egui::Ui, theme: &Theme, pal: &Palette, out: &mut Vec<ChatAction>) {
+    fn modal_ui(&mut self, ui: &mut egui::Ui, (theme, pal, look): (&Theme, &Palette, &Look), out: &mut Vec<ChatAction>) {
         let busy = self.state.busy;
         let Some(m) = self.modal.as_mut() else { return };
         if let Some(Err(rx)) = &m.current
@@ -699,9 +701,17 @@ impl ChatPane {
         let max_h = ui.ctx().content_rect().height() * 0.7;
         let mut apply = None;
         let mut close = false;
-        let r = egui::Modal::new(egui::Id::unique(("ventana-chat", self.state.session.as_str()))).show(ui.ctx(), |ui| {
+        let skinned = matches!(look.skin, Skin::Retro | Skin::Pixel);
+        let modal = egui::Modal::new(egui::Id::unique(("ventana-chat", self.state.session.as_str())));
+        // En «Retro» y «Píxel», sin el marco de egui: lo pone `card`.
+        let modal = if skinned { modal.frame(Frame::NONE) } else { modal };
+        let mut body = |ui: &mut egui::Ui| {
             ui.set_width(ui.ctx().content_rect().width().min(640.0) * 0.9);
-            ui.label(RichText::new(title).strong().size(TEXT));
+            if skinned {
+                title_ui(ui, look, title, rgb(look.accent));
+            } else {
+                ui.label(RichText::new(title).strong().size(TEXT));
+            }
             ui.add_space(S1);
             ScrollArea::vertical().max_height(max_h).show(ui, |ui| {
                 if m.waiting && m.text.is_empty() {
@@ -725,7 +735,12 @@ impl ChatPane {
                                     }
                                 });
                             }
-                            if ui.add_enabled(!choice.trim().is_empty() && !m.waiting && !busy, egui::Button::new("Aplicar")).on_disabled_hover_text("Espera a que Claude acabe el turno").clicked() {
+                            let ok = !choice.trim().is_empty() && !m.waiting && !busy;
+                            let tip = "Espera a que Claude acabe el turno";
+                            // En «Píxel» un botón apagado no está desactivado para egui: su aviso va con `on_hover_text`.
+                            let r = button(ui, look, "Aplicar", ok);
+                            let r = if ok { r } else { r.on_disabled_hover_text(tip).on_hover_text(tip) };
+                            if r.clicked() {
                                 apply = Some(format!("/config {key}={}", choice.trim()));
                             }
                             ui.end_row();
@@ -753,8 +768,10 @@ impl ChatPane {
                 }
             });
             ui.add_space(S1);
-            close = ui.button("Cerrar").clicked();
-        });
+            close = button(ui, look, "Cerrar", true).clicked();
+        };
+        let border = if look.skin == Skin::Pixel { crate::conversation_view::pix::USER_BORDER } else { rgb(look.accent) };
+        let r = modal.show(ui.ctx(), |ui| if skinned { card(ui, (theme, pal, look), border, body) } else { body(ui) });
         if close || r.should_close() {
             self.modal = None;
         }
@@ -1099,7 +1116,7 @@ impl ChatPane {
             // El sol y su rótulo no caben en un cuadro de escribir bajo: el relleno sube su contenido hasta `SUN_H`.
             let pad = if retro { (SUN_H - self.composer_h).max(0.0) } else { 0.0 };
             ui.add_space(pad);
-            self.composer(ui, pane, (theme, pal), focused, max_input, info, &mut out);
+            self.composer(ui, pane, (theme, pal, look), focused, max_input, info, &mut out);
             if retro {
                 let h = ui.min_rect().height() - pad;
                 if (h - self.composer_h).abs() > 0.5 {
@@ -1111,7 +1128,7 @@ impl ChatPane {
         if retro {
             Self::paint_sun(ui, look, pose);
         }
-        self.modal_ui(ui, theme, pal, &mut out);
+        self.modal_ui(ui, (theme, pal, look), &mut out);
         egui::CentralPanel::default().frame(Frame::NONE.inner_margin(Margin::symmetric(S3 as i8, S2 as i8))).show(ui, |ui| {
             self.view.bubbles = true;
             self.view.busy = self.state.busy;
@@ -1160,7 +1177,7 @@ impl ChatPane {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn composer(&mut self, ui: &mut egui::Ui, pane: PaneId, (theme, pal): (&Theme, &Palette), focused: bool, max_input: f32, info: &ChatInfo, out: &mut Vec<ChatAction>) {
+    fn composer(&mut self, ui: &mut egui::Ui, pane: PaneId, (theme, pal, look): (&Theme, &Palette, &Look), focused: bool, max_input: f32, info: &ChatInfo, out: &mut Vec<ChatAction>) {
         let fg = rgb(theme.foreground);
         if let Some(stderr) = &self.state.exited {
             let tail: String = stderr.lines().rev().take(6).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
@@ -1190,9 +1207,9 @@ impl ChatPane {
         let digit = if has_focus && self.input.is_empty() && ready { take_digit(ui) } else { None };
         if let Some(p) = self.state.permission.clone() {
             if p.tool == "AskUserQuestion" {
-                self.question_card(ui, &p, theme, pal, digit, out);
+                self.question_card(ui, &p, (theme, pal, look), digit, out);
             } else {
-                self.permission_card(ui, &p, pal, digit, out);
+                self.permission_card(ui, &p, (theme, pal, look), digit, out);
             }
             ui.add_space(S1);
         }
@@ -1655,10 +1672,15 @@ impl ChatPane {
         });
     }
 
-    fn permission_card(&mut self, ui: &mut egui::Ui, p: &Permission, pal: &Palette, digit: Option<u8>, out: &mut Vec<ChatAction>) {
-        Frame::NONE.stroke(Stroke::new(1.0, pal.wait)).corner_radius(RADIUS).inner_margin(S2 as i8).show(ui, |ui| {
+    fn permission_card(&mut self, ui: &mut egui::Ui, p: &Permission, (theme, pal, look): (&Theme, &Palette, &Look), digit: Option<u8>, out: &mut Vec<ChatAction>) {
+        let color = match look.skin {
+            Skin::Retro => rgb(look.accent),
+            Skin::Pixel => rgb(crate::skins::chrome(Skin::Pixel, theme, pal).wait),
+            _ => pal.wait,
+        };
+        card(ui, (theme, pal, look), color, |ui| {
             ui.set_min_width(ui.available_width());
-            ui.label(RichText::new(format!("Claude pide permiso: {}", p.tool)).strong().size(TEXT).color(pal.wait));
+            card_title(ui, look, &format!("Claude pide permiso: {}", p.tool), color);
             let summary = conversation::summary(&p.tool, &p.input);
             if !summary.is_empty() {
                 ui.add(Label::new(RichText::new(summary).monospace().size(SMALL)).wrap());
@@ -1668,14 +1690,14 @@ impl ChatPane {
             }
             ui.add_space(S1);
             ui.horizontal_wrapped(|ui| {
-                if ui.button("1  Permitir").clicked() || digit == Some(1) {
+                if button(ui, look, "1  Permitir", true).clicked() || digit == Some(1) {
                     self.answer(Answer::Allow { input: p.input.clone(), permissions: None }, out);
                 }
                 let always = p.suggestions.as_array().is_some_and(|a| !a.is_empty());
-                if always && (ui.button("2  Permitir siempre en esta sesión").clicked() || digit == Some(2)) {
+                if always && (button(ui, look, "2  Permitir siempre en esta sesión", true).clicked() || digit == Some(2)) {
                     self.answer(Answer::Allow { input: p.input.clone(), permissions: Some(p.suggestions.clone()) }, out);
                 }
-                if ui.button("3  Denegar").clicked() || digit == Some(3) {
+                if button(ui, look, "3  Denegar", true).clicked() || digit == Some(3) {
                     let message = if self.deny.trim().is_empty() { "El usuario lo ha denegado".to_string() } else { self.deny.clone() };
                     self.answer(Answer::Deny { message }, out);
                 }
@@ -1687,16 +1709,21 @@ impl ChatPane {
     /// Tarjeta de una pregunta de Claude (`AskUserQuestion`): cada opción con su número (clic o tecla) y su vista
     /// previa en Markdown, y un campo para otra respuesta. Una sola pregunta de una opción se contesta con el clic; si
     /// no, con «Responder» cuando todas tienen respuesta.
-    fn question_card(&mut self, ui: &mut egui::Ui, p: &Permission, theme: &Theme, pal: &Palette, digit: Option<u8>, out: &mut Vec<ChatAction>) {
+    fn question_card(&mut self, ui: &mut egui::Ui, p: &Permission, (theme, pal, look): (&Theme, &Palette, &Look), digit: Option<u8>, out: &mut Vec<ChatAction>) {
         let questions = p.input["questions"].as_array().cloned().unwrap_or_default();
         if self.question.as_ref().is_none_or(|q| q.id != p.id) {
             self.question = Some(Question::new(&p.id, &questions));
         }
         let Some(mut q) = self.question.take() else { return };
         let mut send = false;
-        Frame::NONE.stroke(Stroke::new(1.0, pal.claude)).corner_radius(RADIUS).inner_margin(S2 as i8).show(ui, |ui| {
+        let color = match look.skin {
+            Skin::Retro => rgb(look.accent),
+            Skin::Pixel => crate::conversation_view::pix::USER_BORDER,
+            _ => pal.claude,
+        };
+        card(ui, (theme, pal, look), color, |ui| {
             ui.set_min_width(ui.available_width());
-            ui.label(RichText::new("Claude pregunta").strong().size(TEXT).color(pal.claude));
+            card_title(ui, look, "Claude pregunta", color);
             // La tecla de número va a la primera pregunta sin contestar.
             let target = (0..questions.len()).find(|&k| q.picks[k].is_empty() && q.other[k].trim().is_empty());
             for (k, item) in questions.iter().enumerate() {
@@ -1730,8 +1757,8 @@ impl ChatPane {
             ui.add_space(S1);
             ui.horizontal(|ui| {
                 let ready = (0..questions.len()).all(|k| !q.picks[k].is_empty() || !q.other[k].trim().is_empty());
-                send |= ui.add_enabled(ready, egui::Button::new("Responder")).clicked();
-                if ui.button("No contestar").clicked() {
+                send |= button(ui, look, "Responder", ready).clicked();
+                if button(ui, look, "No contestar", true).clicked() {
                     self.answer(Answer::Deny { message: "El usuario no ha contestado la pregunta".into() }, out);
                 }
             });
@@ -1805,6 +1832,40 @@ fn take_digit(ui: &mut egui::Ui) -> Option<u8> {
         let egui::Event::Text(t) = i.events.remove(pos) else { return None };
         Some(t.as_bytes()[0] - b'0')
     })
+}
+
+/// Recuadro de las tarjetas y ventanas del chat con `border`: en «Clásico» y «Terminal», un marco fino; en «Retro»,
+/// doble borde sobre el fondo, como el boceto; en «Píxel», una caja de `paint_pixel_box`. En «Retro» y «Píxel», con
+/// los widgets de la skin (`module_view::style`).
+fn card<R>(ui: &mut egui::Ui, (theme, pal, look): (&Theme, &Palette, &Look), border: egui::Color32, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    if !matches!(look.skin, Skin::Retro | Skin::Pixel) {
+        return Frame::NONE.stroke(Stroke::new(1.0, border)).corner_radius(RADIUS).inner_margin(S2 as i8).show(ui, add).inner;
+    }
+    let bg = ui.painter().add(egui::Shape::Noop);
+    let chrome = crate::skins::chrome(look.skin, theme, pal);
+    let r = Frame::NONE.inner_margin(S3 as i8).show(ui, |ui| {
+        crate::module_view::style(ui, look, &chrome);
+        add(ui)
+    });
+    let rect = r.response.rect;
+    let shape = if look.skin == Skin::Pixel {
+        crate::skins::pixel_box(rect, crate::conversation_view::pix::CLAUDE_BG, border, true)
+    } else {
+        // `border: 3px double` del boceto: dos rayas de 1 px con 1 px entre ellas.
+        let line = |r| egui::Shape::rect_stroke(r, 0.0, Stroke::new(1.0, border), egui::StrokeKind::Inside);
+        egui::Shape::Vec(vec![egui::Shape::rect_filled(rect, 0.0, rgb(look.bg)), line(rect), line(rect.shrink(2.0))])
+    };
+    ui.painter().set(bg, shape);
+    r.inner
+}
+
+/// Título de una tarjeta o ventana: en «Píxel», en letra de píxeles; en «Retro», en mayúsculas; si no, en negrita.
+fn card_title(ui: &mut egui::Ui, look: &Look, text: &str, color: egui::Color32) {
+    if matches!(look.skin, Skin::Retro | Skin::Pixel) {
+        title_ui(ui, look, text, color);
+    } else {
+        ui.label(RichText::new(text).strong().size(TEXT).color(color));
+    }
 }
 
 /// Botón pequeño con una ✕ dibujada con líneas (las fuentes de egui no la tienen).
@@ -1981,5 +2042,83 @@ mod tests {
         let (p, a) = launch_argv(&launch(None, true), "s1", false, None);
         assert_eq!(p, "systemd-run");
         assert!(a.iter().any(|x| x == "claude-falso"));
+    }
+
+    fn textos(shape: &egui::Shape, out: &mut String) {
+        match shape {
+            egui::Shape::Text(t) => {
+                out.push_str(t.galley.text());
+                out.push('\n');
+            }
+            egui::Shape::Vec(v) => v.iter().for_each(|s| textos(s, out)),
+            _ => {}
+        }
+    }
+
+    /// Los textos del chat de `skin` tras dos frames de 500 × 600.
+    fn pinta(pane: &mut ChatPane, skin: crate::skins::Skin) -> String {
+        let theme = crate::config::Theme::default();
+        let look = crate::skins::look(skin, &theme, &crate::themes::palette(&theme));
+        let info = ChatInfo { account: None, context: None };
+        let ctx = egui::Context::default();
+        let mut text = String::new();
+        for _ in 0..2 {
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(500.0, 600.0))), ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| {
+                pane.ui(ui, 0, &theme, &look, true, &info);
+            });
+            out.textures_delta.clear();
+            text.clear();
+            out.shapes.iter().for_each(|c| textos(&c.shape, &mut text));
+        }
+        text
+    }
+
+    #[test]
+    fn tarjetas_y_ventana_en_las_cuatro_skins() {
+        use crate::skins::Skin;
+        let permission = |tool: &str, input: serde_json::Value| crate::chat::Permission {
+            id: "p1".into(),
+            tool: tool.into(),
+            input,
+            description: Some("Lista la carpeta".into()),
+            suggestions: serde_json::json!([{"type": "addRules"}]),
+            tool_use_id: None,
+        };
+        let question = serde_json::json!({"questions": [{"header": "Color", "question": "¿Qué color?", "multiSelect": false,
+            "options": [{"label": "Rojo", "description": "Cálido"}, {"label": "Azul", "description": "Frío"}]}]});
+        for skin in crate::skins::ALL {
+            let mut pane = ChatPane::new("no-existe-0004".into(), String::new(), launch(None, false), || {});
+            pane.state.permission = Some(permission("Bash", serde_json::json!({"command": "ls -la"})));
+            let text = pinta(&mut pane, skin);
+            // En «Píxel» el título y los botones van en letra de píxeles (rectángulos, no texto).
+            let title = match skin {
+                Skin::Retro => "CLAUDE PIDE PERMISO: BASH",
+                Skin::Pixel => "ls -la",
+                _ => "Claude pide permiso: Bash",
+            };
+            for want in [title, "ls -la", "Lista la carpeta"] {
+                assert!(text.contains(want), "{skin:?}: falta «{want}» en:\n{text}");
+            }
+            pane.state.permission = Some(permission("AskUserQuestion", question.clone()));
+            let text = pinta(&mut pane, skin);
+            for want in ["¿Qué color?", "1  Rojo", "Frío"] {
+                assert!(text.contains(want), "{skin:?}: falta «{want}» en:\n{text}");
+            }
+            pane.state.permission = None;
+            pane.modal = Some(LocalModal {
+                kind: "config",
+                text: "Hecho".into(),
+                waiting: false,
+                mcp: Some(Ok("github: conectado".into())),
+                options: vec![("theme".into(), vec!["dark".into(), "light".into()]), ("model".into(), vec![])],
+                choice: HashMap::new(),
+                current: Some(Ok(HashMap::new())),
+            });
+            let text = pinta(&mut pane, skin);
+            for want in ["theme", "Hecho", "github: conectado"] {
+                assert!(text.contains(want), "{skin:?}: falta «{want}» en:\n{text}");
+            }
+        }
     }
 }
