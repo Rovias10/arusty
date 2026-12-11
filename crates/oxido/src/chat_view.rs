@@ -1096,7 +1096,15 @@ impl ChatPane {
             crate::skins::paint_scanlines(ui.painter(), r);
             ui.painter().rect_stroke(r.shrink(2.0), 14.0, Stroke::new(4.0, egui::Color32::from_rgb(0x1c, 0x2b, 0x20)), egui::StrokeKind::Inside);
         }
+        if matches!(look.skin, crate::skins::Skin::Retro | crate::skins::Skin::Pixel) {
+            // Fondo fijo y oscuro: el cursor y el texto de ayuda no salen del tema, que si es claro no se verían.
+            let v = ui.visuals_mut();
+            v.text_cursor.stroke.color = rgb(if look.skin == crate::skins::Skin::Retro { look.accent } else { look.fg });
+            v.weak_text_color = Some(rgb(look.weak));
+        }
         if look.skin == crate::skins::Skin::Pixel {
+            // La raya sobre el cuadro de escribir, del borde de sus cajas.
+            ui.visuals_mut().widgets.noninteractive.bg_stroke.color = crate::conversation_view::pix::TOOL_BORDER;
             // Trama de puntos cada 12 px, como el boceto.
             crate::skins::paint_dots(ui.ctx(), ui.painter(), ui.max_rect());
         }
