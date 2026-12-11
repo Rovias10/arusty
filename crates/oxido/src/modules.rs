@@ -4,7 +4,9 @@
 #![allow(dead_code)]
 
 use serde::Deserialize;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -257,9 +259,76 @@ pub fn layout(blocks: &[Block], per_row: usize) -> Vec<Vec<usize>> {
     rows
 }
 
+/// Argv final de un botón: cambia `{id}` por el valor del campo `id` (solo de campos declarados; otras llaves quedan
+/// igual). Cada valor entra entero en su elemento, sin shell. Un valor no se vuelve a sustituir.
+pub fn argv(button: &Button, values: &HashMap<String, String>) -> Result<Vec<String>, String> {
+    for f in &button.fields {
+        let v = values.get(&f.id).ok_or_else(|| format!("falta el valor de «{}»", f.label))?;
+        match &f.kind {
+            FieldKind::Text if v.trim().is_empty() => return Err(format!("«{}» está vacío", f.label)),
+            FieldKind::Text if v.starts_with('-') => return Err(format!("«{}» no puede empezar por `-`", f.label)),
+            FieldKind::List(opts) if !opts.contains(v) => return Err(format!("«{}»: `{v}` no es una opción", f.label)),
+            _ => {}
+        }
+    }
+    Ok(button.command.iter().map(|el| substitute(el, &button.fields, values)).collect())
+}
+
+fn substitute(el: &str, fields: &[Field], values: &HashMap<String, String>) -> String {
+    let mut out = String::new();
+    let mut rest = el;
+    while let Some(i) = rest.find('{') {
+        out.push_str(&rest[..i]);
+        let tail = &rest[i..];
+        let hit = tail.find('}').and_then(|end| {
+            let id = &tail[1..end];
+            fields.iter().any(|f| f.id == id).then(|| (values[id].as_str(), end + 1))
+        });
+        match hit {
+            Some((v, used)) => {
+                out.push_str(v);
+                rest = &tail[used..];
+            }
+            None => {
+                out.push('{');
+                rest = &tail[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+// Botón en marcha de cada módulo (por ruta del `.toml`), compartido entre los paneles que lo tienen abierto.
+static RUNNING: LazyLock<Mutex<HashMap<PathBuf, String>>> = LazyLock::new(Default::default);
+
+fn running_map() -> std::sync::MutexGuard<'static, HashMap<PathBuf, String>> {
+    RUNNING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Reserva el botón del módulo; false si ya tiene uno en marcha.
+pub fn claim(path: &Path, label: &str) -> bool {
+    let mut m = running_map();
+    if m.contains_key(path) {
+        return false;
+    }
+    m.insert(path.to_path_buf(), label.to_string());
+    true
+}
+
+pub fn release(path: &Path) {
+    running_map().remove(path);
+}
+
+/// Etiqueta del botón en marcha de ese módulo.
+pub fn running(path: &Path) -> Option<String> {
+    running_map().get(path).cloned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
     use std::path::{Path, PathBuf};
     use std::time::Duration;
 
@@ -415,5 +484,66 @@ defecto = "100"
         let bloques = [cifra(), cifra(), barra(), partes(), cifra(), tabla()];
         assert_eq!(layout(&bloques, 2), vec![vec![0, 1], vec![2], vec![3], vec![4], vec![5]]);
         assert_eq!(layout(&bloques, 4), vec![vec![0, 1, 2], vec![3], vec![4], vec![5]]);
+    }
+
+    fn boton<const N: usize>(command: [&str; N], field: Field) -> Button {
+        Button {
+            label: "b".into(),
+            command: command.iter().map(|s| s.to_string()).collect(),
+            confirm: false,
+            fields: vec![field],
+        }
+    }
+    fn texto(id: &str) -> Field {
+        Field { id: id.into(), label: id.into(), kind: FieldKind::Text, default: String::new() }
+    }
+    fn lista<const N: usize>(id: &str, opts: [&str; N]) -> Field {
+        let kind = FieldKind::List(opts.iter().map(|s| s.to_string()).collect());
+        Field { id: id.into(), label: id.into(), kind, default: String::new() }
+    }
+    fn vals(k: &str, v: &str) -> HashMap<String, String> {
+        HashMap::from([(k.to_string(), v.to_string())])
+    }
+
+    #[test]
+    fn valor_con_shell_es_un_solo_argumento() {
+        let b = boton(["echo", "hola {x}"], texto("x"));
+        assert_eq!(argv(&b, &vals("x", "a b; $(rm -rf ~) 'c'")).unwrap(), ["echo", "hola a b; $(rm -rf ~) 'c'"]);
+    }
+
+    #[test]
+    fn llaves_que_no_son_campos_quedan_igual() {
+        let b = boton(["docker", "inspect", "--format", "{{.State.Status}}", "{c}"], lista("c", ["web"]));
+        let a = argv(&b, &vals("c", "web")).unwrap();
+        assert_eq!(a[3], "{{.State.Status}}");
+        assert_eq!(a[4], "web");
+    }
+
+    #[test]
+    fn un_valor_no_se_vuelve_a_sustituir() {
+        let mut b = boton(["x", "{a}"], texto("a"));
+        b.fields.push(texto("b"));
+        let v = HashMap::from([("a".to_string(), "{b}".to_string()), ("b".to_string(), "zz".to_string())]);
+        assert_eq!(argv(&b, &v).unwrap(), ["x", "{b}"]);
+    }
+
+    #[test]
+    fn valores_rechazados() {
+        assert!(argv(&boton(["x", "{t}"], texto("t")), &vals("t", "")).is_err());
+        assert!(argv(&boton(["x", "{t}"], texto("t")), &vals("t", "--force")).is_err());
+        assert!(argv(&boton(["x", "{c}"], lista("c", ["web"])), &vals("c", "db")).is_err());
+        assert!(argv(&boton(["x", "{t}"], texto("t")), &HashMap::new()).is_err());
+    }
+
+    #[test]
+    fn un_boton_por_modulo() {
+        let p = Path::new("/m/uno.toml");
+        assert!(claim(p, "Reiniciar"));
+        assert!(!claim(p, "Parar"));
+        assert_eq!(running(p).as_deref(), Some("Reiniciar"));
+        release(p);
+        assert!(claim(p, "Parar"));
+        release(p);
+        assert_eq!(running(p), None);
     }
 }
