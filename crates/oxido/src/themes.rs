@@ -282,6 +282,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn las_familias_de_egui_llevan_la_fuente_de_emojis() {
+        // Desde egui 0.38, `default_fonts` ya no trae emojis: sin `monochrome_emoji_fonts` salen como un cuadrado.
+        let defs = egui::FontDefinitions::default();
+        for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+            assert!(defs.families[&family].iter().any(|f| f == "NotoEmoji-Regular"), "{family:?}");
+        }
+    }
+
+    #[test]
     fn el_cursor_de_texto_no_parpadea() {
         // El parpadeo redibuja dos veces por segundo con un campo enfocado: la CPU en reposo dejaría de ser 0 %.
         assert!(!visuals(&Theme::default()).text_cursor.blink);
