@@ -387,7 +387,7 @@ impl ModulePane {
             let mut answer = None;
             let (fill, stroke) = match look.skin {
                 Skin::Pixel => (crate::conversation_view::pix::CLAUDE_BG, egui::Stroke::new(crate::skins::PIXEL_BORDER, crate::conversation_view::pix::USER_BORDER)),
-                _ => (rgb(look.bg), egui::Stroke::new(1.0, rgb(look.accent))),
+                _ => (rgb(look.bg), egui::Stroke::new(crate::themes::scale::LINE, rgb(look.accent))),
             };
             let frame = egui::Frame::NONE.fill(fill).stroke(stroke).corner_radius(look.radius).inner_margin(S2 * 2.0);
             let modal = egui::Modal::new(ui.scope_id().with("confirmar")).frame(frame).show(ui.ctx(), |ui| {
@@ -528,7 +528,7 @@ pub(crate) fn title_ui(ui: &mut egui::Ui, look: &Look, t: &str, color: egui::Col
     }
     if look.skin == Skin::Pixel {
         let w = crate::pixel_font::width(t, PIXEL_PX).min(ui.available_width());
-        let (r, _) = ui.allocate_exact_size(egui::vec2(w, PIXEL_PX * 8.0), egui::Sense::hover());
+        let (r, _) = ui.allocate_exact_size(egui::vec2(w, crate::pixel_font::height(PIXEL_PX)), egui::Sense::hover());
         crate::pixel_font::paint(&ui.painter().with_clip_rect(r), r.min, t, PIXEL_PX, color);
     } else {
         ui.label(egui::RichText::new(caption(look, t)).color(color));
@@ -548,11 +548,11 @@ pub(crate) fn style(ui: &mut egui::Ui, look: &Look, chrome: &crate::skins::Chrom
         crate::sidebar::fixed_visuals(v, chrome);
     }
     if look.skin == Skin::Retro {
-        v.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, crate::skins::retro::RULE);
+        v.widgets.noninteractive.bg_stroke = egui::Stroke::new(crate::themes::scale::LINE, crate::skins::retro::RULE);
     }
     for (w, color) in [(&mut v.widgets.inactive, look.weak), (&mut v.widgets.hovered, look.accent), (&mut v.widgets.active, look.accent)] {
         w.weak_bg_fill = egui::Color32::TRANSPARENT;
-        w.bg_stroke = egui::Stroke::new(1.0, rgb(color));
+        w.bg_stroke = egui::Stroke::new(crate::themes::scale::LINE, rgb(color));
         w.corner_radius = look.radius.into();
     }
 }
@@ -577,7 +577,7 @@ pub(crate) fn button_with(ui: &mut egui::Ui, look: &Look, label: &str, enabled: 
     }
     let (bg, fg) = fill.unwrap_or((pix::TOOL_BG, rgb(if enabled { look.fg } else { look.weak })));
     let pad = egui::vec2(PIXEL_BORDER + S2, PIXEL_BORDER + S1);
-    let size = egui::vec2(crate::pixel_font::width(label, PIXEL_PX), PIXEL_PX * 8.0) + pad * 2.0;
+    let size = egui::vec2(crate::pixel_font::width(label, PIXEL_PX), crate::pixel_font::height(PIXEL_PX)) + pad * 2.0;
     let sense = if enabled { egui::Sense::click() } else { egui::Sense::hover() };
     let (slot, response) = ui.allocate_exact_size(size + egui::Vec2::splat(PIXEL_SHADOW), sense);
     let rect = egui::Rect::from_min_size(slot.min, size);

@@ -90,6 +90,11 @@ pub fn glyph(c: char) -> Option<&'static [u8; 7]> {
     GLYPHS.iter().find(|g| g.0 == base).map(|g| &g.1)
 }
 
+/// Alto de una línea de la letra con puntos de `px`: siete filas del glifo y una de espacio.
+pub fn height(px: f32) -> f32 {
+    8.0 * px
+}
+
 /// Ancho en puntos de `text` con píxeles de `px`: 6 columnas por letra (5 y una de espacio), 4 por un carácter sin
 /// letra (el espacio), sin el último espacio.
 pub fn width(text: &str, px: f32) -> f32 {

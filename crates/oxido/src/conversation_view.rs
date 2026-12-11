@@ -12,7 +12,7 @@ use egui::{Align2, CursorIcon, FontId, Frame, Label, RichText, ScrollArea, Sense
 use crate::config::Theme;
 use crate::conversation::{self, Feed, Item, ToolKind, Update};
 use crate::markdown::{self, Block};
-use crate::themes::{Palette, mix, scale::{RADIUS, S1, S2, S3, SMALL, TEXT}};
+use crate::themes::{Palette, mix, scale::{LINE, RADIUS, S1, S2, S3, SMALL, TEXT}};
 use crate::viewer::{block_ui, rgb};
 
 pub enum ConvAction {
@@ -562,7 +562,7 @@ impl ConversationView {
                 } else if retro.is_some() {
                     Frame::NONE.fill(crate::skins::retro::PIN_BG).inner_margin(egui::Margin::symmetric(S2 as i8, S1 as i8))
                 } else {
-                    Frame::NONE.fill(pal.bar_bg).stroke(Stroke::new(1.0, pal.border)).corner_radius(if self.look.is_some_and(|l| l.skin == crate::skins::Skin::Clasico) { 0.0 } else { RADIUS }).inner_margin(egui::Margin::symmetric(S2 as i8, S1 as i8))
+                    Frame::NONE.fill(pal.bar_bg).stroke(Stroke::new(LINE, pal.border)).corner_radius(if self.look.is_some_and(|l| l.skin == crate::skins::Skin::Clasico) { 0.0 } else { RADIUS }).inner_margin(egui::Margin::symmetric(S2 as i8, S1 as i8))
                 };
                 let shown = frame.show(ui, |ui| {
                     ui.set_width(list.width() - S2 * 2.0);
@@ -584,7 +584,7 @@ impl ConversationView {
                 });
                 if let Some(l) = retro {
                     let rect = shown.response.rect;
-                    ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, rgb(l.accent)));
+                    ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(LINE, rgb(l.accent)));
                 }
                 shown
                     .response
@@ -1079,13 +1079,13 @@ pub(crate) mod pix {
 /// hora.
 fn pixel_header(ui: &mut egui::Ui, ctx: &Ctx, name: &str, pose: crate::mascot::Pose, at_ms: u64) {
     let accent = ctx.look.map_or(ctx.pal.claude, |l| rgb(l.accent));
-    let s = 2.0;
+    let s = crate::skins::PIXEL_PX;
     // El muñeco del modelo y el esfuerzo del chat; solo se mueve el del turno en curso (con `pose` distinta de Idle).
     let (sprite, high) = (44.0, 34.0);
     let (rect, _) = ui.allocate_exact_size(vec2(sprite + S2 + crate::pixel_font::width(name, s) + crate::pixel_font::width("00:00", s) + S2 * 2.0, high), Sense::hover());
     let t = if pose == crate::mascot::Pose::Idle { 0.0 } else { ctx.time };
     crate::mascot::paint_character(ui.painter(), egui::Rect::from_min_size(rect.min, vec2(sprite, high)), ctx.character.0, ctx.character.1, pose, t);
-    let top = rect.min + vec2(0.0, high - 8.0 * s - S1);
+    let top = rect.min + vec2(0.0, high - crate::pixel_font::height(s) - S1);
     let x = crate::pixel_font::paint(ui.painter(), top + vec2(sprite + S2, 0.0), name, s, accent);
     let at = clock(at_ms);
     if !at.is_empty() {
@@ -1141,7 +1141,7 @@ fn end_of_turn(ui: &mut egui::Ui, ctx: &Ctx, secs: u64) {
     let text = if secs == 0 { "fin del turno".to_string() } else { format!("fin del turno · {secs} s") };
     let text = if ctx.retro() { text.to_uppercase() } else { text };
     let g = ui.painter().layout_no_wrap(text, FontId::monospace(SMALL), color);
-    let (mid, stroke) = (rect.center().y, Stroke::new(1.0, color.gamma_multiply(0.5)));
+    let (mid, stroke) = (rect.center().y, Stroke::new(LINE, color.gamma_multiply(0.5)));
     let x = rect.left() + S3 * 2.0 + S1;
     ui.painter().hline(rect.left() + S1..=x - S1, mid, stroke);
     ui.painter().galley(egui::pos2(x, mid - g.size().y / 2.0), g.clone(), color);
@@ -1240,8 +1240,8 @@ fn paint_row(ui: &mut egui::Ui, ctx: &Ctx, i: usize, item: &Item, head: bool, ro
                                 // «Píxel»: «TÚ 12:41» en letra de píxeles, como el boceto.
                                 Some(l) => {
                                     let label = if at.is_empty() { "TÚ".to_string() } else { format!("TÚ {at}") };
-                                    let s = 2.0;
-                                    let (r, _) = ui.allocate_exact_size(vec2(crate::pixel_font::width(&label, s), 8.0 * s), Sense::hover());
+                                    let s = crate::skins::PIXEL_PX;
+                                    let (r, _) = ui.allocate_exact_size(vec2(crate::pixel_font::width(&label, s), crate::pixel_font::height(s)), Sense::hover());
                                     crate::pixel_font::paint(ui.painter(), r.min, &label, s, rgb(l.user_fg));
                                 }
                                 None if !at.is_empty() => {

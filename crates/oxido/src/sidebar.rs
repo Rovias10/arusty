@@ -7,7 +7,7 @@ use crate::live::{LiveStates, Status, WaitReason};
 use crate::store::Store;
 use crate::conversation_view::pix;
 use crate::skins::{Chrome, Skin, PIXEL_BLOCK, PIXEL_BLOCK_GAP, PIXEL_BORDER, PIXEL_PX, PIXEL_SHADOW};
-use crate::themes::scale::{RADIUS, S1, S2, S3, SMALL, TEXT};
+use crate::themes::scale::{LINE, RADIUS, S1, S2, S3, SMALL, TEXT};
 use crate::themes::Palette;
 use crate::usage::PlanUsage;
 use crate::viewer::rgb;
@@ -462,7 +462,7 @@ impl Sidebar {
                 if c.skin == Skin::Retro {
                     let x = ui.max_rect().shrink2(egui::vec2(S2, 0.0)).x_range();
                     let y = edit.rect.bottom() + S1 / 2.0;
-                    let stroke = egui::Stroke::new(1.0, rgb(c.weak));
+                    let stroke = egui::Stroke::new(LINE, rgb(c.weak));
                     ui.painter().extend(egui::Shape::dashed_line(&[egui::pos2(x.min, y), egui::pos2(x.max, y)], stroke, S1, S1 / 2.0));
                 }
                 edit
@@ -646,7 +646,7 @@ impl Sidebar {
         let count = format!("SESIONES {}/{}", self.open.len(), self.sessions.len());
         p.text(egui::pos2(rect.max.x - S2, rect.center().y), egui::Align2::RIGHT_CENTER, count, font, rgb(c.weak));
         let y = rect.bottom();
-        p.hline(rect.x_range().shrink(S2), y, egui::Stroke::new(1.0, rgb(c.weak).gamma_multiply(0.4)));
+        p.hline(rect.x_range().shrink(S2), y, egui::Stroke::new(LINE, rgb(c.weak).gamma_multiply(crate::skins::RULE_DIM)));
     }
 
     /// Cuenta de `cswap` para las sesiones de Claude que abre Óxido; `None`, la global.
@@ -862,7 +862,7 @@ impl Sidebar {
             let end = p.text(egui::pos2(name_end + if inverted { S1 } else { 0.0 }, rect.center().y), egui::Align2::LEFT_CENTER, count, font, count_color);
             let line = [egui::pos2(end.max.x + S1, rect.center().y), egui::pos2(rect.max.x - S2, rect.center().y)];
             if !retro && line[0].x < line[1].x {
-                p.line_segment(line, egui::Stroke::new(1.0, weak));
+                p.line_segment(line, egui::Stroke::new(LINE, weak));
             }
             return response;
         }
@@ -916,7 +916,7 @@ impl Sidebar {
                     ui.painter().rect_filled(egui::Rect::from_min_size(rect.min, egui::vec2(FOCUS_BAR, rect.height())), 0.0, rgb(c.accent));
                 }
             } else if pointer_in || open {
-                ui.painter().rect_filled(rect, 0.0, rgb(c.focus_bg).gamma_multiply(0.35));
+                ui.painter().rect_filled(rect, 0.0, rgb(c.focus_bg).gamma_multiply(crate::skins::HOVER_DIM));
             }
         }
         // Primera línea: 20 px desde arriba; la segunda, el resto. Las dos con margen de `S1 / 2`.
@@ -1347,9 +1347,9 @@ fn pixel_header(p: &egui::Painter, rect: egui::Rect, c: &Chrome, label: &str, n:
         p.galley(egui::pos2(x, top(galley.size().y)), galley.clone(), color);
         x + galley.size().x
     } else {
-        x + crate::pixel_font::paint(p, egui::pos2(x, top(PIXEL_PX * 8.0)), label, PIXEL_PX, color)
+        x + crate::pixel_font::paint(p, egui::pos2(x, top(crate::pixel_font::height(PIXEL_PX))), label, PIXEL_PX, color)
     };
-    crate::pixel_font::paint(p, egui::pos2(end + S2, top(PIXEL_PX * 8.0)), &count, PIXEL_PX, rgb(c.weak));
+    crate::pixel_font::paint(p, egui::pos2(end + S2, top(crate::pixel_font::height(PIXEL_PX))), &count, PIXEL_PX, rgb(c.weak));
 }
 
 /// Texto clicable de las barras de texto (sin botón ni marco), con la mano al pasar el ratón.
@@ -1516,7 +1516,7 @@ pub(crate) fn fixed_visuals(v: &mut egui::Visuals, c: &Chrome) {
     let (fg, weak, field) = (rgb(c.fg), rgb(c.weak), rgb(c.focus_bg));
     v.weak_text_color = Some(weak);
     v.extreme_bg_color = field;
-    v.widgets.noninteractive.bg_stroke.color = weak.gamma_multiply(0.4);
+    v.widgets.noninteractive.bg_stroke.color = weak.gamma_multiply(crate::skins::RULE_DIM);
     for w in [&mut v.widgets.noninteractive, &mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] {
         w.fg_stroke.color = fg;
         w.bg_fill = field;
@@ -1553,7 +1553,7 @@ fn retro_usage_line(ui: &mut egui::Ui, c: &Chrome, lines: [(&str, Option<&crate:
 /// «Cuenta y uso» plegado de «Píxel»: una caja con, por límite, `5H · 48 %` en la letra de píxeles y debajo una barra de
 /// vida de `PIXEL_CELLS` bloques. Los llenos llevan el color de gravedad y los vacíos el borde de las cajas.
 fn pixel_usage_line(ui: &mut egui::Ui, c: &Chrome, lines: [(&str, Option<&crate::usage::Limit>); 2], now: SystemTime, pal: &Palette) -> egui::Response {
-    let line_h = PIXEL_PX * 8.0 + S1 + PIXEL_BLOCK.y;
+    let line_h = crate::pixel_font::height(PIXEL_PX) + S1 + PIXEL_BLOCK.y;
     let shown: Vec<_> = lines.into_iter().filter_map(|(label, l)| Some((label, l?))).collect();
     let h = PIXEL_BORDER * 2.0 + S2 * 2.0 + line_h * shown.len() as f32 + S2 * shown.len().saturating_sub(1) as f32;
     let (slot, response) = pixel_slot(ui, h, egui::Sense::click());
@@ -1564,7 +1564,7 @@ fn pixel_usage_line(ui: &mut egui::Ui, c: &Chrome, lines: [(&str, Option<&crate:
     for (label, l) in shown {
         let text = format!("{label} · {}", limit_percent(l, now).replace('—', "-"));
         crate::pixel_font::paint(ui.painter(), egui::pos2(x, y), &text, PIXEL_PX, rgb(c.weak));
-        y += PIXEL_PX * 8.0 + S1;
+        y += crate::pixel_font::height(PIXEL_PX) + S1;
         let (full, _) = meter(if expired(l, now) { 0.0 } else { l.percent }, PIXEL_CELLS);
         for i in 0..PIXEL_CELLS {
             let at = egui::pos2(x + (PIXEL_BLOCK.x + PIXEL_BLOCK_GAP) * i as f32, y);

@@ -12,7 +12,7 @@ use crate::conversation_view::{ConvAction, ConversationView, RunRow};
 use crate::layout::PaneId;
 use crate::resources;
 use crate::themes::Palette;
-use crate::themes::scale::{RADIUS, S1, S2, S3, SMALL, TEXT};
+use crate::themes::scale::{LINE, RADIUS, S1, S2, S3, SMALL, TEXT};
 use crate::skins::{Look, Skin};
 use crate::module_view::{button, button_with, title_ui};
 use crate::viewer::rgb;
@@ -267,7 +267,7 @@ fn pixel_popup<R>(r: &egui::Response, add: impl FnOnce(&mut egui::Ui) -> R) -> O
 /// (el menú pide redibujar mientras está abierto).
 fn pixel_item(ui: &mut egui::Ui, text: &str, selected: bool, character: (&str, &str), fg: egui::Color32) -> egui::Response {
     use crate::conversation_view::pix;
-    let s = 2.0;
+    let s = crate::skins::PIXEL_PX;
     let sprite = 52.0;
     let w = (sprite + crate::pixel_font::width(text, s) + S2 * 2.0).max(170.0);
     let (rect, resp) = ui.allocate_exact_size(vec2(w, 44.0), egui::Sense::click());
@@ -282,37 +282,42 @@ fn pixel_item(ui: &mut egui::Ui, text: &str, selected: bool, character: (&str, &
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
+/// Pastillas de «Píxel»: ancho del muñeco, grosor del borde y cuánto se aclaran bajo el ratón.
+const PILL_SPRITE: f32 = 30.0;
+const PILL_BORDER: f32 = 2.0;
+const PILL_HOVER: f32 = 1.3;
+
 /// Pastilla de «Píxel» con el muñeco de `(modelo, esfuerzo)` (quieto) delante del texto.
 fn character_pill(ui: &mut egui::Ui, text: &str, character: (&str, &str), fg: egui::Color32) -> egui::Response {
     use crate::conversation_view::pix;
-    let s = 2.0;
-    let size = vec2(30.0 + crate::pixel_font::width(text, s) + S2 * 2.0, 8.0 * s + S2);
+    let s = crate::skins::PIXEL_PX;
+    let size = vec2(PILL_SPRITE + crate::pixel_font::width(text, s) + S2 * 2.0, crate::pixel_font::height(s) + S2);
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
-    let fill = if resp.hovered() { pix::TOOL_BG.gamma_multiply(1.3) } else { pix::TOOL_BG };
+    let fill = if resp.hovered() { pix::TOOL_BG.gamma_multiply(PILL_HOVER) } else { pix::TOOL_BG };
     ui.painter().rect_filled(rect, 0.0, fill);
-    ui.painter().rect_stroke(rect, 0.0, Stroke::new(2.0, pix::TOOL_BORDER), egui::StrokeKind::Inside);
+    ui.painter().rect_stroke(rect, 0.0, Stroke::new(PILL_BORDER, pix::TOOL_BORDER), egui::StrokeKind::Inside);
     // `t = 0`: en la fila de pastillas el muñeco no se mueve, para no redibujar sin parar.
-    let at = egui::Rect::from_min_size(rect.min + vec2(S1, 2.0), vec2(30.0, rect.height() - 4.0));
+    let at = egui::Rect::from_min_size(rect.min + vec2(S1, PILL_BORDER), vec2(PILL_SPRITE, rect.height() - PILL_BORDER * 2.0));
     crate::mascot::paint_character(ui.painter(), at, character.0, character.1, crate::mascot::Pose::Idle, 0.0);
-    crate::pixel_font::paint(ui.painter(), rect.min + vec2(S1 + 30.0, S1 - 1.0), text, s, fg);
+    crate::pixel_font::paint(ui.painter(), rect.min + vec2(S1 + PILL_SPRITE, S1 - LINE), text, s, fg);
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// Pastilla de «Píxel»: texto en letra de píxeles dentro de una caja con borde de 2 px. Tiene clic.
+/// Pastilla de «Píxel»: texto en letra de píxeles dentro de una caja con borde de `PILL_BORDER`. Tiene clic.
 fn pixel_pill(ui: &mut egui::Ui, text: &str, border: egui::Color32, fg: egui::Color32, fill: egui::Color32) -> egui::Response {
-    let s = 2.0;
-    let size = vec2(pixel_pill_w(text), 8.0 * s + S2);
+    let s = crate::skins::PIXEL_PX;
+    let size = vec2(pixel_pill_w(text), crate::pixel_font::height(s) + S2);
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
-    let fill = if resp.hovered() { fill.gamma_multiply(1.3) } else { fill };
+    let fill = if resp.hovered() { fill.gamma_multiply(PILL_HOVER) } else { fill };
     ui.painter().rect_filled(rect, 0.0, fill);
-    ui.painter().rect_stroke(rect, 0.0, Stroke::new(2.0, border), egui::StrokeKind::Inside);
-    crate::pixel_font::paint(ui.painter(), rect.min + vec2(S2, S1 - 1.0), text, s, fg);
+    ui.painter().rect_stroke(rect, 0.0, Stroke::new(PILL_BORDER, border), egui::StrokeKind::Inside);
+    crate::pixel_font::paint(ui.painter(), rect.min + vec2(S2, S1 - LINE), text, s, fg);
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// Ancho de la pastilla `pixel_pill` con `text`.
 fn pixel_pill_w(text: &str) -> f32 {
-    crate::pixel_font::width(text, 2.0) + S2 * 2.0
+    crate::pixel_font::width(text, crate::skins::PIXEL_PX) + S2 * 2.0
 }
 
 /// Botón cuadrado del cuadro de escribir, dibujado con formas (las fuentes de egui no tienen flechas ni `■`):
@@ -328,7 +333,7 @@ fn send_button(ui: &mut egui::Ui, pal: &Palette, stop: bool, enabled: bool) -> e
     if enabled && resp.hovered() {
         ui.painter().rect_filled(rect, RADIUS, color.gamma_multiply(0.15));
     }
-    ui.painter().rect_stroke(rect, RADIUS, Stroke::new(1.0, color), egui::StrokeKind::Inside);
+    ui.painter().rect_stroke(rect, RADIUS, Stroke::new(LINE, color), egui::StrokeKind::Inside);
     let c = rect.center();
     if stop {
         ui.painter().rect_filled(egui::Rect::from_center_size(c, Vec2::splat(8.0)), 1.0, color);
@@ -1097,7 +1102,7 @@ impl ChatPane {
         }
         if look.skin == crate::skins::Skin::Retro {
             // Las rayas entre el encabezado, la lista y el cuadro de escribir, del verde oscuro del boceto.
-            ui.visuals_mut().widgets.noninteractive.bg_stroke = Stroke::new(1.0, crate::skins::retro::RULE);
+            ui.visuals_mut().widgets.noninteractive.bg_stroke = Stroke::new(LINE, crate::skins::retro::RULE);
             // Líneas de barrido cada 3 px, debajo de todo lo demás, y el marco del monitor.
             let r = ui.max_rect();
             crate::skins::paint_scanlines(ui.painter(), r);
@@ -1201,7 +1206,7 @@ impl ChatPane {
         let fg = rgb(theme.foreground);
         if let Some(stderr) = &self.state.exited {
             let tail: String = stderr.lines().rev().take(6).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
-            Frame::NONE.stroke(Stroke::new(1.0, pal.alert)).corner_radius(RADIUS).inner_margin(S2 as i8).show(ui, |ui| {
+            Frame::NONE.stroke(Stroke::new(LINE, pal.alert)).corner_radius(RADIUS).inner_margin(S2 as i8).show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.label(RichText::new("Claude se ha cerrado. Escribe para reanudar la sesión.").color(pal.alert).size(TEXT));
                 if !tail.trim().is_empty() {
@@ -1340,12 +1345,12 @@ impl ChatPane {
             Frame::NONE.inner_margin(Margin { top: S1 as i8, bottom: S1 as i8, ..Default::default() })
         } else if classic {
             // «Clásico»: borde fino del azul del tema, sin fondo ni esquinas.
-            Frame::NONE.stroke(Stroke::new(1.0, if has_focus { blue } else { blue.gamma_multiply(0.6) })).inner_margin(S2 as i8)
+            Frame::NONE.stroke(Stroke::new(LINE, if has_focus { blue } else { blue.gamma_multiply(0.6) })).inner_margin(S2 as i8)
         } else if pixel {
             use crate::conversation_view::pix;
             Frame::NONE.fill(pix::TOOL_BG).stroke(Stroke::new(3.0, if has_focus { pix::USER_BORDER } else { pix::INPUT_BORDER })).inner_margin(egui::Margin::symmetric(S3 as i8, S2 as i8))
         } else {
-            Frame::NONE.fill(pal.bar_bg).stroke(Stroke::new(1.0, if has_focus { pal.claude } else { pal.border })).corner_radius(RADIUS).inner_margin(S2 as i8)
+            Frame::NONE.fill(pal.bar_bg).stroke(Stroke::new(LINE, if has_focus { pal.claude } else { pal.border })).corner_radius(RADIUS).inner_margin(S2 as i8)
         };
         let edit = input_frame.show(ui, |ui| {
             ui.horizontal_top(|ui| {
@@ -1398,7 +1403,7 @@ impl ChatPane {
         let resp = edit.inner;
         // Con el relleno del sol, la raya del panel queda lejos del texto: se pinta otra encima del cuadro.
         if retro.is_some() && self.composer_h < SUN_H {
-            ui.painter().hline(edit.response.rect.x_range(), edit.response.rect.top(), Stroke::new(1.0, crate::skins::retro::RULE));
+            ui.painter().hline(edit.response.rect.x_range(), edit.response.rect.top(), Stroke::new(LINE, crate::skins::retro::RULE));
         }
         if pixel {
             crate::conversation_view::pixel_corners(ui, edit.response.rect, rgb(theme.background), if has_focus { crate::conversation_view::pix::USER_BORDER } else { crate::conversation_view::pix::INPUT_BORDER });
@@ -1696,11 +1701,11 @@ impl ChatPane {
             }
             let r = pixel_pill(ui, "?", pix::TOOL_BORDER, pal.weak, pix::TOOL_BG).on_hover_text("Atajos del chat");
             pixel_popup(&r, |ui| keys_grid(ui, pal));
-            let s = 2.0;
+            let s = crate::skins::PIXEL_PX;
             let help = "/ ÓRDENES · @ FICHEROS";
             // Solo si cabe: en un panel estrecho taparía las pastillas.
             if ui.available_width() > crate::pixel_font::width(help, s) + S2 {
-                let (rect, _) = ui.allocate_exact_size(vec2(crate::pixel_font::width(help, s), 8.0 * s), egui::Sense::hover());
+                let (rect, _) = ui.allocate_exact_size(vec2(crate::pixel_font::width(help, s), crate::pixel_font::height(s)), egui::Sense::hover());
                 crate::pixel_font::paint(ui.painter(), rect.min, help, s, pal.weak);
             }
         });
@@ -1882,7 +1887,7 @@ fn take_digit(ui: &mut egui::Ui) -> Option<u8> {
 /// los widgets de la skin (`module_view::style`).
 fn card<R>(ui: &mut egui::Ui, (theme, pal, look): (&Theme, &Palette, &Look), border: egui::Color32, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
     if !matches!(look.skin, Skin::Retro | Skin::Pixel) {
-        return Frame::NONE.stroke(Stroke::new(1.0, border)).corner_radius(RADIUS).inner_margin(S2 as i8).show(ui, add).inner;
+        return Frame::NONE.stroke(Stroke::new(LINE, border)).corner_radius(RADIUS).inner_margin(S2 as i8).show(ui, add).inner;
     }
     let bg = ui.painter().add(egui::Shape::Noop);
     let chrome = crate::skins::chrome(look.skin, theme, pal);
@@ -1908,7 +1913,7 @@ fn card<R>(ui: &mut egui::Ui, (theme, pal, look): (&Theme, &Palette, &Look), bor
         crate::skins::pixel_box(rect, crate::conversation_view::pix::CLAUDE_BG, border, true)
     } else {
         // `border: 3px double` del boceto: dos rayas de 1 px con 1 px entre ellas.
-        let line = |r| egui::Shape::rect_stroke(r, 0.0, Stroke::new(1.0, border), egui::StrokeKind::Inside);
+        let line = |r| egui::Shape::rect_stroke(r, 0.0, Stroke::new(LINE, border), egui::StrokeKind::Inside);
         egui::Shape::Vec(vec![egui::Shape::rect_filled(rect, 0.0, rgb(look.bg)), line(rect), line(rect.shrink(2.0))])
     };
     ui.painter().set(bg, shape);

@@ -261,13 +261,18 @@ pub mod retro {
     pub const WHY: Color32 = Color32::from_rgb(0xc9, 0x8a, 0x3a);
 }
 
+/// Opacidad de las rayas atenuadas de la barra lateral (separadores sobre `weak`).
+pub const RULE_DIM: f32 = 0.4;
+/// Opacidad de `focus_bg` en la fila abierta o bajo el ratón de la barra lateral.
+pub const HOVER_DIM: f32 = 0.35;
+
 /// Grosor del borde de las cajas de «Píxel» y desplazamiento de su sombra.
 pub const PIXEL_BORDER: f32 = 3.0;
 pub const PIXEL_SHADOW: f32 = 3.0;
 /// Bloque de las barras de vida de «Píxel» (ancho y alto) y hueco entre bloques.
 pub const PIXEL_BLOCK: egui::Vec2 = egui::vec2(9.0, 7.0);
 pub const PIXEL_BLOCK_GAP: f32 = 2.0;
-/// Tamaño de cada punto de la letra de píxeles en los rótulos de la barra.
+/// Tamaño de cada punto de la letra de píxeles en los rótulos (barra, pestañas, chat y módulos).
 pub const PIXEL_PX: f32 = 2.0;
 /// Lado de la baldosa de la trama de puntos de «Píxel».
 const DOT_TILE: usize = 12;
@@ -317,7 +322,7 @@ pub fn paint_scanlines(p: &egui::Painter, r: egui::Rect) {
     let line = egui::Color32::from_rgba_unmultiplied(0x8d, 0xff, 0xb0, 10);
     let mut y = r.top();
     while y < r.bottom() {
-        p.hline(r.x_range(), y, egui::Stroke::new(1.0, line));
+        p.hline(r.x_range(), y, egui::Stroke::new(crate::themes::scale::LINE, line));
         y += SCAN_STEP;
     }
 }

@@ -214,6 +214,8 @@ pub mod scale {
     pub const RADIUS: f32 = 4.0;
     pub const TEXT: f32 = 13.0;
     pub const SMALL: f32 = 11.0;
+    /// Grosor de las rayas finas: bordes, separadores y subrayados.
+    pub const LINE: f32 = 1.0;
     /// Título y cifras grandes del mapa de agentes (`agent_map.rs`). No se usa en otro sitio.
     pub const FIGURE: f32 = 20.0;
 }

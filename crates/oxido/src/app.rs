@@ -16,7 +16,7 @@ use crate::search::{self, Search};
 use crate::sessions::{self, Session};
 use crate::sidebar::{self, Sidebar, SidebarAction};
 use crate::store::Store;
-use crate::themes::{self, scale::{RADIUS, S1, S2, S3, SMALL, TEXT}};
+use crate::themes::{self, scale::{LINE, RADIUS, S1, S2, S3, SMALL, TEXT}};
 use crate::viewer::{Viewer, ViewerAction};
 use stats::Agent;
 use alacritty_terminal::grid::Scroll;
@@ -846,7 +846,7 @@ impl App {
         egui::Area::new(area_id).order(egui::Order::Foreground).fixed_pos(pos).show(ctx, |ui| {
             egui::Frame::NONE
                 .fill(pal.bar_bg)
-                .stroke(Stroke::new(1.0, pal.border))
+                .stroke(Stroke::new(LINE, pal.border))
                 .corner_radius(RADIUS)
                 .inner_margin(egui::Margin::same(S1 as i8))
                 .show(ui, |ui| {
@@ -1878,7 +1878,7 @@ impl App {
                     ui.painter().circle_filled(rect.center(), S2 / 2.0, c);
                     // Sobre el fondo de la pestaña activa el punto apenas se ve (1,02 a 1,16:1): lleva un borde del texto.
                     if i == self.active {
-                        ui.painter().circle_stroke(rect.center(), S2 / 2.0, egui::Stroke::new(1.0, fg));
+                        ui.painter().circle_stroke(rect.center(), S2 / 2.0, egui::Stroke::new(LINE, fg));
                     }
                 }
                 let r = r.response;
@@ -2148,7 +2148,7 @@ impl App {
             .show(ctx, |ui| {
                 egui::Frame::NONE
                     .fill(pal.bar_bg)
-                    .stroke(Stroke::new(1.0, pal.border))
+                    .stroke(Stroke::new(LINE, pal.border))
                     .corner_radius(RADIUS)
                     .inner_margin(egui::Margin::same(S1 as i8))
                     .show(ui, |ui| {
@@ -2262,7 +2262,7 @@ impl App {
             if let Some((_, row, link)) = self.link_hover.as_ref().filter(|h| h.0 == *id) {
                 let x = |col: u16| rect.min.x + col as f32 * cw;
                 let y = rect.min.y + (*row as f32 + 1.0) * ch - 1.0;
-                painter.hline(x(link.first)..=x(link.last + 1), y, Stroke::new(1.0, color(self.config.theme.cursor)));
+                painter.hline(x(link.first)..=x(link.last + 1), y, Stroke::new(LINE, color(self.config.theme.cursor)));
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
             self.pane_frame(ui, outer, area, rects.len() > 1 && *id != focus);
@@ -2279,7 +2279,7 @@ impl App {
         if let Some(veil) = themes::veil(self.config.theme.background, self.config.dim_unfocused).filter(|_| dim) {
             painter.rect_filled(outer, 0.0, veil);
         }
-        let separator = Stroke::new(1.0, self.palette.border);
+        let separator = Stroke::new(LINE, self.palette.border);
         if outer.max.x < area.max.x - 0.5 {
             painter.vline(outer.max.x - 0.5, outer.y_range(), separator);
         }
@@ -2321,7 +2321,7 @@ impl App {
         for (row, cells) in snap.lines.iter().enumerate() {
             for c in cells.iter().filter(|c| c.underline) {
                 let r = cell_rect(row as u16, c.col, if c.wide { 2 } else { 1 });
-                painter.hline(r.x_range(), r.max.y - 1.0, Stroke::new(1.0, color(c.fg)));
+                painter.hline(r.x_range(), r.max.y - 1.0, Stroke::new(LINE, color(c.fg)));
             }
         }
     }
@@ -2338,7 +2338,7 @@ impl App {
             painter.rect_filled(span(s), 0.0, color(self.config.theme.selection_bg));
         }
         if let Some(s) = current {
-            painter.rect_stroke(span(s), 0.0, Stroke::new(1.0, self.palette.wait), StrokeKind::Inside);
+            painter.rect_stroke(span(s), 0.0, Stroke::new(LINE, self.palette.wait), StrokeKind::Inside);
         }
     }
 
@@ -2361,7 +2361,7 @@ impl App {
             .show(ctx, |ui| {
                 egui::Frame::NONE
                     .fill(pal.bar_bg)
-                    .stroke(Stroke::new(1.0, pal.border))
+                    .stroke(Stroke::new(LINE, pal.border))
                     .corner_radius(RADIUS)
                     .inner_margin(egui::Margin::same(S1 as i8))
                     .show(ui, |ui| {
@@ -2414,10 +2414,10 @@ impl App {
         );
         let c = color(self.config.theme.cursor);
         let _ = match shape {
-            _ if !focused => painter.rect_stroke(r, 0.0, Stroke::new(1.0, c), StrokeKind::Inside),
+            _ if !focused => painter.rect_stroke(r, 0.0, Stroke::new(LINE, c), StrokeKind::Inside),
             CursorShape::Beam => painter.rect_filled(Rect::from_min_size(r.min, Vec2::new(2.0, ch)), 0.0, c),
             CursorShape::Underline => painter.rect_filled(Rect::from_min_max(Pos2::new(r.min.x, r.max.y - 2.0), r.max), 0.0, c),
-            CursorShape::HollowBlock => painter.rect_stroke(r, 0.0, Stroke::new(1.0, c), StrokeKind::Inside),
+            CursorShape::HollowBlock => painter.rect_stroke(r, 0.0, Stroke::new(LINE, c), StrokeKind::Inside),
             _ => painter.rect_filled(r, 0.0, c.gamma_multiply(0.55)),
         };
     }
