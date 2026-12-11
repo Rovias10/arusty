@@ -163,6 +163,8 @@ pub struct Look {
     pub mono: bool,
     /// Radio de las esquinas de burbujas y recuadros (0: rectos o escalonados).
     pub radius: f32,
+    /// Lo que falla: el rojo del tema, legible sobre `bg`.
+    pub error: Rgb,
 }
 
 /// El `Look` de `skin` con el tema `theme`. «Clásico» y «Terminal de siempre» salen del tema; «Retro CRT» y
@@ -178,11 +180,11 @@ pub fn look(skin: Skin, theme: &Theme, pal: &Palette) -> Look {
             // Mensajes a todo el ancho sobre el fondo del chat; el del usuario, en un tono cálido (el amarillo del
             // tema mezclado con el texto). `user_bg` es el fondo del chat: la cabecera «TÚ» lleva `ansi[3]`.
             let warm = mix(theme.ansi[3], fg, 0.5);
-            Look { skin, bg, fg, weak: rgb(pal.weak), accent: rgb(pal.claude), user_bg: bg, user_fg: readable(warm, bg), user_right: false, user_prefix: "", mono: true, radius: 0.0 }
+            Look { skin, bg, fg, weak: rgb(pal.weak), accent: rgb(pal.claude), user_bg: bg, user_fg: readable(warm, bg), user_right: false, user_prefix: "", mono: true, radius: 0.0, error: readable(theme.ansi[1], bg) }
         }
         Skin::Terminal => {
             let user_bg = mix(bg, fg, 0.10);
-            Look { skin, bg, fg, weak: rgb(pal.weak), accent: rgb(pal.claude), user_bg, user_fg: readable(fg, user_bg), user_right: false, user_prefix: ">", mono: true, radius: 0.0 }
+            Look { skin, bg, fg, weak: rgb(pal.weak), accent: rgb(pal.claude), user_bg, user_fg: readable(fg, user_bg), user_right: false, user_prefix: ">", mono: true, radius: 0.0, error: readable(theme.ansi[1], bg) }
         }
         Skin::Retro => Look {
             skin,
@@ -196,6 +198,7 @@ pub fn look(skin: Skin, theme: &Theme, pal: &Palette) -> Look {
             user_prefix: ">",
             mono: true,
             radius: 0.0,
+            error: [0xff, 0x6b, 0x6b],
         },
         Skin::Pixel => Look {
             skin,
@@ -209,6 +212,7 @@ pub fn look(skin: Skin, theme: &Theme, pal: &Palette) -> Look {
             user_prefix: "",
             mono: true,
             radius: 0.0,
+            error: [0xff, 0x6b, 0x6b],
         },
     }
 }
@@ -358,6 +362,7 @@ mod tests {
                 assert!(crate::themes::contrast(l.fg, l.bg) >= 4.5, "{name} {skin:?}: texto sobre el fondo");
                 assert!(crate::themes::contrast(l.user_fg, l.user_bg) >= 4.5, "{name} {skin:?}: mensaje del usuario");
                 assert!(crate::themes::contrast(l.weak, l.bg) >= 3.0, "{name} {skin:?}: texto secundario");
+                assert!(crate::themes::contrast(l.error, l.bg) >= 4.5, "{name} {skin:?}: errores");
             }
         }
     }

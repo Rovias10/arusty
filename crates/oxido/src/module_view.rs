@@ -2,7 +2,8 @@
 // TODO(tarea 5): quitar cuando app.rs use el módulo
 #![allow(dead_code)]
 
-use crate::modules::{Block, Module};
+use crate::modules::{Block, Module, State};
+use crate::viewer::rgb;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -107,6 +108,148 @@ impl ModulePane {
     /// Lee ya, sin esperar a `cada`.
     pub fn refresh(&self) {
         self.now.store(true, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    fn with_shared(path: PathBuf, shared: Shared) -> ModulePane {
+        let pane = ModulePane::idle(path);
+        *pane.shared() = shared;
+        pane
+    }
+
+    /// Pinta el panel: cabecera con el nombre y la antigüedad, la línea de error y los bloques. Sin E/S.
+    pub fn ui(&mut self, ui: &mut egui::Ui, look: &crate::skins::Look, chrome: &crate::skins::Chrome, focused: bool) {
+        use crate::themes::scale::{RADIUS, S1, S2};
+        use egui::RichText;
+        let name = self.name();
+        let s = self.shared();
+        let rect = ui.max_rect();
+        ui.painter().rect_filled(rect, 0.0, rgb(look.bg));
+        let border = if focused { look.accent } else { look.weak };
+        ui.painter().rect_stroke(rect.shrink(S1 / 2.0), RADIUS, egui::Stroke::new(1.0, rgb(border)), egui::StrokeKind::Inside);
+        if look.mono {
+            for font in ui.style_mut().text_styles.values_mut() {
+                font.family = egui::FontFamily::Monospace;
+            }
+        }
+        let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink(S2)));
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(&name).color(rgb(look.fg)).strong());
+            let age = match s.read_at {
+                None if s.reading => "leyendo…".to_string(),
+                None => String::new(),
+                Some(t) => format!("hace {} s", t.elapsed().as_secs()),
+            };
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.label(RichText::new(age).color(rgb(look.weak))));
+        });
+        if s.read_at.is_some() {
+            ui.ctx().request_repaint_after(Duration::from_secs(1));
+        }
+        ui.separator();
+        if let Err(e) = &s.module {
+            ui.label(RichText::new(e).color(rgb(look.error)));
+            return;
+        }
+        if let Some(e) = &s.error {
+            ui.label(RichText::new(e).color(rgb(look.error)));
+        }
+        // Con error, los últimos bloques buenos van atenuados.
+        let tone = |c: crate::config::Rgb| if s.error.is_some() { rgb(c).gamma_multiply(0.5) } else { rgb(c) };
+        let state = |st: State, normal: crate::config::Rgb| match st {
+            State::Normal => tone(normal),
+            State::Ok => tone(chrome.run),
+            State::Warn => tone(chrome.wait),
+            State::Error => tone(look.error),
+        };
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(&mut ui, |ui| {
+            let per_row = (ui.available_width() / 160.0).max(1.0) as usize;
+            for row in crate::modules::layout(&s.blocks, per_row) {
+                let w = (ui.available_width() - S2 * (row.len() - 1) as f32) / row.len() as f32;
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = S2;
+                    for i in row {
+                        ui.allocate_ui(egui::vec2(w, 0.0), |ui| {
+                            ui.set_width(w);
+                            ui.vertical(|ui| block_ui(ui, &s.blocks[i], i, look, &tone, &state));
+                        });
+                    }
+                });
+                ui.add_space(S2);
+            }
+        });
+    }
+}
+
+/// Un bloque en el ancho de `ui`. `tone` atenúa un color si hay error y `state` da el color de un estado.
+fn block_ui(
+    ui: &mut egui::Ui,
+    block: &Block,
+    id: usize,
+    look: &crate::skins::Look,
+    tone: &dyn Fn(crate::config::Rgb) -> egui::Color32,
+    state: &dyn Fn(State, crate::config::Rgb) -> egui::Color32,
+) {
+    use crate::themes::scale::{S1, S2, TEXT};
+    use egui::RichText;
+    let title = |ui: &mut egui::Ui, t: &str| {
+        if !t.is_empty() {
+            ui.label(RichText::new(t).color(tone(look.weak)));
+        }
+    };
+    match block {
+        Block::Figure { title: t, value, state: st } => {
+            title(ui, t);
+            ui.label(RichText::new(value).size(TEXT * 2.0).color(state(*st, look.fg)));
+        }
+        Block::Bar { title: t, value, text, state: st } => {
+            title(ui, t);
+            // `[|||||     ] 62 %` con las celdas que caben antes del texto.
+            let font = egui::FontId::monospace(TEXT);
+            let char_w = ui.painter().layout_no_wrap("0".into(), font.clone(), tone(look.fg)).size().x;
+            let text = text.as_deref().map(|t| format!(" {t}")).unwrap_or_default();
+            let cells = ((ui.available_width() / char_w) as usize).saturating_sub(2 + text.chars().count()).max(4);
+            let (full, empty) = crate::sidebar::meter(value * 100.0, cells);
+            let mut job = egui::text::LayoutJob::default();
+            for (part, color) in
+                [("[".into(), tone(look.weak)), ("|".repeat(full), state(*st, look.accent)), (" ".repeat(empty), tone(look.weak)), ("]".into(), tone(look.weak)), (text, tone(look.fg))]
+            {
+                job.append(&part, 0.0, egui::TextFormat::simple(font.clone(), color));
+            }
+            ui.label(job);
+        }
+        Block::Parts { title: t, parts, state: _ } => {
+            title(ui, t);
+            // Franjas seguidas, cada una con su nombre dentro y un color en ciclo.
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), TEXT + S2), egui::Sense::hover());
+            // `look.accent`, `chrome.run` y `chrome.wait`.
+            let colors = [tone(look.accent), state(State::Ok, look.fg), state(State::Warn, look.fg)];
+            let mut x = rect.min.x;
+            for (k, (name, v)) in parts.iter().enumerate() {
+                let stripe = egui::Rect::from_min_max(egui::pos2(x, rect.min.y), egui::pos2((x + rect.width() * v).min(rect.max.x), rect.max.y));
+                x = stripe.max.x;
+                let painter = ui.painter().with_clip_rect(stripe);
+                painter.rect_filled(stripe, 0.0, colors[k % colors.len()]);
+                painter.text(stripe.left_center() + egui::vec2(S1, 0.0), egui::Align2::LEFT_CENTER, name, egui::FontId::monospace(TEXT), tone(look.bg));
+            }
+        }
+        Block::Table { title: t, columns, rows, state: st } => {
+            title(ui, t);
+            egui::Grid::new(("modulo-tabla", id)).spacing(egui::vec2(S2 * 2.0, S1)).show(ui, |ui| {
+                for c in columns {
+                    ui.label(RichText::new(c).monospace().color(tone(look.weak)).strong());
+                }
+                ui.end_row();
+                for row in rows {
+                    for cell in row {
+                        ui.label(RichText::new(cell).monospace().color(state(*st, look.fg)));
+                    }
+                    ui.end_row();
+                }
+            });
+        }
+        Block::Unknown(kind) => {
+            ui.label(RichText::new(format!("bloque desconocido: {kind}")).color(tone(look.weak)));
+        }
     }
 }
 
@@ -258,6 +401,56 @@ mod tests {
         std::fs::write(&path, format!("{texto}confirmr = true\n")).unwrap();
         espera(|| pane.shared().module.as_ref().is_err_and(|e| e.contains("confirmr")), Duration::from_secs(4));
         assert_eq!(pane.shared().blocks.len(), 1);
+    }
+
+    fn textos(shape: &egui::Shape, out: &mut String) {
+        match shape {
+            egui::Shape::Text(t) => {
+                out.push_str(t.galley.text());
+                out.push('\n');
+            }
+            egui::Shape::Vec(v) => v.iter().for_each(|s| textos(s, out)),
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn pinta_sin_errores_con_todos_los_bloques() {
+        let json = r#"{"bloques": [
+          {"tipo": "cifra", "titulo": "En marcha", "valor": "3", "estado": "ok"},
+          {"tipo": "barra", "titulo": "Disco", "valor": 0.62, "texto": "62 %", "estado": "aviso"},
+          {"tipo": "barra", "titulo": "Reparto", "partes": [{"nombre": "A", "valor": 0.9}, {"nombre": "B", "valor": 0.1}]},
+          {"tipo": "tabla", "columnas": ["Nombre", "Estado"], "filas": [["web", "arriba"], ["cola", "parado"]]},
+          {"tipo": "grafico"}
+        ]}"#;
+        let module = parse("leer = [\"true\"]", "modulo", Path::new("/"));
+        let shared = Shared {
+            module,
+            blocks: crate::modules::parse_output(json).unwrap(),
+            error: Some("salió con código 1".into()),
+            read_at: Some(Instant::now()),
+            reading: false,
+        };
+        let mut pane = ModulePane::with_shared(PathBuf::from("/x/modulo.toml"), shared);
+        let theme = crate::config::Theme::default();
+        let pal = crate::themes::palette(&theme);
+        let skin = crate::skins::Skin::Clasico;
+        let (look, chrome) = (crate::skins::look(skin, &theme, &pal), crate::skins::chrome(skin, &theme, &pal));
+        let ctx = egui::Context::default();
+        let mut text = String::new();
+        for _ in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 300.0))),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| pane.ui(ui, &look, &chrome, true));
+            out.textures_delta.clear();
+            text.clear();
+            out.shapes.iter().for_each(|c| textos(&c.shape, &mut text));
+        }
+        for want in ["En marcha", "62 %", "web", "bloque desconocido: grafico", "código 1"] {
+            assert!(text.contains(want), "falta «{want}» en:\n{text}");
+        }
     }
 
     #[test]
