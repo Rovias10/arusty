@@ -144,6 +144,25 @@ pub fn next_mode(mode: &str) -> &'static str {
     MODES.iter().position(|m| *m == mode).map_or(MODES[0], |i| MODES[(i + 1) % MODES.len()])
 }
 
+/// Nombre corto de un modelo para enseñarlo: `claude-sonnet-4-5-20250929` → «Sonnet 4.5», `opus` → «Opus». Quita
+/// `claude-`, `[1m]` y la fecha final, y une las versiones con un punto. Uno desconocido sale tal cual, sin `claude-`.
+pub fn model_label(id: &str) -> String {
+    let id = id.strip_prefix("claude-").unwrap_or(id);
+    let mut parts: Vec<&str> = id.trim_end_matches("[1m]").split('-').collect();
+    let digits = |p: &&str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
+    if parts.len() > 1 && parts.last().is_some_and(|p| p.len() == 8 && digits(p)) {
+        parts.pop();
+    }
+    let family = ["opus", "sonnet", "haiku", "fable"].into_iter().find(|f| parts[0].eq_ignore_ascii_case(f));
+    match family {
+        Some(f) if parts[1..].iter().all(digits) => {
+            let name = f[..1].to_uppercase() + &f[1..];
+            if parts.len() == 1 { name } else { format!("{name} {}", parts[1..].join(".")) }
+        }
+        _ => id.to_string(),
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct ChatState {
     pub session: String,
@@ -341,6 +360,19 @@ mod tests {
     use super::*;
     use crate::conversation::Item;
     use serde_json::json;
+
+    #[test]
+    fn nombre_corto_del_modelo() {
+        assert_eq!(model_label("claude-opus-5-5"), "Opus 5.5");
+        assert_eq!(model_label("claude-sonnet-4-5-20250929"), "Sonnet 4.5");
+        assert_eq!(model_label("claude-haiku-4-5"), "Haiku 4.5");
+        assert_eq!(model_label("opus"), "Opus");
+        assert_eq!(model_label("claude-fable-5-2"), "Fable 5.2");
+        assert_eq!(model_label("claude-opus-5-5[1m]"), "Opus 5.5");
+        assert_eq!(model_label("claude-falso-1"), "falso-1", "desconocido: tal cual, sin claude-");
+        assert_eq!(model_label("default"), "default");
+        assert_eq!(model_label(""), "");
+    }
 
     fn turn_end(error: bool) -> Event {
         Event::TurnEnd { error, reason: if error { "aborted_streaming".into() } else { "completed".into() }, cost_usd: 0.0 }

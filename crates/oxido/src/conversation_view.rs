@@ -1007,7 +1007,7 @@ fn paint_draft(ui: &mut egui::Ui, ctx: &Ctx, text: &str) {
         return;
     }
     if ctx.classic() {
-        classic_head(ui, ctx, "CLAUDE", ctx.look.map_or(ctx.theme.ansi[1], |l| l.accent), 0, ctx.character.0, None);
+        classic_head(ui, ctx, "CLAUDE", ctx.look.map_or(ctx.theme.ansi[1], |l| l.accent), 0, &crate::chat_state::model_label(ctx.character.0), None);
         ui.add(Label::new(RichText::new(text).size(TEXT).color(rgb(ctx.theme.foreground))).wrap());
         ui.add_space(S2);
         return;
@@ -1189,7 +1189,7 @@ fn paint_row(ui: &mut egui::Ui, ctx: &Ctx, i: usize, item: &Item, head: bool, ro
                 None => "AGENTE",
             };
             let fill = ctx.look.map_or(ctx.theme.ansi[1], |l| l.accent);
-            classic_head(ui, ctx, name, fill, *at_ms, ctx.character.0, Some((i, text)));
+            classic_head(ui, ctx, name, fill, *at_ms, &crate::chat_state::model_label(ctx.character.0), Some((i, text)));
             markdown_body(ui, ctx, i, text, row)
         }
         Item::User { text, at_ms } if ctx.bubbles && !ctx.user_style().3 => {

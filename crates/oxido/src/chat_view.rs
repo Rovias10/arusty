@@ -1422,9 +1422,9 @@ impl ChatPane {
                 }
             };
             // Pastillas: modelo (clic: elegir otro), modo (clic o Shift+Tab: el siguiente), cuenta y contexto usado.
-            let model = if self.state.model.is_empty() { "modelo" } else { self.state.model.as_str() };
+            let model = if self.state.model.is_empty() { "modelo".to_string() } else { chat_state::model_label(&self.state.model) };
             let mut chosen = None;
-            ui.menu_button(small(model), |ui| {
+            ui.menu_button(small(&model), |ui| {
                 for m in MODELS {
                     if ui.button(*m).clicked() {
                         chosen = Some(*m);
@@ -1505,7 +1505,7 @@ impl ChatPane {
         if ui.add(Label::new(label).sense(egui::Sense::click()).selectable(false)).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Cambiar el modo de permisos (Shift+Tab)").clicked() {
             self.set_mode(next_mode(&mode));
         }
-        let model = if self.state.model.is_empty() { "--".to_string() } else { self.state.model.trim_start_matches("claude-").replace('-', " ") };
+        let model = if self.state.model.is_empty() { "--".to_string() } else { chat_state::model_label(&self.state.model) };
         let mut chosen = None;
         ui.menu_button(item(format!("MODELO: {model}"), dim), |ui| {
             for m in MODELS {
@@ -1605,7 +1605,7 @@ impl ChatPane {
     /// derecha, la ayuda de `/` y `@` y el botón «ENVIAR» (o «PARAR» con un turno en marcha).
     fn pixel_pills(&mut self, ui: &mut egui::Ui, pal: &Palette, info: &ChatInfo, out: &mut Vec<ChatAction>) {
         use crate::conversation_view::pix;
-        let model = if self.state.model.is_empty() { "MODELO".to_string() } else { self.state.model.trim_start_matches("claude-").replace('-', " ").to_uppercase() };
+        let model = if self.state.model.is_empty() { "MODELO".to_string() } else { chat_state::model_label(&self.state.model).to_uppercase() };
         let r = character_pill(ui, &model, (&self.state.model, ""), pal.weak).on_hover_text("Cambiar el modelo");
         let mut chosen = None;
         let current = self.state.model.clone();

@@ -247,10 +247,10 @@ fn tmux_label(index: usize, title: &str, active: bool) -> String {
 /// Contexto máximo con el que se calcula el porcentaje: 1 M para todos los modelos.
 pub(crate) const CONTEXT_MAX: u64 = 1_000_000;
 
-/// `<modelo> · <modo> · ctx <n>%` de un chat: el modelo sin `claude-` ni `[1m]` y con los guiones como espacios.
+/// `<modelo> · <modo> · ctx <n>%` de un chat, con el nombre corto del modelo (`chat_state::model_label`).
 /// Solo trae las partes que se conocen; `None` si no se conoce ninguna.
 fn chat_summary(model: &str, mode: &str, context: Option<u64>) -> Option<String> {
-    let name = model.strip_prefix("claude-").unwrap_or(model).trim_end_matches("[1m]").replace('-', " ");
+    let name = crate::chat_state::model_label(model);
     let ctx = context.map(|c| format!("ctx {}%", (c * 100 / CONTEXT_MAX).min(100)));
     let parts: Vec<String> = [Some(name), Some(mode.to_string()), ctx].into_iter().flatten().filter(|p| !p.is_empty()).collect();
     (!parts.is_empty()).then(|| parts.join(" · "))
@@ -3302,10 +3302,10 @@ mod tests {
     #[test]
     fn resumen_del_chat() {
         use super::chat_summary;
-        assert_eq!(chat_summary("claude-opus-5-5", "auto", Some(410_000)).as_deref(), Some("opus 5 5 · auto · ctx 41%"));
-        assert_eq!(chat_summary("claude-opus-5-5[1m]", "plan", Some(100_000)).as_deref(), Some("opus 5 5 · plan · ctx 10%"));
-        assert_eq!(chat_summary("sonnet", "", None).as_deref(), Some("sonnet"));
-        assert_eq!(chat_summary("sonnet", "", Some(1_250_000)).as_deref(), Some("sonnet · ctx 100%"), "el porcentaje no pasa de 100");
+        assert_eq!(chat_summary("claude-opus-5-5", "auto", Some(410_000)).as_deref(), Some("Opus 5.5 · auto · ctx 41%"));
+        assert_eq!(chat_summary("claude-opus-5-5[1m]", "plan", Some(100_000)).as_deref(), Some("Opus 5.5 · plan · ctx 10%"));
+        assert_eq!(chat_summary("sonnet", "", None).as_deref(), Some("Sonnet"));
+        assert_eq!(chat_summary("sonnet", "", Some(1_250_000)).as_deref(), Some("Sonnet · ctx 100%"), "el porcentaje no pasa de 100");
         assert_eq!(chat_summary("", "", None), None);
     }
 }

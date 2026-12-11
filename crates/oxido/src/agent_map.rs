@@ -375,7 +375,7 @@ fn card(ui: &mut egui::Ui, r: &Run, color: Color32, theme: &Theme, pal: &Palette
             ui.end_row();
         };
         if !r.model.is_empty() {
-            row("Modelo", r.model.clone());
+            row("Modelo", crate::chat_state::model_label(&r.model));
         }
         row("Duración", format!("{} · {}–{}", duration_text(r.end - r.start), local(r.start), local(r.end)));
         row("Herramientas", r.tools.to_string());
