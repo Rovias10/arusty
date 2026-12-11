@@ -1129,6 +1129,16 @@ impl App {
     }
 
     fn key_to_pane(&mut self, event: &KeyEvent) {
+        // `Esc` en un panel de módulo corta su botón en marcha.
+        if matches!(event.logical_key, Key::Named(NamedKey::Escape))
+            && let Some(id) = self.focused_id()
+            && let Some(m) = self.panes.get_mut(&id).and_then(Pane::module_mut)
+        {
+            if m.escape() {
+                self.redraw();
+            }
+            return;
+        }
         let Some(pane) = self.focused_pane() else { return };
         let Some(term) = pane.term() else { return };
         let app_cursor = term.mode().contains(TermMode::APP_CURSOR);
@@ -2970,9 +2980,11 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Module(id) => {
                 // La pestaña lleva el `nombre` del módulo, que se conoce al leer su fichero.
                 if let Some(p) = self.panes.get_mut(&id)
-                    && let Some(name) = p.module().map(|m| m.name())
+                    && let Some(m) = p.module_mut()
                 {
-                    p.label = name;
+                    // Suelta el botón acabado aunque el panel no esté a la vista.
+                    m.poll();
+                    p.label = m.name();
                 }
                 return self.redraw();
             }

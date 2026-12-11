@@ -1,7 +1,8 @@
 //! Panel de un módulo personal: un hilo ejecuta su `leer` cada `cada` segundos y deja los bloques en `Shared`.
 
-use crate::modules::{Block, Module, State};
+use crate::modules::{Block, FieldKind, Module, State};
 use crate::viewer::rgb;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -67,16 +68,31 @@ pub struct Shared {
     pub reading: bool,
 }
 
+/// Botón pulsado que espera sus campos o la confirmación.
+enum Form {
+    /// Campos del botón de ese índice, con sus valores.
+    Fields(usize, HashMap<String, String>),
+    /// Confirmación: etiqueta, argv y carpeta que se ejecutan tal cual, aunque el `.toml` cambie.
+    Confirm(String, Vec<String>, PathBuf),
+}
+
 pub struct ModulePane {
     path: PathBuf,
     shared: Arc<Mutex<Shared>>,
     stop: Arc<AtomicBool>,
     now: Arc<AtomicBool>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+    /// Salida del último botón de este panel (su argv y su `Run`) o el error al lanzarlo. Se queda hasta el siguiente.
+    output: Option<Result<(Vec<String>, crate::bang::Run), String>>,
+    /// Este panel tiene la reserva del módulo (`modules::claim`).
+    held: bool,
+    form: Option<Form>,
 }
 
 impl ModulePane {
     pub fn new(path: PathBuf, wake: impl Fn() + Send + Sync + Clone + 'static) -> ModulePane {
-        let pane = ModulePane::idle(path);
+        let mut pane = ModulePane::idle(path);
+        pane.wake = Arc::new(wake.clone());
         let (path, shared, stop, now) = (pane.path.clone(), pane.shared.clone(), pane.stop.clone(), pane.now.clone());
         std::thread::Builder::new()
             .name("oxido-modulo".into())
@@ -88,7 +104,16 @@ impl ModulePane {
     /// Panel sin hilo: el estado inicial.
     fn idle(path: PathBuf) -> ModulePane {
         let shared = Shared { module: Err(String::new()), blocks: vec![], error: None, read_at: None, reading: true };
-        ModulePane { path, shared: Arc::new(Mutex::new(shared)), stop: Default::default(), now: Default::default() }
+        ModulePane {
+            path,
+            shared: Arc::new(Mutex::new(shared)),
+            stop: Default::default(),
+            now: Default::default(),
+            wake: Arc::new(|| {}),
+            output: None,
+            held: false,
+            form: None,
+        }
     }
 
     pub fn path(&self) -> &Path {
@@ -105,9 +130,60 @@ impl ModulePane {
     }
 
     /// Lee ya, sin esperar a `cada`.
-    #[allow(dead_code)] // tarea 7
     pub fn refresh(&self) {
         self.now.store(true, Ordering::Relaxed);
+    }
+
+    /// Lanza el botón `button` con esos valores de campo, sin confirmar.
+    pub fn start(&mut self, button: usize, values: &HashMap<String, String>) -> Result<(), String> {
+        let (label, argv, dir) = self.prepare(button, values)?;
+        self.launch(&label, argv, &dir)
+    }
+
+    /// Etiqueta, argv final y carpeta del botón `button` con esos valores.
+    fn prepare(&self, button: usize, values: &HashMap<String, String>) -> Result<(String, Vec<String>, PathBuf), String> {
+        let s = self.shared();
+        let m = s.module.as_ref().map_err(|e| e.clone())?;
+        let b = m.buttons.get(button).ok_or("el botón ya no existe")?;
+        Ok((b.label.clone(), crate::modules::argv(b, values)?, m.dir.clone()))
+    }
+
+    /// Ejecuta `argv` tal cual en `dir` si el módulo no tiene otro botón en marcha.
+    fn launch(&mut self, label: &str, argv: Vec<String>, dir: &Path) -> Result<(), String> {
+        if !crate::modules::claim(&self.path, label) {
+            return Err(format!("«{}» ya está en marcha", crate::modules::running(&self.path).unwrap_or_default()));
+        }
+        let wake = self.wake.clone();
+        match crate::bang::spawn_argv(&argv, dir, move || wake()) {
+            Ok(run) => {
+                (self.held, self.output) = (true, Some(Ok((argv, run))));
+                Ok(())
+            }
+            Err(e) => {
+                crate::modules::release(&self.path);
+                Err(format!("no se pudo lanzar `{}`: {e}", argv[0]))
+            }
+        }
+    }
+
+    /// Si el botón de este panel acabó, suelta la reserva y lee ya. Lo llaman `ui` y `UserEvent::Module`.
+    pub fn poll(&mut self) {
+        if self.held && matches!(&self.output, Some(Ok((_, run))) if run.done()) {
+            self.held = false;
+            crate::modules::release(&self.path);
+            self.refresh();
+        }
+    }
+
+    /// `Esc`: corta el botón en marcha (SIGTERM y, la segunda vez, SIGKILL). `false` si no hay ninguno.
+    pub fn escape(&mut self) -> bool {
+        match &self.output {
+            Some(Ok((_, run))) if self.held && !run.done() => {
+                run.kill();
+                true
+            }
+            _ => false,
+        }
     }
 
     #[cfg(test)]
@@ -150,6 +226,10 @@ impl ModulePane {
             ui.label(RichText::new(e).color(rgb(look.error)));
             return;
         }
+        drop(s);
+        let max_out = rect.height() / 3.0;
+        egui::Panel::bottom("modulo-botones").frame(egui::Frame::NONE).show(&mut ui, |ui| self.buttons_ui(ui, look, chrome, max_out));
+        let s = self.shared();
         if let Some(e) = &s.error {
             ui.label(RichText::new(e).color(rgb(look.error)));
         }
@@ -177,6 +257,171 @@ impl ModulePane {
                 ui.add_space(S2);
             }
         });
+    }
+
+    /// Campos del botón pulsado, fila de botones, salida del último y ventana de confirmación. `max_out`: alto
+    /// máximo de la salida.
+    fn buttons_ui(&mut self, ui: &mut egui::Ui, look: &crate::skins::Look, chrome: &crate::skins::Chrome, max_out: f32) {
+        use crate::conversation_view::{Mark, tool_mark};
+        use crate::themes::scale::{S1, S2};
+        use egui::RichText;
+        self.poll();
+        let buttons = match &self.shared().module {
+            Ok(m) => m.buttons.clone(),
+            Err(_) => return,
+        };
+        if buttons.is_empty() {
+            return;
+        }
+        let busy = crate::modules::running(&self.path);
+        enum Next {
+            Open(usize),
+            Go(usize, HashMap<String, String>),
+            Close,
+        }
+        let mut next = None;
+        ui.separator();
+        // Campos del botón pulsado, sobre la fila de botones.
+        if let Some(Form::Fields(i, values)) = &mut self.form
+            && let Some(b) = buttons.get(*i)
+        {
+            egui::Grid::new("campos").num_columns(2).spacing(egui::vec2(S2, S1)).show(ui, |ui| {
+                for f in &b.fields {
+                    ui.label(RichText::new(&f.label).color(rgb(look.weak)));
+                    let v = values.entry(f.id.clone()).or_default();
+                    match &f.kind {
+                        FieldKind::Text => {
+                            ui.text_edit_singleline(v);
+                        }
+                        FieldKind::List(opts) => {
+                            egui::ComboBox::from_id_salt(("campo", &f.id)).selected_text(v.as_str()).show_ui(ui, |ui| {
+                                for o in opts {
+                                    ui.selectable_value(v, o.clone(), o);
+                                }
+                            });
+                        }
+                    }
+                    ui.end_row();
+                }
+            });
+            let built = crate::modules::argv(b, values);
+            ui.horizontal(|ui| {
+                if ui.add_enabled(built.is_ok() && busy.is_none(), egui::Button::new("Ejecutar")).clicked() {
+                    next = Some(Next::Go(*i, values.clone()));
+                }
+                if ui.button("Cancelar").clicked() {
+                    next = Some(Next::Close);
+                }
+                if let Err(e) = &built {
+                    ui.label(RichText::new(e).color(rgb(look.error)));
+                }
+            });
+            ui.add_space(S1);
+        }
+        let held = self.held;
+        ui.horizontal_wrapped(|ui| {
+            for (i, b) in buttons.iter().enumerate() {
+                if ui.add_enabled(busy.is_none(), egui::Button::new(&b.label)).clicked() {
+                    next = Some(if b.fields.is_empty() { Next::Go(i, HashMap::new()) } else { Next::Open(i) });
+                }
+            }
+            if let Some(label) = &busy
+                && !held
+            {
+                ui.label(RichText::new(format!("{label} corre en otro panel")).color(rgb(look.weak)));
+            }
+        });
+        match next {
+            Some(Next::Open(i)) => {
+                // Cada campo empieza con su `defecto`; una lista sin un `defecto` válido, con su primera opción.
+                let values = buttons[i]
+                    .fields
+                    .iter()
+                    .map(|f| {
+                        let v = match &f.kind {
+                            FieldKind::List(opts) if !opts.contains(&f.default) => opts[0].clone(),
+                            _ => f.default.clone(),
+                        };
+                        (f.id.clone(), v)
+                    })
+                    .collect();
+                self.form = Some(Form::Fields(i, values));
+            }
+            Some(Next::Go(i, values)) => {
+                self.form = None;
+                let result = if buttons[i].confirm {
+                    self.prepare(i, &values).map(|(label, argv, dir)| self.form = Some(Form::Confirm(label, argv, dir)))
+                } else {
+                    self.start(i, &values)
+                };
+                if let Err(e) = result {
+                    self.output = Some(Err(e));
+                }
+            }
+            Some(Next::Close) => self.form = None,
+            None => {}
+        }
+        // Confirmación con el argv final, un elemento por línea.
+        if let Some(Form::Confirm(label, argv, _)) = &self.form {
+            let mut answer = None;
+            let modal = egui::Modal::new(ui.scope_id().with("confirmar")).show(ui.ctx(), |ui| {
+                ui.label(RichText::new(label).strong());
+                ui.add_space(S1);
+                for a in argv {
+                    ui.label(RichText::new(a).monospace());
+                }
+                ui.add_space(S2);
+                ui.horizontal(|ui| {
+                    if ui.button("Ejecutar").clicked() {
+                        answer = Some(true);
+                    }
+                    if ui.button("Cancelar").clicked() {
+                        answer = Some(false);
+                    }
+                });
+            });
+            if modal.should_close() && answer.is_none() {
+                answer = Some(false);
+            }
+            if let Some(yes) = answer
+                && let Some(Form::Confirm(label, argv, dir)) = self.form.take()
+                && yes
+                && let Err(e) = self.launch(&label, argv, &dir)
+            {
+                self.output = Some(Err(e));
+            }
+        }
+        // Salida del último botón: argv, marca y stdout y stderr.
+        match &self.output {
+            None => {}
+            Some(Err(e)) => {
+                ui.label(RichText::new(e).color(rgb(look.error)));
+            }
+            Some(Ok((argv, run))) => {
+                let s = run.state.lock().unwrap_or_else(|e| e.into_inner());
+                let (mark, color, code) = match s.code {
+                    None => (Mark::Pending, look.weak, String::new()),
+                    Some(0) => (Mark::Ok, chrome.run, String::new()),
+                    Some(c) => (Mark::Err, look.error, format!(" {c}")),
+                };
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("$ {}", argv.join(" "))).monospace().color(rgb(look.fg)));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if s.code.is_none() {
+                            ui.label(RichText::new("Esc").color(rgb(look.weak)));
+                        }
+                        ui.label(RichText::new(format!("{}{code}", tool_mark(mark))).monospace().color(rgb(color)));
+                    });
+                });
+                egui::ScrollArea::vertical().max_height(max_out).stick_to_bottom(true).auto_shrink([false, true]).show(ui, |ui| {
+                    for (text, color) in [(&s.out, look.fg), (&s.err, look.weak)] {
+                        if !text.is_empty() {
+                            ui.label(RichText::new(text.trim_end()).monospace().color(rgb(color)));
+                        }
+                    }
+                });
+            }
+        }
     }
 }
 
@@ -256,6 +501,11 @@ fn block_ui(
 impl Drop for ModulePane {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        // Primero se corta el botón (`Run::drop`) y después se suelta la reserva.
+        drop(self.output.take());
+        if self.held {
+            crate::modules::release(&self.path);
+        }
     }
 }
 
@@ -332,11 +582,12 @@ fn run(path: &Path, shared: &Mutex<Shared>, stop: &AtomicBool, now: &AtomicBool,
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::modules::parse;
+    use crate::modules::{parse, running};
+    use std::collections::HashMap;
     use std::path::{Path, PathBuf};
     use std::time::{Duration, Instant};
 
-    fn espera(cond: impl Fn() -> bool, plazo: Duration) {
+    fn espera(mut cond: impl FnMut() -> bool, plazo: Duration) {
         let t = Instant::now();
         while !cond() {
             assert!(t.elapsed() < plazo, "no se cumplió en {plazo:?}");
@@ -432,6 +683,14 @@ mod tests {
             reading: false,
         };
         let mut pane = ModulePane::with_shared(PathBuf::from("/x/modulo.toml"), shared);
+        let text = pinta(&mut pane);
+        for want in ["En marcha", "62 %", "web", "bloque desconocido: grafico", "código 1"] {
+            assert!(text.contains(want), "falta «{want}» en:\n{text}");
+        }
+    }
+
+    /// Los textos del panel tras dos frames de 400 × 300.
+    fn pinta(pane: &mut ModulePane) -> String {
         let theme = crate::config::Theme::default();
         let pal = crate::themes::palette(&theme);
         let skin = crate::skins::Skin::Clasico;
@@ -448,9 +707,101 @@ mod tests {
             text.clear();
             out.shapes.iter().for_each(|c| textos(&c.shape, &mut text));
         }
-        for want in ["En marcha", "62 %", "web", "bloque desconocido: grafico", "código 1"] {
+        text
+    }
+
+    #[test]
+    fn pinta_la_salida_del_boton() {
+        let mut pane = ModulePane::new(con_boton(&carpeta("pinta"), r#"["sh", "-c", "echo hecho; exit 2"]"#), || {});
+        espera(|| pane.shared().module.is_ok(), Duration::from_secs(3));
+        pane.start(0, &HashMap::new()).unwrap();
+        espera(|| acabado(&mut pane), Duration::from_secs(3));
+        let text = pinta(&mut pane);
+        for want in ["B\n", "$ sh -c echo hecho; exit 2", "[FAIL] 2", "hecho"] {
             assert!(text.contains(want), "falta «{want}» en:\n{text}");
         }
+    }
+
+    /// Módulo de un botón con `comando` = `argv` (en TOML) y `carpeta` = `dir`, sin `leer`.
+    fn con_boton(dir: &Path, argv: &str) -> PathBuf {
+        let path = dir.join("modulo.toml");
+        std::fs::write(&path, format!("carpeta = \"{}\"\n[[boton]]\netiqueta = \"B\"\ncomando = {argv}\n", dir.display())).unwrap();
+        path
+    }
+
+    fn salida_de(pane: &ModulePane) -> String {
+        match &pane.output {
+            Some(Ok((_, run))) => run.state.lock().unwrap().out.clone(),
+            _ => String::new(),
+        }
+    }
+
+    fn codigo(pane: &ModulePane) -> Option<i32> {
+        match &pane.output {
+            Some(Ok((_, run))) => run.state.lock().unwrap().code,
+            _ => None,
+        }
+    }
+
+    /// El botón acabó y el panel soltó la reserva.
+    fn acabado(pane: &mut ModulePane) -> bool {
+        pane.poll();
+        codigo(pane).is_some() && !pane.held
+    }
+
+    #[test]
+    fn boton_ejecuta_y_relee() {
+        let dir = carpeta("boton");
+        let cuenta = dir.join("cuenta");
+        let path = dir.join("modulo.toml");
+        let leer = format!("echo x >> {}; {UN_BLOQUE}", cuenta.display()).replace('\\', "\\\\").replace('"', "\\\"");
+        std::fs::write(
+            &path,
+            format!("cada = 60\nleer = [\"sh\", \"-c\", \"{leer}\"]\n[[boton]]\netiqueta = \"B\"\ncomando = [\"sh\", \"-c\", \"echo hecho\"]\n"),
+        )
+        .unwrap();
+        let lecturas = || std::fs::read_to_string(&cuenta).map_or(0, |t| t.lines().count());
+        let mut pane = ModulePane::new(path, || {});
+        espera(|| lecturas() >= 1 && pane.shared().module.is_ok(), Duration::from_secs(3));
+        pane.start(0, &HashMap::new()).unwrap();
+        espera(|| salida_de(&pane).contains("hecho") && acabado(&mut pane), Duration::from_secs(3));
+        espera(|| lecturas() >= 2, Duration::from_secs(3));
+    }
+
+    #[test]
+    fn esc_corta_el_boton() {
+        let mut pane = ModulePane::new(con_boton(&carpeta("esc"), r#"["sleep", "30"]"#), || {});
+        espera(|| pane.shared().module.is_ok(), Duration::from_secs(3));
+        pane.start(0, &HashMap::new()).unwrap();
+        assert!(pane.escape());
+        espera(|| codigo(&pane) == Some(-1), Duration::from_secs(3));
+        pane.poll();
+        assert!(running(pane.path()).is_none());
+    }
+
+    #[test]
+    fn un_boton_a_la_vez_entre_paneles() {
+        let path = con_boton(&carpeta("dos"), r#"["sleep", "30"]"#);
+        let (mut primero, mut segundo) = (ModulePane::new(path.clone(), || {}), ModulePane::new(path, || {}));
+        espera(|| primero.shared().module.is_ok() && segundo.shared().module.is_ok(), Duration::from_secs(3));
+        primero.start(0, &HashMap::new()).unwrap();
+        assert!(segundo.start(0, &HashMap::new()).is_err());
+        // Soltar `primero` mata su `sleep`.
+    }
+
+    #[test]
+    fn cerrar_el_panel_libera_el_boton() {
+        let dir = carpeta("cerrar");
+        let path = con_boton(&dir, r#"["sh", "-c", "echo $$ > pid; sleep 30"]"#);
+        let mut pane = ModulePane::new(path.clone(), || {});
+        espera(|| pane.shared().module.is_ok(), Duration::from_secs(3));
+        pane.start(0, &HashMap::new()).unwrap();
+        let fichero = dir.join("pid");
+        espera(|| std::fs::read_to_string(&fichero).is_ok_and(|t| t.ends_with('\n')), Duration::from_secs(3));
+        let pid = std::fs::read_to_string(&fichero).unwrap().trim().to_string();
+        drop(pane);
+        assert!(running(&path).is_none());
+        espera(|| !Path::new(&format!("/proc/{pid}")).exists(), Duration::from_secs(4));
     }
 
     #[test]

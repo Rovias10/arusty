@@ -265,7 +265,6 @@ pub fn layout(blocks: &[Block], per_row: usize) -> Vec<Vec<usize>> {
 
 /// Argv final de un botón: cambia `{id}` por el valor del campo `id` (solo de campos declarados; otras llaves quedan
 /// igual). Cada valor entra entero en su elemento, sin shell. Un valor no se vuelve a sustituir.
-#[allow(dead_code)] // tarea 7
 pub fn argv(button: &Button, values: &HashMap<String, String>) -> Result<Vec<String>, String> {
     for f in &button.fields {
         let v = values.get(&f.id).ok_or_else(|| format!("falta el valor de «{}»", f.label))?;
@@ -312,7 +311,6 @@ fn running_map() -> std::sync::MutexGuard<'static, HashMap<PathBuf, String>> {
 }
 
 /// Reserva el botón del módulo; false si ya tiene uno en marcha.
-#[allow(dead_code)] // tarea 7
 pub fn claim(path: &Path, label: &str) -> bool {
     let mut m = running_map();
     if m.contains_key(path) {
@@ -322,13 +320,11 @@ pub fn claim(path: &Path, label: &str) -> bool {
     true
 }
 
-#[allow(dead_code)] // tarea 7
 pub fn release(path: &Path) {
     running_map().remove(path);
 }
 
 /// Etiqueta del botón en marcha de ese módulo.
-#[allow(dead_code)] // tarea 7
 pub fn running(path: &Path) -> Option<String> {
     running_map().get(path).cloned()
 }
