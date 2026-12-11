@@ -352,12 +352,13 @@ fn pixel_pill_w(text: &str) -> f32 {
 /// de píxeles no tiene 📋), o una ✓ tras copiar.
 fn pixel_copy(ui: &mut egui::Ui, copied: bool, fg: egui::Color32) -> egui::Response {
     use crate::conversation_view::pix;
-    let s = 2.0;
-    let size = vec2(crate::pixel_font::width("?", s) + S2 * 2.0, 8.0 * s + S2);
+    let s = crate::skins::PIXEL_PX;
+    // Del tamaño de la pastilla «?».
+    let size = vec2(pixel_pill_w("?"), crate::pixel_font::height(s) + S2);
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
     let p = ui.painter();
-    p.rect_filled(rect, 0.0, if resp.hovered() { pix::TOOL_BG.gamma_multiply(1.3) } else { pix::TOOL_BG });
-    p.rect_stroke(rect, 0.0, Stroke::new(2.0, pix::TOOL_BORDER), egui::StrokeKind::Inside);
+    p.rect_filled(rect, 0.0, if resp.hovered() { pix::TOOL_BG.gamma_multiply(PILL_HOVER) } else { pix::TOOL_BG });
+    p.rect_stroke(rect, 0.0, Stroke::new(PILL_BORDER, pix::TOOL_BORDER), egui::StrokeKind::Inside);
     // Bloques de `s` px en una rejilla de 5×7, como las letras.
     let rows: [&str; 7] = if copied {
         ["     ", "    #", "   # ", "#  # ", " ##  ", "  #  ", "     "]
@@ -1659,6 +1660,8 @@ impl ChatPane {
         let mut left = rect.left();
         // Las teclas que ahora no hacen nada (enviar sin texto, parar sin turno, `/` con texto) no llevan la mano.
         let active = [!self.input.trim().is_empty() || !self.attachments.is_empty(), self.state.busy && self.engine.is_some(), true, true, self.input.is_empty(), true, true];
+        // Si la tecla «Copiar» no cabe, la lista sale en la esquina del panel, no sobre un botón que ya no está.
+        self.copy_button = egui::Rect::NOTHING;
         for k in shown {
             let (key, label) = &keys[k];
             let cell = egui::Rect::from_min_size(egui::pos2(left, rect.top()), vec2(needed[k] * unit, rect.height()));
@@ -1759,8 +1762,9 @@ impl ChatPane {
         }
         let busy = self.state.busy;
         let (text, fill) = if busy { ("PARAR", pix::RED) } else { ("ENVIAR", pix::GREEN) };
-        // Si «ENVIAR» y «?» no caben a la derecha de las pastillas, bajan a otra línea en vez de taparlas.
-        if ui.available_size_before_wrap().x < pixel_pill_w(text) + pixel_pill_w("?") + S2 * 2.0 {
+        // Si «ENVIAR», «?» y «Copiar» (del ancho de «?») no caben a la derecha de las pastillas, bajan a otra línea en
+        // vez de taparlas.
+        if ui.available_size_before_wrap().x < pixel_pill_w(text) + pixel_pill_w("?") * 2.0 + S2 * 3.0 {
             ui.end_row();
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

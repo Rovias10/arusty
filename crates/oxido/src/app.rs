@@ -850,8 +850,9 @@ impl App {
         let area_id = egui::Id::unique("copiar-rapido");
         let button = qc.pane.and_then(|id| self.panes.get(&id)?.chat()).map_or(Rect::NOTHING, |c| c.copy_button);
         let pane = qc.pane.and_then(|id| self.pane_rects.iter().find(|(p, _)| *p == id)).map_or(self.term_area, |(_, r)| *r);
+        // Encima del botón, con su borde derecho alineado con el del botón.
         let (pos, pivot) = if button.is_positive() {
-            (button.left_top(), egui::Align2::LEFT_BOTTOM)
+            (button.right_top(), egui::Align2::RIGHT_BOTTOM)
         } else {
             (pane.right_top() + Vec2::new(-S3, S3), egui::Align2::RIGHT_TOP)
         };
@@ -873,7 +874,8 @@ impl App {
                 .corner_radius(RADIUS)
                 .inner_margin(egui::Margin::same(S1 as i8))
                 .show(ui, |ui| {
-                    ui.set_min_width(QUICK_COPY_W);
+                    // Ancho fijo: las filas ocupan `available_width`, y sin tope la lista crecía hasta el borde.
+                    ui.set_width(QUICK_COPY_W);
                     match &items {
                         None => {
                             ui.weak("Leyendo…");
@@ -3305,12 +3307,12 @@ impl ApplicationHandler<UserEvent> for App {
     }
 }
 
-/// Campos de texto de las superposiciones sobre los paneles: la barra de búsqueda y la paleta.
-/// Ancho mínimo de la lista de «Copiar rápido».
-const QUICK_COPY_W: f32 = 220.0;
+/// Ancho de la lista de «Copiar rápido».
+const QUICK_COPY_W: f32 = S2 * 40.0;
 /// Tiempo que el botón de «Copiar rápido» dice «Copiado» tras copiar.
 const COPIED_FOR: Duration = Duration::from_millis(1500);
 
+/// Campos de texto de las superposiciones sobre los paneles: la barra de búsqueda y la paleta.
 fn overlay_ids() -> Vec<egui::Id> {
     vec![search::focus_id(), palette_id()]
 }
