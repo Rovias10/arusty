@@ -76,6 +76,28 @@ pub struct Chrome {
     pub header_h: f32,
 }
 
+/// Colores de egui con la skin. En «Clásico», como htop: el botón, la entrada de menú o la pestaña bajo el ratón va en
+/// el color de foco de la skin (`focus_bg`, `focus_fg`), sin borde ni esquinas.
+pub fn visuals(skin: Skin, theme: &Theme) -> egui::Visuals {
+    let mut v = crate::themes::visuals(theme);
+    if skin == Skin::Clasico {
+        let c = chrome(skin, theme, &crate::themes::palette(theme));
+        for w in [&mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] {
+            w.weak_bg_fill = rgb(c.focus_bg);
+            w.bg_fill = rgb(c.focus_bg);
+            w.fg_stroke.color = rgb(c.focus_fg);
+            w.bg_stroke = egui::Stroke::NONE;
+            w.expansion = 0.0;
+        }
+        for w in [&mut v.widgets.noninteractive, &mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] {
+            w.corner_radius = egui::CornerRadius::ZERO;
+        }
+        v.menu_corner_radius = egui::CornerRadius::ZERO;
+        v.window_corner_radius = egui::CornerRadius::ZERO;
+    }
+    v
+}
+
 /// El `Chrome` de `skin` con el tema `theme`. «Clásico» y «Terminal de siempre» salen del tema; «Retro CRT» y
 /// «Píxel» llevan los colores de sus bocetos.
 pub fn chrome(skin: Skin, theme: &Theme, _pal: &Palette) -> Chrome {

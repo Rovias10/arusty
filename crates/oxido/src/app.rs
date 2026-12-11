@@ -509,7 +509,7 @@ impl App {
             t.set_theme(&self.config.theme);
         }
         if let Some(g) = &self.gfx {
-            g.egui.set_visuals(themes::visuals(&self.config.theme));
+            g.egui.set_visuals(crate::skins::visuals(self.chat_skin, &self.config.theme));
         }
         self.palette = themes::palette(&self.config.theme);
         self.save_setting("theme", &self.config.theme_name.clone());
@@ -556,6 +556,7 @@ impl App {
             for skin in crate::skins::ALL {
                 if ui.selectable_label(self.chat_skin == skin, skin.label()).clicked() {
                     self.chat_skin = skin;
+                    ui.ctx().set_visuals(crate::skins::visuals(skin, &self.config.theme));
                     self.save_setting("chat_skin", skin.key());
                 }
             }
@@ -1780,7 +1781,8 @@ impl App {
         let terminal = chrome.skin == crate::skins::Skin::Terminal;
         let retro = chrome.skin == crate::skins::Skin::Retro;
         let pixel = chrome.skin == crate::skins::Skin::Pixel;
-        let classic = chrome.skin == crate::skins::Skin::Clasico || terminal || retro;
+        let htop = chrome.skin == crate::skins::Skin::Clasico;
+        let classic = htop || terminal || retro;
         let (band_bg, band_fg) = (color(chrome.band_bg), color(chrome.band_fg));
         // Texto de la barra: en «Retro» la franja es el color del vídeo inverso, no el de la barra.
         let bar_fg = if retro || pixel { color(chrome.fg) } else { band_fg };
@@ -1800,7 +1802,9 @@ impl App {
                 let v = ui.visuals_mut();
                 v.override_text_color = Some(bar_fg);
                 // Sin botones rellenos: «Apariencia» es texto sobre la franja, con el mismo relleno en todos los estados.
-                for w in [&mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] {
+                // «Clásico» deja el relleno de `skins::visuals` bajo el ratón, como htop.
+                let states = if htop { 1 } else { 4 };
+                for w in [&mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open].into_iter().take(states) {
                     w.weak_bg_fill = Color32::TRANSPARENT;
                     w.bg_fill = Color32::TRANSPARENT;
                     w.bg_stroke = Stroke::NONE;
@@ -1811,6 +1815,8 @@ impl App {
                 let b = egui::Button::new(text);
                 if pixel {
                     b.fill(pix::TOOL_BG).stroke(Stroke::new(PIXEL_BORDER, pix::TOOL_BORDER)).corner_radius(0.0)
+                } else if htop {
+                    b.stroke(Stroke::NONE).corner_radius(0.0)
                 } else {
                     b.fill(Color32::TRANSPARENT).stroke(Stroke::NONE).corner_radius(0.0)
                 }
@@ -1855,7 +1861,9 @@ impl App {
                     let label = if retro { label.to_uppercase() } else { label };
                     let text = egui::RichText::new(label).monospace().size(TEXT).color(fg);
                     let button = egui::Button::new((egui::Atom::custom(dot_id, egui::vec2(S2, S2)), text)).sense(egui::Sense::click_and_drag());
-                    let button = button.fill(bg).stroke(Stroke::NONE).corner_radius(0.0);
+                    // En «Clásico», la pestaña inactiva lleva el relleno de `skins::visuals` bajo el ratón.
+                    let button = if htop && !active { button } else { button.fill(bg) };
+                    let button = button.stroke(Stroke::NONE).corner_radius(0.0);
                     (button.atom_ui(ui), fg)
                 };
                 // Punto de estado de todos los paneles de la pestaña, dentro de ella a la izquierda del texto.
@@ -2791,7 +2799,7 @@ impl App {
         surface.configure(&device, &surface_config);
 
         let egui = egui::Context::default();
-        egui.set_visuals(themes::visuals(&self.config.theme));
+        egui.set_visuals(crate::skins::visuals(self.chat_skin, &self.config.theme));
         egui.all_styles_mut(themes::apply_scale);
         // `Ctrl+=` y `Ctrl+-` son de la letra de la consola; el zoom de egui solo lo cambia el menú «Apariencia».
         egui.options_mut(|o| o.zoom_with_keyboard = false);
