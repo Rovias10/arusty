@@ -4,9 +4,10 @@
 # No escribe en ~/.claude, ~/.codex ni ~/.local/share/oxido: Óxido usa los XDG_* de probar.sh y el chat el fixture
 # de CLAUDE_CONFIG_DIR. Pero la barra lateral de la instancia aislada sí lista las sesiones reales de ~/.claude.
 # El chat habla con scripts/claude-falso.sh.
-# Uso: [ETIQUETA=x] [MS=6000] [ENVIAR=texto] scripts/skins.sh [skin…]   (sin argumentos: las de `skins::ALL`)
+# Uso: [ETIQUETA=x] [MS=6000] [ENVIAR=texto] [MODULO=ruta.toml] scripts/skins.sh [skin…]   (sin argumentos: las de `skins::ALL`)
 # Deja las capturas en /tmp/claude-1000/skins/<AAAA-MM-DD-HHMMSS>[-ETIQUETA]/<skin>.png.
 # ENVIAR (por defecto «hola») se envía al chat al abrirlo; ENVIAR= no envía nada y deja solo el historial.
+# MODULO abre ese módulo (OXIDO_MODULO) en vez del chat.
 # La última línea que imprime es esa carpeta. Sale con 1 si falta alguna captura.
 set -u
 command -v sqlite3 >/dev/null || { echo "falta sqlite3" >&2; exit 1; }
@@ -44,8 +45,9 @@ iso() { date -u -d "$1 minutes ago" +%FT%TZ; }
 } >"$dir/g-corre.jsonl"
 
 ENVIAR=${ENVIAR-hola}
-ENVIO=()
-[ -n "$ENVIAR" ] && ENVIO=("OXIDO_CHAT_ENVIAR=$ENVIAR")
+ABRIR=(OXIDO_CHAT=g-corre)
+[ -n "$ENVIAR" ] && ABRIR+=("OXIDO_CHAT_ENVIAR=$ENVIAR")
+[ -n "${MODULO:-}" ] && ABRIR=("OXIDO_MODULO=$(realpath "$MODULO")")
 FALTAN=0
 for skin in "${SKINS[@]}"; do
   echo "== $skin"
@@ -53,7 +55,7 @@ for skin in "${SKINS[@]}"; do
   sqlite3 "$DB" "CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT); INSERT OR REPLACE INTO settings VALUES ('chat_skin', '$skin')"
   rm -f "$RT/oxido.sock"
   env CLAUDE_CONFIG_DIR="$FIX/claude" CODEX_HOME="$FIX/codex" PATH=/usr/bin:/bin \
-    OXIDO_CLAUDE="$ROOT/scripts/claude-falso.sh" OXIDO_CHAT=g-corre "${ENVIO[@]}" \
+    OXIDO_CLAUDE="$ROOT/scripts/claude-falso.sh" "${ABRIR[@]}" \
     OXIDO_SCREENSHOT="$ppm:${MS:-6000}" scripts/probar.sh -e sh -c 'sleep 600' >/dev/null &
   PID=$!
   wait "$PID" 2>/dev/null

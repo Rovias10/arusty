@@ -1479,7 +1479,7 @@ pub fn retro_tag(status: &Status) -> &'static str {
 
 /// Colores de los widgets de la barra de «Retro» y de «Píxel» sobre su fondo fijo, sea cual sea el tema: texto de
 /// `fg`, campos y botones sobre `focus_bg`. Sin esto, un tema claro pone texto oscuro sobre el fondo casi negro.
-fn fixed_visuals(v: &mut egui::Visuals, c: &Chrome) {
+pub(crate) fn fixed_visuals(v: &mut egui::Visuals, c: &Chrome) {
     let (fg, weak, field) = (rgb(c.fg), rgb(c.weak), rgb(c.focus_bg));
     v.weak_text_color = Some(weak);
     v.extreme_bg_color = field;

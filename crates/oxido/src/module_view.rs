@@ -1,6 +1,7 @@
 //! Panel de un módulo personal: un hilo ejecuta su `leer` cada `cada` segundos y deja los bloques en `Shared`.
 
 use crate::modules::{Block, FieldKind, Module, State};
+use crate::skins::{Look, Skin};
 use crate::viewer::rgb;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -195,28 +196,35 @@ impl ModulePane {
 
     /// Pinta el panel: cabecera con el nombre y la antigüedad, la línea de error y los bloques. Sin E/S.
     pub fn ui(&mut self, ui: &mut egui::Ui, look: &crate::skins::Look, chrome: &crate::skins::Chrome, focused: bool) {
-        use crate::themes::scale::{RADIUS, S1, S2};
+        use crate::themes::scale::{S1, S2};
         use egui::RichText;
         let name = self.name();
         let s = self.shared();
         let rect = ui.max_rect();
         ui.painter().rect_filled(rect, 0.0, rgb(look.bg));
-        let border = if focused { look.accent } else { look.weak };
-        ui.painter().rect_stroke(rect.shrink(S1 / 2.0), RADIUS, egui::Stroke::new(1.0, rgb(border)), egui::StrokeKind::Inside);
-        if look.mono {
-            for font in ui.style_mut().text_styles.values_mut() {
-                font.family = egui::FontFamily::Monospace;
-            }
+        match look.skin {
+            Skin::Retro => crate::skins::paint_scanlines(ui.painter(), rect),
+            Skin::Pixel => crate::skins::paint_dots(ui.ctx(), ui.painter(), rect),
+            _ => {}
         }
+        let border = if focused { look.accent } else { look.weak };
+        let width = if look.skin == Skin::Pixel { crate::skins::PIXEL_BORDER } else { 1.0 };
+        ui.painter().rect_stroke(rect.shrink(S1 / 2.0), look.radius, egui::Stroke::new(width, rgb(border)), egui::StrokeKind::Inside);
+        style(ui, look, chrome);
         let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink(S2)));
         ui.horizontal(|ui| {
-            ui.label(RichText::new(&name).color(rgb(look.fg)).strong());
+            let color = if look.skin == Skin::Retro { look.accent } else { look.fg };
+            if look.skin == Skin::Pixel {
+                title_ui(ui, look, &name, rgb(color));
+            } else {
+                ui.label(RichText::new(caption(look, &name)).color(rgb(color)).strong());
+            }
             let age = match s.read_at {
                 None if s.reading => "leyendo…".to_string(),
                 None => String::new(),
                 Some(t) => format!("hace {} s", t.elapsed().as_secs()),
             };
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.label(RichText::new(age).color(rgb(look.weak))));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.label(RichText::new(caption(look, &age)).color(rgb(look.weak))));
         });
         if s.read_at.is_some() {
             ui.ctx().request_repaint_after(Duration::from_secs(1));
@@ -287,7 +295,7 @@ impl ModulePane {
         {
             egui::Grid::new("campos").num_columns(2).spacing(egui::vec2(S2, S1)).show(ui, |ui| {
                 for f in &b.fields {
-                    ui.label(RichText::new(&f.label).color(rgb(look.weak)));
+                    ui.label(RichText::new(caption(look, &f.label)).color(rgb(look.weak)));
                     let v = values.entry(f.id.clone()).or_default();
                     match &f.kind {
                         FieldKind::Text => {
@@ -306,10 +314,10 @@ impl ModulePane {
             });
             let built = crate::modules::argv(b, values);
             ui.horizontal(|ui| {
-                if ui.add_enabled(built.is_ok() && busy.is_none(), egui::Button::new("Ejecutar")).clicked() {
+                if button(ui, look, "Ejecutar", built.is_ok() && busy.is_none()).clicked() {
                     next = Some(Next::Go(*i, values.clone()));
                 }
-                if ui.button("Cancelar").clicked() {
+                if button(ui, look, "Cancelar", true).clicked() {
                     next = Some(Next::Close);
                 }
                 if let Err(e) = &built {
@@ -321,14 +329,14 @@ impl ModulePane {
         let held = self.held;
         ui.horizontal_wrapped(|ui| {
             for (i, b) in buttons.iter().enumerate() {
-                if ui.add_enabled(busy.is_none(), egui::Button::new(&b.label)).clicked() {
+                if button(ui, look, &b.label, busy.is_none()).clicked() {
                     next = Some(if b.fields.is_empty() { Next::Go(i, HashMap::new()) } else { Next::Open(i) });
                 }
             }
             if let Some(label) = &busy
                 && !held
             {
-                ui.label(RichText::new(format!("{label} corre en otro panel")).color(rgb(look.weak)));
+                ui.label(RichText::new(caption(look, &format!("{label} corre en otro panel"))).color(rgb(look.weak)));
             }
         });
         match next {
@@ -364,18 +372,28 @@ impl ModulePane {
         // Confirmación con el argv final, un elemento por línea.
         if let Some(Form::Confirm(label, argv, _)) = &self.form {
             let mut answer = None;
-            let modal = egui::Modal::new(ui.scope_id().with("confirmar")).show(ui.ctx(), |ui| {
-                ui.label(RichText::new(label).strong());
+            let (fill, stroke) = match look.skin {
+                Skin::Pixel => (crate::conversation_view::pix::CLAUDE_BG, egui::Stroke::new(crate::skins::PIXEL_BORDER, crate::conversation_view::pix::USER_BORDER)),
+                _ => (rgb(look.bg), egui::Stroke::new(1.0, rgb(look.accent))),
+            };
+            let frame = egui::Frame::NONE.fill(fill).stroke(stroke).corner_radius(look.radius).inner_margin(S2 * 2.0);
+            let modal = egui::Modal::new(ui.scope_id().with("confirmar")).frame(frame).show(ui.ctx(), |ui| {
+                style(ui, look, chrome);
+                if look.skin == Skin::Pixel {
+                    title_ui(ui, look, label, rgb(look.accent));
+                } else {
+                    ui.label(RichText::new(caption(look, label)).color(rgb(if look.skin == Skin::Retro { look.accent } else { look.fg })).strong());
+                }
                 ui.add_space(S1);
                 for a in argv {
-                    ui.label(RichText::new(a).monospace());
+                    ui.label(RichText::new(a).monospace().color(rgb(look.fg)));
                 }
                 ui.add_space(S2);
                 ui.horizontal(|ui| {
-                    if ui.button("Ejecutar").clicked() {
+                    if button(ui, look, "Ejecutar", true).clicked() {
                         answer = Some(true);
                     }
-                    if ui.button("Cancelar").clicked() {
+                    if button(ui, look, "Cancelar", true).clicked() {
                         answer = Some(false);
                     }
                 });
@@ -436,11 +454,9 @@ fn block_ui(
 ) {
     use crate::themes::scale::{S1, S2, TEXT};
     use egui::RichText;
-    let title = |ui: &mut egui::Ui, t: &str| {
-        if !t.is_empty() {
-            ui.label(RichText::new(t).color(tone(look.weak)));
-        }
-    };
+    // Títulos en el atenuado; en «Retro», en ámbar.
+    let title_color = tone(if look.skin == Skin::Retro { look.accent } else { look.weak });
+    let title = |ui: &mut egui::Ui, t: &str| title_ui(ui, look, t, title_color);
     match block {
         Block::Figure { title: t, value, state: st } => {
             title(ui, t);
@@ -448,26 +464,14 @@ fn block_ui(
         }
         Block::Bar { title: t, value, text, state: st } => {
             title(ui, t);
-            // `[|||||     ] 62 %` con las celdas que caben antes del texto.
-            let font = egui::FontId::monospace(TEXT);
-            let char_w = ui.painter().layout_no_wrap("0".into(), font.clone(), tone(look.fg)).size().x;
-            let text = text.as_deref().map(|t| format!(" {t}")).unwrap_or_default();
-            let cells = ((ui.available_width() / char_w) as usize).saturating_sub(2 + text.chars().count()).max(4);
-            let (full, empty) = crate::sidebar::meter(value * 100.0, cells);
-            let mut job = egui::text::LayoutJob::default();
-            for (part, color) in
-                [("[".into(), tone(look.weak)), ("|".repeat(full), state(*st, look.accent)), (" ".repeat(empty), tone(look.weak)), ("]".into(), tone(look.weak)), (text, tone(look.fg))]
-            {
-                job.append(&part, 0.0, egui::TextFormat::simple(font.clone(), color));
-            }
-            ui.label(job);
+            bar_ui(ui, look, *value, text.as_deref(), state(*st, look.accent), tone(look.weak), tone(look.fg));
         }
         Block::Parts { title: t, parts, state: _ } => {
             title(ui, t);
             // Franjas seguidas, cada una con su nombre dentro y un color en ciclo.
             let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), TEXT + S2), egui::Sense::hover());
-            // `look.accent`, `chrome.run` y `chrome.wait`.
-            let colors = [tone(look.accent), state(State::Ok, look.fg), state(State::Warn, look.fg)];
+            // Dos colores alternos: dos franjas seguidas nunca se confunden (`chrome.run` es `look.accent` en algunas skins).
+            let colors = [tone(look.accent), tone(look.fg)];
             let mut x = rect.min.x;
             for (k, (name, v)) in parts.iter().enumerate() {
                 let stripe = egui::Rect::from_min_max(egui::pos2(x, rect.min.y), egui::pos2((x + rect.width() * v).min(rect.max.x), rect.max.y));
@@ -481,7 +485,7 @@ fn block_ui(
             title(ui, t);
             egui::Grid::new(("modulo-tabla", id)).spacing(egui::vec2(S2 * 2.0, S1)).show(ui, |ui| {
                 for c in columns {
-                    ui.label(RichText::new(c).monospace().color(tone(look.weak)).strong());
+                    ui.label(RichText::new(caption(look, c)).monospace().color(tone(look.weak)).strong());
                 }
                 ui.end_row();
                 for row in rows {
@@ -496,6 +500,108 @@ fn block_ui(
             ui.label(RichText::new(format!("bloque desconocido: {kind}")).color(tone(look.weak)));
         }
     }
+}
+
+/// Un rótulo fijo con la skin: en mayúsculas en «Retro».
+fn caption(look: &Look, t: &str) -> String {
+    if look.skin == Skin::Retro { t.to_uppercase() } else { t.to_string() }
+}
+
+/// Un título: en «Píxel», en la letra de píxeles (recortado al ancho); en las demás, texto con `caption`.
+fn title_ui(ui: &mut egui::Ui, look: &Look, t: &str, color: egui::Color32) {
+    use crate::skins::PIXEL_PX;
+    if t.is_empty() {
+        return;
+    }
+    if look.skin == Skin::Pixel {
+        let w = crate::pixel_font::width(t, PIXEL_PX).min(ui.available_width());
+        let (r, _) = ui.allocate_exact_size(egui::vec2(w, PIXEL_PX * 8.0), egui::Sense::hover());
+        crate::pixel_font::paint(&ui.painter().with_clip_rect(r), r.min, t, PIXEL_PX, color);
+    } else {
+        ui.label(egui::RichText::new(caption(look, t)).color(color));
+    }
+}
+
+/// Letra y widgets del panel con la skin: monoespaciada, botones y campos sin relleno con borde fino del atenuado y,
+/// en «Retro» y «Píxel» (fondo fijo), los colores de su barra lateral para que un tema claro no deje texto oscuro.
+fn style(ui: &mut egui::Ui, look: &Look, chrome: &crate::skins::Chrome) {
+    if look.mono {
+        for font in ui.style_mut().text_styles.values_mut() {
+            font.family = egui::FontFamily::Monospace;
+        }
+    }
+    let v = ui.visuals_mut();
+    if matches!(look.skin, Skin::Retro | Skin::Pixel) {
+        crate::sidebar::fixed_visuals(v, chrome);
+    }
+    if look.skin == Skin::Retro {
+        v.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, crate::skins::retro::RULE);
+    }
+    for (w, color) in [(&mut v.widgets.inactive, look.weak), (&mut v.widgets.hovered, look.accent), (&mut v.widgets.active, look.accent)] {
+        w.weak_bg_fill = egui::Color32::TRANSPARENT;
+        w.bg_stroke = egui::Stroke::new(1.0, rgb(color));
+        w.corner_radius = look.radius.into();
+    }
+}
+
+/// Un botón con la skin: en «Píxel», una caja `paint_pixel_box` con la etiqueta en letra de píxeles; en las demás, un
+/// botón de egui (con `style`) con `caption`.
+fn button(ui: &mut egui::Ui, look: &Look, label: &str, enabled: bool) -> egui::Response {
+    use crate::conversation_view::pix;
+    use crate::skins::{PIXEL_BORDER, PIXEL_PX, PIXEL_SHADOW};
+    use crate::themes::scale::{S1, S2};
+    if look.skin != Skin::Pixel {
+        return ui.add_enabled(enabled, egui::Button::new(caption(look, label)));
+    }
+    let pad = egui::vec2(PIXEL_BORDER + S2, PIXEL_BORDER + S1);
+    let size = egui::vec2(crate::pixel_font::width(label, PIXEL_PX), PIXEL_PX * 8.0) + pad * 2.0;
+    let sense = if enabled { egui::Sense::click() } else { egui::Sense::hover() };
+    let (slot, response) = ui.allocate_exact_size(size + egui::Vec2::splat(PIXEL_SHADOW), sense);
+    let rect = egui::Rect::from_min_size(slot.min, size);
+    let border = if enabled && response.hovered() { pix::USER_BORDER } else { pix::TOOL_BORDER };
+    crate::skins::paint_pixel_box(ui.painter(), rect, pix::TOOL_BG, border, true);
+    crate::pixel_font::paint(ui.painter(), rect.min + pad, label, PIXEL_PX, rgb(if enabled { look.fg } else { look.weak }));
+    if enabled { response.on_hover_cursor(egui::CursorIcon::PointingHand) } else { response }
+}
+
+/// Barra de un `value` (0–1) con `text` detrás, con los caracteres del medidor de uso de la barra lateral de cada skin:
+/// `[|||   ]` en «Clásico», `▮▮▯▯` en «Terminal», `██░░` en «Retro» y bloques en «Píxel». Llena el ancho de `ui`.
+fn bar_ui(ui: &mut egui::Ui, look: &Look, value: f32, text: Option<&str>, full_color: egui::Color32, weak: egui::Color32, fg: egui::Color32) {
+    use crate::skins::{PIXEL_BLOCK, PIXEL_BLOCK_GAP};
+    use crate::themes::scale::{S2, TEXT};
+    let font = egui::FontId::monospace(TEXT);
+    let text = text.map(|t| format!(" {t}")).unwrap_or_default();
+    if look.skin == Skin::Pixel {
+        let galley = ui.painter().layout_no_wrap(text, font, fg);
+        let step = PIXEL_BLOCK.x + PIXEL_BLOCK_GAP;
+        let cells = ((ui.available_width() - galley.size().x - S2) / step).max(4.0) as usize;
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), galley.size().y.max(PIXEL_BLOCK.y)), egui::Sense::hover());
+        let (full, _) = crate::sidebar::meter(value * 100.0, cells);
+        let y = rect.center().y - PIXEL_BLOCK.y / 2.0;
+        for i in 0..cells {
+            let at = egui::pos2(rect.min.x + step * i as f32, y);
+            let color = if i < full { full_color } else { crate::conversation_view::pix::TOOL_BORDER };
+            ui.painter().rect_filled(egui::Rect::from_min_size(at, PIXEL_BLOCK), 0.0, color);
+        }
+        let x = rect.min.x + step * cells as f32;
+        ui.painter().galley(egui::pos2(x, rect.center().y - galley.size().y / 2.0), galley, fg);
+        return;
+    }
+    let (open, full_ch, empty_ch, close) = match look.skin {
+        Skin::Clasico => ("[", '|', ' ', "]"),
+        Skin::Terminal => ("", '▮', '▯', ""),
+        _ => ("", '█', '░', ""),
+    };
+    // Las celdas que caben antes del texto, con el ancho del carácter lleno (los de bloque pueden no ser de la fuente).
+    let char_w = ui.painter().layout_no_wrap(full_ch.to_string(), font.clone(), fg).size().x;
+    let fixed = open.len() + close.len() + text.chars().count();
+    let cells = ((ui.available_width() / char_w) as usize).saturating_sub(fixed).max(4);
+    let (full, empty) = crate::sidebar::meter(value * 100.0, cells);
+    let mut job = egui::text::LayoutJob::default();
+    for (part, color) in [(open.to_string(), weak), (full_ch.to_string().repeat(full), full_color), (empty_ch.to_string().repeat(empty), weak), (close.to_string(), weak), (text, fg)] {
+        job.append(&part, 0.0, egui::TextFormat::simple(font.clone(), color));
+    }
+    ui.label(job);
 }
 
 impl Drop for ModulePane {
@@ -666,7 +772,7 @@ mod tests {
     }
 
     #[test]
-    fn pinta_sin_errores_con_todos_los_bloques() {
+    fn pinta_en_las_cuatro_skins() {
         let json = r#"{"bloques": [
           {"tipo": "cifra", "titulo": "En marcha", "valor": "3", "estado": "ok"},
           {"tipo": "barra", "titulo": "Disco", "valor": 0.62, "texto": "62 %", "estado": "aviso"},
@@ -674,26 +780,32 @@ mod tests {
           {"tipo": "tabla", "columnas": ["Nombre", "Estado"], "filas": [["web", "arriba"], ["cola", "parado"]]},
           {"tipo": "grafico"}
         ]}"#;
-        let module = parse("leer = [\"true\"]", "modulo", Path::new("/"));
-        let shared = Shared {
-            module,
-            blocks: crate::modules::parse_output(json).unwrap(),
-            error: Some("salió con código 1".into()),
-            read_at: Some(Instant::now()),
-            reading: false,
-        };
-        let mut pane = ModulePane::with_shared(PathBuf::from("/x/modulo.toml"), shared);
-        let text = pinta(&mut pane);
-        for want in ["En marcha", "62 %", "web", "bloque desconocido: grafico", "código 1"] {
-            assert!(text.contains(want), "falta «{want}» en:\n{text}");
+        for skin in crate::skins::ALL {
+            let shared = Shared {
+                module: parse("leer = [\"true\"]", "modulo", Path::new("/")),
+                blocks: crate::modules::parse_output(json).unwrap(),
+                error: Some("salió con código 1".into()),
+                read_at: Some(Instant::now()),
+                reading: false,
+            };
+            let mut pane = ModulePane::with_shared(PathBuf::from("/x/modulo.toml"), shared);
+            let text = pinta(&mut pane, skin);
+            // En «Píxel» los títulos van en letra de píxeles (rectángulos, no texto).
+            let title = match skin {
+                crate::skins::Skin::Retro => "EN MARCHA",
+                crate::skins::Skin::Pixel => "",
+                _ => "En marcha",
+            };
+            for want in [title, "62 %", "web", "bloque desconocido: grafico", "código 1"] {
+                assert!(text.contains(want), "{skin:?}: falta «{want}» en:\n{text}");
+            }
         }
     }
 
     /// Los textos del panel tras dos frames de 400 × 300.
-    fn pinta(pane: &mut ModulePane) -> String {
+    fn pinta(pane: &mut ModulePane, skin: crate::skins::Skin) -> String {
         let theme = crate::config::Theme::default();
         let pal = crate::themes::palette(&theme);
-        let skin = crate::skins::Skin::Clasico;
         let (look, chrome) = (crate::skins::look(skin, &theme, &pal), crate::skins::chrome(skin, &theme, &pal));
         let ctx = egui::Context::default();
         let mut text = String::new();
@@ -716,7 +828,7 @@ mod tests {
         espera(|| pane.shared().module.is_ok(), Duration::from_secs(3));
         pane.start(0, &HashMap::new()).unwrap();
         espera(|| acabado(&mut pane), Duration::from_secs(3));
-        let text = pinta(&mut pane);
+        let text = pinta(&mut pane, crate::skins::Skin::Clasico);
         for want in ["B\n", "$ sh -c echo hecho; exit 2", "[FAIL] 2", "hecho"] {
             assert!(text.contains(want), "falta «{want}» en:\n{text}");
         }
