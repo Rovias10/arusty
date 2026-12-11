@@ -6,7 +6,7 @@ description = "Terminal para supervisar agentes IA"
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
-toml = { version = "0.9", default-features = false, features = ["parse", "serde", "std"] }
+toml = { version = "0.9", default-features = false, features = ["display", "parse", "serde", "std"] }
 rusqlite = { version = "0.37", features = ["bundled"] }
 stats = { path = "../stats" }
 zstd = { version = "0.13", default-features = false, features = ["pkg-config"] }

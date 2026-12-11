@@ -69,6 +69,22 @@ enum PaletteChoice {
 /// La lista de «Copiar rápido» abierta. `items` lo rellena un hilo al abrirla: `None` mientras lee.
 struct QuickCopy {
     items: Arc<Mutex<Option<crate::quick_copy::Loaded>>>,
+    /// Error al guardar una entrada nueva; lo pone el hilo que escribe.
+    error: Arc<Mutex<Option<String>>>,
+    /// Formulario de «+ Nuevo» abierto: nombre y valor.
+    form: Option<(String, String)>,
+}
+
+/// Lee `copiar.toml` en un hilo (el hilo principal no hace E/S), deja el resultado en `items` y avisa con `UserEvent::QuickCopy`.
+fn load_quick_copy(items: Arc<Mutex<Option<crate::quick_copy::Loaded>>>, proxy: EventLoopProxy<UserEvent>) {
+    let proxy = Mutex::new(proxy);
+    std::thread::spawn(move || {
+        let loaded = crate::quick_copy::load(&crate::quick_copy::path());
+        if let Ok(mut d) = items.lock() {
+            *d = Some(loaded);
+        }
+        let _ = proxy.lock().map(|p| p.send_event(UserEvent::QuickCopy));
+    });
 }
 
 struct Gfx {
@@ -819,29 +835,27 @@ impl App {
             return self.redraw();
         }
         let items = Arc::new(Mutex::new(None));
-        let (done, proxy) = (items.clone(), Mutex::new(self.proxy.clone()));
-        std::thread::spawn(move || {
-            let loaded = crate::quick_copy::load(&crate::quick_copy::path());
-            if let Ok(mut d) = done.lock() {
-                *d = Some(loaded);
-            }
-            let _ = proxy.lock().map(|p| p.send_event(UserEvent::QuickCopy));
-        });
-        self.quick_copy = Some(QuickCopy { items });
+        load_quick_copy(items.clone(), self.proxy.clone());
+        self.quick_copy = Some(QuickCopy { items, error: Arc::default(), form: None });
         self.redraw();
     }
 
     /// Lista de «Copiar rápido» bajo su botón: un clic en un nombre copia su valor y la cierra. No bloquea nada: un
     /// clic fuera o `Esc` la cierran. Nunca enseña los valores.
     fn quick_copy_bar(&mut self, ctx: &egui::Context) {
-        let Some(qc) = &self.quick_copy else { return };
+        let Some(qc) = self.quick_copy.as_mut() else { return };
         let area_id = egui::Id::unique("copiar-rapido");
         let button = self.quick_copy_button.0;
-        let outside = ctx.input(|i| i.pointer.any_pressed())
+        // Con el formulario abierto, un clic fuera no cierra la lista: se perdería lo escrito.
+        let outside = qc.form.is_none()
+            && ctx.input(|i| i.pointer.any_pressed())
             && ctx.pointer_interact_pos().is_some_and(|p| !button.contains(p) && !ctx.memory(|m| m.area_rect(area_id)).is_some_and(|r| r.contains(p)));
         let items = qc.items.lock().ok().and_then(|g| g.clone());
+        let error = qc.error.lock().ok().and_then(|g| g.clone());
         let pal = &self.palette;
-        let (mut chosen, mut edit) = (None, false);
+        let red = color(self.config.theme.ansi[1]);
+        let (mut chosen, mut edit, mut save, mut cancel) = (None, false, false, false);
+        let (name_id, value_id) = (egui::Id::unique("copiar-nombre"), egui::Id::unique("copiar-valor"));
         let pos = if button.is_positive() { button.left_bottom() } else { Pos2::new(self.term_area.min.x + S3, self.term_area.min.y) };
         egui::Area::new(area_id).order(egui::Order::Foreground).fixed_pos(pos).show(ctx, |ui| {
             egui::Frame::NONE
@@ -856,7 +870,7 @@ impl App {
                             ui.weak("Leyendo…");
                         }
                         Some(Err(e)) => {
-                            ui.colored_label(color(self.config.theme.ansi[1]), e);
+                            ui.colored_label(red, e);
                         }
                         Some(Ok(list)) if list.is_empty() => {
                             ui.weak("Aún no hay nada en copiar.toml");
@@ -870,10 +884,55 @@ impl App {
                             }
                         }
                     }
+                    if let Some(e) = &error {
+                        ui.colored_label(red, e);
+                    }
                     ui.separator();
-                    edit = ui.add(egui::Button::new(egui::RichText::new("Editar copiar.toml").size(SMALL)).frame(false)).clicked();
+                    let small = |t: &str| egui::Button::new(egui::RichText::new(t).size(SMALL)).frame(false);
+                    let Some((name, value)) = &mut qc.form else {
+                        ui.horizontal(|ui| {
+                            edit = ui.add(small("Editar copiar.toml")).clicked();
+                            if ui.add(small("+ Nuevo")).clicked() {
+                                qc.form = Some(Default::default());
+                                ui.memory_mut(|m| m.request_focus(name_id));
+                            }
+                        });
+                        return;
+                    };
+                    let enter = |ui: &egui::Ui, r: &egui::Response| r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    let w = ui.available_width();
+                    let r = ui.add(egui::TextEdit::singleline(name).id(name_id).hint_text("Nombre").desired_width(w));
+                    if enter(ui, &r) {
+                        ui.memory_mut(|m| m.request_focus(value_id));
+                    }
+                    let exists = matches!(&items, Some(Ok(list)) if list.iter().any(|i| i.nombre == name.trim()));
+                    if exists {
+                        ui.colored_label(red, "Ya existe");
+                    }
+                    let r = ui.add(egui::TextEdit::singleline(value).id(value_id).password(true).hint_text("Valor").desired_width(w));
+                    let ready = !name.trim().is_empty() && !value.is_empty() && !exists;
+                    let enter = enter(ui, &r);
+                    ui.horizontal(|ui| {
+                        save = ui.add_enabled(ready, egui::Button::new(egui::RichText::new("Guardar").size(SMALL))).clicked() || (enter && ready);
+                        cancel = ui.add(egui::Button::new(egui::RichText::new("Cancelar").size(SMALL))).clicked();
+                    });
                 });
         });
+        if save && let Some((name, value)) = qc.form.take() {
+            // El valor pasa al hilo y se suelta al escribir: no queda en el formulario ni sale en ningún registro.
+            let item = crate::quick_copy::Item { nombre: name.trim().to_string(), valor: value };
+            let (items, error, proxy) = (qc.items.clone(), qc.error.clone(), self.proxy.clone());
+            let _ = error.lock().map(|mut e| *e = None);
+            std::thread::spawn(move || match crate::quick_copy::add(&crate::quick_copy::path(), &item) {
+                Ok(()) => load_quick_copy(items, proxy),
+                Err(e) => {
+                    let _ = error.lock().map(|mut g| *g = Some(e));
+                    let _ = proxy.send_event(UserEvent::QuickCopy);
+                }
+            });
+        } else if cancel {
+            qc.form = None;
+        }
         if edit {
             let editor = self.config.editor.clone();
             std::thread::spawn(move || {
@@ -2961,9 +3020,12 @@ impl ApplicationHandler<UserEvent> for App {
         if let Ok(q) = std::env::var("OXIDO_PALETA") {
             self.palette_open = Some((q, 0));
         }
-        // Depuración: `OXIDO_COPIAR=1` abre la lista de «Copiar rápido».
-        if std::env::var_os("OXIDO_COPIAR").is_some() {
+        // Depuración: `OXIDO_COPIAR=1` abre la lista de «Copiar rápido»; `OXIDO_COPIAR=nuevo`, con su formulario.
+        if let Some(v) = std::env::var_os("OXIDO_COPIAR") {
             self.toggle_quick_copy();
+            if let Some(qc) = self.quick_copy.as_mut().filter(|_| v == "nuevo") {
+                qc.form = Some(Default::default());
+            }
         }
         // Depuración: `OXIDO_BUSCAR=<texto>` abre la búsqueda con ese texto en el panel con foco.
         if let Ok(q) = std::env::var("OXIDO_BUSCAR") {
@@ -3135,12 +3197,16 @@ impl ApplicationHandler<UserEvent> for App {
                 return;
             }
         }
-        // `Esc` con la lista de «Copiar rápido» abierta la cierra y no llega al panel.
+        // `Esc` con la lista de «Copiar rápido» abierta cierra su formulario o, sin él, la lista. No llega al panel.
         if let WindowEvent::KeyboardInput { event, .. } = &event
             && event.state == ElementState::Pressed
             && matches!(event.logical_key, Key::Named(NamedKey::Escape))
-            && self.quick_copy.take().is_some()
+            && let Some(qc) = self.quick_copy.as_mut()
         {
+            if qc.form.take().is_none() {
+                self.quick_copy = None;
+            }
+            g.egui.memory_mut(|m| m.stop_text_input());
             g.window.request_redraw();
             return;
         }

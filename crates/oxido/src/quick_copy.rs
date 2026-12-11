@@ -1,10 +1,11 @@
 //! «Copiar rápido»: textos propios (contraseñas, tokens…) que se copian con un clic desde la barra de pestañas. Se
-//! guardan en `~/.config/oxido/copiar.toml`, solo legible por el usuario (0600), y se editan a mano.
+//! guardan en `~/.config/oxido/copiar.toml`, solo legible por el usuario (0600). Se editan a mano o se añaden desde la
+//! lista («+ Nuevo»).
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Item {
     pub nombre: String,
@@ -65,6 +66,37 @@ pub fn create(path: &Path) -> std::io::Result<()> {
     }
 }
 
+/// Texto que hay que añadir al final de `text` para que tenga `item` como último elemento. Error si `text` no se lee
+/// o si ya hay un elemento con ese nombre (no se pisa ninguno).
+pub fn addition(text: &str, item: &Item) -> Result<String, String> {
+    if parse(text)?.iter().any(|i| i.nombre == item.nombre) {
+        return Err("Ya existe".into());
+    }
+    #[derive(Serialize)]
+    struct One<'a> {
+        copiar: [&'a Item; 1],
+    }
+    // `toml` escapa comillas, barras y saltos de línea.
+    let block = toml::to_string(&One { copiar: [item] }).map_err(|e| e.to_string())?;
+    let sep = match text {
+        "" => "",
+        t if t.ends_with('\n') => "\n",
+        _ => "\n\n",
+    };
+    Ok(format!("{sep}{block}"))
+}
+
+/// Añade `item` al final del fichero sin tocar lo que ya tiene; sin fichero, lo crea antes (`create`, 0600). Los
+/// permisos de un fichero que ya existe no cambian. Hace E/S. El error nunca lleva el valor.
+pub fn add(path: &Path, item: &Item) -> Result<(), String> {
+    use std::io::Write;
+    let fail = |e: std::io::Error| format!("{}: {e}", path.display());
+    create(path).map_err(fail)?;
+    let text = std::fs::read_to_string(path).map_err(fail)?;
+    let extra = addition(&text, item)?;
+    std::fs::OpenOptions::new().append(true).open(path).and_then(|mut f| f.write_all(extra.as_bytes())).map_err(fail)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -89,6 +121,39 @@ mod tests {
         std::fs::write(&path, "[[copiar]]\nnombre = \"a\"\nvalor = \"1\"\n").unwrap();
         create(&path).unwrap();
         assert_eq!(load(&path).unwrap().len(), 1, "no pisa un fichero que ya existe");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn un_elemento_nuevo_vuelve_igual() {
+        let raros = ["a \"b\" c", "C:\\ruta\\x", "línea 1\nlínea 2\n", "]]\n[[copiar]]\nnombre = \"x\"", "'''\"\"\"'", ""];
+        let mut text = "# mis textos\n[[copiar]]\nnombre = \"viejo\" # comentario\nvalor = \"1\"".to_string();
+        for (n, valor) in raros.iter().enumerate() {
+            let item = Item { nombre: format!("n{n} \"{valor}\""), valor: valor.to_string() };
+            text += &addition(&text, &item).unwrap();
+            assert_eq!(parse(&text).unwrap().last(), Some(&item));
+        }
+        assert!(text.starts_with("# mis textos\n[[copiar]]\nnombre = \"viejo\" # comentario\n"), "conserva lo que había");
+        assert_eq!(parse(&text).unwrap().len(), raros.len() + 1);
+        let dup = Item { nombre: "viejo".into(), valor: "2".into() };
+        assert_eq!(addition(&text, &dup), Err("Ya existe".into()));
+        assert!(addition("[[copiar]]\nnombre = 1", &dup).is_err(), "no añade a un fichero roto");
+        assert_eq!(parse(&addition("", &dup).unwrap()).unwrap(), vec![dup]);
+    }
+
+    #[test]
+    fn anade_al_fichero() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("oxido-copiar-add-{}", std::process::id()));
+        let path = dir.join("oxido/copiar.toml");
+        let item = |n: &str| Item { nombre: n.into(), valor: "s\"e\\c\nreto".into() };
+        add(&path, &item("a")).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600, "nuevo: solo el usuario");
+        assert!(std::fs::read_to_string(&path).unwrap().starts_with(EXAMPLE), "nuevo: con el ejemplo");
+        add(&path, &item("b")).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600, "no cambian los permisos");
+        assert_eq!(add(&path, &item("a")), Err("Ya existe".into()));
+        assert_eq!(load(&path).unwrap(), vec![item("a"), item("b")]);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
