@@ -71,6 +71,8 @@ pub enum ChatAction {
     Started(u32),
     /// El panel pasa a esta sesión (`/clear`).
     Linked(String),
+    /// Clic en el botón de «Copiar rápido» (`ChatPane::copy_button`).
+    QuickCopy,
 }
 
 pub struct ChatPane {
@@ -133,6 +135,8 @@ pub struct ChatPane {
     /// `claude` arrancó alguna vez desde este panel: la sesión ya existe aunque `fresh` diga que no.
     started: bool,
     wake: Arc<dyn Fn() + Send + Sync>,
+    /// Dónde se pintó el botón de «Copiar rápido» en el último frame: la lista se abre encima.
+    pub copy_button: egui::Rect,
 }
 
 /// Lo que el panel enseña bajo el cuadro de escribir y no sale de `claude`: la cuenta (`Pane.account`) y el contexto de
@@ -141,7 +145,26 @@ pub struct ChatPane {
 pub struct ChatInfo<'a> {
     pub account: Option<&'a str>,
     pub context: Option<u64>,
+    /// «Copiar rápido» acaba de copiar: su botón enseña ✓.
+    pub copied: bool,
 }
+
+/// Icono de «Copiar rápido» dibujado con formas (la 📋 de la fuente de emojis parece una etiqueta): una tablilla con su
+/// pinza o, durante `COPIED_FOR` tras copiar, una ✓. Va sobre un hueco del tamaño de un carácter.
+fn paint_copy_icon(p: &egui::Painter, center: egui::Pos2, copied: bool, color: egui::Color32) {
+    let h = SMALL;
+    let stroke = Stroke::new(1.5, color);
+    if copied {
+        p.line(vec![center + vec2(-0.35 * h, 0.0), center + vec2(-0.1 * h, 0.3 * h), center + vec2(0.4 * h, -0.35 * h)], stroke);
+    } else {
+        let board = egui::Rect::from_center_size(center + vec2(0.0, 0.05 * h), vec2(0.7 * h, 0.9 * h));
+        p.rect_stroke(board, 1.0, stroke, egui::StrokeKind::Inside);
+        p.rect_filled(egui::Rect::from_center_size(board.center_top(), vec2(0.35 * h, 0.2 * h)), 1.0, color);
+    }
+}
+
+/// Ayuda del botón de «Copiar rápido».
+const COPY_TIP: &str = "Copiar rápido (Ctrl+Shift+Y)";
 
 /// Modelos del menú de la pastilla del modelo (los alias que acepta `set_model`).
 const MODELS: &[&str] = &["sonnet", "opus", "haiku", "fable", "default"];
@@ -325,6 +348,31 @@ fn pixel_pill_w(text: &str) -> f32 {
     crate::pixel_font::width(text, crate::skins::PIXEL_PX) + S2 * 2.0
 }
 
+/// Botón de «Copiar rápido» de «Píxel»: la caja de `pixel_pill("?")` con una tablilla dibujada en bloques (la letra
+/// de píxeles no tiene 📋), o una ✓ tras copiar.
+fn pixel_copy(ui: &mut egui::Ui, copied: bool, fg: egui::Color32) -> egui::Response {
+    use crate::conversation_view::pix;
+    let s = 2.0;
+    let size = vec2(crate::pixel_font::width("?", s) + S2 * 2.0, 8.0 * s + S2);
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    let p = ui.painter();
+    p.rect_filled(rect, 0.0, if resp.hovered() { pix::TOOL_BG.gamma_multiply(1.3) } else { pix::TOOL_BG });
+    p.rect_stroke(rect, 0.0, Stroke::new(2.0, pix::TOOL_BORDER), egui::StrokeKind::Inside);
+    // Bloques de `s` px en una rejilla de 5×7, como las letras.
+    let rows: [&str; 7] = if copied {
+        ["     ", "    #", "   # ", "#  # ", " ##  ", "  #  ", "     "]
+    } else {
+        [" ### ", "## ##", "#   #", "# # #", "#   #", "# # #", "#####"]
+    };
+    let o = rect.center() - vec2(2.5 * s, 3.5 * s);
+    for (y, row) in rows.iter().enumerate() {
+        for (x, _) in row.chars().enumerate().filter(|(_, c)| *c == '#') {
+            p.rect_filled(egui::Rect::from_min_size(o + vec2(x as f32 * s, y as f32 * s), Vec2::splat(s)), 0.0, fg);
+        }
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 /// Botón cuadrado del cuadro de escribir, dibujado con formas (las fuentes de egui no tienen flechas ni `■`):
 /// `stop` es un cuadrado relleno; si no, un triángulo de enviar. Sin `enabled`, se pinta apagado.
 fn send_button(ui: &mut egui::Ui, pal: &Palette, stop: bool, enabled: bool) -> egui::Response {
@@ -402,6 +450,7 @@ impl ChatPane {
             fresh: false,
             started: false,
             wake,
+            copy_button: egui::Rect::NOTHING,
         }
     }
 
@@ -1493,6 +1542,13 @@ impl ChatPane {
             }
             // En «Clásico», la ayuda es `? Ayuda` de la línea de teclas.
             if !classic {
+                // Un «?» transparente: el botón mide lo mismo que el de la ayuda.
+                let r = ui.button(RichText::new("?").size(SMALL).color(egui::Color32::TRANSPARENT)).on_hover_text(COPY_TIP);
+                paint_copy_icon(ui.painter(), r.rect.center(), info.copied, pal.weak);
+                self.copy_button = r.rect;
+                if r.clicked() {
+                    out.push(ChatAction::QuickCopy);
+                }
                 ui.menu_button(small("?"), |ui| keys_grid(ui, pal)).response.on_hover_text("Atajos del chat");
             }
             if let Some(a) = info.account {
@@ -1510,7 +1566,7 @@ impl ChatPane {
             }
         });
         if classic {
-            self.classic_keys(ui, id, theme, pal, out);
+            self.classic_keys(ui, id, (theme, pal), info.copied, out);
         }
     }
 
@@ -1564,6 +1620,12 @@ impl ChatPane {
         }
         let meter = info.context.map_or("--".to_string(), |c| ctx_meter(context_pct(c), 5));
         ui.add(Label::new(item(format!("CTX {meter}"), dim)).selectable(false));
+        let r = ui.add(Label::new(item("[ ]".into(), dim)).sense(egui::Sense::click()).selectable(false));
+        paint_copy_icon(ui.painter(), r.rect.center(), info.copied, dim);
+        self.copy_button = r.rect;
+        if r.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(COPY_TIP).clicked() {
+            out.push(ChatAction::QuickCopy);
+        }
         ui.menu_button(item("[?]".into(), dim), |ui| keys_grid(ui, pal)).response.on_hover_text("Atajos del chat");
         if self.history.is_some() {
             ui.add(Label::new(item("cargando…".into(), dim)).selectable(false));
@@ -1577,25 +1639,28 @@ impl ChatPane {
     }
 
     /// Línea de teclas de «Clásico», como la de Midnight Commander: cada tecla con su acción actual, clicable.
-    /// `Intro` envía, `Esc` para el turno, `⇧⇥` cambia el modo, `@` y `/` abren sus menús y `?` enseña los atajos.
-    fn classic_keys(&mut self, ui: &mut egui::Ui, id: egui::Id, theme: &Theme, pal: &Palette, out: &mut Vec<ChatAction>) {
+    /// `Intro` envía, `Esc` para el turno, `⇧⇥` cambia el modo, `@` y `/` abren sus menús, `📋` abre «Copiar rápido» y `?`
+    /// enseña los atajos.
+    fn classic_keys(&mut self, ui: &mut egui::Ui, id: egui::Id, (theme, pal): (&Theme, &Palette), copied: bool, out: &mut Vec<ChatAction>) {
         use crate::skins::{Skin, chrome};
-        const KEYS: [(&str, &str); 6] = [("Intro", "Enviar"), ("Esc", "Parar"), ("⇧⇥", "Modo"), ("@", "Ficheros"), ("/", "Órdenes"), ("?", "Ayuda")];
+        // La tecla de «Copiar rápido» es un hueco donde va `paint_copy_icon`.
+        let copy = (" ", if copied { "Copiado" } else { "Copiar" });
+        let keys: [(&str, &str); 7] = [("Intro", "Enviar"), ("Esc", "Parar"), ("⇧⇥", "Modo"), ("@", "Ficheros"), ("/", "Órdenes"), copy, ("?", "Ayuda")];
         let c = chrome(Skin::Clasico, theme, pal);
         let font = egui::FontId::monospace(SMALL);
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), TEXT * 1.5), egui::Sense::hover());
         // Cada celda ocupa lo que su texto, repartiendo el ancho en esa proporción. Si no caben, se quitan `/`, `@`,
-        // `⇧⇥` y `Esc`, en ese orden: tienen tecla, y `?` las enseña todas.
+        // `⇧⇥`, «Copiar» y `Esc`, en ese orden: tienen tecla, y `?` las enseña todas.
         let text_w = |t: &str| ui.painter().layout_no_wrap(t.to_string(), font.clone(), rgb(c.fg)).size().x;
-        let needed = KEYS.map(|(key, label)| text_w(key) + text_w(label) + S1 * 5.0);
-        let (shown, unit) = crate::sidebar::fit_keys(&needed, rect.width(), &[4, 3, 2, 1]);
+        let needed = keys.map(|(key, label)| text_w(key) + text_w(label) + S1 * 5.0);
+        let (shown, unit) = crate::sidebar::fit_keys(&needed, rect.width(), &[4, 3, 2, 5, 1]);
         ui.add_space(S1);
         let mut clicked = None;
         let mut left = rect.left();
         // Las teclas que ahora no hacen nada (enviar sin texto, parar sin turno, `/` con texto) no llevan la mano.
-        let active = [!self.input.trim().is_empty() || !self.attachments.is_empty(), self.state.busy && self.engine.is_some(), true, true, self.input.is_empty(), true];
+        let active = [!self.input.trim().is_empty() || !self.attachments.is_empty(), self.state.busy && self.engine.is_some(), true, true, self.input.is_empty(), true, true];
         for k in shown {
-            let (key, label) = &KEYS[k];
+            let (key, label) = &keys[k];
             let cell = egui::Rect::from_min_size(egui::pos2(left, rect.top()), vec2(needed[k] * unit, rect.height()));
             left = cell.right();
             let resp = ui.interact(cell, id.with(("tecla", k)), egui::Sense::click());
@@ -1610,6 +1675,12 @@ impl ChatPane {
             p.with_clip_rect(band).galley(egui::pos2(band.left() + S1, band.center().y - g.size().y / 2.0), g, rgb(fg));
             if *key == "?" {
                 egui::Popup::menu(&resp).show(|ui| keys_grid(ui, pal));
+            } else if k == 5 {
+                paint_copy_icon(&p, egui::pos2((cell.left() + band.left()) / 2.0, cell.center().y), copied, rgb(c.fg));
+                self.copy_button = cell;
+                if resp.on_hover_text(COPY_TIP).clicked() {
+                    out.push(ChatAction::QuickCopy);
+                }
             } else if resp.clicked() {
                 clicked = Some(k);
             }
@@ -1709,6 +1780,11 @@ impl ChatPane {
             }
             let r = pixel_pill(ui, "?", pix::TOOL_BORDER, pal.weak, pix::TOOL_BG).on_hover_text("Atajos del chat");
             pixel_popup(&r, |ui| keys_grid(ui, pal));
+            let r = pixel_copy(ui, info.copied, pal.weak);
+            self.copy_button = r.rect;
+            if r.on_hover_text(COPY_TIP).clicked() {
+                out.push(ChatAction::QuickCopy);
+            }
             let s = crate::skins::PIXEL_PX;
             let help = "/ ÓRDENES · @ FICHEROS";
             // Solo si cabe: en un panel estrecho taparía las pastillas.
@@ -2128,7 +2204,7 @@ mod tests {
     fn pinta(pane: &mut ChatPane, skin: crate::skins::Skin) -> String {
         let theme = crate::config::Theme::default();
         let look = crate::skins::look(skin, &theme, &crate::themes::palette(&theme));
-        let info = ChatInfo { account: None, context: None };
+        let info = ChatInfo { account: None, context: None, copied: false };
         let ctx = egui::Context::default();
         let mut text = String::new();
         for _ in 0..2 {
