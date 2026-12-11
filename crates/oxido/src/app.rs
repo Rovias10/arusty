@@ -53,6 +53,13 @@ pub enum UserEvent {
     Chat(PaneId),
     /// El proceso anterior de un panel entre chat y consola ya salió: se lanza el nuevo.
     Switch(PaneId),
+    /// El hilo de «Copiar rápido» leyó `copiar.toml`.
+    QuickCopy,
+}
+
+/// La lista de «Copiar rápido» abierta. `items` lo rellena un hilo al abrirla: `None` mientras lee.
+struct QuickCopy {
+    items: Arc<Mutex<Option<crate::quick_copy::Loaded>>>,
 }
 
 struct Gfx {
@@ -151,6 +158,11 @@ pub struct App {
     palette_open: Option<(String, usize)>,
     /// Acción elegida en la paleta: se ejecuta al acabar el frame, con la ventana ya devuelta a `gfx`.
     palette_run: Option<Action>,
+    /// «Copiar rápido» (`Ctrl+Shift+Y`, botón «Copiar» de la barra de pestañas). `None` con la lista cerrada.
+    quick_copy: Option<QuickCopy>,
+    /// Botón «Copiar» de la barra de pestañas en el último frame: ancla de la lista, y un clic en él no la cierra
+    /// como clic de fuera. También guarda cuándo se copió algo por última vez, para que el botón diga «Copiado».
+    quick_copy_button: (Rect, Option<Instant>),
     /// Esta instancia creó `oxido.sock` (ver `listen_hooks`) y lo borra al cerrarse.
     hook_socket: bool,
     /// Hilo que guarda el estado de restauración en `settings.restore`: recibe el JSON de `saved` y los
@@ -296,6 +308,8 @@ pub fn run(mut config: Config, first_command: Vec<String>, db: PathBuf) -> Resul
         debug_search: None,
         palette_open: None,
         palette_run: None,
+        quick_copy: None,
+        quick_copy_button: (Rect::NOTHING, None),
         next_live_check: Instant::now(),
         tail_tx: None,
         notified: HashMap::new(),
@@ -782,6 +796,90 @@ impl App {
                 let cwd = self.focused_cwd();
                 self.open_chat(&cwd, None, self.default_account(), false);
             }
+            Action::QuickCopy => self.toggle_quick_copy(),
+        }
+    }
+
+    /// Abre o cierra la lista de «Copiar rápido». Al abrirla, un hilo lee `copiar.toml` (el hilo principal no hace E/S).
+    fn toggle_quick_copy(&mut self) {
+        if self.quick_copy.take().is_some() {
+            return self.redraw();
+        }
+        let items = Arc::new(Mutex::new(None));
+        let (done, proxy) = (items.clone(), Mutex::new(self.proxy.clone()));
+        std::thread::spawn(move || {
+            let loaded = crate::quick_copy::load(&crate::quick_copy::path());
+            if let Ok(mut d) = done.lock() {
+                *d = Some(loaded);
+            }
+            let _ = proxy.lock().map(|p| p.send_event(UserEvent::QuickCopy));
+        });
+        self.quick_copy = Some(QuickCopy { items });
+        self.redraw();
+    }
+
+    /// Lista de «Copiar rápido» bajo su botón: un clic en un nombre copia su valor y la cierra. No bloquea nada: un
+    /// clic fuera o `Esc` la cierran. Nunca enseña los valores.
+    fn quick_copy_bar(&mut self, ctx: &egui::Context) {
+        let Some(qc) = &self.quick_copy else { return };
+        let area_id = egui::Id::unique("copiar-rapido");
+        let button = self.quick_copy_button.0;
+        let outside = ctx.input(|i| i.pointer.any_pressed())
+            && ctx.pointer_interact_pos().is_some_and(|p| !button.contains(p) && !ctx.memory(|m| m.area_rect(area_id)).is_some_and(|r| r.contains(p)));
+        let items = qc.items.lock().ok().and_then(|g| g.clone());
+        let pal = &self.palette;
+        let (mut chosen, mut edit) = (None, false);
+        let pos = if button.is_positive() { button.left_bottom() } else { Pos2::new(self.term_area.min.x + S3, self.term_area.min.y) };
+        egui::Area::new(area_id).order(egui::Order::Foreground).fixed_pos(pos).show(ctx, |ui| {
+            egui::Frame::NONE
+                .fill(pal.bar_bg)
+                .stroke(Stroke::new(1.0, pal.border))
+                .corner_radius(RADIUS)
+                .inner_margin(egui::Margin::same(S1 as i8))
+                .show(ui, |ui| {
+                    ui.set_min_width(QUICK_COPY_W);
+                    match &items {
+                        None => {
+                            ui.weak("Leyendo…");
+                        }
+                        Some(Err(e)) => {
+                            ui.colored_label(color(self.config.theme.ansi[1]), e);
+                        }
+                        Some(Ok(list)) if list.is_empty() => {
+                            ui.weak("Aún no hay nada en copiar.toml");
+                        }
+                        Some(Ok(list)) => {
+                            for item in list {
+                                let row = ui.add(egui::Button::selectable(false, &item.nombre).min_size(egui::vec2(ui.available_width(), TEXT + 2.0 * S1)));
+                                if row.clicked() {
+                                    chosen = Some(item.valor.clone());
+                                }
+                            }
+                        }
+                    }
+                    ui.separator();
+                    edit = ui.add(egui::Button::new(egui::RichText::new("Editar copiar.toml").size(SMALL)).frame(false)).clicked();
+                });
+        });
+        if edit {
+            let editor = self.config.editor.clone();
+            std::thread::spawn(move || {
+                let path = crate::quick_copy::path();
+                match crate::quick_copy::create(&path) {
+                    Ok(()) => links::open(links::Target::File { path, line: None, col: None }, editor),
+                    Err(e) => eprintln!("aviso: no se pudo crear {}: {e}", path.display()),
+                }
+            });
+        }
+        let copied = chosen.is_some();
+        if let Some(value) = chosen {
+            // Solo al portapapeles normal: la selección primaria la pega cualquier clic central.
+            self.copy(value, false);
+            self.quick_copy_button.1 = Some(Instant::now());
+            ctx.request_repaint_after(COPIED_FOR);
+        }
+        if copied || edit || outside {
+            self.quick_copy = None;
         }
     }
 
@@ -1689,6 +1787,18 @@ impl App {
             if ui.add(plain(icon)).on_hover_text(tip).clicked() {
                 self.sidebar_visible = !self.sidebar_visible;
             }
+            let copied = self.quick_copy_button.1.is_some_and(|t| t.elapsed() < COPIED_FOR);
+            let label = match (copied, retro || pixel) {
+                (true, true) => "COPIADO",
+                (true, false) => "Copiado",
+                (false, true) => "COPIAR",
+                (false, false) => "Copiar",
+            };
+            let r = ui.add(plain(label)).on_hover_text("Copiar rápido (Ctrl+Shift+Y)");
+            self.quick_copy_button.0 = r.rect;
+            if r.clicked() {
+                self.toggle_quick_copy();
+            }
             for (i, tab) in self.tabs.iter().enumerate() {
                 let dot_id = egui::IdSalt::new("punto");
                 let (r, fg) = if pixel {
@@ -1880,6 +1990,7 @@ impl App {
         self.stage_ms[2] = crate::profile::ms(t);
         self.search_bar(ui.ctx());
         self.palette_bar(ui.ctx());
+        self.quick_copy_bar(ui.ctx());
         self.confirm_switch_modal(ui.ctx());
     }
 
@@ -2747,6 +2858,10 @@ impl ApplicationHandler<UserEvent> for App {
         if let Ok(q) = std::env::var("OXIDO_PALETA") {
             self.palette_open = Some((q, 0));
         }
+        // Depuración: `OXIDO_COPIAR=1` abre la lista de «Copiar rápido».
+        if std::env::var_os("OXIDO_COPIAR").is_some() {
+            self.toggle_quick_copy();
+        }
         // Depuración: `OXIDO_BUSCAR=<texto>` abre la búsqueda con ese texto en el panel con foco.
         if let Ok(q) = std::env::var("OXIDO_BUSCAR") {
             let at = Instant::now() + Duration::from_millis(1500);
@@ -2773,6 +2888,7 @@ impl ApplicationHandler<UserEvent> for App {
             }
             UserEvent::Hook(e) => return self.on_hook(*e),
             UserEvent::Switch(id) => return self.finish_switch(id),
+            UserEvent::QuickCopy => return self.redraw(),
             UserEvent::Chat(id) => {
                 let actions = self.panes.get_mut(&id).and_then(Pane::chat_mut).map(ChatPane::poll).unwrap_or_default();
                 return self.chat_actions(id, actions);
@@ -2905,6 +3021,15 @@ impl ApplicationHandler<UserEvent> for App {
                 return;
             }
         }
+        // `Esc` con la lista de «Copiar rápido» abierta la cierra y no llega al panel.
+        if let WindowEvent::KeyboardInput { event, .. } = &event
+            && event.state == ElementState::Pressed
+            && matches!(event.logical_key, Key::Named(NamedKey::Escape))
+            && self.quick_copy.take().is_some()
+        {
+            g.window.request_redraw();
+            return;
+        }
         // `Esc` con el cuadro de escribir de un chat enfocado corta el turno; no llega a egui, que soltaría el foco.
         if let WindowEvent::KeyboardInput { event, .. } = &event
             && event.state == ElementState::Pressed
@@ -3002,6 +3127,11 @@ impl ApplicationHandler<UserEvent> for App {
 }
 
 /// Campos de texto de las superposiciones sobre los paneles: la barra de búsqueda y la paleta.
+/// Ancho mínimo de la lista de «Copiar rápido».
+const QUICK_COPY_W: f32 = 220.0;
+/// Tiempo que el botón de «Copiar rápido» dice «Copiado» tras copiar.
+const COPIED_FOR: Duration = Duration::from_millis(1500);
+
 fn overlay_ids() -> Vec<egui::Id> {
     vec![search::focus_id(), palette_id()]
 }

@@ -23,6 +23,7 @@ mod mascot;
 mod live;
 mod pane;
 mod pixel_font;
+mod quick_copy;
 mod profile;
 mod render;
 mod resources;
