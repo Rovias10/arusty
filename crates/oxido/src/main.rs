@@ -20,6 +20,7 @@ mod layout;
 mod links;
 mod markdown;
 mod mascot;
+mod modules;
 mod live;
 mod pane;
 mod pixel_font;
