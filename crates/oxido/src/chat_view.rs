@@ -305,6 +305,11 @@ fn character_pill(ui: &mut egui::Ui, text: &str, character: (&str, &str), fg: eg
 
 /// Pastilla de «Píxel»: texto en letra de píxeles dentro de una caja con borde de `PILL_BORDER`. Tiene clic.
 fn pixel_pill(ui: &mut egui::Ui, text: &str, border: egui::Color32, fg: egui::Color32, fill: egui::Color32) -> egui::Response {
+    pixel_pill_box(ui, text, border, fg, fill).on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// `pixel_pill` sin la mano: para una pastilla que ahora no hace nada (como «ENVIAR» sin texto).
+fn pixel_pill_box(ui: &mut egui::Ui, text: &str, border: egui::Color32, fg: egui::Color32, fill: egui::Color32) -> egui::Response {
     let s = crate::skins::PIXEL_PX;
     let size = vec2(pixel_pill_w(text), crate::pixel_font::height(s) + S2);
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
@@ -312,7 +317,7 @@ fn pixel_pill(ui: &mut egui::Ui, text: &str, border: egui::Color32, fg: egui::Co
     ui.painter().rect_filled(rect, 0.0, fill);
     ui.painter().rect_stroke(rect, 0.0, Stroke::new(PILL_BORDER, border), egui::StrokeKind::Inside);
     crate::pixel_font::paint(ui.painter(), rect.min + vec2(S2, S1 - LINE), text, s, fg);
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    resp
 }
 
 /// Ancho de la pastilla `pixel_pill` con `text`.
@@ -1689,7 +1694,10 @@ impl ChatPane {
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let empty = self.input.trim().is_empty() && self.attachments.is_empty();
-            let r = pixel_pill(ui, text, fill, egui::Color32::WHITE, fill).on_hover_text(if busy { "Detener la respuesta (Esc)" } else { "Enviar (Enter)" });
+            // La mano solo si el clic hace algo: parar un turno o enviar un mensaje que no está vacío.
+            let r = pixel_pill_box(ui, text, fill, egui::Color32::WHITE, fill);
+            let r = if busy || !empty { r.on_hover_cursor(egui::CursorIcon::PointingHand) } else { r };
+            let r = r.on_hover_text(if busy { "Detener la respuesta (Esc)" } else { "Enviar (Enter)" });
             if r.clicked() {
                 if busy {
                     if self.interrupt() {
