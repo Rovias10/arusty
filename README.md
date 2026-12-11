@@ -18,6 +18,7 @@ one that needs you. It runs locally, with no network of its own and no telemetry
 | Notifications | A notification when a session asks for permission or ends its turn; its «Ir» (Go) button takes you to it |
 | Chat mode | Claude Code without the console, with four skins that also paint the sidebar and the tabs |
 | Viewers | Files, the changes of a session, its conversation, and a map of its subagents |
+| Modules | Your own panels: live numbers, bars and tables from a command, and buttons that run commands |
 | Terminal | Tabs and split panes, text rendered on the GPU, history search, command palette |
 | `oxido-stats` | Token usage of Claude Code and Codex from their local files |
 
@@ -46,6 +47,62 @@ It installs `~/.local/bin/oxido`, the icon and the launcher entry. It also adds 
 
 The skin is chosen in «Apariencia» → «Skin». Configuration lives in `~/.config/oxido/config.toml`.
 
+### Modules
+
+A module is a text file that shows live numbers and runs commands from buttons. Nothing is compiled. Put a `.toml`
+in `~/.config/oxido/modulos/` and open it from the palette (`Ctrl+Shift+P`, «Módulo: <name>»). It opens in a new
+pane, follows the skin, and is restored on startup. Editing the file takes effect without reopening the pane.
+
+```toml
+nombre = "Contenedores"            # title of the pane and of the palette entry; default: the file name
+cada = 5                           # seconds between reads; minimum 1; default 10
+leer = ["~/bin/estado-contenedores"]
+carpeta = "~"                      # working folder of every command; default ~
+
+[[boton]]
+etiqueta = "Reiniciar"
+comando = ["docker", "restart", "{contenedor}"]
+confirmar = true                   # shows the exact command before running it
+
+[[boton.campo]]
+id = "contenedor"
+etiqueta = "Contenedor"
+tipo = "lista"                     # only the listed options are accepted
+opciones = ["web", "base-de-datos", "cola"]
+
+[[boton]]
+etiqueta = "Ver registro"
+comando = ["docker", "logs", "--tail", "{lineas}", "web"]
+
+[[boton.campo]]
+id = "lineas"
+etiqueta = "Líneas"
+tipo = "texto"                     # a value starting with «-» is rejected
+defecto = "100"
+```
+
+- `leer` and `comando` are argv lists, with no shell. Write `["sh", "-c", "…"]` if you want pipes.
+- A leading `~/` becomes your home folder. Nothing else is expanded.
+- `{id}` becomes the value of the field `id` and stays one single argument. Other braces are left as they are.
+- Unknown keys are an error with their line, so a typo such as `confirmr` cannot switch confirmation off.
+- Without `leer` the module only has buttons; without buttons it only shows data.
+- Only one button runs at a time per module. `Esc` in the pane stops it, and `leer` runs again when it ends.
+
+`leer` prints a JSON object to stdout. Its `bloques` list has four kinds of block, each with an optional `titulo`
+and an optional `estado` (`ok`, `aviso` or `error`):
+
+```json
+{"bloques": [
+  {"tipo": "cifra", "titulo": "En marcha", "valor": "3", "estado": "ok"},
+  {"tipo": "barra", "titulo": "Disco", "valor": 0.62, "texto": "62 %", "estado": "aviso"},
+  {"tipo": "barra", "titulo": "Reparto", "partes": [{"nombre": "A", "valor": 0.9}, {"nombre": "B", "valor": 0.1}]},
+  {"tipo": "tabla", "columnas": ["Nombre", "Estado"], "filas": [["web", "arriba"], ["cola", "parado"]]}
+]}
+```
+
+If `leer` fails, takes more than 30 s or prints something else, the pane keeps the last good blocks dimmed and
+shows the error on top. `scripts/modulo-falso.sh` prints this format with changing numbers.
+
 ## Español
 
 Con muchas sesiones de Claude Code y Codex abiertas a la vez, no sabes cuál te está esperando. Óxido es una
@@ -58,6 +115,7 @@ necesita. Funciona en local, sin red propia y sin telemetría.
 | Notificaciones | Avisa cuando una sesión pide permiso o acaba su turno; «Ir» lleva a ella |
 | Modo chat | Claude Code sin consola, con cuatro skins que pintan también la barra lateral y las pestañas |
 | Visores | Ficheros, los cambios de una sesión, su conversación y el mapa de sus subagentes |
+| Módulos | Tus propios paneles: cifras, barras y tablas en vivo desde un comando, y botones que ejecutan comandos |
 | Terminal | Pestañas y paneles divididos, letra pintada en la GPU, búsqueda en el historial y paleta de órdenes |
 | `oxido-stats` | Uso de tokens de Claude Code y Codex desde sus ficheros locales |
 
@@ -88,6 +146,63 @@ Para Pop!_OS 24.04, `scripts/empaquetar-pop.sh` genera un instalador de un solo 
 
 La skin se elige en «Apariencia» → «Skin». La configuración está en `~/.config/oxido/config.toml`
 (`font.family`, `font.size`, `scrollback`, `dim_unfocused`, `editor`, `restore` y `[theme]`).
+
+### Módulos
+
+Un módulo es un fichero de texto que enseña datos en vivo y ejecuta comandos desde botones. No se compila nada.
+Copia un `.toml` a `~/.config/oxido/modulos/` y ábrelo desde la paleta (`Ctrl+Shift+P`, «Módulo: <nombre>»). Se
+abre en un panel nuevo, usa la skin elegida y se restaura al arrancar. Si editas el fichero, el cambio se ve sin
+reabrir el panel.
+
+```toml
+nombre = "Contenedores"            # título del panel y de la entrada de la paleta; sin él, el nombre del fichero
+cada = 5                           # segundos entre lecturas; mínimo 1; por defecto 10
+leer = ["~/bin/estado-contenedores"]
+carpeta = "~"                      # carpeta de trabajo de todos los comandos; por defecto ~
+
+[[boton]]
+etiqueta = "Reiniciar"
+comando = ["docker", "restart", "{contenedor}"]
+confirmar = true                   # enseña el comando exacto antes de ejecutarlo
+
+[[boton.campo]]
+id = "contenedor"
+etiqueta = "Contenedor"
+tipo = "lista"                     # solo admite sus opciones
+opciones = ["web", "base-de-datos", "cola"]
+
+[[boton]]
+etiqueta = "Ver registro"
+comando = ["docker", "logs", "--tail", "{lineas}", "web"]
+
+[[boton.campo]]
+id = "lineas"
+etiqueta = "Líneas"
+tipo = "texto"                     # un valor que empieza por «-» se rechaza
+defecto = "100"
+```
+
+- `leer` y `comando` son listas de argumentos (argv), sin shell. Para usar tuberías escribe `["sh", "-c", "…"]`.
+- Un `~/` al principio se cambia por tu carpeta personal. No se expande nada más.
+- `{id}` se cambia por el valor del campo `id` y sigue siendo un solo argumento. Otras llaves quedan tal cual.
+- Una clave desconocida es un error con su línea: así una errata como `confirmr` no apaga la confirmación.
+- Sin `leer`, el módulo solo tiene botones; sin botones, solo enseña datos.
+- Solo corre un botón a la vez por módulo. `Esc` en el panel lo corta, y al acabar `leer` se ejecuta de nuevo.
+
+`leer` escribe en stdout un objeto JSON. Su lista `bloques` admite cuatro formas de bloque, cada una con un
+`titulo` opcional y un `estado` opcional (`ok`, `aviso` o `error`):
+
+```json
+{"bloques": [
+  {"tipo": "cifra", "titulo": "En marcha", "valor": "3", "estado": "ok"},
+  {"tipo": "barra", "titulo": "Disco", "valor": 0.62, "texto": "62 %", "estado": "aviso"},
+  {"tipo": "barra", "titulo": "Reparto", "partes": [{"nombre": "A", "valor": 0.9}, {"nombre": "B", "valor": 0.1}]},
+  {"tipo": "tabla", "columnas": ["Nombre", "Estado"], "filas": [["web", "arriba"], ["cola", "parado"]]}
+]}
+```
+
+Si `leer` falla, tarda más de 30 s o escribe otra cosa, el panel conserva los últimos bloques buenos atenuados y
+enseña el error arriba. `scripts/modulo-falso.sh` escribe este formato con números que cambian.
 
 ## Desarrollo / Development
 
