@@ -2926,6 +2926,7 @@ dependencies = [
  "clap",
  "memchr",
  "rayon",
+ "rusqlite",
  "serde",
  "serde_json",
  "zstd",

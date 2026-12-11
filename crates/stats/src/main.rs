@@ -24,6 +24,9 @@ struct Args {
     /// Imprime el resumen en JSON
     #[arg(long)]
     json: bool,
+    /// Lee todos los transcripts sin usar ni tocar la caché
+    #[arg(long)]
+    sin_cache: bool,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -56,7 +59,8 @@ fn main() {
             AgentArg::Codex => Agent::Codex,
         }),
     };
-    let data = stats::load(&stats::default_roots());
+    let cache = (!args.sin_cache).then(stats::default_cache);
+    let data = stats::load_cached(&stats::default_roots(), cache.as_deref());
     let s = stats::summarize(&data, &filter);
 
     if args.json {

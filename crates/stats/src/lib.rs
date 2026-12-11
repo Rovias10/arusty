@@ -3,6 +3,7 @@
 //! `load` lee los ficheros en paralelo y devuelve un `Dataset` normalizado.
 //! `summarize` lo filtra y lo agrega. El binario `oxido-stats` solo pinta el `Summary`.
 
+mod cache;
 mod claude;
 mod codex;
 mod project;
@@ -14,7 +15,7 @@ pub use project::resolve_project;
 use chrono::{DateTime, Local, Utc};
 use memchr::{memchr, memmem};
 use rayon::prelude::*;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader};
@@ -23,7 +24,7 @@ use std::path::{Path, PathBuf};
 /// Dos eventos separados por menos de esto cuentan como tiempo activo.
 const ACTIVE_GAP_SECS: i64 = 5 * 60;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Agent {
     Claude,
@@ -41,7 +42,7 @@ impl Agent {
 
 /// Una petición al modelo, normalizada entre agentes.
 /// `input` no incluye la caché. `reasoning` ya está contado dentro de `output`.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Record {
     pub agent: Agent,
     pub session_id: String,
@@ -57,12 +58,11 @@ pub struct Record {
     pub output: u64,
     pub reasoning: u64,
     /// Claude: `message.id` + `requestId`. La misma respuesta aparece en varias líneas.
-    #[serde(skip)]
     pub dedup_key: Option<String>,
 }
 
 /// Lo que sale de leer un fichero.
-#[derive(Debug)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct FileData {
     pub agent: Agent,
     pub records: Vec<Record>,
@@ -89,7 +89,7 @@ impl FileData {
 }
 
 /// Límites del plan de Codex según el último `token_count` con `rate_limits`.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RateLimits {
     pub at: DateTime<Utc>,
     pub limit_id: Option<String>,
@@ -98,7 +98,7 @@ pub struct RateLimits {
     pub secondary: Option<Window>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Window {
     pub used_percent: f64,
     pub window_minutes: u64,
@@ -144,8 +144,22 @@ pub fn default_roots() -> Vec<(Agent, PathBuf)> {
     roots
 }
 
+/// `$XDG_CACHE_HOME/oxido/stats.db`, o `~/.cache/oxido/stats.db`.
+pub fn default_cache() -> PathBuf {
+    std::env::var_os("XDG_CACHE_HOME")
+        .filter(|d| !d.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".cache"))
+        .join("oxido/stats.db")
+}
+
 /// Lee todos los transcripts de `roots`, quita duplicados y resuelve el proyecto de cada fichero.
 pub fn load(roots: &[(Agent, PathBuf)]) -> Dataset {
+    load_cached(roots, None)
+}
+
+/// Como `load`, pero reutiliza de la caché `cache` los ficheros que no han cambiado.
+pub fn load_cached(roots: &[(Agent, PathBuf)], cache: Option<&Path>) -> Dataset {
     let mut files = vec![];
     for (agent, root) in roots {
         walk(root, &mut |p| {
@@ -162,17 +176,38 @@ pub fn load(roots: &[(Agent, PathBuf)]) -> Dataset {
         });
     }
 
-    let parsed: Vec<FileData> = files
+    let mut cache = cache.and_then(cache::Cache::open);
+    let entries = cache.as_ref().map(|c| &c.entries);
+    // La clave se lee antes de parsear: si el fichero cambia entre medias, la próxima vez no casa.
+    let read: Vec<_> = files
         .par_iter()
-        .filter_map(|(agent, path)| {
+        .map(|(agent, path)| {
+            let key = entries.and_then(|_| cache::key(path));
+            let hit = key.and_then(|k| entries?.get(path).filter(|(ck, _)| *ck == k));
+            if let Some(d) = hit.and_then(|(_, data)| cache::decode(data)) {
+                return Some((d, None));
+            }
             let res = match agent {
                 Agent::Claude => claude::parse_file(path),
                 Agent::Codex => codex::parse_file(path),
             };
-            res.map_err(|e| eprintln!("aviso: no se pudo leer {}: {e}", path.display()))
-                .ok()
+            let d = res
+                .map_err(|e| eprintln!("aviso: no se pudo leer {}: {e}", path.display()))
+                .ok()?;
+            let fresh = key.map(|k| (k, cache::encode(&d)));
+            Some((d, fresh))
         })
         .collect();
+    let mut fresh = vec![];
+    let mut parsed = Vec::with_capacity(read.len());
+    for ((_, path), (d, new)) in files.iter().zip(read).filter_map(|(f, r)| Some((f, r?))) {
+        parsed.push(d);
+        fresh.extend(new.map(|(k, data)| (path.as_path(), k, data)));
+    }
+    if let Some(c) = &mut cache {
+        let present: Vec<&Path> = files.iter().map(|(_, p)| p.as_path()).collect();
+        c.save(fresh, &present);
+    }
 
     let mut data = Dataset::default();
     let mut projects: HashMap<String, String> = HashMap::new();

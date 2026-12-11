@@ -1,4 +1,4 @@
-use stats::{Agent, Filter, load, parse_codex_file, resolve_project, summarize};
+use stats::{Agent, Filter, load, load_cached, parse_codex_file, resolve_project, summarize};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -134,5 +134,101 @@ fn filtro_por_proyecto_y_agente() {
         }),
         2,
         "quedan msg_B y el delta del reinicio"
+    );
+}
+
+fn all_fixtures() -> Vec<(Agent, PathBuf)> {
+    vec![
+        (Agent::Claude, fixtures().join("claude")),
+        (Agent::Codex, fixtures().join("codex")),
+    ]
+}
+
+/// Resumen y registros en JSON, para comparar dos cargas.
+fn snapshot(data: &stats::Dataset) -> String {
+    let s = summarize(data, &Filter::default());
+    serde_json::to_string(&(s, &data.records)).unwrap()
+}
+
+#[test]
+fn cache_da_lo_mismo_que_sin_cache() {
+    let db = temp_dir("cache-igual").join("stats.db");
+    let sin = snapshot(&load(&all_fixtures()));
+    assert_eq!(snapshot(&load_cached(&all_fixtures(), Some(&db))), sin, "en frío");
+    assert!(db.exists());
+    assert_eq!(snapshot(&load_cached(&all_fixtures(), Some(&db))), sin, "en caliente");
+}
+
+#[test]
+fn cache_relee_el_fichero_que_cambia() {
+    let dir = temp_dir("cache-cambia");
+    let root = dir.join("codex");
+    fs::create_dir_all(&root).unwrap();
+    let path = root.join("rollout-c.jsonl");
+    let meta =
+        r#"{"timestamp":"2026-11-02T10:00:00Z","type":"session_meta","payload":{"id":"c","cwd":"/nonexistent/p"}}"#;
+    let rec = |id: &str, out: u32| {
+        format!(
+            r#"{{"timestamp":"2026-11-02T10:00:01Z","type":"token_usage_record","payload":{{"response_id":"{id}","usage":{{"input_tokens":1,"cached_input_tokens":0,"output_tokens":{out},"reasoning_output_tokens":0}}}}}}"#
+        )
+    };
+    let db = dir.join("stats.db");
+    let roots = [(Agent::Codex, root.clone())];
+    let output = || {
+        load_cached(&roots, Some(&db))
+            .records
+            .iter()
+            .map(|r| r.output)
+            .sum::<u64>()
+    };
+    let touch = |t| {
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(t)
+            .unwrap()
+    };
+
+    fs::write(&path, format!("{meta}\n{}\n", rec("r1", 10))).unwrap();
+    assert_eq!(output(), 10);
+    let mtime = fs::metadata(&path).unwrap().modified().unwrap();
+
+    // Mismo tamaño y misma fecha: sale de la caché aunque el contenido cambie.
+    fs::write(&path, format!("{meta}\n{}\n", rec("r1", 90))).unwrap();
+    touch(mtime);
+    assert_eq!(output(), 10);
+
+    // Otra fecha: se relee.
+    let later = mtime + std::time::Duration::from_secs(1);
+    touch(later);
+    assert_eq!(output(), 90);
+
+    // Otro tamaño con la misma fecha: se relee.
+    fs::write(&path, format!("{meta}\n{}\n{}\n", rec("r1", 90), rec("r2", 5))).unwrap();
+    touch(later);
+    assert_eq!(output(), 95);
+
+    // Un fichero borrado sale de los resultados.
+    fs::remove_file(&path).unwrap();
+    assert_eq!(output(), 0);
+}
+
+#[test]
+fn cache_rota_o_sin_permiso_no_falla() {
+    let dir = temp_dir("cache-rota");
+    let sin = snapshot(&load(&all_fixtures()));
+
+    let rota = dir.join("rota.db");
+    fs::write(&rota, b"esto no es una base de datos").unwrap();
+    assert_eq!(snapshot(&load_cached(&all_fixtures(), Some(&rota))), sin);
+    assert_eq!(snapshot(&load_cached(&all_fixtures(), Some(&rota))), sin);
+
+    // La carpeta de la caché es un fichero: no se puede crear.
+    let fichero = dir.join("no-carpeta");
+    fs::write(&fichero, b"").unwrap();
+    assert_eq!(
+        snapshot(&load_cached(&all_fixtures(), Some(&fichero.join("stats.db")))),
+        sin
     );
 }

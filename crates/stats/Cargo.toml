@@ -17,3 +17,4 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
 # Codex comprime las sesiones antiguas como .jsonl.zst. Enlaza la libzstd del sistema.
 zstd = { version = "0.13", default-features = false, features = ["pkg-config"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
