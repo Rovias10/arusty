@@ -1204,10 +1204,17 @@ impl Sidebar {
         // Línea de teclas: la tecla en `fg` sobre el fondo de la barra y la palabra en una franja de `band_bg`.
         use crate::actions::Action;
         let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), KEYS_H), egui::Sense::hover());
-        let width = rect.width() / 3.0;
         let font = egui::FontId::monospace(SMALL);
-        for (i, (act, word)) in [(Action::NewChat, "Nueva"), (Action::SearchSessions, "Buscar"), (Action::ToggleSidebar, "Ocultar")].into_iter().enumerate() {
-            let cell = egui::Rect::from_min_size(rect.min + egui::vec2(width * i as f32, 0.0), egui::vec2(width, rect.height()));
+        let keys = [(Action::NewChat, "Nueva"), (Action::SearchSessions, "Buscar"), (Action::ToggleSidebar, "Ocultar")];
+        let text_w = |t: String| ui.painter().layout_no_wrap(t, font.clone(), rgb(c.fg)).size().x;
+        let needed = keys.map(|(act, word)| text_w(key_label(act)) + text_w(word.into()) + S1 * 4.0);
+        // Si no caben, se quita primero «Ocultar» (el botón `«` de las pestañas hace lo mismo) y después «Buscar».
+        let (shown, unit) = fit_keys(&needed, rect.width(), &[2, 1]);
+        let mut left = rect.left();
+        for i in shown {
+            let (act, word) = keys[i];
+            let cell = egui::Rect::from_min_size(egui::pos2(left, rect.top()), egui::vec2(needed[i] * unit, rect.height()));
+            left = cell.right();
             let response = ui.interact(cell, ui.scope_id().with(("tecla", i)), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
             let p = ui.painter().with_clip_rect(cell);
             let key = p.layout_no_wrap(key_label(act), font.clone(), rgb(c.fg));
@@ -1257,6 +1264,22 @@ impl Sidebar {
         }
         action
     }
+}
+
+/// Celdas de una línea de teclas que caben en `avail`: quita las de `drop`, en ese orden, hasta que la suma de lo que
+/// necesita cada una (`needed`) quepa. Devuelve los índices que quedan, en orden, y el factor por el que se multiplica
+/// lo que necesita cada celda para llenar la línea (menor que 1 solo si no cabe ni lo que no se puede quitar).
+pub(crate) fn fit_keys(needed: &[f32], avail: f32, drop: &[usize]) -> (Vec<usize>, f32) {
+    let mut shown: Vec<usize> = (0..needed.len()).collect();
+    let total = |shown: &[usize]| shown.iter().map(|&i| needed[i]).sum::<f32>();
+    for d in drop {
+        if total(&shown) <= avail {
+            break;
+        }
+        shown.retain(|i| i != d);
+    }
+    let unit = avail / total(&shown).max(1.0);
+    (shown, unit)
 }
 
 /// Los tres lanzadores del pie: su nombre y el agente (`None`: la shell).
@@ -1987,6 +2010,13 @@ mod tests {
 
     fn named(id: &str, title: &str, project: &str) -> Session {
         Session { id: id.into(), ..session(title, project) }
+    }
+
+    #[test]
+    fn teclas_que_caben() {
+        assert_eq!(fit_keys(&[10.0, 20.0, 30.0], 120.0, &[2, 1]), (vec![0, 1, 2], 2.0));
+        assert_eq!(fit_keys(&[10.0, 20.0, 30.0], 45.0, &[2, 1]), (vec![0, 1], 1.5));
+        assert_eq!(fit_keys(&[10.0, 20.0, 30.0], 5.0, &[2, 1]), (vec![0], 0.5));
     }
 
     #[test]

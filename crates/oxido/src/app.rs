@@ -1961,7 +1961,8 @@ impl App {
             if let Some(sb) = self.sidebar.as_mut() {
                 egui::Panel::left("sesiones")
                     .resizable(true)
-                    .default_size(270.0)
+                    // Depuración: `OXIDO_BARRA=<puntos>` fija el ancho inicial de la barra.
+                    .default_size(std::env::var("OXIDO_BARRA").ok().and_then(|v| v.parse().ok()).unwrap_or(270.0))
                     .size_range(220.0..=560.0)
                     .frame(egui::Frame::NONE.fill(fill).inner_margin(margin))
                     .show(ui, |ui| action = sb.ui(ui, &open, focused.as_deref(), &self.live, &self.palette, &chrome));
@@ -2739,7 +2740,13 @@ impl App {
             .with_title("Óxido")
             // Identificador de la ventana en Wayland: KDE lo cruza con `oxido.desktop` para ponerle el icono.
             .with_name("oxido", "oxido")
-            .with_inner_size(winit::dpi::LogicalSize::new(1280.0, 800.0))
+            // Depuración: `OXIDO_TAMANO=<ancho>x<alto>` fija el tamaño inicial (capturas en anchos estrechos).
+            .with_inner_size(
+                std::env::var("OXIDO_TAMANO")
+                    .ok()
+                    .and_then(|v| v.split_once('x').and_then(|(w, h)| Some(winit::dpi::LogicalSize::new(w.parse::<f64>().ok()?, h.parse().ok()?))))
+                    .unwrap_or(winit::dpi::LogicalSize::new(1280.0, 800.0)),
+            )
             // Una captura de depuración no debe quitar el foco (ni las teclas) a la ventana del usuario.
             .with_active(self.screenshot.is_none());
         let window = Arc::new(el.create_window(attrs).map_err(|e| e.to_string())?);

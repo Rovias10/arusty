@@ -218,17 +218,23 @@ impl ModulePane {
         let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink(S2)));
         ui.horizontal(|ui| {
             let color = if look.skin == Skin::Retro { look.accent } else { look.fg };
-            if look.skin == Skin::Pixel {
-                title_ui(ui, look, &name, rgb(color));
-            } else {
-                ui.label(RichText::new(caption(look, &name)).color(rgb(color)).strong());
-            }
             let age = match s.read_at {
                 None if s.reading => "leyendo…".to_string(),
                 None => String::new(),
                 Some(t) => format!("hace {} s", t.elapsed().as_secs()),
             };
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.label(RichText::new(caption(look, &age)).color(rgb(look.weak))));
+            let age = RichText::new(caption(look, &age)).color(rgb(look.weak));
+            let age_w = egui::WidgetText::from(age.clone()).into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Body).size().x;
+            // El nombre se recorta para dejar sitio a «hace N s».
+            let title_w = (ui.available_width() - age_w - S2).max(0.0);
+            ui.allocate_ui(egui::vec2(title_w, 0.0), |ui| {
+                if look.skin == Skin::Pixel {
+                    title_ui(ui, look, &name, rgb(color));
+                } else {
+                    ui.add(egui::Label::new(RichText::new(caption(look, &name)).color(rgb(color)).strong()).truncate());
+                }
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.label(age));
         });
         if s.read_at.is_some() {
             ui.ctx().request_repaint_after(Duration::from_secs(1));

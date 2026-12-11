@@ -231,6 +231,8 @@ const SUN_R: f32 = SUN_BASE * SUN_SCALE;
 const SUN_COL: f32 = SUN_R * 2.0 + S3;
 /// Alto del sol con su rótulo y el espacio entre ambos: el cuadro de escribir de «Retro CRT» no baja de aquí.
 const SUN_H: f32 = SUN_R * 2.0 + S1 + SMALL * 1.5;
+/// Ancho mínimo que el sol deja al cuadro de escribir de «Retro CRT»: en un panel más estrecho no se pinta.
+const SUN_MIN_INPUT: f32 = 200.0;
 
 /// Porcentaje del contexto del modelo que ocupan `tokens`.
 fn context_pct(tokens: u64) -> u64 {
@@ -299,13 +301,18 @@ fn character_pill(ui: &mut egui::Ui, text: &str, character: (&str, &str), fg: eg
 /// Pastilla de «Píxel»: texto en letra de píxeles dentro de una caja con borde de 2 px. Tiene clic.
 fn pixel_pill(ui: &mut egui::Ui, text: &str, border: egui::Color32, fg: egui::Color32, fill: egui::Color32) -> egui::Response {
     let s = 2.0;
-    let size = vec2(crate::pixel_font::width(text, s) + S2 * 2.0, 8.0 * s + S2);
+    let size = vec2(pixel_pill_w(text), 8.0 * s + S2);
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
     let fill = if resp.hovered() { fill.gamma_multiply(1.3) } else { fill };
     ui.painter().rect_filled(rect, 0.0, fill);
     ui.painter().rect_stroke(rect, 0.0, Stroke::new(2.0, border), egui::StrokeKind::Inside);
     crate::pixel_font::paint(ui.painter(), rect.min + vec2(S2, S1 - 1.0), text, s, fg);
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Ancho de la pastilla `pixel_pill` con `text`.
+fn pixel_pill_w(text: &str) -> f32 {
+    crate::pixel_font::width(text, 2.0) + S2 * 2.0
 }
 
 /// Botón cuadrado del cuadro de escribir, dibujado con formas (las fuentes de egui no tienen flechas ni `■`):
@@ -1118,14 +1125,19 @@ impl ChatPane {
         if retro {
             self.retro_header(ui, pane, look, info);
         }
-        // «Retro CRT»: a la derecha del cuadro de escribir queda la columna del sol.
-        let margin = Margin { left: S3 as i8, right: (S3 + if retro { SUN_COL } else { 0.0 }) as i8, top: S2 as i8, bottom: S2 as i8 };
+        // «Retro CRT»: a la derecha del cuadro de escribir queda la columna del sol, si deja `SUN_MIN_INPUT` al cuadro.
+        let sun = retro && ui.available_width() >= SUN_COL + S3 * 2.0 + SUN_MIN_INPUT;
+        let margin = Margin { left: S3 as i8, right: (S3 + if sun { SUN_COL } else { 0.0 }) as i8, top: S2 as i8, bottom: S2 as i8 };
+        if !sun {
+            // Sin sol no hay relleno ni, por tanto, la raya extra sobre el cuadro (`composer`).
+            self.composer_h = SUN_H;
+        }
         egui::Panel::bottom(("chat-abajo", pane)).resizable(false).frame(Frame::NONE.inner_margin(margin)).show(ui, |ui| {
             // El sol y su rótulo no caben en un cuadro de escribir bajo: el relleno sube su contenido hasta `SUN_H`.
-            let pad = if retro { (SUN_H - self.composer_h).max(0.0) } else { 0.0 };
+            let pad = if sun { (SUN_H - self.composer_h).max(0.0) } else { 0.0 };
             ui.add_space(pad);
             self.composer(ui, pane, (theme, pal, look), focused, max_input, info, &mut out);
-            if retro {
+            if sun {
                 let h = ui.min_rect().height() - pad;
                 if (h - self.composer_h).abs() > 0.5 {
                     self.composer_h = h;
@@ -1133,7 +1145,7 @@ impl ChatPane {
                 }
             }
         });
-        if retro {
+        if sun {
             Self::paint_sun(ui, look, pose);
         }
         self.modal_ui(ui, (theme, pal, look), &mut out);
@@ -1306,6 +1318,8 @@ impl ChatPane {
                 let line = format!("{verb}… {secs} s");
                 let line = if self.skin == crate::skins::Skin::Retro { line.to_uppercase() } else { line };
                 ui.horizontal(|ui| {
+                    // Recortada: una línea más ancha que el panel lo ensancharía todo por debajo, también bajo el sol.
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
                     ui.label(RichText::new("●").monospace().color(color));
                     ui.label(RichText::new(line).color(color));
                     ui.label(RichText::new("· Esc para parar").size(SMALL).color(pal.weak));
@@ -1342,7 +1356,7 @@ impl ChatPane {
                     ui.label(RichText::new("TÚ>").monospace().size(TEXT).color(rgb(l.accent)));
                 }
                 // En «Clásico» el envío y la parada van en la línea de teclas de abajo.
-                let w = ui.available_width() - if classic { 0.0 } else { SEND_BUTTON + S2 };
+                let w = (ui.available_width() - if classic { 0.0 } else { SEND_BUTTON + S2 }).max(0.0);
                 let resp = ScrollArea::vertical().id_salt(("chat-campo", pane)).max_height(max_input).max_width(w).stick_to_bottom(true).show(ui, |ui| {
                     ui.add(
                         TextEdit::multiline(&mut self.input)
@@ -1396,7 +1410,8 @@ impl ChatPane {
             ui.memory_mut(|m| m.surrender_focus(id));
         }
         ui.add_space(S1);
-        ui.horizontal(|ui| {
+        // Con el ancho justo, las pastillas bajan a otra línea en vez de salirse del panel.
+        ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = S2;
             if self.skin == crate::skins::Skin::Pixel {
                 self.pixel_pills(ui, pal, info, out);
@@ -1559,16 +1574,19 @@ impl ChatPane {
         let c = chrome(Skin::Clasico, theme, pal);
         let font = egui::FontId::monospace(SMALL);
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), TEXT * 1.5), egui::Sense::hover());
-        // Cada celda ocupa lo que su texto, repartiendo el ancho en esa proporción.
-        let weights = KEYS.map(|(key, label)| (key.chars().count() + label.chars().count() + 2) as f32);
-        let unit = rect.width() / weights.iter().sum::<f32>();
+        // Cada celda ocupa lo que su texto, repartiendo el ancho en esa proporción. Si no caben, se quitan `/`, `@`,
+        // `⇧⇥` y `Esc`, en ese orden: tienen tecla, y `?` las enseña todas.
+        let text_w = |t: &str| ui.painter().layout_no_wrap(t.to_string(), font.clone(), rgb(c.fg)).size().x;
+        let needed = KEYS.map(|(key, label)| text_w(key) + text_w(label) + S1 * 5.0);
+        let (shown, unit) = crate::sidebar::fit_keys(&needed, rect.width(), &[4, 3, 2, 1]);
         ui.add_space(S1);
         let mut clicked = None;
         let mut left = rect.left();
         // Las teclas que ahora no hacen nada (enviar sin texto, parar sin turno, `/` con texto) no llevan la mano.
         let active = [!self.input.trim().is_empty() || !self.attachments.is_empty(), self.state.busy && self.engine.is_some(), true, true, self.input.is_empty(), true];
-        for (k, (key, label)) in KEYS.iter().enumerate() {
-            let cell = egui::Rect::from_min_size(egui::pos2(left, rect.top()), vec2(weights[k] * unit, rect.height()));
+        for k in shown {
+            let (key, label) = &KEYS[k];
+            let cell = egui::Rect::from_min_size(egui::pos2(left, rect.top()), vec2(needed[k] * unit, rect.height()));
             left = cell.right();
             let resp = ui.interact(cell, id.with(("tecla", k)), egui::Sense::click());
             let resp = if active[k] { resp.on_hover_cursor(egui::CursorIcon::PointingHand) } else { resp };
@@ -1658,9 +1676,13 @@ impl ChatPane {
         if let Some(c) = info.context {
             pixel_pill(ui, &format!("CTX {}K", c / 1000), pix::TOOL_BORDER, pal.weak, pix::TOOL_BG);
         }
+        let busy = self.state.busy;
+        let (text, fill) = if busy { ("PARAR", pix::RED) } else { ("ENVIAR", pix::GREEN) };
+        // Si «ENVIAR» y «?» no caben a la derecha de las pastillas, bajan a otra línea en vez de taparlas.
+        if ui.available_size_before_wrap().x < pixel_pill_w(text) + pixel_pill_w("?") + S2 * 2.0 {
+            ui.end_row();
+        }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let busy = self.state.busy;
-            let (text, fill) = if busy { ("PARAR", pix::RED) } else { ("ENVIAR", pix::GREEN) };
             let empty = self.input.trim().is_empty() && self.attachments.is_empty();
             let r = pixel_pill(ui, text, fill, egui::Color32::WHITE, fill).on_hover_text(if busy { "Detener la respuesta (Esc)" } else { "Enviar (Enter)" });
             if r.clicked() {
