@@ -1565,16 +1565,20 @@ impl ChatPane {
         ui.add_space(S1);
         let mut clicked = None;
         let mut left = rect.left();
+        // Las teclas que ahora no hacen nada (enviar sin texto, parar sin turno, `/` con texto) no llevan la mano.
+        let active = [!self.input.trim().is_empty() || !self.attachments.is_empty(), self.state.busy && self.engine.is_some(), true, true, self.input.is_empty(), true];
         for (k, (key, label)) in KEYS.iter().enumerate() {
             let cell = egui::Rect::from_min_size(egui::pos2(left, rect.top()), vec2(weights[k] * unit, rect.height()));
             left = cell.right();
-            let resp = ui.interact(cell, id.with(("tecla", k)), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+            let resp = ui.interact(cell, id.with(("tecla", k)), egui::Sense::click());
+            let resp = if active[k] { resp.on_hover_cursor(egui::CursorIcon::PointingHand) } else { resp };
+            let lit = active[k] && resp.hovered();
             let p = ui.painter_at(cell);
             let g = p.layout_no_wrap(key.to_string(), font.clone(), rgb(c.fg));
             p.galley(egui::pos2(cell.left() + S1, cell.center().y - g.size().y / 2.0), g.clone(), rgb(c.fg));
             let band = egui::Rect::from_min_max(egui::pos2(cell.left() + g.size().x + S1 * 2.0, cell.top()), egui::pos2(cell.right() - S1, cell.bottom()));
-            p.rect_filled(band, 0.0, rgb(if resp.hovered() { c.focus_bg } else { c.band_bg }));
-            let (fg, g) = if resp.hovered() { (c.focus_fg, p.layout_no_wrap(label.to_string(), font.clone(), rgb(c.focus_fg))) } else { (c.band_fg, p.layout_no_wrap(label.to_string(), font.clone(), rgb(c.band_fg))) };
+            p.rect_filled(band, 0.0, rgb(if lit { c.focus_bg } else { c.band_bg }));
+            let (fg, g) = if lit { (c.focus_fg, p.layout_no_wrap(label.to_string(), font.clone(), rgb(c.focus_fg))) } else { (c.band_fg, p.layout_no_wrap(label.to_string(), font.clone(), rgb(c.band_fg))) };
             p.with_clip_rect(band).galley(egui::pos2(band.left() + S1, band.center().y - g.size().y / 2.0), g, rgb(fg));
             if *key == "?" {
                 egui::Popup::menu(&resp).show(|ui| keys_grid(ui, pal));
@@ -1582,12 +1586,12 @@ impl ChatPane {
                 clicked = Some(k);
             }
         }
-        match clicked {
-            Some(0) if !self.input.trim().is_empty() || !self.attachments.is_empty() => self.send_input(out),
+        match clicked.filter(|&k| active[k]) {
+            Some(0) => self.send_input(out),
             Some(1) if self.interrupt() => out.push(ChatAction::Interrupted),
             Some(2) => self.set_mode(next_mode(&self.state.mode.clone())),
-            // `/` solo abre su menú al principio del mensaje: con texto escrito no hace nada.
-            Some(k @ (3 | 4)) if k == 3 || self.input.is_empty() => {
+            // `/` solo abre su menú al principio del mensaje (`active[4]`).
+            Some(k @ (3 | 4)) => {
                 let (sep, trigger) = if k == 3 { (!self.input.is_empty() && !self.input.ends_with(char::is_whitespace), "@") } else { (false, "/") };
                 self.input.push_str(&format!("{}{trigger}", if sep { " " } else { "" }));
                 let end = self.input.chars().count();
