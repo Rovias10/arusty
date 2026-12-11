@@ -158,6 +158,105 @@ pub fn list(dir: &Path) -> Vec<(String, PathBuf)> {
     out
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum State {
+    Normal,
+    Ok,
+    Warn,
+    Error,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Block {
+    Figure { title: String, value: String, state: State },
+    Bar { title: String, value: f32, text: Option<String>, state: State },
+    Parts { title: String, parts: Vec<(String, f32)>, state: State },
+    Table { title: String, columns: Vec<String>, rows: Vec<Vec<String>>, state: State },
+    Unknown(String),
+}
+
+/// Texto de una celda o cifra: cadena tal cual, número sin decimales sobrantes.
+fn cell(v: &serde_json::Value) -> String {
+    use serde_json::Value::*;
+    match v {
+        String(s) => s.clone(),
+        Null => std::string::String::new(),
+        Number(n) if n.is_f64() => n.as_f64().unwrap_or_default().to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn unit(v: Option<&serde_json::Value>) -> f32 {
+    v.and_then(|v| v.as_f64()).unwrap_or(0.0).clamp(0.0, 1.0) as f32
+}
+
+fn block(v: &serde_json::Value) -> Block {
+    let text = |k: &str| v.get(k).map(cell).unwrap_or_default();
+    let title = text("titulo");
+    let state = match v.get("estado").and_then(|s| s.as_str()) {
+        Some("ok") => State::Ok,
+        Some("aviso") => State::Warn,
+        Some("error") => State::Error,
+        _ => State::Normal,
+    };
+    match v.get("tipo").and_then(|t| t.as_str()).unwrap_or_default() {
+        "cifra" => Block::Figure { title, value: text("valor"), state },
+        "barra" => match v.get("partes").and_then(|p| p.as_array()) {
+            Some(p) => Block::Parts {
+                title,
+                parts: p.iter().map(|x| (x.get("nombre").map(cell).unwrap_or_default(), unit(x.get("valor")))).collect(),
+                state,
+            },
+            None => Block::Bar { title, value: unit(v.get("valor")), text: v.get("texto").map(cell), state },
+        },
+        "tabla" => {
+            let columns: Vec<String> =
+                v.get("columnas").and_then(|c| c.as_array()).map(|c| c.iter().map(cell).collect()).unwrap_or_default();
+            let rows = v
+                .get("filas")
+                .and_then(|f| f.as_array())
+                .map(|f| {
+                    f.iter()
+                        .map(|r| {
+                            let mut row: Vec<String> =
+                                r.as_array().map(|r| r.iter().map(cell).collect()).unwrap_or_default();
+                            row.resize(columns.len(), String::new());
+                            row
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            Block::Table { title, columns, rows, state }
+        }
+        otro => Block::Unknown(otro.to_string()),
+    }
+}
+
+/// Lee la salida de `leer`: un objeto JSON con la lista `bloques`.
+pub fn parse_output(stdout: &str) -> Result<Vec<Block>, String> {
+    let v: serde_json::Value = serde_json::from_str(stdout).map_err(|e| format!("la salida no es JSON: {e}"))?;
+    let list = v.get("bloques").and_then(|b| b.as_array()).ok_or("la salida no trae la lista `bloques`")?;
+    Ok(list.iter().map(block).collect())
+}
+
+/// Índices de bloque por fila: `Figure` y `Bar` seguidos comparten fila hasta `per_row`; el resto va solo.
+pub fn layout(blocks: &[Block], per_row: usize) -> Vec<Vec<usize>> {
+    let mut rows: Vec<Vec<usize>> = Vec::new();
+    let mut open = false; // la última fila admite más bloques sueltos
+    for (i, b) in blocks.iter().enumerate() {
+        if !matches!(b, Block::Figure { .. } | Block::Bar { .. }) {
+            rows.push(vec![i]);
+            open = false;
+        } else if open && rows.last().is_some_and(|r| r.len() < per_row) {
+            rows.last_mut().unwrap().push(i);
+        } else {
+            rows.push(vec![i]);
+            open = true;
+        }
+    }
+    rows
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -251,5 +350,70 @@ defecto = "100"
         assert_eq!(list(&tmp).iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["Alfa", "c"]);
         assert!(list(Path::new("/no/existe")).is_empty());
         std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    const SALIDA_DEL_SPEC: &str = r#"{"bloques": [
+  {"tipo": "cifra", "titulo": "En marcha", "valor": "3", "estado": "ok"},
+  {"tipo": "barra", "titulo": "Disco", "valor": 0.62, "texto": "62 %", "estado": "aviso"},
+  {"tipo": "barra", "titulo": "Reparto", "partes": [{"nombre": "A", "valor": 0.9}, {"nombre": "B", "valor": 0.1}]},
+  {"tipo": "tabla", "columnas": ["Nombre", "Estado"], "filas": [["web", "arriba"], ["cola", "parado"]]}
+]}"#;
+
+    #[test]
+    fn bloques_del_spec() {
+        let b = parse_output(SALIDA_DEL_SPEC).unwrap();
+        assert_eq!(b[0], Block::Figure { title: "En marcha".into(), value: "3".into(), state: State::Ok });
+        assert_eq!(
+            b[1],
+            Block::Bar { title: "Disco".into(), value: 0.62, text: Some("62 %".into()), state: State::Warn }
+        );
+        assert_eq!(
+            b[2],
+            Block::Parts {
+                title: "Reparto".into(),
+                parts: vec![("A".into(), 0.9), ("B".into(), 0.1)],
+                state: State::Normal
+            }
+        );
+        assert_eq!(
+            b[3],
+            Block::Table {
+                title: String::new(),
+                columns: vec!["Nombre".into(), "Estado".into()],
+                rows: vec![vec!["web".into(), "arriba".into()], vec!["cola".into(), "parado".into()]],
+                state: State::Normal
+            }
+        );
+    }
+
+    #[test]
+    fn valores_raros() {
+        let b = parse_output(
+            r#"{"bloques":[{"tipo":"cifra","valor":7},{"tipo":"barra","valor":1.5},{"tipo":"grafico"},
+            {"tipo":"tabla","columnas":["a","b"],"filas":[["1","2","3"],[4]]}]}"#,
+        )
+        .unwrap();
+        assert_eq!(b[0], Block::Figure { title: String::new(), value: "7".into(), state: State::Normal });
+        assert!(matches!(b[1], Block::Bar { value, .. } if value == 1.0), "se recorta a 0–1");
+        assert_eq!(b[2], Block::Unknown("grafico".into()));
+        assert!(matches!(&b[3], Block::Table { rows, .. }
+            if rows == &vec![vec!["1".to_string(), "2".into()], vec!["4".into(), String::new()]]));
+    }
+
+    #[test]
+    fn salida_que_no_vale() {
+        assert!(parse_output("hola").is_err());
+        assert!(parse_output("{\"otra\": 1}").is_err());
+    }
+
+    #[test]
+    fn filas_de_bloques() {
+        let cifra = || Block::Figure { title: String::new(), value: "1".into(), state: State::Normal };
+        let partes = || Block::Parts { title: String::new(), parts: vec![], state: State::Normal };
+        let tabla = || Block::Table { title: String::new(), columns: vec![], rows: vec![], state: State::Normal };
+        let barra = || Block::Bar { title: String::new(), value: 0.5, text: None, state: State::Normal };
+        let bloques = [cifra(), cifra(), barra(), partes(), cifra(), tabla()];
+        assert_eq!(layout(&bloques, 2), vec![vec![0, 1], vec![2], vec![3], vec![4], vec![5]]);
+        assert_eq!(layout(&bloques, 4), vec![vec![0, 1, 2], vec![3], vec![4], vec![5]]);
     }
 }
