@@ -433,7 +433,8 @@ impl Sidebar {
             }
             Skin::Clasico => {}
         }
-        if self.new_menu {
+        // «Clásico» lo abre junto a su tecla del pie (`classic_footer_ui`).
+        if self.new_menu && c.skin != Skin::Clasico {
             let margin = egui::Margin::symmetric(S2 as i8, 0);
             action = action.or(egui::Frame::NONE.inner_margin(margin).show(ui, |ui| self.new_menu_ui(ui)).inner);
         }
@@ -1226,6 +1227,7 @@ impl Sidebar {
         // Si no caben, se quita primero «Ocultar» (el botón `«` de las pestañas hace lo mismo) y después «Buscar».
         let (shown, unit) = fit_keys(&needed, rect.width(), &[2, 1]);
         let mut left = rect.left();
+        let mut nueva = None;
         for i in shown {
             let (act, word) = keys[i];
             let cell = egui::Rect::from_min_size(egui::pos2(left, rect.top()), egui::vec2(needed[i] * unit, rect.height()));
@@ -1237,6 +1239,9 @@ impl Sidebar {
             p.rect_filled(egui::Rect::from_x_y_ranges(word_x..=cell.max.x - 1.0, cell.y_range()), 0.0, rgb(c.band_bg));
             p.text(egui::pos2(word_x + S1, cell.center().y), egui::Align2::LEFT_CENTER, word, font.clone(), rgb(c.band_fg));
             p.galley(egui::pos2(cell.min.x + S1, cell.center().y - key.size().y / 2.0), key, rgb(c.fg));
+            if act == Action::NewChat {
+                nueva = Some(response.clone());
+            }
             if response.clicked() {
                 match act {
                     Action::NewChat => self.new_menu = !self.new_menu,
@@ -1246,6 +1251,13 @@ impl Sidebar {
                     _ => {}
                 }
             }
+        }
+        // El menú «Nueva» sale junto a su tecla, donde quepa (encima, porque está al pie), como los demás menús.
+        if let Some(r) = nueva.filter(|_| self.new_menu) {
+            let mut open = true;
+            let chosen = egui::Popup::from_response(&r).kind(egui::PopupKind::Menu).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).open_bool(&mut open).show(|ui| self.new_menu_ui(ui));
+            action = action.or(chosen.and_then(|c| c.inner));
+            self.new_menu &= open;
         }
         action
     }
