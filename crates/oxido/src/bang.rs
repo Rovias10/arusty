@@ -50,24 +50,31 @@ pub struct Run {
 /// Lanza `fish -c cmd` (o `sh -c` sin fish) en `cwd`, sin entrada, y lee su salida en hilos. `wake` avisa a la
 /// interfaz con cada trozo y al acabar.
 pub fn spawn(cmd: &str, shared: bool, cwd: &Path, wake: impl Fn() + Send + Sync + Clone + 'static) -> std::io::Result<Run> {
-    use std::io::Read;
-    use std::os::unix::process::CommandExt;
-    use std::process::{Command, Stdio};
-    let start = |shell: &str| {
-        Command::new(shell)
-            .args(["-c", cmd])
-            .current_dir(cwd)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            // Su propio grupo: `kill` corta también lo que lance el comando.
-            .process_group(0)
-            .spawn()
-    };
-    let mut child = match start("fish") {
+    let start = |shell: &str| spawn_argv(&[shell.to_string(), "-c".into(), cmd.to_string()], cwd, wake.clone());
+    let mut run = match start("fish") {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => start("sh")?,
         other => other?,
     };
+    (run.cmd, run.shared) = (cmd.to_string(), shared);
+    Ok(run)
+}
+
+/// Lanza `argv` sin shell en `cwd`, sin entrada y en su propio grupo de procesos, y lee su salida en hilos. `wake`
+/// avisa a la interfaz con cada trozo y al acabar.
+pub fn spawn_argv(argv: &[String], cwd: &Path, wake: impl Fn() + Send + Sync + Clone + 'static) -> std::io::Result<Run> {
+    use std::io::Read;
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+    let (program, args) = argv.split_first().ok_or_else(|| std::io::Error::other("orden vacía"))?;
+    let mut child = Command::new(program)
+        .args(args)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        // Su propio grupo: `kill` corta también lo que lance el comando.
+        .process_group(0)
+        .spawn()?;
     let state = Arc::new(Mutex::new(RunState::default()));
     let reader = |mut pipe: Box<dyn Read + Send>, err: bool| {
         let (state, wake) = (state.clone(), wake.clone());
@@ -111,7 +118,7 @@ pub fn spawn(cmd: &str, shared: bool, cwd: &Path, wake: impl Fn() + Send + Sync 
         }
         wake_end();
     });
-    Ok(Run { cmd: cmd.to_string(), shared, state, pid, term_sent: Default::default() })
+    Ok(Run { cmd: argv.join(" "), shared: false, state, pid, term_sent: Default::default() })
 }
 
 impl Run {
