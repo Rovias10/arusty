@@ -440,7 +440,7 @@ impl ConversationView {
                     let folded = group.is_some_and(|g| !open_groups.contains(&g.start)) || hidden.contains(&i) || empty;
                     if let Some(g) = group.filter(|g| g.start == i && !hidden.contains(&i)) {
                         let label = format!("{} lecturas y búsquedas", g.len());
-                        if line_row(ui, &ctx, "", "Exploró", &label, None, Some(!folded), true, "") != Click::None {
+                        if tool_box(ui, &ctx, |ui| line_row(ui, &ctx, false, "Exploró", &label, None, Some(!folded), true, "")) != Click::None {
                             toggled = Some(g.clone());
                         }
                         ui.add_space(S2);
@@ -910,7 +910,7 @@ fn paint_run(ui: &mut egui::Ui, ctx: &Ctx, run: &mut RunRow) {
         Some(_) => (Mark::Err, bad),
     };
     let who = if run.shared { "fish · Claude lo verá" } else { "fish · solo tú" };
-    let click = line_row(ui, ctx, "", who, &run.cmd, Some(mark), Some(run.open), true, "");
+    let click = line_row(ui, ctx, false, who, &run.cmd, Some(mark), Some(run.open), true, "");
     if run.open {
         Frame::NONE.fill(pal.bar_bg).corner_radius(RADIUS).inner_margin(S2 as i8).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
@@ -1349,7 +1349,7 @@ fn paint_row(ui: &mut egui::Ui, ctx: &Ctx, i: usize, item: &Item, head: bool, ro
         Item::Thinking { text } => {
             let can_open = !text.is_empty();
             let shown = open.contains(&i);
-            let clicked = line_row(ui, ctx, "┊", "pensó", "", None, can_open.then_some(shown), can_open, "") != Click::None;
+            let clicked = tool_box(ui, ctx, |ui| line_row(ui, ctx, true, "Pensó", "", None, can_open.then_some(shown), can_open, "")) != Click::None;
             if can_open && clicked {
                 toggle(open, i);
             }
@@ -1383,19 +1383,7 @@ fn paint_row(ui: &mut egui::Ui, ctx: &Ctx, i: usize, item: &Item, head: bool, ro
                 ToolKind::Edit => "Abrir los cambios de esta edición",
                 ToolKind::Subagent => "Abrir el mapa de agentes",
             };
-            let click = match ctx.look.filter(|l| l.skin == crate::skins::Skin::Pixel) {
-                // «Píxel»: cada herramienta en su caja, un poco hacia dentro, como el boceto.
-                Some(l) => ui
-                    .horizontal(|ui| {
-                        ui.add_space(S3 * 2.0);
-                        let frame = Frame::NONE.fill(pix::TOOL_BG).stroke(Stroke::new(2.0, pix::TOOL_BORDER)).inner_margin(egui::Margin::symmetric(S2 as i8, S1 as i8));
-                        let r = frame.show(ui, |ui| line_row(ui, ctx, "", name, summary, Some(mark), Some(shown), true, hint));
-                        pixel_corners(ui, r.response.rect, rgb(l.bg), pix::TOOL_BORDER);
-                        r.inner
-                    })
-                    .inner,
-                None => line_row(ui, ctx, "", name, summary, Some(mark), Some(shown), true, hint),
-            };
+            let click = tool_box(ui, ctx, |ui| line_row(ui, ctx, false, name, summary, Some(mark), Some(shown), true, hint));
             let mut action = None;
             match (click, kind) {
                 (Click::None, _) => {}
@@ -1465,8 +1453,24 @@ enum Click {
 
 /// Una línea de una herramienta o del razonamiento: `icon name summary … mark chevron`. Devuelve dónde se pulsó.
 /// `chevron`: `Some(abierta)` dibuja `▸` o `▾`. `hover`: texto al pasar el ratón.
+/// «Píxel»: cada fila de herramienta (y «pensó» y «Exploró») en su caja, un poco hacia dentro, como el boceto.
+/// En las demás skins, la fila sin más.
+fn tool_box(ui: &mut egui::Ui, ctx: &Ctx, row: impl FnOnce(&mut egui::Ui) -> Click) -> Click {
+    let Some(l) = ctx.look.filter(|l| l.skin == crate::skins::Skin::Pixel) else {
+        return row(ui);
+    };
+    ui.horizontal(|ui| {
+        ui.add_space(S3 * 2.0);
+        let frame = Frame::NONE.fill(pix::TOOL_BG).stroke(Stroke::new(2.0, pix::TOOL_BORDER)).inner_margin(egui::Margin::symmetric(S2 as i8, S1 as i8));
+        let r = frame.show(ui, row);
+        pixel_corners(ui, r.response.rect, rgb(l.bg), pix::TOOL_BORDER);
+        r.inner
+    })
+    .inner
+}
+
 #[allow(clippy::too_many_arguments)]
-fn line_row(ui: &mut egui::Ui, ctx: &Ctx, icon: &str, name: &str, summary: &str, mark: Option<(Mark, egui::Color32)>, chevron: Option<bool>, clickable: bool, hover: &str) -> Click {
+fn line_row(ui: &mut egui::Ui, ctx: &Ctx, weak: bool, name: &str, summary: &str, mark: Option<(Mark, egui::Color32)>, chevron: Option<bool>, clickable: bool, hover: &str) -> Click {
     let (bg, fg) = (ctx.theme.background, ctx.theme.foreground);
     let pal = ctx.pal;
     let h = TEXT * 1.5;
@@ -1491,18 +1495,13 @@ fn line_row(ui: &mut egui::Ui, ctx: &Ctx, icon: &str, name: &str, summary: &str,
     let retro = ctx.retro();
     let classic = ctx.classic() || retro;
     let name = if retro { name.to_uppercase() } else { name.to_string() };
-    let name_color = if icon == "┊" { pal.weak } else { rgb(fg) };
+    let name_color = if weak { pal.weak } else { rgb(fg) };
     let mut mark = mark;
-    if classic {
-        if let Some((m, color)) = mark.take() {
-            let wait = ctx.look.filter(|_| retro).map_or(pal.wait, |l| rgb(l.accent));
-            let color = if matches!(m, Mark::Pending) { wait } else { color };
-            text(p, tool_mark(m), FontId::monospace(SMALL), color, &mut x);
-            x += S2;
-        }
-    } else if !icon.is_empty() {
-        text(p, icon, FontId::monospace(SMALL), pal.weak, &mut x);
-        x += S1;
+    if classic && let Some((m, color)) = mark.take() {
+        let wait = ctx.look.filter(|_| retro).map_or(pal.wait, |l| rgb(l.accent));
+        let color = if matches!(m, Mark::Pending) { wait } else { color };
+        text(p, tool_mark(m), FontId::monospace(SMALL), color, &mut x);
+        x += S2;
     }
     if classic {
         text(p, &format!("{name:<7}"), FontId::monospace(TEXT), name_color, &mut x);
