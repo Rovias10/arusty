@@ -66,6 +66,8 @@ pub struct Chrome {
     pub focus_fg: Rgb,
     /// Color de Claude y estados de sesión (esperando, corriendo, cerrada).
     pub accent: Rgb,
+    /// Color de Codex, legible sobre la barra.
+    pub codex: Rgb,
     pub wait: Rgb,
     pub run: Rgb,
     pub closed: Rgb,
@@ -99,6 +101,7 @@ pub fn chrome(skin: Skin, theme: &Theme, _pal: &Palette) -> Chrome {
                 focus_bg,
                 focus_fg: on(fg, &[focus_bg]),
                 accent: on(crate::themes::CLAUDE, &both),
+                codex: on(crate::themes::CODEX, &both),
                 wait: on(theme.ansi[3], &both),
                 run: on(crate::themes::CLAUDE, &both),
                 closed: on(mix(bg, fg, 0.55), &both),
@@ -116,6 +119,7 @@ pub fn chrome(skin: Skin, theme: &Theme, _pal: &Palette) -> Chrome {
             focus_bg: [0x14, 0x24, 0x18],
             focus_fg: [0xff, 0xb3, 0x47],
             accent: [0xff, 0xb3, 0x47],
+            codex: [0x8d, 0xff, 0xb0],
             wait: [0xff, 0xb3, 0x47],
             run: [0x8d, 0xff, 0xb0],
             closed: [0x4a, 0xa5, 0x6b],
@@ -132,6 +136,7 @@ pub fn chrome(skin: Skin, theme: &Theme, _pal: &Palette) -> Chrome {
             focus_bg: [0x2b, 0x29, 0x45],
             focus_fg: [0xe8, 0xe6, 0xff],
             accent: [0xe8, 0x83, 0x4a],
+            codex: [0x2f, 0xbf, 0x6a],
             wait: [0xff, 0xd3, 0x4a],
             run: [0xe8, 0x83, 0x4a],
             closed: [0x3d, 0x3a, 0x5c],
@@ -336,13 +341,13 @@ mod tests {
                 let c = chrome(skin, &t, &p);
                 let mut pairs = vec![(c.band_fg, c.band_bg, "franja"), (c.focus_fg, c.focus_bg, "foco")];
                 // Estos textos se pintan sobre la barra y sobre la fila con el foco.
-                for (fg, what) in [(c.fg, "texto"), (c.weak, "atenuado"), (c.wait, "espera"), (c.run, "corriendo"), (c.accent, "acento")] {
+                for (fg, what) in [(c.fg, "texto"), (c.weak, "atenuado"), (c.wait, "espera"), (c.run, "corriendo"), (c.accent, "acento"), (c.codex, "codex")] {
                     pairs.push((fg, c.side_bg, what));
                     pairs.push((fg, c.focus_bg, what));
                 }
                 // Las cajas de «Píxel» (filas, usuario y pie) llevan `band_bg`.
                 if skin == Skin::Pixel {
-                    for fg in [c.fg, c.weak, c.wait, c.run, c.accent] {
+                    for fg in [c.fg, c.weak, c.wait, c.run, c.accent, c.codex] {
                         pairs.push((fg, c.band_bg, "caja"));
                     }
                 }

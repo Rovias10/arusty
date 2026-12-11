@@ -361,12 +361,13 @@ impl Sidebar {
         let retro = Some(c).filter(|c| c.skin == Skin::Retro);
         let pixel = Some(c).filter(|c| c.skin == Skin::Pixel);
         // «Retro» y «Píxel» pintan con sus colores fijos también donde la barra usa la paleta del tema (cuentas, medidores).
-        let fixed_pal = match c.skin {
-            Skin::Retro => Some(Palette { weak: rgb(c.weak), claude: rgb(c.accent), codex: rgb(c.fg), ok: rgb(c.fg), wait: rgb(c.wait), alert: rgb(c.accent), ..*pal }),
-            Skin::Pixel => Some(Palette { weak: rgb(c.weak), claude: rgb(c.accent), codex: pix::GREEN, ok: pix::GREEN, wait: rgb(c.wait), alert: pix::RED, ..*pal }),
-            _ => None,
+        // Codex, en todas, con el color de `Chrome`, legible sobre el fondo de la barra.
+        let codex = rgb(c.codex);
+        let pal = &match c.skin {
+            Skin::Retro => Palette { weak: rgb(c.weak), claude: rgb(c.accent), codex, ok: rgb(c.fg), wait: rgb(c.wait), alert: rgb(c.accent), ..*pal },
+            Skin::Pixel => Palette { weak: rgb(c.weak), claude: rgb(c.accent), codex, ok: pix::GREEN, wait: rgb(c.wait), alert: pix::RED, ..*pal },
+            _ => Palette { codex, ..*pal },
         };
-        let pal = fixed_pal.as_ref().unwrap_or(pal);
         if let Some(c) = retro.or(pixel) {
             fixed_visuals(ui.visuals_mut(), &c);
             // Debajo de todo lo demás: el pie no lleva fondo para no taparlas.
@@ -481,7 +482,7 @@ impl Sidebar {
             .exact_size(if c.skin == Skin::Clasico { CLASSIC_FOOTER_H } else { TERMINAL_FOOTER_H })
             // «Retro» y «Píxel» sin fondo: dejan ver las líneas de barrido y los puntos.
             .frame(egui::Frame::NONE.fill(if matches!(c.skin, Skin::Retro | Skin::Pixel) { egui::Color32::TRANSPARENT } else { rgb(c.side_bg) }))
-            .show(ui, |ui| self.footer_ui(ui, pal));
+            .show(ui, |ui| self.footer_ui(ui));
         action = action.or(footer.inner);
 
         if self.choosing_projects {
@@ -1128,10 +1129,10 @@ impl Sidebar {
         action
     }
 
-    fn footer_ui(&mut self, ui: &mut egui::Ui, pal: &Palette) -> Option<SidebarAction> {
+    fn footer_ui(&mut self, ui: &mut egui::Ui) -> Option<SidebarAction> {
         let cwd = self.selected_cwd.clone().filter(|p| p.is_dir()).unwrap_or_else(home);
         let c = self.chrome;
-        if c.skin == Skin::Clasico { self.classic_footer_ui(ui, &c, &cwd, pal) } else { self.terminal_footer_ui(ui, &c, &cwd, pal) }
+        if c.skin == Skin::Clasico { self.classic_footer_ui(ui, &c, &cwd) } else { self.terminal_footer_ui(ui, &c, &cwd) }
     }
 
     /// La acción de un lanzador del pie: Claude con la cuenta de las sesiones nuevas, Codex con la suya y `None`, fish.
@@ -1152,7 +1153,7 @@ impl Sidebar {
 
     /// Pie de «Terminal»: `[claude] [codex] [fish]  3/38` en una línea; `3/38` abre «Proyectos visibles».
     /// «Retro»: `CLAUDE CODEX FISH  3/38`. «Píxel»: lo mismo, cada cosa en una caja pequeña.
-    fn terminal_footer_ui(&mut self, ui: &mut egui::Ui, c: &Chrome, cwd: &Path, pal: &Palette) -> Option<SidebarAction> {
+    fn terminal_footer_ui(&mut self, ui: &mut egui::Ui, c: &Chrome, cwd: &Path) -> Option<SidebarAction> {
         let mut action = None;
         ui.add_space(S1);
         let hint = format!("en {}", cwd.display());
@@ -1166,7 +1167,7 @@ impl Sidebar {
             }
             for (name, agent) in LAUNCHERS {
                 let label = if c.skin == Skin::Terminal { format!("[{}]", name.to_lowercase()) } else { name.to_uppercase() };
-                if item(ui, label, launcher_color(c, agent, pal), &hint).clicked() {
+                if item(ui, label, launcher_color(c, agent), &hint).clicked() {
                     action = Some(self.launch(agent, cwd));
                 }
             }
@@ -1181,14 +1182,14 @@ impl Sidebar {
     }
 
     /// Pie de «Clásico»: los botones y «Proyectos» como texto clicable y debajo la línea de teclas de htop.
-    fn classic_footer_ui(&mut self, ui: &mut egui::Ui, c: &Chrome, cwd: &Path, pal: &Palette) -> Option<SidebarAction> {
+    fn classic_footer_ui(&mut self, ui: &mut egui::Ui, c: &Chrome, cwd: &Path) -> Option<SidebarAction> {
         let mut action = None;
         ui.add_space(S1);
         let hint = format!("en {}", cwd.display());
         ui.horizontal(|ui| {
             ui.add_space(S2);
             for (name, agent) in LAUNCHERS {
-                if link(ui, name.into(), launcher_color(c, agent, pal), &hint).clicked() {
+                if link(ui, name.into(), launcher_color(c, agent), &hint).clicked() {
                     action = Some(self.launch(agent, cwd));
                 }
             }
@@ -1262,18 +1263,12 @@ impl Sidebar {
 const LAUNCHERS: [(&str, Option<Agent>); 3] = [("Claude", Some(Agent::Claude)), ("Codex", Some(Agent::Codex)), ("fish", None)];
 
 /// Color del lanzador de `agent` en las barras de texto: el acento de Claude, el de Codex o el texto normal.
-fn launcher_color(c: &Chrome, agent: Option<Agent>, pal: &Palette) -> Rgb {
-    // «Retro» lleva sus colores fijos: Claude en ámbar, Codex en verde y la shell atenuada.
-    if c.skin == Skin::Retro {
-        return match agent {
-            Some(Agent::Claude) => c.accent,
-            Some(_) => c.fg,
-            None => c.weak,
-        };
-    }
+fn launcher_color(c: &Chrome, agent: Option<Agent>) -> Rgb {
     match agent {
         Some(Agent::Claude) => c.accent,
-        Some(_) => [pal.codex.r(), pal.codex.g(), pal.codex.b()],
+        Some(_) => c.codex,
+        // «Retro» atenúa la shell.
+        None if c.skin == Skin::Retro => c.weak,
         None => c.fg,
     }
 }
