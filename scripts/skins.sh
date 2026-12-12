@@ -11,6 +11,10 @@
 # MODULO abre ese módulo (OXIDO_MODULO) en vez del chat. ESTADISTICAS=1 abre «Estadísticas de uso» (OXIDO_ESTADISTICAS)
 # sobre los transcripts del fixture. RECETA abre esa receta (OXIDO_RECETA) y pulsa los pasos de PULSAR (por defecto
 # 1,3,4: con scripts/receta-ejemplo.md, uno bien, uno que falla y la ventana de confirmación abierta).
+# sobre los transcripts del fixture. INVENTARIO=<carpeta> abre «Carga inicial» sobre ella (OXIDO_INVENTARIO; lee ~/.claude,
+# sin escribir). FRIA=1 abre en chat la sesión g-fria del fixture (269.000 tokens de contexto hace 2 h y un fichero
+# cambiado) con su tarjeta de sesión fría (OXIDO_FRIA). ENVIAR=contexto hace que claude-falso.sh apunte 310.000 tokens
+# en el transcript de g-corre (fixture): sale el aviso de contexto alto.
 # La última línea que imprime es esa carpeta. Sale con 1 si falta alguna captura.
 set -u
 command -v sqlite3 >/dev/null || { echo "falta sqlite3" >&2; exit 1; }
@@ -57,6 +61,16 @@ ABRIR=(OXIDO_CHAT=g-corre)
 [ -n "${MODULO:-}" ] && ABRIR=("OXIDO_MODULO=$MODULO")
 [ -n "${RECETA:-}" ] && ABRIR=("OXIDO_RECETA=$RECETA" "OXIDO_RECETA_PULSAR=${PULSAR-1,3,4}")
 [ -n "${ESTADISTICAS:-}" ] && ABRIR=(OXIDO_ESTADISTICAS=1)
+[ -n "${INVENTARIO:-}" ] && ABRIR=("OXIDO_INVENTARIO=$INVENTARIO")
+if [ -n "${FRIA:-}" ]; then
+  # Sesión fría: la última petición hace 2 h con 269.000 tokens de contexto y una edición de un fichero del repo.
+  {
+    printf '{"type":"user","cwd":"%s","timestamp":"%s","message":{"role":"user","content":"Resume el informe de ventas"}}\n' "$ROOT" "$(iso 130)"
+    printf '{"type":"user","cwd":"%s","timestamp":"%s","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t-f1","content":"ok"}]},"toolUseResult":{"filePath":"%s/notas/ventas.md","structuredPatch":[]}}\n' "$ROOT" "$(iso 125)" "$ROOT"
+    printf '{"type":"assistant","cwd":"%s","timestamp":"%s","requestId":"r-f1","message":{"id":"m-f1","model":"claude-opus-5-5","content":[{"type":"text","text":"Informe resumido en notas/ventas.md: las ventas suben un 4 %% en el trimestre."}],"usage":{"input_tokens":1000,"cache_read_input_tokens":268000,"output_tokens":40,"cache_creation":{"ephemeral_1h_input_tokens":0}}}}\n' "$ROOT" "$(iso 120)"
+  } >"$dir/g-fria.jsonl"
+  ABRIR=(OXIDO_FRIA=g-fria)
+fi
 FALTAN=0
 for skin in "${SKINS[@]}"; do
   echo "== $skin"
