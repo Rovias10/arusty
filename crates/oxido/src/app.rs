@@ -67,6 +67,8 @@ pub enum UserEvent {
     Envs,
     /// Una tarea en worktree tiene algo nuevo: salida de una orden, una orden acabada o lo que leyó un hilo de git.
     Tasks,
+    /// Petición de la API local (`oxido ctl`, `oxido mcp`) por `oxido-ctl.sock` (`ctl.rs`).
+    Ctl(Box<crate::ctl::CtlCall>),
 }
 
 /// Lo elegido en la paleta: una acción o un módulo (su `.toml`).
@@ -341,6 +343,8 @@ pub struct App {
     quick_copied: Option<Instant>,
     /// Esta instancia creó `oxido.sock` (ver `listen_hooks`) y lo borra al cerrarse.
     hook_socket: bool,
+    /// Tope de `notificar` de la API local por origen (`ctl::NOTIFY_PER_MIN`).
+    ctl_notify: crate::ctl::RateLimit,
     /// Hilo que guarda el estado de restauración en `settings.restore`: recibe el JSON de `saved` y los
     /// `(panel, child_pid)` de los paneles sin sesión. `None` si esta instancia no restaura (ni guarda).
     saver: Option<(std::sync::mpsc::Sender<SaveMsg>, std::thread::JoinHandle<()>)>,
@@ -538,6 +542,7 @@ pub fn run(mut config: Config, first_command: Vec<String>, db: PathBuf) -> Resul
         viewer: None,
         visor_visible: false,
         hook_socket: false,
+        ctl_notify: Default::default(),
         saver: None,
         scope_check: Some({
             let (tx, rx) = std::sync::mpsc::channel();
@@ -3419,6 +3424,11 @@ impl App {
     /// Notificación de KDE con el título de `session` y `body`. El botón «Ir» lleva a su panel y trae la ventana al frente.
     fn notify(&self, session: &str, body: String) {
         let title = self.sidebar.as_ref().and_then(|sb| sb.title_of(session)).unwrap_or("Sesión").to_string();
+        self.notify_titled(title, session, body);
+    }
+
+    /// Como `notify`, con otro título.
+    fn notify_titled(&self, title: String, session: &str, body: String) {
         let (proxy, session) = (Mutex::new(self.proxy.clone()), session.to_string());
         // `notify-send -A` espera a que se pulse o se cierre la notificación: va en su propio hilo.
         // Con `--activation-token-fd=2` escribe en stderr el token para traer la ventana al frente. libnotify
@@ -3720,6 +3730,7 @@ impl ApplicationHandler<UserEvent> for App {
         // Solo si lo creó esta instancia: el de otro Óxido abierto (o una instancia de prueba) se queda.
         if self.hook_socket {
             let _ = std::fs::remove_file(crate::live::socket_path());
+            let _ = std::fs::remove_file(crate::live::ctl_socket_path());
         }
     }
 
@@ -3747,6 +3758,9 @@ impl ApplicationHandler<UserEvent> for App {
             std::thread::spawn(move || crate::attach::prune_images(&dir, Duration::from_secs(30 * 86400), SystemTime::now()));
         }
         self.hook_socket = self.listen_hooks();
+        if self.hook_socket {
+            self.listen_ctl();
+        }
         self.spawn_tail_reader();
         self.load_modules();
         self.spawn_env_watch();
@@ -3918,6 +3932,7 @@ impl ApplicationHandler<UserEvent> for App {
                 return self.redraw();
             }
             UserEvent::Hook(e) => return self.on_hook(*e),
+            UserEvent::Ctl(c) => return self.on_ctl(*c),
             UserEvent::Switch(id) => return self.finish_switch(id),
             UserEvent::QuickCopy | UserEvent::Stats | UserEvent::Envs => return self.redraw(),
             UserEvent::Tasks => return self.poll_tasks(),
@@ -4274,6 +4289,129 @@ fn save_ppm(device: &wgpu::Device, queue: &wgpu::Queue, tex: &wgpu::Texture, for
     }
     if let Err(e) = std::fs::write(path, out) {
         eprintln!("aviso: no se pudo guardar la captura en {}: {e}", path.display());
+    }
+}
+
+/// API local (`ctl.rs`): el socket de control y las respuestas del hilo principal.
+impl App {
+    /// Crea `oxido-ctl.sock` y pasa cada petición al bucle principal. Solo lo llama la instancia que creó el socket
+    /// de hooks.
+    fn listen_ctl(&self) {
+        let path = crate::live::ctl_socket_path();
+        let proxy = Mutex::new(self.proxy.clone());
+        let send = move |call| {
+            let _ = proxy.lock().map(|p| p.send_event(UserEvent::Ctl(Box::new(call))));
+        };
+        if let Err(e) = crate::ctl::listen(&path, send) {
+            eprintln!("aviso: sin API local ({}: {e})", path.display());
+        }
+    }
+
+    fn on_ctl(&mut self, call: crate::ctl::CtlCall) {
+        use crate::ctl::{Op, Reply};
+        let reply = match &call.op {
+            Op::Sessions { .. } | Op::Status { .. } | Op::Modules { .. } => crate::ctl::answer_read(&call.op, &self.ctl_snapshot()),
+            Op::Notify { text, session } => self.ctl_notify(&call.peer, text, session.as_deref()),
+            // Escrituras: aquí se enchufan la tarjeta de propuesta (`proposal.rs`, con `reply` y `new_chat`) y
+            // `ChatPane::send_external`. Hasta entonces, «aún no disponible».
+            Op::Send { .. } | Op::OpenChat { .. } => Reply::bad(crate::ctl::NOT_YET),
+        };
+        let _ = call.reply.send(reply);
+    }
+
+    /// Sesiones de la barra lateral y módulos abiertos, en datos simples. Recorre las sesiones una vez por petición.
+    fn ctl_snapshot(&self) -> crate::ctl::Snapshot {
+        let now = SystemTime::now();
+        let ms = |t: SystemTime| t.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+        let sessions = self.sidebar.as_ref().map_or_else(Vec::new, |sb| {
+            sb.sessions()
+                .iter()
+                .map(|s| {
+                    let pane = self.panes.values().find(|p| p.session_id.as_deref() == Some(s.id.as_str()));
+                    crate::ctl::SessionInfo {
+                        id: s.id.clone(),
+                        title: sb.title_of(&s.id).unwrap_or(&s.title).to_string(),
+                        project: s.project.clone(),
+                        agent: s.agent.name().to_string(),
+                        status: crate::live::label(&self.live.status(&s.id, s.last_activity, now)),
+                        since: self.live.since(&s.id).unwrap_or(0).max(ms(s.last_activity)),
+                        account: pane.and_then(|p| p.account.clone()),
+                        open: pane.is_some(),
+                        preview: s.preview.clone(),
+                    }
+                })
+                .collect()
+        });
+        let modules = self
+            .panes
+            .values()
+            .filter_map(Pane::module)
+            .map(|m| {
+                let name = m.name();
+                let sh = m.shared();
+                crate::ctl::ModuleInfo {
+                    name,
+                    error: sh.error.clone().or_else(|| sh.module.as_ref().err().filter(|e| !e.is_empty()).cloned()),
+                    read_secs: sh.read_at.map(|t| t.elapsed().as_secs()),
+                    blocks: sh.blocks.iter().map(crate::modules::block_json).collect(),
+                }
+            })
+            .collect();
+        crate::ctl::Snapshot { sessions, modules }
+    }
+
+    /// Texto del origen de una petición y su clave para los topes (`ctl::origin`).
+    fn ctl_origin(&self, peer: &crate::ctl::Peer) -> (String, u32) {
+        let session = peer.agent.and_then(|pid| self.live.pid_session(pid)).and_then(|s| self.sidebar.as_ref()?.title_of(s));
+        let pane = self.panes.values().find(|p| peer.chain.contains(&p.child_pid)).map(|p| (p.child_pid, if p.title.is_empty() { p.label.as_str() } else { p.title.as_str() }));
+        crate::ctl::origin(peer, session, pane)
+    }
+
+    /// `notificar`: título «Óxido · <origen>», con «Ir» si lleva sesión; como mucho `NOTIFY_PER_MIN` por origen.
+    fn ctl_notify(&mut self, peer: &crate::ctl::Peer, text: &str, session: Option<&str>) -> crate::ctl::Reply {
+        use crate::ctl::Reply;
+        let session = match session {
+            None => None,
+            Some(prefix) => {
+                let ids: Vec<&str> = self.sidebar.as_ref().map(|sb| sb.sessions().iter().map(|s| s.id.as_str()).collect()).unwrap_or_default();
+                match crate::ctl::resolve_session(prefix, &ids) {
+                    Ok(id) => Some(id),
+                    Err(e) => return Reply::bad(e),
+                }
+            }
+        };
+        let (origin, key) = self.ctl_origin(peer);
+        let allowed = self.ctl_notify.allow(key, crate::ctl::NOTIFY_PER_MIN, Duration::from_secs(60), Instant::now());
+        self.ctl_log(&origin, "notificar", session.as_deref().unwrap_or("-"), text, if allowed { "enviado" } else { "tope" });
+        if !allowed {
+            return Reply::bad(format!("tope de {} notificaciones por minuto", crate::ctl::NOTIFY_PER_MIN));
+        }
+        let title = format!("Óxido · {origin}");
+        match session {
+            Some(s) => self.notify_titled(title, &s, text.to_string()),
+            None => {
+                let text = text.to_string();
+                std::thread::spawn(move || {
+                    let _ = std::process::Command::new("notify-send").args(["-a", "Óxido", "-i", "oxido", &title, &text]).output();
+                });
+            }
+        }
+        Reply::good(serde_json::json!({}))
+    }
+
+    /// Añade una línea a `ctl.log` (junto a la base de datos, 0600) en un hilo.
+    fn ctl_log(&self, origin: &str, op: &str, target: &str, text: &str, result: &str) {
+        let at = chrono::Local::now().format("%F %T").to_string();
+        let line = crate::ctl::log_line(&at, origin, op, target, text, result);
+        let path = self.db.with_file_name("ctl.log");
+        std::thread::spawn(move || {
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            let written = std::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(&path).and_then(|mut f| f.write_all(line.as_bytes()));
+            if let Err(err) = written {
+                eprintln!("aviso: no se pudo apuntar en {}: {err}", path.display());
+            }
+        });
     }
 }
 

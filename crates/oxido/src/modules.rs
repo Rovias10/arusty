@@ -264,6 +264,39 @@ pub fn parse_output(stdout: &str) -> Result<Vec<Block>, String> {
     Ok(list.iter().map(block).collect())
 }
 
+/// El JSON de `leer` de un bloque: el inverso de `block`. Lo devuelve la API local (`ctl.rs`, `modulos`).
+pub fn block_json(b: &Block) -> serde_json::Value {
+    use serde_json::json;
+    // `0.8f32 as f64` es 0.800000011920929: pasar por el texto deja 0.8.
+    let num = |v: &f32| v.to_string().parse::<f64>().unwrap_or(f64::from(*v));
+    let with_state = |mut v: serde_json::Value, state: &State| {
+        let s = match state {
+            State::Normal => return v,
+            State::Ok => "ok",
+            State::Warn => "aviso",
+            State::Error => "error",
+        };
+        v["estado"] = json!(s);
+        v
+    };
+    match b {
+        Block::Figure { title, value, state } => with_state(json!({"tipo": "cifra", "titulo": title, "valor": value}), state),
+        Block::Bar { title, value, text, state } => {
+            let mut v = json!({"tipo": "barra", "titulo": title, "valor": num(value)});
+            if let Some(t) = text {
+                v["texto"] = json!(t);
+            }
+            with_state(v, state)
+        }
+        Block::Parts { title, parts, state } => {
+            let parts: Vec<_> = parts.iter().map(|(n, v)| json!({"nombre": n, "valor": num(v)})).collect();
+            with_state(json!({"tipo": "barra", "titulo": title, "partes": parts}), state)
+        }
+        Block::Table { title, columns, rows, state } => with_state(json!({"tipo": "tabla", "titulo": title, "columnas": columns, "filas": rows}), state),
+        Block::Unknown(t) => json!({"tipo": t}),
+    }
+}
+
 /// Nombre y estado de cada bloque con estado: su `titulo` o, sin él, «bloque N» (su posición, desde 1).
 fn states(blocks: &[Block]) -> Vec<(String, State)> {
     blocks
@@ -405,6 +438,22 @@ pub fn running(path: &Path) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn block_json_vuelve_al_mismo_bloque() {
+        let blocks = vec![
+            Block::Figure { title: "Servicio web".into(), value: "sano".into(), state: State::Ok },
+            Block::Bar { title: "Disco".into(), value: 0.25, text: Some("25 %".into()), state: State::Normal },
+            Block::Bar { title: "RAM".into(), value: 0.5, text: None, state: State::Warn },
+            Block::Parts { title: "Carga".into(), parts: vec![("azul".into(), 0.75), ("verde".into(), 0.125)], state: State::Error },
+            Block::Table { title: "Pods".into(), columns: vec!["nombre".into(), "estado".into()], rows: vec![vec!["a".into(), "ok".into()]], state: State::Normal },
+            Block::Unknown("grafica".into()),
+        ];
+        assert_eq!(block_json(&blocks[2])["valor"], serde_json::json!(0.5));
+        assert_eq!(block_json(&Block::Bar { title: String::new(), value: 0.8, text: None, state: State::Normal })["valor"].to_string(), "0.8");
+        let json = serde_json::json!({ "bloques": blocks.iter().map(block_json).collect::<Vec<_>>() });
+        assert_eq!(parse_output(&json.to_string()).unwrap(), blocks);
+    }
+
     use super::*;
 
     #[test]

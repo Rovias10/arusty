@@ -34,6 +34,8 @@ arboard = { version = "3.7", default-features = false, features = ["wayland-data
 # Ya en el árbol (arboard y alacritty_terminal): PNG de las imágenes pegadas en el chat y su base64.
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 base64 = "0.22"
+# Ya en el árbol (alacritty_terminal y winit): `SO_PEERCRED` del socket de la API local (`ctl.rs`).
+libc = "0.2"
 wayland-client = "0.31"
 wayland-backend = { version = "0.3", features = ["client_system"] }
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }

@@ -189,6 +189,22 @@ pub fn socket_path() -> PathBuf {
     runtime_dir().join("oxido.sock")
 }
 
+/// Socket de la API local (`ctl.rs`): `oxido ctl` y `oxido mcp` hablan por él con la Óxido abierta.
+pub fn ctl_socket_path() -> PathBuf {
+    runtime_dir().join("oxido-ctl.sock")
+}
+
+/// `pid` y sus antepasados, él primero (sube por `<proc_root>/<pid>/stat`, como mucho 32, sin el 1).
+pub fn ancestors(pid: u32, proc_root: &Path) -> Vec<u32> {
+    let mut chain = vec![pid];
+    while chain.len() < 32
+        && let Some(p) = chain.last().and_then(|p| parent(*p, proc_root)).filter(|p| *p > 1)
+    {
+        chain.push(p);
+    }
+    chain
+}
+
 /// `$XDG_RUNTIME_DIR` (privado del usuario). Sin esa variable, `~/.cache`: nunca un `/tmp` compartido,
 /// donde otro usuario podría dejar un enlace o un socket con el mismo nombre.
 fn runtime_dir() -> PathBuf {
@@ -771,7 +787,6 @@ impl LiveStates {
         true
     }
 
-    #[cfg(test)]
     pub fn pid_session(&self, pid: u32) -> Option<&str> {
         self.by_pid.get(&pid).map(String::as_str)
     }
@@ -1486,6 +1501,8 @@ mod tests {
         assert!(descends_from(100, 100, &root));
         assert!(!descends_from(400, 100, &root));
         assert!(!descends_from(999, 100, &root), "un PID que no existe no desciende de nada");
+        assert_eq!(ancestors(300, &root), vec![300, 200, 100]);
+        assert_eq!(ancestors(999, &root), vec![999]);
     }
 
 

@@ -12,6 +12,7 @@ mod chat;
 mod chat_state;
 mod chat_view;
 mod config;
+mod ctl;
 mod conversation;
 mod conversation_view;
 mod global_search;
@@ -26,6 +27,7 @@ mod layout;
 mod links;
 mod markdown;
 mod marks;
+mod mcp;
 mod mascot;
 mod modules;
 mod module_view;
@@ -95,6 +97,12 @@ fn main() {
     if args.get(1).map(String::as_str) == Some("hook") {
         let agent = if args.get(2).map(String::as_str) == Some("codex") { stats::Agent::Codex } else { stats::Agent::Claude };
         live::run_hook(agent);
+    }
+    // API local: `oxido ctl …` (scripts) y `oxido mcp` (servidor MCP por stdio). No abren ventana y no vuelven.
+    match args.get(1).map(String::as_str) {
+        Some("ctl") => std::process::exit(ctl::main(&args[2..])),
+        Some("mcp") => std::process::exit(mcp::main()),
+        _ => {}
     }
     // Lo lanza la ventana «Estadísticas de uso» (`stats_view`): lee los transcripts en otro proceso y no vuelve.
     if args.get(1).map(String::as_str) == Some(stats_view::FLAG) {

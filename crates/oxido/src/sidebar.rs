@@ -395,6 +395,11 @@ impl Sidebar {
         }
     }
 
+    /// Todas las sesiones que conoce la barra (también las archivadas).
+    pub fn sessions(&self) -> &[Session] {
+        &self.sessions
+    }
+
     pub fn session(&self, id: &str) -> Option<&Session> {
         self.sessions.iter().find(|s| s.id == id)
     }
