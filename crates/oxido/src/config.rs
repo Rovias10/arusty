@@ -26,6 +26,9 @@ pub struct Config {
     pub restore: bool,
     /// Minutos sin eventos con una herramienta en marcha para darla por colgada (`stuck_tool_minutes`). 0 no avisa.
     pub stuck_tool_minutes: f64,
+    /// Segundos a partir de los que una orden de la shell avisa al acabar si su panel no tiene el foco
+    /// (`long_command`). 0 desactiva el aviso.
+    pub long_command: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -81,6 +84,7 @@ impl Default for Config {
             editor: None,
             restore: true,
             stuck_tool_minutes: 10.0,
+            long_command: 10,
         }
     }
 }
@@ -94,6 +98,7 @@ struct Raw {
     editor: Option<String>,
     restore: Option<bool>,
     stuck_tool_minutes: Option<f64>,
+    long_command: Option<u64>,
     #[serde(default)]
     theme: HashMap<String, String>,
 }
@@ -142,6 +147,9 @@ impl Config {
         // Un número negativo o no finito no es una duración: se queda el valor por defecto.
         if let Some(m) = raw.stuck_tool_minutes.filter(|m| m.is_finite() && *m >= 0.0) {
             c.stuck_tool_minutes = m;
+        }
+        if let Some(s) = raw.long_command {
+            c.long_command = s;
         }
         for (key, value) in raw.theme {
             let Some(rgb) = parse_hex(&value) else {
@@ -233,6 +241,13 @@ mod tests {
         assert_eq!(c.editor.as_deref(), Some("nvim +{line} {path}"));
         assert_eq!(c.theme.ansi[1], [1, 2, 3]);
         assert_eq!(c.theme.ansi[2], [0x50, 0xfa, 0x7b]);
+    }
+
+    #[test]
+    fn aviso_de_orden_larga_por_defecto_y_configurable() {
+        assert_eq!(Config::default().long_command, 10);
+        assert_eq!(Config::load(&temp_file("larga", "long_command = 60\n")).long_command, 60);
+        assert_eq!(Config::load(&temp_file("larga-off", "long_command = 0\n")).long_command, 0);
     }
 
     #[test]

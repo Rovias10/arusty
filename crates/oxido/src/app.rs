@@ -365,6 +365,8 @@ const PANE_PAD: f32 = S2;
 const CONTINUE: &str = "continúa";
 /// Radio del anillo que marca una pestaña con una sesión «sin ver» alrededor de su punto (de radio `S2 / 2`).
 const UNSEEN_RING: f32 = S2 / 2.0 + S1 / 2.0;
+/// Ancho de la raya de salida de una orden, centrada en el margen izquierdo del panel (`paint_exits`).
+const EXIT_MARK_W: f32 = 2.0 * LINE;
 /// Ancho de la paleta de órdenes.
 const PALETTE_W: f32 = 420.0;
 
@@ -2688,6 +2690,7 @@ impl App {
             // Solo con la barra abierta: coincidencias de las filas visibles de este panel.
             let hits = self.search.as_mut().filter(|s| s.pane == *id).map(|s| s.visible(&pane.term.lock()));
             self.paint_cells(&painter, rect, &snap, (cw, ch));
+            self.paint_exits(&ui.painter_at(outer), rect, &snap, ch);
             if let Some((all, current)) = &hits {
                 self.paint_hits(&painter, rect, all, *current, (cw, ch));
             }
@@ -2768,6 +2771,17 @@ impl App {
                 let r = cell_rect(row as u16, c.col, if c.wide { 2 } else { 1 });
                 painter.hline(r.x_range(), r.max.y - LINE, Stroke::new(LINE, color(c.fg)));
             }
+        }
+    }
+
+    /// Marca de salida de cada orden de la shell (`Snapshot::exits`): una raya en el margen izquierdo, a la altura de su
+    /// prompt, verde del tema con código 0 y roja con otro.
+    fn paint_exits(&self, painter: &egui::Painter, rect: Rect, snap: &Snapshot, ch: f32) {
+        let ansi = &self.config.theme.ansi;
+        for &(row, code) in &snap.exits {
+            let x = rect.min.x - (PANE_PAD + EXIT_MARK_W) / 2.0;
+            let mark = Rect::from_min_size(Pos2::new(x, rect.min.y + row as f32 * ch), Vec2::new(EXIT_MARK_W, ch));
+            painter.rect_filled(mark, 0.0, color(if code == 0 { ansi[2] } else { ansi[1] }));
         }
     }
 
@@ -3138,6 +3152,21 @@ impl App {
             if let Some(token) = crate::live::parse_notify(&String::from_utf8_lossy(&o.stdout), &String::from_utf8_lossy(&o.stderr)) {
                 let _ = proxy.lock().map(|p| p.send_event(UserEvent::Focus(session, token)));
             }
+        });
+    }
+
+    /// Notificación de una orden de la shell que tardó al menos `long_command` segundos, si su panel o la ventana no
+    /// tienen el foco: «cargo build terminó (código 101, 2 min)».
+    fn notify_finished(&self, id: PaneId, f: &crate::marks::Finished) {
+        if self.focused && self.focused_id() == Some(id) {
+            return;
+        }
+        let min = Duration::from_secs(self.config.long_command);
+        // Sin `cmdline_url`, la orden se lee de la rejilla (solo si toca avisar: recorre el historial).
+        let cmd = || self.panes.get(&id).and_then(Pane::term).and_then(|t| crate::marks::last_command(&t.term.lock()));
+        let Some(text) = crate::marks::long_notice(f, min, cmd) else { return };
+        std::thread::spawn(move || {
+            let _ = std::process::Command::new("notify-send").args(["-a", "Óxido", "-i", "oxido", &text]).output();
         });
     }
 
@@ -3634,6 +3663,7 @@ impl ApplicationHandler<UserEvent> for App {
                     self.copy(text, false);
                 }
             }
+            PaneEvent::Finished(id, f) => self.notify_finished(id, &f),
         }
     }
 

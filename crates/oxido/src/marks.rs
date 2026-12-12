@@ -6,6 +6,10 @@
 //! así que las marcas viven en la rejilla y sobreviven al historial, al redimensionado y al borrado de pantalla.
 //! Las secuencias originales siguen su camino: alacritty no hace nada con ellas. El `cwd` de OSC 7 va a
 //! `TermPane::shell_cwd`. `prompt_lines`, `jump` y `last_output` leen las marcas de la rejilla.
+//!
+//! El URI de cada prompt lleva el código de salida de la orden anterior (`oxido:prompt:1`): la marca verde o roja de
+//! una orden (`exits`) sale del prompt que la sigue. Al acabar una orden (`133;D` tras `133;C`) el lector avisa con
+//! un `Finished` (orden, código y duración) para el aviso de orden larga.
 
 use alacritty_terminal::event::{OnResize, WindowSize};
 use alacritty_terminal::grid::{Dimensions, Scroll};
@@ -20,6 +24,7 @@ use std::io::{self, Read};
 use std::os::unix::ffi::OsStringExt;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 /// URIs de las marcas. Ninguno se trata como enlace (`grid::snapshot` los descarta).
 pub const PROMPT: &str = "oxido:prompt";
@@ -31,42 +36,56 @@ pub const SCHEME: &str = "oxido:";
 pub type ShellCwd = Arc<Mutex<Option<PathBuf>>>;
 
 const OPEN_PROMPT: &[u8] = b"\x1b]8;;oxido:prompt\x1b\\";
+/// Lo que se añade al URI del prompt con el código de la orden anterior: `:` y hasta tres cifras.
+const CODE_MAX: usize = ":255".len();
 const OPEN_CMD: &[u8] = b"\x1b]8;;oxido:cmd\x1b\\";
 const OPEN_END: &[u8] = b"\x1b]8;;oxido:end\x1b\\";
 const CLOSE: &[u8] = b"\x1b]8;;\x1b\\";
-/// La inserción más larga.
-const MAX_INSERT: usize = OPEN_PROMPT.len();
+/// La inserción más larga: el prompt con código.
+const MAX_INSERT: usize = OPEN_PROMPT.len() + CODE_MAX;
 /// Cuerpo de OSC que se guarda: basta para OSC 7 con una ruta de 4096 bytes escrita entera con `%XX`.
 const MAX_PAYLOAD: usize = 16 * 1024;
 
-/// Qué se inserta tras el OSC cuyo cuerpo es `payload`.
-fn insertion(payload: &[u8]) -> Option<&'static [u8]> {
-    let kind = payload.strip_prefix(b"133;")?;
-    if !matches!(kind.get(1), None | Some(b';')) {
-        return None;
-    }
-    match kind.first()? {
-        b'A' => Some(OPEN_PROMPT),
-        b'B' => Some(OPEN_CMD),
-        b'C' => Some(CLOSE),
-        b'D' => Some(OPEN_END),
+/// Una marca OSC 133 por su letra y lo que va tras ella (`;cmdline_url=…`, `;0`).
+fn osc133(payload: &[u8]) -> Option<(u8, &[u8])> {
+    let (&kind, rest) = payload.strip_prefix(b"133;")?.split_first()?;
+    matches!(rest.first(), None | Some(b';')).then_some((kind, rest))
+}
+
+/// Qué se inserta tras la marca `kind`. Un prompt lleva el código de la orden anterior, si se sabe.
+fn insertion(kind: u8, code: Option<u8>) -> Option<Vec<u8>> {
+    match kind {
+        b'A' => Some(match code {
+            None => OPEN_PROMPT.to_vec(),
+            Some(c) => format!("\x1b]8;;{PROMPT}:{c}\x1b\\").into_bytes(),
+        }),
+        b'B' => Some(OPEN_CMD.to_vec()),
+        b'C' => Some(CLOSE.to_vec()),
+        b'D' => Some(OPEN_END.to_vec()),
         _ => None,
     }
 }
 
-/// Ruta de un OSC 7 (`file://host/ruta`, sin el `7;`), con los `%XX` decodificados. `None` si el host no es este
-/// equipo (una shell remota por ssh), si no es una ruta absoluta o si lleva un byte nulo.
-pub fn parse_osc7(uri: &[u8], host: &str) -> Option<PathBuf> {
-    let rest = uri.strip_prefix(b"file://")?;
-    let (h, path) = rest.split_at(rest.iter().position(|&b| b == b'/')?);
-    if !(h.is_empty() || h == b"localhost" || h.eq_ignore_ascii_case(host.as_bytes())) {
-        return None;
-    }
+/// Código de salida de `133;D;<código>`. Sin código o fuera de 0–255, `None`.
+fn exit_code(rest: &[u8]) -> Option<u8> {
+    std::str::from_utf8(rest.strip_prefix(b";")?).ok()?.split(';').next()?.parse().ok()
+}
+
+/// La orden de `133;C;cmdline_url=<orden con %XX>`, decodificada.
+fn cmdline(rest: &[u8]) -> Option<String> {
+    let url = rest.split(|&b| b == b';').find_map(|p| p.strip_prefix(b"cmdline_url="))?;
+    let text = String::from_utf8(percent_decode(url)).ok()?;
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_string())
+}
+
+/// `%XX` decodificados. Un `%` suelto se queda.
+fn percent_decode(text: &[u8]) -> Vec<u8> {
     let hex = |b: u8| (b as char).to_digit(16).map(|d| d as u8);
-    let mut out = Vec::with_capacity(path.len());
+    let mut out = Vec::with_capacity(text.len());
     let mut i = 0;
-    while i < path.len() {
-        match (path[i], path.get(i + 1).copied().and_then(hex), path.get(i + 2).copied().and_then(hex)) {
+    while i < text.len() {
+        match (text[i], text.get(i + 1).copied().and_then(hex), text.get(i + 2).copied().and_then(hex)) {
             (b'%', Some(a), Some(b)) => {
                 out.push(a << 4 | b);
                 i += 3;
@@ -77,6 +96,27 @@ pub fn parse_osc7(uri: &[u8], host: &str) -> Option<PathBuf> {
             }
         }
     }
+    out
+}
+
+/// Una orden de la shell que acabó: entre su `133;C` y su `133;D`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Finished {
+    /// La orden, si la shell la mandó en `cmdline_url` (fish lo hace).
+    pub cmd: Option<String>,
+    pub code: Option<u8>,
+    pub took: Duration,
+}
+
+/// Ruta de un OSC 7 (`file://host/ruta`, sin el `7;`), con los `%XX` decodificados. `None` si el host no es este
+/// equipo (una shell remota por ssh), si no es una ruta absoluta o si lleva un byte nulo.
+pub fn parse_osc7(uri: &[u8], host: &str) -> Option<PathBuf> {
+    let rest = uri.strip_prefix(b"file://")?;
+    let (h, path) = rest.split_at(rest.iter().position(|&b| b == b'/')?);
+    if !(h.is_empty() || h == b"localhost" || h.eq_ignore_ascii_case(host.as_bytes())) {
+        return None;
+    }
+    let out = percent_decode(path);
     (!out.contains(&0)).then(|| PathBuf::from(OsString::from_vec(out)))
 }
 
@@ -103,16 +143,23 @@ pub struct Scanner {
     overflow: bool,
     /// Último `cwd` de OSC 7 aún no recogido.
     pub cwd: Option<PathBuf>,
+    /// Código de la última orden (`133;D`), para el URI del prompt siguiente. Una orden nueva (`133;C`) lo borra; un
+    /// prompt repintado (fish con `Ctrl+L`) lo repite.
+    code: Option<u8>,
+    /// Cuándo empezó la orden en marcha y cuál es.
+    running: Option<(Instant, Option<String>)>,
+    /// Última orden acabada aún no recogida.
+    pub finished: Option<Finished>,
 }
 
 impl Scanner {
     pub fn new() -> Scanner {
-        Scanner { state: State::Ground, payload: Vec::new(), overflow: false, cwd: None }
+        Scanner { state: State::Ground, payload: Vec::new(), overflow: false, cwd: None, code: None, running: None, finished: None }
     }
 
     /// Los bytes con las marcas insertadas, o `None` si no hay que insertar nada en este trozo.
     pub fn feed(&mut self, bytes: &[u8]) -> Option<Vec<u8>> {
-        let mut inserts: Vec<(usize, &'static [u8])> = vec![];
+        let mut inserts: Vec<(usize, Vec<u8>)> = vec![];
         let mut i = 0;
         while i < bytes.len() {
             let b = bytes[i];
@@ -151,7 +198,7 @@ impl Scanner {
         let mut from = 0;
         for (at, ins) in inserts {
             out.extend_from_slice(&bytes[from..at]);
-            out.extend_from_slice(ins);
+            out.extend_from_slice(&ins);
             from = at;
         }
         out.extend_from_slice(&bytes[from..]);
@@ -164,10 +211,25 @@ impl Scanner {
         self.overflow = false;
     }
 
-    fn end_osc(&mut self, at: usize, inserts: &mut Vec<(usize, &'static [u8])>) {
+    fn end_osc(&mut self, at: usize, inserts: &mut Vec<(usize, Vec<u8>)>) {
         self.state = State::Ground;
-        if let Some(ins) = insertion(&self.payload) {
-            inserts.push((at, ins));
+        if let Some((kind, rest)) = osc133(&self.payload) {
+            match kind {
+                b'C' => {
+                    self.code = None;
+                    self.running = Some((Instant::now(), cmdline(rest)));
+                }
+                b'D' => {
+                    self.code = exit_code(rest);
+                    if let Some((at, cmd)) = self.running.take() {
+                        self.finished = Some(Finished { cmd, code: self.code, took: at.elapsed() });
+                    }
+                }
+                _ => {}
+            }
+            if let Some(ins) = insertion(kind, self.code) {
+                inserts.push((at, ins));
+            }
         } else if let Some(uri) = self.payload.strip_prefix(b"7;").filter(|_| !self.overflow)
             && let Some(cwd) = parse_osc7(uri, hostname())
         {
@@ -180,6 +242,8 @@ impl Scanner {
 pub struct MarkReader {
     file: File,
     scanner: Scanner,
+    /// Recibe cada orden acabada (`Scanner::finished`).
+    done: Box<dyn Fn(Finished) + Send>,
     cwd: ShellCwd,
     /// PID de la shell del panel: solo se cree el OSC 7 que coincide con su directorio (`is_shell_cwd`).
     shell: u32,
@@ -195,7 +259,7 @@ fn is_shell_cwd(pid: u32, cwd: &std::path::Path) -> bool {
 impl Read for MarkReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         // Cada marca insertada sale de un OSC de al menos 8 bytes (`ESC ]133;A BEL`) y ocupa como mucho
-        // `MAX_INSERT`: leyendo un cuarto del hueco, el texto reescrito siempre cabe en `buf`.
+        // `MAX_INSERT` (23 bytes, menos de 3 × 8): leyendo un cuarto del hueco, el texto reescrito siempre cabe en `buf`.
         // ponytail: con menos de ~100 bytes libres no lee y el hilo del PTY reintenta hasta que el render suelta el `Term`.
         let max = buf.len().saturating_sub(MAX_INSERT) / 4;
         if max == 0 {
@@ -203,6 +267,9 @@ impl Read for MarkReader {
         }
         let n = self.file.read(&mut buf[..max])?;
         let out = self.scanner.feed(&buf[..n]);
+        if let Some(f) = self.scanner.finished.take() {
+            (self.done)(f);
+        }
         if let Some(cwd) = self.scanner.cwd.take()
             && is_shell_cwd(self.shell, &cwd)
             && let Ok(mut c) = self.cwd.lock()
@@ -227,10 +294,10 @@ pub struct MarkedPty {
 }
 
 impl MarkedPty {
-    pub fn new(pty: tty::Pty, cwd: ShellCwd) -> io::Result<MarkedPty> {
+    pub fn new(pty: tty::Pty, cwd: ShellCwd, done: impl Fn(Finished) + Send + 'static) -> io::Result<MarkedPty> {
         let file = pty.file().try_clone()?;
         let shell = pty.child().id();
-        Ok(MarkedPty { reader: MarkReader { file, scanner: Scanner::new(), cwd, shell }, pty })
+        Ok(MarkedPty { reader: MarkReader { file, scanner: Scanner::new(), done: Box::new(done), cwd, shell }, pty })
     }
 }
 
@@ -279,7 +346,7 @@ fn row_marks<T>(term: &Term<T>, line: Line) -> (Option<String>, bool, Option<usi
         let cell: &Cell = &row[Column(c)];
         let Some(link) = cell.hyperlink() else { continue };
         match link.uri() {
-            PROMPT if prompt.is_none() => prompt = Some(link.id().to_string()),
+            u if prompt.is_none() && prompt_code(u).is_some() => prompt = Some(link.id().to_string()),
             CMD => cmd = true,
             END if end.is_none() => end = Some(c),
             _ => {}
@@ -352,6 +419,90 @@ pub fn last_output<T>(term: &Term<T>) -> Option<String> {
     let text = term.bounds_to_string(start, stop);
     let text = text.trim_end();
     (!text.is_empty()).then(|| text.to_string())
+}
+
+/// Si `uri` es el de un prompt: `Some` con el código de la orden anterior, que puede no saberse.
+pub fn prompt_code(uri: &str) -> Option<Option<u8>> {
+    let rest = uri.strip_prefix(PROMPT)?;
+    match rest.strip_prefix(':') {
+        Some(c) => Some(c.parse().ok()),
+        None => rest.is_empty().then_some(None),
+    }
+}
+
+/// Un prompt de la pantalla, de arriba abajo: fila donde empieza, id de su hipervínculo, código de la orden anterior
+/// que trae su URI y si tiene orden escrita (celdas `CMD` tras él).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SeenPrompt {
+    pub row: u16,
+    pub id: String,
+    pub code: Option<u8>,
+    pub cmd: bool,
+}
+
+/// Marcas de salida de la pantalla: fila del prompt y código de su orden. El código de una orden lo trae el prompt
+/// siguiente; el del último prompt de la pantalla, `below` (el primero por debajo de la vista desplazada). Un prompt
+/// sin orden (Enter en vacío) o con la orden aún en marcha no lleva marca.
+pub fn exits(prompts: &[SeenPrompt], below: Option<u8>) -> Vec<(u16, u8)> {
+    let next = |i: usize| prompts.get(i + 1).map_or(below, |p| p.code);
+    prompts.iter().enumerate().filter(|(_, p)| p.cmd).filter_map(|(i, p)| Some((p.row, next(i)?))).collect()
+}
+
+/// Código que trae el primer prompt desde `from` hacia abajo cuyo id no es `id`. Solo mira la columna 0: la shell
+/// empieza cada prompt en una línea nueva, y así recorrer todo el historial cuesta una celda por fila.
+pub fn code_below<T>(term: &Term<T>, from: Line, id: &str) -> Option<u8> {
+    (from.0..=term.bottommost_line().0).find_map(|l| {
+        let link = term.grid()[Line(l)][Column(0)].hyperlink()?;
+        let code = prompt_code(link.uri())?;
+        (link.id() != id).then_some(code)
+    })?
+}
+
+/// La orden de las últimas celdas `CMD` de la rejilla (las filas seguidas de la más baja), para la shell que no manda
+/// `cmdline_url`.
+pub fn last_command<T>(term: &Term<T>) -> Option<String> {
+    let mut rows: Vec<String> = vec![];
+    for l in (term.topmost_line().0..=term.bottommost_line().0).rev() {
+        let row = &term.grid()[Line(l)];
+        let text: String = (0..term.columns())
+            .map(|c| &row[Column(c)])
+            .filter(|c| !c.flags.contains(alacritty_terminal::term::cell::Flags::WIDE_CHAR_SPACER))
+            .filter(|c| c.hyperlink().is_some_and(|h| h.uri() == CMD))
+            .map(|c| c.c)
+            .collect();
+        if !text.is_empty() {
+            rows.push(text);
+        } else if !rows.is_empty() {
+            break;
+        }
+    }
+    let text: String = rows.into_iter().rev().collect();
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_string())
+}
+
+/// «45 s», «2 min», «1 h 5 min».
+fn human(d: Duration) -> String {
+    let s = d.as_secs();
+    match s {
+        0..60 => format!("{s} s"),
+        60..3600 => format!("{} min", s / 60),
+        _ if s % 3600 / 60 == 0 => format!("{} h", s / 3600),
+        _ => format!("{} h {} min", s / 3600, s % 3600 / 60),
+    }
+}
+
+/// Texto del aviso de una orden larga: «cargo build terminó (código 101, 2 min)». `None` si tardó menos de `min` o si
+/// `min` es cero (aviso apagado). `cmd` da la orden si no vino en `cmdline_url`; solo se llama si toca avisar.
+pub fn long_notice(f: &Finished, min: Duration, cmd: impl FnOnce() -> Option<String>) -> Option<String> {
+    if min.is_zero() || f.took < min {
+        return None;
+    }
+    let what = f.cmd.clone().or_else(cmd).unwrap_or_else(|| "La orden".into());
+    Some(match f.code {
+        Some(c) => format!("{what} terminó (código {c}, {})", human(f.took)),
+        None => format!("{what} terminó ({})", human(f.took)),
+    })
 }
 
 #[cfg(test)]
@@ -466,8 +617,84 @@ mod tests {
     /// Lo que escribe fish 4.9 por cada orden: prompt, orden, salida y el `⏎` que se borra si la salida acaba en
     /// salto de línea (capturado con `script`).
     fn fish(cmd: &str, output: &str) -> String {
+        fish_code(cmd, output, 0)
+    }
+
+    fn fish_code(cmd: &str, output: &str, code: u8) -> String {
         let eol = if output.is_empty() || output.ends_with('\n') { "\r\x1b[K" } else { "\x1b[2m⏎\x1b[m\r\n\x1b[K" };
-        format!("\x1b]133;A;click_events=1\x1b\\$ \x1b]133;B\x1b\\{cmd}\r\n\x1b]133;C;cmdline_url=x\x1b\\{output}\x1b]133;D;0\x1b\\{eol}")
+        format!("\x1b]133;A;click_events=1\x1b\\$ \x1b]133;B\x1b\\{cmd}\r\n\x1b]133;C;cmdline_url=x\x1b\\{output}\x1b]133;D;{code}\x1b\\{eol}")
+    }
+
+    #[test]
+    fn el_prompt_lleva_el_codigo_de_la_orden_anterior() {
+        let has = |out: &[u8], uri: &str| out.windows(uri.len()).any(|w| w == uri.as_bytes());
+        let mut s = Scanner::new();
+        let out = scan(&mut s, &[b"\x1b]133;A\x07$ \x1b]133;B\x07"]);
+        assert!(has(&out, "oxido:prompt\x1b"), "el primer prompt no sabe de ninguna orden");
+        let out = scan(&mut s, &[b"cargo build\r\n\x1b]133;C;cmdline_url=cargo%20build\x07x\x1b]133;D;101\x07\x1b]133;A\x07$ "]);
+        assert!(has(&out, "oxido:prompt:101\x1b"));
+        let f = s.finished.take().expect("la orden acabó");
+        assert_eq!((f.cmd.as_deref(), f.code), (Some("cargo build"), Some(101)));
+        // Un prompt repintado (fish con `Ctrl+L`) repite el código; una orden nueva lo borra.
+        assert!(has(&scan(&mut s, &[b"\x1b]133;A\x07"]), "oxido:prompt:101\x1b"));
+        let out = scan(&mut s, &[b"\x1b]133;C\x07\x1b]133;A\x07"]);
+        assert!(has(&out, "oxido:prompt\x1b") && !has(&out, "oxido:prompt:"), "sin `D` no hay código");
+        assert_eq!(s.finished, None, "sin `D` la orden no ha acabado");
+        // Un `D` sin `C` (la shell arranca) no es una orden acabada; un código raro no se usa.
+        let mut s = Scanner::new();
+        let out = scan(&mut s, &[b"\x1b]133;D;999\x07\x1b]133;A\x07"]);
+        assert!(!has(&out, "oxido:prompt:"));
+        assert_eq!(s.finished, None);
+        assert_eq!(cmdline(b";cmdline_url=echo%20a%3Bb;x=1"), Some("echo a;b".into()));
+        assert_eq!(cmdline(b""), None);
+        assert_eq!(prompt_code("oxido:prompt"), Some(None));
+        assert_eq!(prompt_code("oxido:prompt:3"), Some(Some(3)));
+        assert_eq!(prompt_code("oxido:promptx"), None);
+        assert_eq!(prompt_code(CMD), None);
+    }
+
+    #[test]
+    fn marcas_de_salida_de_la_pantalla() {
+        let p = |row, id: &str, code, cmd| SeenPrompt { row, id: id.into(), code, cmd };
+        // El código de una orden lo trae el prompt siguiente; sin orden escrita no hay marca.
+        let seen = [p(0, "a", None, true), p(2, "b", Some(1), true), p(3, "c", Some(1), false), p(4, "d", Some(1), true)];
+        assert_eq!(exits(&seen, None), [(0, 1), (2, 1)]);
+        assert_eq!(exits(&seen, Some(0)), [(0, 1), (2, 1), (4, 0)], "el último toma el código de más abajo");
+        assert_eq!(exits(&[], Some(0)), []);
+
+        // En una rejilla de verdad: una orden bien, otra mal, un Enter en vacío y el prompt actual.
+        let text = [fish("echo uno", "uno\r\n"), fish_code("false", "", 1), prompt().into(), "\r\n".into(), prompt().into()].concat();
+        let theme = crate::config::Theme::default();
+        let t = term(20, 10, text.as_bytes());
+        assert_eq!(crate::grid::snapshot(&t, &theme).exits, [(0, 0), (2, 1)]);
+
+        // Con la vista desplazada, el código de la última orden de la pantalla sale de un prompt de más abajo.
+        let out: String = (0..6).map(|i| format!("{i}\r\n")).collect();
+        let text = [fish_code("seq", &out, 2), fish("seq", &out), prompt().into()].concat();
+        let mut t = term(10, 5, text.as_bytes());
+        t.scroll_display(Scroll::Top);
+        assert_eq!(crate::grid::snapshot(&t, &theme).exits, [(0, 2)]);
+    }
+
+    #[test]
+    fn aviso_de_orden_larga() {
+        let f = |secs, code| Finished { cmd: Some("cargo build".into()), code, took: Duration::from_secs(secs) };
+        let min = Duration::from_secs(10);
+        assert_eq!(long_notice(&f(9, Some(0)), min, || None), None, "corta: sin aviso");
+        assert_eq!(long_notice(&f(130, Some(101)), min, || None).as_deref(), Some("cargo build terminó (código 101, 2 min)"));
+        assert_eq!(long_notice(&f(45, None), min, || None).as_deref(), Some("cargo build terminó (45 s)"));
+        assert_eq!(long_notice(&f(3900, Some(0)), Duration::ZERO, || None), None, "0 apaga el aviso");
+        let anon = Finished { cmd: None, code: Some(0), took: Duration::from_secs(3900) };
+        assert_eq!(long_notice(&anon, min, || Some("make".into())).as_deref(), Some("make terminó (código 0, 1 h 5 min)"));
+        assert_eq!(long_notice(&anon, min, || None).as_deref(), Some("La orden terminó (código 0, 1 h 5 min)"));
+        assert_eq!(human(Duration::from_secs(7200)), "2 h");
+    }
+
+    #[test]
+    fn orden_de_las_celdas_sin_cmdline_url() {
+        let text = [fish("echo uno", "uno\r\n"), fish("ls -la", "a\r\n"), prompt().into()].concat();
+        assert_eq!(last_command(&term(20, 10, text.as_bytes())).as_deref(), Some("ls -la"));
+        assert_eq!(last_command(&term(20, 10, b"$ ls\r\n")), None);
     }
 
     fn prompt() -> &'static str {

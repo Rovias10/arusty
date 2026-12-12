@@ -38,6 +38,8 @@ pub struct Snapshot {
     /// Hipervínculos OSC 8: fila, primera columna, última columna (incluida) y URI.
     /// Van aparte de `Cell` para no tocar la clave de la caché de maquetación de `render.rs`.
     pub hyperlinks: Vec<(u16, u16, u16, String)>,
+    /// Marcas de salida de las órdenes de la shell (`marks::exits`): fila del prompt y código. También van aparte de `Cell`.
+    pub exits: Vec<(u16, u8)>,
 }
 
 pub fn snapshot<T: EventListener>(term: &Term<T>, theme: &Theme) -> Snapshot {
@@ -64,6 +66,7 @@ pub fn snapshot<T: EventListener>(term: &Term<T>, theme: &Theme) -> Snapshot {
     let offset = content.display_offset as i32;
     let mut lines = vec![Vec::new(); rows];
     let mut hyperlinks: Vec<(u16, u16, u16, String)> = vec![];
+    let mut prompts: Vec<crate::marks::SeenPrompt> = vec![];
 
     for item in content.display_iter {
         let row = item.point.line.0 + offset;
@@ -87,8 +90,19 @@ pub fn snapshot<T: EventListener>(term: &Term<T>, theme: &Theme) -> Snapshot {
             fg = bg;
         }
         // Celdas seguidas de la misma fila con el mismo URI forman un tramo. Las marcas de orden de
-        // `marks` (`oxido:`) no son enlaces.
-        if let Some(link) = cell.hyperlink().filter(|l| !l.uri().starts_with(crate::marks::SCHEME)) {
+        // `marks` (`oxido:`) no son enlaces: dan los prompts de la pantalla.
+        let link = cell.hyperlink();
+        if let Some(link) = link.as_ref().filter(|l| l.uri().starts_with(crate::marks::SCHEME)) {
+            if let Some(code) = crate::marks::prompt_code(link.uri()) {
+                if prompts.last().is_none_or(|p| p.id != link.id()) {
+                    prompts.push(crate::marks::SeenPrompt { row: row as u16, id: link.id().to_string(), code, cmd: false });
+                }
+            } else if link.uri() == crate::marks::CMD
+                && let Some(p) = prompts.last_mut()
+            {
+                p.cmd = true;
+            }
+        } else if let Some(link) = link {
             let (row, col) = (row as u16, item.point.column.0 as u16);
             let last = col + flags.contains(Flags::WIDE_CHAR) as u16;
             match hyperlinks.last_mut() {
@@ -131,7 +145,10 @@ pub fn snapshot<T: EventListener>(term: &Term<T>, theme: &Theme) -> Snapshot {
         }
     }
 
-    Snapshot { cols: cols as u16, rows: rows as u16, lines, cursor, selection, hyperlinks }
+    // Con la vista desplazada, el código de la última orden de la pantalla lo trae un prompt de más abajo.
+    let below = prompts.last().filter(|_| offset > 0).and_then(|p| crate::marks::code_below(term, Line(rows as i32 - offset), &p.id));
+    let exits = crate::marks::exits(&prompts, below);
+    Snapshot { cols: cols as u16, rows: rows as u16, lines, cursor, selection, hyperlinks, exits }
 }
 
 fn dim([r, g, b]: Rgb) -> Rgb {

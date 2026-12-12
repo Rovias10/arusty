@@ -26,6 +26,8 @@ pub enum PaneEvent {
     Exit(PaneId),
     /// El proceso pidió copiar texto al portapapeles (OSC 52).
     ClipboardStore(PaneId, String),
+    /// Acabó una orden de la shell (OSC 133 `C` y `D`), para el aviso de orden larga.
+    Finished(PaneId, crate::marks::Finished),
 }
 
 /// Recibe los eventos de `alacritty_terminal`. Responde al proceso cuando pregunta (colores, atributos)
@@ -204,7 +206,8 @@ impl Pane {
         let pty = tty::new(&options, window_size(cols, rows, cell_px), id)?;
         let child_pid = pty.child().id();
         let shell_cwd = crate::marks::ShellCwd::default();
-        let pty = crate::marks::MarkedPty::new(pty, shell_cwd.clone())?;
+        let notify = listener.notify.clone();
+        let pty = crate::marks::MarkedPty::new(pty, shell_cwd.clone(), move |f| notify(PaneEvent::Finished(id, f)))?;
         let event_loop = EventLoop::new(term.clone(), listener.clone(), pty, true, false)?;
         let tx = event_loop.channel();
         let _ = listener.pty.set(tx.clone());
