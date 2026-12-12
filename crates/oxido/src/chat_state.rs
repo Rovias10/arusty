@@ -69,8 +69,8 @@ pub enum Slash {
     Console,
     /// `/model`, con o sin nombre: el chat cambia el modelo.
     Model(Option<String>),
-    /// `/plan`: el chat pasa al modo «plan».
-    Plan,
+    /// `/plan`: el chat pasa al modo «plan». Con texto (`/plan texto`), además envía el texto.
+    Plan(Option<String>),
     /// `/usage`, `/config` (o `/settings`) y `/mcp` sin argumentos: el chat abre su propia ventana, como el plugin.
     Modal(&'static str),
     /// Cualquier otra (`/compact`, `/clear`, las del usuario, las skills): va a Claude Code.
@@ -147,14 +147,14 @@ pub fn slash(text: &str) -> Option<Slash> {
         "config" | "settings" => Slash::Claude,
         n if CONSOLE_ONLY.contains(&n) => Slash::Console,
         "model" => Slash::Model((!arg.is_empty()).then(|| arg.to_string())),
-        "plan" => Slash::Plan,
+        "plan" => Slash::Plan((!arg.is_empty()).then(|| arg.to_string())),
         _ => Slash::Claude,
     })
 }
 
 /// El mensaje es una orden que resuelve el chat o la consola (no va a Claude): con adjuntos también.
 pub fn is_local_command(text: &str) -> bool {
-    matches!(slash(text), Some(Slash::Console | Slash::Model(Some(_)) | Slash::Plan | Slash::Modal(_)))
+    matches!(slash(text), Some(Slash::Console | Slash::Model(Some(_)) | Slash::Plan(None) | Slash::Modal(_)))
 }
 
 /// Modos de permisos en el orden en que los recorre `Shift+Tab`.
@@ -341,7 +341,7 @@ impl ChatState {
         match slash(text) {
             Some(Slash::Console) => return Some(Effect::ToConsole),
             Some(Slash::Model(Some(m))) => return Some(Effect::SetModel(m)),
-            Some(Slash::Plan) => return Some(Effect::SetMode("plan".into())),
+            Some(Slash::Plan(_)) => return Some(Effect::SetMode("plan".into())),
             Some(Slash::Modal(kind)) => return Some(Effect::OpenModal(kind)),
             _ => {}
         }
@@ -608,7 +608,8 @@ mod tests {
         assert_eq!(slash("/hooks"), Some(Slash::Console));
         assert_eq!(slash("/model opus"), Some(Slash::Model(Some("opus".into()))));
         assert_eq!(slash("/model"), Some(Slash::Model(None)));
-        assert_eq!(slash("/plan"), Some(Slash::Plan));
+        assert_eq!(slash("/plan"), Some(Slash::Plan(None)));
+        assert_eq!(slash("/plan revisa el login"), Some(Slash::Plan(Some("revisa el login".into()))));
         assert_eq!(slash("/compact"), Some(Slash::Claude));
         assert_eq!(slash("  /memory  "), Some(Slash::Console));
         assert_eq!(slash("hola /config"), None);

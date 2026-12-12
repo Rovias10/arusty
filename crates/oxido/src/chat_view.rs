@@ -674,7 +674,8 @@ impl ChatPane {
     }
 
     fn send_input(&mut self, out: &mut Vec<ChatAction>) {
-        let text = std::mem::take(&mut self.input);
+        let input = std::mem::take(&mut self.input);
+        let text = self.plan_text(&input).unwrap_or(input);
         // Con adjuntos va como bloques, salvo un `!comando` o una orden que resuelve el chat o la consola.
         if !self.attachments.is_empty() && bang::parse(&text).is_none() && !chat_state::is_local_command(&text) {
             let (mut images, mut files) = (vec![], vec![]);
@@ -953,7 +954,7 @@ impl ChatPane {
             .iter()
             .map(|i| match (kind, chat_state::slash(&format!("/{i}"))) {
                 ('/', Some(chat_state::Slash::Console)) => "consola",
-                ('/', Some(chat_state::Slash::Model(_) | chat_state::Slash::Plan | chat_state::Slash::Modal(_))) => "chat",
+                ('/', Some(chat_state::Slash::Model(_) | chat_state::Slash::Plan(_) | chat_state::Slash::Modal(_))) => "chat",
                 _ => "",
             })
             .collect();
@@ -1107,9 +1108,18 @@ impl ChatPane {
         ui.add_space(S1);
     }
 
+    /// `/plan texto`: pasa al modo «plan» y devuelve el texto, que sale como un mensaje normal (con los adjuntos).
+    fn plan_text(&mut self, text: &str) -> Option<String> {
+        let Some(chat_state::Slash::Plan(Some(rest))) = chat_state::slash(text) else { return None };
+        self.set_mode("plan");
+        Some(rest)
+    }
+
     /// Envía `text` como si se hubiera escrito: ahora, a la cola o en cuanto llegue el historial.
     pub fn send_text(&mut self, text: &str) -> Vec<ChatAction> {
         let mut out = vec![];
+        let plan = self.plan_text(text);
+        let text = plan.as_deref().unwrap_or(text);
         // `!comando` y `!-comando` los ejecuta Óxido con fish: no van a Claude como texto.
         if let Some(b) = bang::parse(text) {
             self.run_bang(b);
@@ -2101,6 +2111,14 @@ mod tests {
         pane.poll();
         assert!(!pane.view.is_hidden(0) && !pane.view.is_hidden(1), "el historial se ve");
         assert_eq!(pane.silent_from, Some(2), "lo que oculta empieza tras el historial");
+    }
+
+    #[test]
+    fn plan_con_texto_cambia_el_modo_y_envia_el_texto() {
+        let (mut pane, _tx) = pane_with_history(vec![]);
+        pane.send_text("/plan revisa el login");
+        assert_eq!(pane.state.mode, "plan");
+        assert_eq!(pane.outbox, vec![Outgoing::Text("revisa el login".into())], "el texto espera al historial y sale");
     }
 
     #[test]
