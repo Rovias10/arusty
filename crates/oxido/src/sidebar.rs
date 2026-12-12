@@ -64,6 +64,8 @@ pub enum SidebarAction {
     OpenAs(Session, u32),
     /// Sesión nueva de un agente en `cwd`. `account`: cuenta de `cswap`; `None`, la global.
     New { cwd: PathBuf, agent: Agent, account: Option<u32> },
+    /// Chat nuevo con Codex en `cwd` (menú «Nueva»).
+    NewCodexChat { cwd: PathBuf },
     /// Shell en `cwd`.
     Shell { cwd: PathBuf },
     /// Ventana «Mapa de agentes» de la sesión.
@@ -126,6 +128,8 @@ pub struct Sidebar {
     default_account: Option<u32>,
     usage_open: bool,
     new_menu: bool,
+    /// El menú «Nueva» abre chats con Codex en vez de con Claude.
+    new_codex: bool,
     folder: String,
     /// Proyecto de la última sesión pulsada: los botones del pie lanzan ahí.
     selected_cwd: Option<PathBuf>,
@@ -251,6 +255,7 @@ impl Sidebar {
             default_account,
             usage_open,
             new_menu: false,
+            new_codex: false,
             folder: String::new(),
             selected_cwd: None,
             confirm: None,
@@ -1220,7 +1225,13 @@ impl Sidebar {
     fn new_menu_ui(&mut self, ui: &mut egui::Ui) -> Option<SidebarAction> {
         let mut action = None;
         egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.weak("Claude Code en:");
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut self.new_codex, false, "Chat con Claude");
+                ui.selectable_value(&mut self.new_codex, true, "Chat con Codex");
+            });
+            ui.weak("En:");
+            let (codex, account) = (self.new_codex, self.default_account);
+            let new = |cwd: PathBuf| if codex { SidebarAction::NewCodexChat { cwd } } else { SidebarAction::New { cwd, agent: Agent::Claude, account } };
             // Proyectos conocidos con el `cwd` de su sesión más reciente que todavía exista.
             let mut seen = HashSet::new();
             for s in self.sessions.iter().filter(|s| s.cwd.is_dir()) {
@@ -1228,14 +1239,14 @@ impl Sidebar {
                     continue;
                 }
                 if ui.button(&s.project).on_hover_text(s.cwd.display().to_string()).clicked() {
-                    action = Some(SidebarAction::New { cwd: s.cwd.clone(), agent: Agent::Claude, account: self.default_account });
+                    action = Some(new(s.cwd.clone()));
                 }
             }
             ui.horizontal(|ui| {
                 ui.add(egui::TextEdit::singleline(&mut self.folder).hint_text("Otra carpeta…").desired_width(170.0));
                 let dir = expand_home(&self.folder);
                 if ui.add_enabled(dir.is_dir(), egui::Button::new("Abrir")).clicked() {
-                    action = Some(SidebarAction::New { cwd: dir, agent: Agent::Claude, account: self.default_account });
+                    action = Some(new(dir));
                 }
             });
         });

@@ -69,6 +69,12 @@ exec "$@""#;
     ["sh", "-c", SCRIPT, "oxido"].iter().map(|s| s.to_string()).chain(argv).collect()
 }
 
+/// El panel guardado vuelve como chat: un chat con sesión o, con Codex, también sin ella (el agente da el id al
+/// arrancar). Un chat de Claude sin sesión vuelve como shell, como antes.
+pub fn reopens_chat(p: &SavedPane) -> bool {
+    p.chat && (p.session.is_some() || p.agent == Agent::Codex)
+}
+
 /// Preguntar antes de reanudar una sesión restaurada: con actividad de hace menos de 2 min y sin «cerrada»
 /// (`sidebar::needs_confirm`) o, aunque la actividad sea antigua, «corriendo» o «permiso». La llamada va después de
 /// `check_pids`, que cierra las de PID muerto: esos estados son de un proceso vivo que usa el mismo transcript
@@ -229,5 +235,18 @@ mod tests {
     fn cwd_relativo_sin_antepasado() {
         let p = SavedPane { cwd: "no-existe-oxido/a".into(), ..pane(1, None) };
         assert!(!pane_cwd(&p).0.as_os_str().is_empty(), "nunca un cwd vacío");
+    }
+
+    #[test]
+    fn un_chat_de_codex_vuelve_como_chat_de_codex() {
+        let codex = |session: Option<&str>| SavedPane { agent: Agent::Codex, chat: true, ..pane(1, session) };
+        let saved = Saved { version: VERSION, tabs: vec![Tab::new(1)], active: 0, panes: vec![codex(Some("t-1"))] };
+        let back = parse(&serde_json::to_string(&saved).unwrap()).unwrap();
+        assert_eq!((back.panes[0].agent, back.panes[0].chat), (Agent::Codex, true), "el agente se guarda");
+        assert!(reopens_chat(&back.panes[0]));
+        assert!(reopens_chat(&codex(None)), "Codex sin sesión: chat nuevo");
+        assert!(!reopens_chat(&SavedPane { chat: true, ..pane(1, None) }), "Claude sin sesión: shell, como antes");
+        assert!(reopens_chat(&SavedPane { chat: true, ..pane(1, Some("s")) }));
+        assert!(!reopens_chat(&SavedPane { agent: Agent::Codex, ..pane(1, Some("t-1")) }), "la consola de Codex sigue en consola");
     }
 }

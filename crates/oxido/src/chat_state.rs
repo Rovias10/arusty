@@ -73,7 +73,7 @@ pub enum Slash {
     Plan(Option<String>),
     /// `/usage`, `/config` (o `/settings`) y `/mcp` sin argumentos: el chat abre su propia ventana, como el plugin.
     Modal(&'static str),
-    /// Cualquier otra (`/compact`, `/clear`, las del usuario, las skills): va a Claude Code.
+    /// Cualquier otra (`/compact`, `/clear`, las del usuario, las skills): va al agente. Con un agente ACP, todas.
     Claude,
 }
 
@@ -191,6 +191,8 @@ pub struct ChatState {
     pub mode: String,
     /// Órdenes `/` de `system/init`.
     pub commands: Vec<String>,
+    /// El agente habla ACP (Codex): las órdenes `/` van todas a él, sin las del chat de Claude (`slash_of`).
+    pub acp: bool,
     /// Hay un turno en curso: lo que se escriba va a la cola.
     pub busy: bool,
     pub queue: Vec<Outgoing>,
@@ -209,6 +211,11 @@ pub struct ChatState {
 impl ChatState {
     pub fn new(session: String) -> ChatState {
         ChatState { session, ..Default::default() }
+    }
+
+    /// La orden `/` de un mensaje para este chat: con Claude, `slash`; con un agente ACP, toda orden va al agente.
+    pub fn slash_of(&self, text: &str) -> Option<Slash> {
+        if self.acp { text.trim().starts_with('/').then_some(Slash::Claude) } else { slash(text) }
     }
 
     pub fn on_event(&mut self, e: Event) -> Vec<Effect> {
@@ -340,7 +347,7 @@ impl ChatState {
         self.hist_pos = None;
         // Las órdenes que resuelve el chat (o la consola) no van a Claude ni empiezan un turno. `/model` sin nombre sí va:
         // Claude Code contesta con la lista de modelos.
-        match slash(text) {
+        match self.slash_of(text) {
             Some(Slash::Console) => return Some(Effect::ToConsole),
             Some(Slash::Model(Some(m))) => return Some(Effect::SetModel(m)),
             Some(Slash::Plan(_)) => return Some(Effect::SetMode("plan".into())),
@@ -703,5 +710,18 @@ mod tests {
         assert_eq!(s.exited.as_deref(), Some("x"));
         assert_eq!(s.submit("otra"), Some(Effect::Send(Outgoing::Text("otra".into()))), "tras salir se puede volver a enviar");
         assert_eq!(s.exited, None);
+    }
+
+    #[test]
+    fn con_un_agente_acp_las_ordenes_van_todas_al_agente() {
+        let mut s = ChatState { acp: true, ..ChatState::new("s".into()) };
+        for o in ["/config", "/usage", "/mcp", "/hooks", "/model gpt-5", "/plan", "/compact"] {
+            assert_eq!(s.slash_of(o), Some(Slash::Claude), "{o}");
+            assert_eq!(s.submit(o), Some(Effect::Send(Outgoing::Text(o.into()))), "{o}");
+            s.on_event(Event::TurnEnd { error: false, reason: "end_turn".into(), cost_usd: 0.0 });
+        }
+        assert_eq!(s.slash_of("hola"), None);
+        let claude = ChatState::new("s".into());
+        assert_eq!(claude.slash_of("/hooks"), Some(Slash::Console), "con Claude, igual que antes");
     }
 }

@@ -343,9 +343,10 @@ pub struct App {
 /// A qué pasa un panel con `Ctrl+Shift+J`.
 #[derive(Clone, Copy, PartialEq)]
 enum Switch {
-    Chat,
-    /// `exists`: la sesión tiene transcript. Si no, la consola la abre con su id y no con `--resume`.
-    Console { exists: bool },
+    /// El chat del agente de la sesión.
+    Chat(Agent),
+    /// `exists`: la sesión tiene transcript. Si no, la consola de Claude la abre con su id y no con `--resume`.
+    Console { exists: bool, agent: Agent },
 }
 
 /// Mensaje al hilo de guardado: JSON de `App::saved` y `(panel, child_pid)` de los paneles sin sesión.
@@ -954,7 +955,11 @@ impl App {
             }
             Action::NewChat => {
                 let cwd = self.focused_cwd();
-                self.open_chat(&cwd, None, self.default_account(), false);
+                self.open_chat(&cwd, None, self.default_account(), false, Agent::Claude);
+            }
+            Action::NewCodexChat => {
+                let cwd = self.focused_cwd();
+                self.open_chat(&cwd, None, None, false, Agent::Codex);
             }
             Action::QuickCopy => self.toggle_quick_copy(self.focused_id()),
             Action::PrevPrompt | Action::NextPrompt => {
@@ -1451,9 +1456,13 @@ impl App {
         if self.focus_session(&s.id) {
             return;
         }
-        // Las sesiones de Claude se abren en chat; las de Codex, en la consola.
-        if s.agent == Agent::Claude && s.cwd.is_dir() {
-            self.open_chat(&s.cwd, Some(s.id.clone()), account, split);
+        // Las sesiones se abren en chat: las de Claude con su cuenta, las de Codex por ACP (cargan su conversación).
+        if s.cwd.is_dir() {
+            let account = account.filter(|_| s.agent == Agent::Claude);
+            if let Some(id) = self.open_chat(&s.cwd, Some(s.id.clone()), account, split, s.agent) {
+                let actions = self.panes.get_mut(&id).and_then(Pane::chat_mut).map(ChatPane::load).unwrap_or_default();
+                self.chat_actions(id, actions);
+            }
             return;
         }
         match sessions::resume_command(s) {
@@ -1497,7 +1506,8 @@ impl App {
                     .and_then(|s| self.live.since(s));
                 let session_cwd = known.map(|k| k.cwd.as_path()).or(p.session_cwd.as_deref());
                 let (session, cwd) = restore::pane_session(s, closed_since, p.started, &p.current_cwd(), session_cwd);
-                let agent = s.and_then(|s| self.live.agent(s)).or(known.map(|k| k.agent));
+                // Un chat sabe su agente aunque su sesión aún no tenga id (Codex nuevo).
+                let agent = p.chat().map(ChatPane::agent).or_else(|| s.and_then(|s| self.live.agent(s))).or(known.map(|k| k.agent));
                 Some(SavedPane {
                     id,
                     cwd,
@@ -1592,19 +1602,23 @@ impl App {
             let last = SystemTime::UNIX_EPOCH + Duration::from_millis(self.live.since(s).unwrap_or(0));
             restore::confirm(now, last, &self.live.status(s, last, now))
         });
-        // Un chat vuelve como chat. No pregunta en la consola: su `claude` no arranca hasta que se escribe.
-        if p.chat
-            && p.agent == Agent::Claude
-            && let Some(session) = p.session.clone()
-        {
-            let id = self.new_chat_pane(&cwd, session, p.account)?;
+        // Un chat vuelve como chat. No pregunta en la consola: su agente no arranca hasta que se escribe. Un chat de
+        // Codex sin sesión (no se llegó a escribir) vuelve como chat nuevo.
+        if restore::reopens_chat(&p) {
+            let codex = p.agent == Agent::Codex;
+            let id = self.new_chat_pane(&cwd, p.session.clone().unwrap_or_default(), p.account.filter(|_| !codex), p.agent)?;
             if let Some(pane) = self.panes.get_mut(&id) {
-                pane.account = p.account_name;
-                if confirm && let Some(chat) = pane.chat_mut() {
-                    chat.notice = Some(
-                        "Esta sesión tuvo actividad hace menos de 2 minutos y puede seguir abierta en otra parte. Escribir aquí la reanuda."
-                            .into(),
-                    );
+                pane.account = p.account_name.filter(|_| !codex);
+                let notice = if confirm {
+                    Some("Esta sesión tuvo actividad hace menos de 2 minutos y puede seguir abierta en otra parte. Escribir aquí la reanuda.")
+                } else if codex && p.session.is_some() {
+                    // Codex trae la conversación al arrancar (`session/load`), y no arranca hasta que se escribe.
+                    Some("La conversación sale al escribir: Codex la carga al arrancar.")
+                } else {
+                    None
+                };
+                if let (Some(n), Some(chat)) = (notice, pane.chat_mut()) {
+                    chat.notice = Some(n.into());
                 }
             }
             return Some(id);
@@ -1625,15 +1639,20 @@ impl App {
         Some(id)
     }
 
-    /// Abre un chat en `cwd`: sobre `session` o, sin ella, una sesión nueva con el id que pone Óxido (la pestaña queda
-    /// enlazada a su fila en cuanto aparezca el transcript). En una pestaña nueva o dividiendo el panel con foco.
-    fn open_chat(&mut self, cwd: &Path, session: Option<String>, account: Option<u32>, split: bool) -> Option<PaneId> {
-        let session = session.unwrap_or_else(sidebar::new_session_id);
-        if session.is_empty() {
+    /// Abre un chat de `agent` en `cwd`: sobre `session` o, sin ella, una sesión nueva. Con Claude el id lo pone Óxido
+    /// (la pestaña queda enlazada a su fila en cuanto aparezca el transcript); con Codex lo da el agente al arrancar
+    /// (`ChatAction::Linked`). En una pestaña nueva o dividiendo el panel con foco.
+    fn open_chat(&mut self, cwd: &Path, session: Option<String>, account: Option<u32>, split: bool, agent: Agent) -> Option<PaneId> {
+        let session = match (session, agent) {
+            (Some(s), _) => s,
+            (None, Agent::Codex) => String::new(),
+            (None, Agent::Claude) => sidebar::new_session_id(),
+        };
+        if session.is_empty() && agent == Agent::Claude {
             eprintln!("aviso: sin id para la sesión nueva (/proc/sys/kernel/random/uuid)");
             return None;
         }
-        let id = self.new_chat_pane(cwd, session, account)?;
+        let id = self.new_chat_pane(cwd, session, account, agent)?;
         match self.tabs.get_mut(self.active) {
             Some(tab) if split => tab.split(Dir::Vertical, id),
             _ => {
@@ -1646,13 +1665,14 @@ impl App {
         Some(id)
     }
 
-    /// Crea el panel de chat de `session` en `cwd`, fuera de las pestañas: lo coloca quien lo llama.
-    fn new_chat_pane(&mut self, cwd: &Path, session: String, account: Option<u32>) -> Option<PaneId> {
+    /// Crea el panel de chat de `session` en `cwd`, fuera de las pestañas: lo coloca quien lo llama. Una sesión vacía
+    /// (Codex nuevo) no enlaza el panel hasta que el agente da su id.
+    fn new_chat_pane(&mut self, cwd: &Path, session: String, account: Option<u32>, agent: Agent) -> Option<PaneId> {
         let id = self.next_id;
         self.next_id += 1;
-        let chat = self.chat_pane(id, cwd, &session, account);
+        let chat = self.chat_pane(id, cwd, &session, account, agent);
         let mut pane = Pane::from_chat(chat, cwd, 0);
-        pane.session_id = Some(session);
+        pane.session_id = Some(session).filter(|s| !s.is_empty());
         pane.session_cwd = Some(cwd.to_path_buf());
         pane.account_number = account;
         self.panes.insert(id, pane);
@@ -1660,16 +1680,17 @@ impl App {
     }
 
     /// `Ctrl+Shift+J`: cambia el panel `id` entre chat y consola de la misma sesión, en el mismo sitio. Primero cierra
-    /// el `claude` actual y espera a que salga (`UserEvent::Switch`): nunca hay dos sobre la misma sesión. Si Claude
-    /// trabaja o espera un permiso, pregunta antes (salvo con `confirmed`).
+    /// el agente actual y espera a que salga (`UserEvent::Switch`): nunca hay dos sobre la misma sesión. Si el agente
+    /// trabaja o espera un permiso, pregunta antes (salvo con `confirmed`). Vale para Claude y para Codex.
     fn toggle_chat(&mut self, id: PaneId, confirmed: bool) {
         use crate::live::{Status, WaitReason};
         let Some(pane) = self.panes.get(&id) else { return };
-        let session = pane.session_id.clone().filter(|s| self.live.agent(s) != Some(Agent::Codex));
-        let Some(session) = session else {
-            self.show_viewer().show_notice("Este panel no tiene una sesión de Claude");
+        let Some(session) = pane.session_id.clone() else {
+            self.show_viewer().show_notice("Este panel no tiene una sesión de Claude ni de Codex");
             return;
         };
+        // El del chat; en la consola, el de la sesión (hooks o barra lateral).
+        let agent = pane.chat().map(ChatPane::agent).or_else(|| self.live.agent(&session)).or_else(|| Some(self.sidebar.as_ref()?.session(&session)?.agent)).unwrap_or(Agent::Claude);
         let now = SystemTime::now();
         if !confirmed && matches!(self.live.status(&session, now, now), Status::Running { .. } | Status::Waiting(WaitReason::Permission(_))) {
             self.confirm_switch = Some(id);
@@ -1677,7 +1698,7 @@ impl App {
         }
         let Some(pane) = self.panes.get_mut(&id) else { return };
         let (to, done) = match std::mem::replace(&mut pane.body, crate::pane::Body::Switching) {
-            crate::pane::Body::Chat(chat) => (Switch::Console { exists: chat.session_exists() }, chat.close()),
+            crate::pane::Body::Chat(chat) => (Switch::Console { exists: chat.session_exists(), agent }, chat.close()),
             // Soltar el terminal cierra el PTY: su proceso recibe SIGHUP. Se espera a que desaparezca su PID.
             crate::pane::Body::Term(term) => {
                 drop(term);
@@ -1690,7 +1711,7 @@ impl App {
                     }
                     let _ = tx.send(());
                 });
-                (Switch::Chat, Some(rx))
+                (Switch::Chat(agent), Some(rx))
             }
             crate::pane::Body::Switching => return,
             // Un módulo no tiene sesión: no llega aquí, pero si llega, se queda como estaba.
@@ -1718,14 +1739,20 @@ impl App {
         let cwd = pane.session_cwd.clone().unwrap_or_else(|| pane.cwd.clone());
         self.sizes.remove(&id);
         match to {
-            Switch::Chat => {
-                let chat = self.chat_pane(id, &cwd, &session, account);
+            Switch::Chat(agent) => {
+                let mut chat = self.chat_pane(id, &cwd, &session, account, agent);
+                // Codex trae la conversación al arrancar: el chat arranca ya, no al escribir.
+                let actions = chat.load();
                 if let Some(pane) = self.panes.get_mut(&id) {
                     (pane.body, pane.child_pid, pane.label) = (crate::pane::Body::Chat(Box::new(chat)), 0, "chat".into());
                 }
+                self.chat_actions(id, actions);
             }
-            Switch::Console { exists } => {
-                let argv = crate::chat_view::console_argv(account, &session, exists);
+            Switch::Console { exists, agent } => {
+                let argv = match agent {
+                    Agent::Claude => crate::chat_view::console_argv(account, &session, exists),
+                    Agent::Codex => vec!["codex".into(), "resume".into(), session.clone()],
+                };
                 let proxy = Mutex::new(self.proxy.clone());
                 let notify = move |e: PaneEvent| {
                     let _ = proxy.lock().map(|p| p.send_event(UserEvent::Pane(e)));
@@ -1744,16 +1771,15 @@ impl App {
         self.redraw();
     }
 
-    /// El chat de `session` para el panel `id`; su `claude` arranca con el primer mensaje.
-    fn chat_pane(&self, id: PaneId, cwd: &Path, session: &str, account: Option<u32>) -> ChatPane {
+    /// El chat de `session` con `agent` para el panel `id`; su agente arranca con el primer mensaje (o con
+    /// `ChatPane::load`).
+    fn chat_pane(&self, id: PaneId, cwd: &Path, session: &str, account: Option<u32>, agent: Agent) -> ChatPane {
         let title = self.sidebar.as_ref().and_then(|sb| sb.title_of(session)).unwrap_or("Chat nuevo").to_string();
-        let launch = Launch {
-            program: std::env::var("OXIDO_CLAUDE").unwrap_or_else(|_| "claude".into()),
-            account,
-            scope: self.scope,
-            cwd: cwd.to_path_buf(),
-            agent: stats::Agent::Claude,
+        let program = match agent {
+            Agent::Claude => std::env::var("OXIDO_CLAUDE").unwrap_or_else(|_| "claude".into()),
+            Agent::Codex => crate::acp::program(),
         };
+        let launch = Launch { program, account, scope: self.scope, cwd: cwd.to_path_buf(), agent };
         let proxy = Mutex::new(self.proxy.clone());
         ChatPane::new(session.to_string(), title, launch, move || {
             let _ = proxy.lock().map(|p| p.send_event(UserEvent::Chat(id)));
@@ -1765,8 +1791,26 @@ impl App {
         for a in actions {
             let Some(pane) = self.panes.get_mut(&id) else { return };
             let session = pane.session_id.clone().unwrap_or_default();
+            let agent = pane.chat().map_or(Agent::Claude, ChatPane::agent);
             match a {
                 ChatAction::Started(pid) => pane.child_pid = pid,
+                // Con ACP el chat cuenta los turnos: se aplican como los hooks `UserPromptSubmit` y `Stop`.
+                ChatAction::Turn(running) if !session.is_empty() => {
+                    let kind = if running { crate::live::Kind::Prompt } else { crate::live::Kind::Stop };
+                    let e = crate::live::HookEvent {
+                        agent,
+                        session,
+                        kind,
+                        detail: None,
+                        cwd: pane.cwd.to_string_lossy().into_owned(),
+                        pid: Some(pane.child_pid).filter(|p| *p != 0),
+                        at: crate::live::now_ms(),
+                        transcript: None,
+                        agent_id: None,
+                    };
+                    self.on_hook(e);
+                }
+                ChatAction::Turn(_) => {}
                 ChatAction::Linked(s) => pane.session_id = Some(s),
                 ChatAction::QuickCopy => self.toggle_quick_copy(Some(id)),
                 ChatAction::Answered => {
@@ -1789,7 +1833,7 @@ impl App {
                 // salen el estado «permiso», la notificación y `Ctrl+Shift+Espacio`.
                 ChatAction::Asked(p) => {
                     let e = crate::live::HookEvent {
-                        agent: Agent::Claude,
+                        agent,
                         session,
                         kind: crate::live::Kind::Permission,
                         detail: Some(p.tool),
@@ -1800,6 +1844,9 @@ impl App {
                         agent_id: None,
                     };
                     self.on_hook(e);
+                }
+                ChatAction::Conv(ConvAction::OpenChanges { .. }) if agent == Agent::Codex => {
+                    self.show_viewer().show_notice("Solo hay cambios para sesiones de Claude");
                 }
                 ChatAction::Conv(ConvAction::OpenChanges { tool_use_id }) => {
                     let title = self.sidebar.as_ref().and_then(|sb| sb.title_of(&session)).unwrap_or_default().to_string();
@@ -1835,7 +1882,10 @@ impl App {
             SidebarAction::OpenSplit(s) => self.open_session(&s, true, self.default_account()),
             SidebarAction::OpenAs(s, account) => self.open_session(&s, false, Some(account)),
             SidebarAction::New { cwd, agent: Agent::Claude, account } => {
-                self.open_chat(&cwd, None, account, false);
+                self.open_chat(&cwd, None, account, false, Agent::Claude);
+            }
+            SidebarAction::NewCodexChat { cwd } => {
+                self.open_chat(&cwd, None, None, false, Agent::Codex);
             }
             SidebarAction::New { cwd, agent: Agent::Codex, .. } => {
                 self.launch(&cwd, &["codex".to_string()], false, None);
@@ -2297,7 +2347,7 @@ impl App {
         // Acciones y después módulos: etiqueta, atajo y lo que se ejecuta.
         let modules = self.modules.lock().unwrap_or_else(|e| e.into_inner());
         let list = |q: &str| -> Vec<(String, String, PaletteChoice)> {
-            let acts = actions::filter(q).into_iter().map(|e| (e.label.to_string(), actions::chord_text(&e.chords[0]), PaletteChoice::Action(e.action)));
+            let acts = actions::filter(q).into_iter().map(|e| (e.label.to_string(), e.chords.first().map(actions::chord_text).unwrap_or_default(), PaletteChoice::Action(e.action)));
             let mods = crate::modules::filter(&modules, q).into_iter().map(|(n, p)| (format!("Módulo: {n}"), String::new(), PaletteChoice::Module(p.clone())));
             acts.chain(mods).collect()
         };
@@ -3149,10 +3199,28 @@ impl ApplicationHandler<UserEvent> for App {
         // Depuración: `OXIDO_CHAT=<id de sesión>` abre esa sesión en chat dividiendo la primera pestaña, en el `cwd`
         // actual; `OXIDO_CHAT_ENVIAR=<texto>` le envía ese texto en cuanto carga el historial.
         if let Ok(session) = std::env::var("OXIDO_CHAT")
-            && let Some(id) = self.open_chat(&cwd, Some(session), None, true)
+            && let Some(id) = self.open_chat(&cwd, Some(session), None, true, Agent::Claude)
             && let Ok(text) = std::env::var("OXIDO_CHAT_ENVIAR")
         {
             let actions = self.panes.get_mut(&id).and_then(Pane::chat_mut).map(|c| c.send_text(&text)).unwrap_or_default();
+            self.chat_actions(id, actions);
+        }
+        // Depuración: `OXIDO_CHAT_CODEX=<id de sesión o vacío>` abre un chat de Codex (esa sesión, que se carga ya, o una
+        // nueva) dividiendo la primera pestaña; también con `OXIDO_CHAT_ENVIAR`. Con `OXIDO_CODEX_ACP`, otro agente.
+        if let Ok(session) = std::env::var("OXIDO_CHAT_CODEX")
+            && let Some(id) = self.open_chat(&cwd, Some(session).filter(|s| !s.is_empty()), None, true, Agent::Codex)
+        {
+            let text = std::env::var("OXIDO_CHAT_ENVIAR").ok();
+            let actions = self
+                .panes
+                .get_mut(&id)
+                .and_then(Pane::chat_mut)
+                .map(|c| {
+                    let mut a = c.load();
+                    a.extend(text.map(|t| c.send_text(&t)).unwrap_or_default());
+                    a
+                })
+                .unwrap_or_default();
             self.chat_actions(id, actions);
         }
         // Depuración: `OXIDO_MODULO=<ruta a un .toml>` abre ese módulo dividiendo la primera pestaña.

@@ -111,7 +111,7 @@ fn is_agent(pid: u32, proc_root: &Path) -> bool {
     let args: Vec<String> = raw.split(|b| *b == 0).map(|a| String::from_utf8_lossy(a).into_owned()).collect();
     let base = |a: &str| Path::new(a).file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
     match base(args.first().map(String::as_str).unwrap_or("")).as_str() {
-        "claude" | "claude.exe" | "codex" => true,
+        "claude" | "claude.exe" | "codex" | "codex-acp" => true,
         "node" => args.iter().skip(1).any(|a| a.contains("codex") || a.contains("claude")),
         _ => false,
     }
@@ -817,6 +817,8 @@ mod tests {
         assert_eq!(agent_pid(40, &root), Some(20));
         let root = fake_proc("codex", &[(5, 1, "node /x/@openai/codex/bin/codex.js"), (6, 5, "/x/vendor/bin/codex"), (7, 6, "sh -c hook")]);
         assert_eq!(agent_pid(7, &root), Some(6), "el primer antepasado que es codex");
+        let root = fake_proc("acp", &[(8, 1, "/usr/bin/oxido"), (9, 8, "/x/bin/codex-acp"), (10, 9, "sh -c hook")]);
+        assert_eq!(agent_pid(10, &root), Some(9), "el codex-acp del chat de Codex");
         let root = fake_proc("sin", &[(3, 1, "bash"), (4, 3, "sh")]);
         assert_eq!(agent_pid(4, &root), None);
     }

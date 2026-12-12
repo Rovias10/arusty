@@ -87,7 +87,6 @@ pub enum Answer {
     Deny { message: String },
     /// Agentes ACP: la opción del permiso con ese `optionId` (`acp::options`). Claude no la usa: se contesta como
     /// `Deny`.
-    #[allow(dead_code)] // Hasta que la tarjeta de permiso enseñe las opciones del agente.
     Select(String),
 }
 

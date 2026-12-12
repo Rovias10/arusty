@@ -31,6 +31,7 @@ pub enum Action {
     SearchHistory,
     Maximize,
     NewChat,
+    NewCodexChat,
     ToggleChat,
     QuickCopy,
     PrevPrompt,
@@ -102,6 +103,8 @@ pub const ACTIONS: &[Entry] = &[
     e(Action::SearchHistory, "Buscar en el historial", &[cs(ch("f"))]),
     e(Action::Maximize, "Maximizar el panel", &[cs(ch("z"))]),
     e(Action::NewChat, "Chat nuevo con Claude", &[cs(ch("n"))]),
+    // Sin atajo: no queda ninguno libre y natural (`Ctrl+Shift+N` es el de Claude). Sale en la paleta.
+    e(Action::NewCodexChat, "Chat nuevo con Codex", &[]),
     e(Action::ToggleChat, "Cambiar el panel entre chat y consola", &[cs(ch("j"))]),
     e(Action::QuickCopy, "Copiar rápido", &[cs(ch("y"))]),
     e(Action::PrevPrompt, "Orden anterior de la shell", &[cs(K::Named(NamedKey::PageUp))]),
@@ -235,7 +238,8 @@ mod tests {
     fn tabla_completa_y_sin_atajos_repetidos() {
         let mut seen = std::collections::HashSet::new();
         for e in ACTIONS {
-            assert!(!e.label.is_empty() && !e.chords.is_empty(), "{:?}", e.action);
+            assert!(!e.label.is_empty(), "{:?}", e.action);
+            assert!(!e.chords.is_empty() || e.action == Action::NewCodexChat, "{:?} sin atajo", e.action);
             for c in e.chords {
                 assert!(seen.insert(chord_text(c)), "atajo repetido: {}", chord_text(c));
             }
@@ -252,7 +256,7 @@ mod tests {
         let todas = [
             NewTab, ClosePane, SplitVertical, SplitHorizontal, FocusLeft, FocusRight, FocusUp, FocusDown, NextTab, PrevTab,
             Copy, Paste, ToggleSidebar, Changes, Conversation, AgentMap, SearchSessions, FontBigger, FontSmaller, FontReset, NextWaiting,
-            Palette, SearchHistory, Maximize, NewChat, ToggleChat, QuickCopy, PrevPrompt, NextPrompt, CopyOutput,
+            Palette, SearchHistory, Maximize, NewChat, NewCodexChat, ToggleChat, QuickCopy, PrevPrompt, NextPrompt, CopyOutput,
         ];
         assert_eq!(ACTIONS.iter().map(|e| e.action).collect::<Vec<_>>(), todas);
     }

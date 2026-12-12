@@ -1,7 +1,8 @@
-//! Panel de chat: la conversación con Claude sin consola. La lógica está en `chat_state`; aquí se pinta con egui
+//! Panel de chat: la conversación con Claude (o con Codex por ACP) sin consola. La lógica está en `chat_state`; aquí se pinta con egui
 //! y se lleva el motor (`Engine`), que arranca con el primer mensaje.
 
 use crate::accounts;
+use crate::acp::{self, AcpChat};
 use crate::attach;
 use crate::bang;
 use crate::chat::{self, Answer, Chat, Event, Permission};
@@ -21,18 +22,17 @@ use std::path::PathBuf;
 use std::collections::HashMap;
 use std::sync::{Arc, mpsc};
 
-/// Cómo lanzar `claude` para este chat. El argv se construye en cada arranque (`launch_argv`).
+/// Cómo lanzar el agente de este chat. El argv de Claude se construye en cada arranque (`launch_argv`).
 #[derive(Clone, Debug)]
 pub struct Launch {
-    /// `claude`, o el de `OXIDO_CLAUDE` (pruebas).
+    /// `claude` (o el de `OXIDO_CLAUDE`, pruebas); con Codex, `acp::program()`.
     pub program: String,
     /// Cuenta de `cswap`; `None`: la global.
     pub account: Option<u32>,
     /// Lanzar en su scope de systemd (`resources::scoped`).
     pub scope: bool,
     pub cwd: PathBuf,
-    /// Agente del chat. Hoy siempre `Claude`.
-    #[expect(dead_code, reason = "lo leerá el arranque del motor ACP")]
+    /// Agente del chat: Claude por `stream-json` (`Chat`) o Codex por ACP (`AcpChat`).
     pub agent: stats::Agent,
 }
 
@@ -40,6 +40,7 @@ pub struct Launch {
 /// más y un brazo en cada `match`.
 pub enum Engine {
     Claude(Chat),
+    Acp(AcpChat),
 }
 
 impl Engine {
@@ -47,48 +48,64 @@ impl Engine {
     pub fn try_recv(&self) -> Option<Event> {
         match self {
             Engine::Claude(c) => c.rx.try_recv().ok(),
+            Engine::Acp(c) => c.rx.try_recv().ok(),
         }
     }
 
     pub fn pid(&self) -> u32 {
         match self {
             Engine::Claude(c) => c.pid(),
+            Engine::Acp(c) => c.pid(),
         }
     }
 
     pub fn send(&self, text: &str) -> std::io::Result<()> {
         match self {
             Engine::Claude(c) => c.send(text),
+            Engine::Acp(c) => c.send(text),
         }
     }
 
     pub fn send_blocks(&self, content: &serde_json::Value) -> std::io::Result<()> {
         match self {
             Engine::Claude(c) => c.send_blocks(content),
+            Engine::Acp(c) => c.send_blocks(content),
         }
     }
 
     pub fn answer(&self, id: &str, answer: &Answer) -> std::io::Result<()> {
         match self {
             Engine::Claude(c) => c.answer(id, answer),
+            Engine::Acp(c) => c.answer(id, answer),
         }
     }
 
     pub fn interrupt(&mut self) -> std::io::Result<()> {
         match self {
             Engine::Claude(c) => c.interrupt().map(drop),
+            Engine::Acp(c) => c.interrupt().map(drop),
         }
     }
 
     pub fn set_mode(&mut self, mode: &str) -> std::io::Result<()> {
         match self {
             Engine::Claude(c) => c.set_mode(mode).map(drop),
+            Engine::Acp(c) => c.set_mode(mode).map(drop),
         }
     }
 
     pub fn set_model(&mut self, model: &str) -> std::io::Result<()> {
         match self {
             Engine::Claude(c) => c.set_model(model).map(drop),
+            Engine::Acp(c) => c.set_model(model).map(drop),
+        }
+    }
+
+    /// Modos y modelos que ofrece un agente ACP (`AcpChat::modes`, `models`); con Claude, vacíos (son fijos).
+    pub fn choices(&self) -> (Vec<acp::Choice>, Vec<acp::Choice>) {
+        match self {
+            Engine::Claude(_) => (vec![], vec![]),
+            Engine::Acp(c) => (c.modes(), c.models()),
         }
     }
 
@@ -96,6 +113,7 @@ impl Engine {
     pub fn close(self) -> mpsc::Receiver<()> {
         match self {
             Engine::Claude(c) => c.close(),
+            Engine::Acp(c) => c.close(),
         }
     }
 }
@@ -112,6 +130,37 @@ pub fn launch_argv(l: &Launch, session: &str, fresh: bool, effort: Option<&str>)
     }
     let (program, args) = argv.split_first().map(|(p, a)| (p.clone(), a.to_vec())).unwrap_or_default();
     if l.scope { resources::scoped(&program, &args) } else { (program, args) }
+}
+
+/// El id que sigue a `current` en `choices`, dando la vuelta; uno desconocido pasa al primero. `None` sin opciones.
+fn next_choice(choices: &[acp::Choice], current: &str) -> Option<String> {
+    let i = choices.iter().position(|c| c.id == current).map_or(0, |i| (i + 1) % choices.len());
+    choices.get(i).map(|c| c.id.clone())
+}
+
+/// `program` se puede ejecutar: una ruta a un fichero o un nombre que está en el `PATH`.
+fn on_path(program: &str) -> bool {
+    if program.contains('/') {
+        return std::path::Path::new(program).is_file();
+    }
+    std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(program).is_file()))
+}
+
+/// La opción de un permiso ACP que elige la tecla `digit` (1 es la primera, en el orden del agente).
+fn acp_pick(options: &[acp::PermissionOption], digit: u8) -> Option<String> {
+    options.get(usize::from(digit).checked_sub(1)?).map(|o| o.id.clone())
+}
+
+/// Cómo se pinta el botón de una opción ACP: `Some(true)` como «Permitir» (`allow_*`), `Some(false)` como «Denegar»
+/// (`reject_*`) y `None` como un botón normal.
+fn option_style(kind: &str) -> Option<bool> {
+    if kind.starts_with("allow") {
+        Some(true)
+    } else if kind.starts_with("reject") {
+        Some(false)
+    } else {
+        None
+    }
 }
 
 /// Orden de la consola de Claude para la sesión de un chat (`Ctrl+Shift+J`). Sin transcript (`exists` falso), la
@@ -140,6 +189,9 @@ pub enum ChatAction {
     Linked(String),
     /// Clic en el botón de «Copiar rápido» (`ChatPane::copy_button`).
     QuickCopy,
+    /// Un agente ACP empezó (`true`) o acabó (`false`) un turno. Claude lo cuenta con sus hooks; con ACP lo cuenta el
+    /// chat, para que la barra y la pestaña digan «corriendo» y «tu turno».
+    Turn(bool),
 }
 
 pub struct ChatPane {
@@ -500,19 +552,28 @@ impl ChatPane {
     /// Lee el historial de `session` en un hilo; el proceso `claude` arranca al enviar el primer mensaje.
     /// Si la sesión no tiene transcript (nueva, o un chat restaurado en el que no se llegó a escribir), arranca con
     /// `--session-id`.
+    /// Con Codex no se lee nada: el historial llega por `session/load` al arrancar el agente (`load`).
     pub fn new(session: String, title: String, launch: Launch, wake: impl Fn() + Send + Sync + 'static) -> ChatPane {
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(wake);
         let w = wake.clone();
+        let acp = launch.agent == stats::Agent::Codex;
         ChatPane {
-            history: Some(chat::load_history(session.clone(), move || w())),
+            history: (!acp).then(|| chat::load_history(session.clone(), move || w())),
             view: {
                 let mut v = ConversationView::detached(session.clone(), title);
+                // Las cabeceras de las respuestas dicen el agente («CODEX»); con Codex, `close_turn` no toca nada: el
+                // motor ACP ya da la respuesta al acabar el turno.
+                v.agent = Some(launch.agent);
                 v.cwd = Some(launch.cwd.clone());
                 let w = wake.clone();
                 v.images.get_mut().wake = Some(std::sync::Arc::new(move || w()));
                 v
             },
-            state: ChatState::new(session),
+            state: {
+                let mut s = ChatState::new(session);
+                s.acp = acp;
+                s
+            },
             notice: None,
             engine: None,
             reader: None,
@@ -530,7 +591,8 @@ impl ChatPane {
             ended_at: None,
             busy_since: None,
             skin: crate::skins::Skin::Clasico,
-            effort: configured_effort(),
+            // El esfuerzo es de Claude Code: un chat de Codex no lo lleva (ni en su muñeco).
+            effort: if acp { String::new() } else { configured_effort() },
             effort_set: None,
             effort_due: false,
             composer_h: 0.0,
@@ -548,9 +610,57 @@ impl ChatPane {
         }
     }
 
-    /// La sesión tiene transcript (o `claude` ya arrancó con ella): se puede reanudar con `--resume`.
+    /// La sesión tiene transcript (o `claude` ya arrancó con ella): se puede reanudar con `--resume`. Con Codex, la
+    /// sesión existe en cuanto el agente le dio un id.
     pub fn session_exists(&self) -> bool {
-        !self.fresh || self.started
+        if self.acp() { !self.state.session.is_empty() } else { !self.fresh || self.started }
+    }
+
+    pub fn agent(&self) -> stats::Agent {
+        self.launch.agent
+    }
+
+    /// El chat habla con un agente ACP (Codex) y no con Claude Code.
+    fn acp(&self) -> bool {
+        self.launch.agent == stats::Agent::Codex
+    }
+
+    /// Nombre del agente para los textos del chat.
+    fn agent_name(&self) -> &'static str {
+        if self.acp() { "Codex" } else { "Claude" }
+    }
+
+    /// Con Codex y una sesión que ya existe, arranca el agente para que traiga la conversación (`session/load`): el
+    /// chat no tiene otro sitio de donde leerla. Con Claude no hace nada (el historial sale del transcript).
+    pub fn load(&mut self) -> Vec<ChatAction> {
+        let mut out = vec![];
+        if self.acp() && !self.state.session.is_empty() {
+            self.start(&mut out);
+        }
+        out
+    }
+
+    /// Pasa al modo siguiente (`Shift+Tab` o clic en su pastilla): con Claude, `next_mode`; con un agente ACP, el que
+    /// sigue entre los que ofrece (sin proceso aún no se saben y no hace nada).
+    fn cycle_mode(&mut self) {
+        let next = if self.acp() {
+            next_choice(&self.engine.as_ref().map(|e| e.choices().0).unwrap_or_default(), &self.state.mode)
+        } else {
+            Some(next_mode(&self.state.mode).to_string())
+        };
+        if let Some(m) = next {
+            self.set_mode(&m);
+        }
+    }
+
+    /// Modelos del menú de la pastilla del modelo: `(id, nombre)`. Con Claude, `MODELS`; con un agente ACP, los que
+    /// ofrece (sin proceso aún, ninguno).
+    fn model_choices(&self) -> Vec<(String, String)> {
+        if self.acp() {
+            self.engine.as_ref().map(|e| e.choices().1).unwrap_or_default().into_iter().map(|c| (c.id, c.name)).collect()
+        } else {
+            MODELS.iter().map(|m| (m.to_string(), m.to_string())).collect()
+        }
     }
 
     /// Cambia el modo de permisos. Con `claude` vivo, Claude lo confirma con `Event::Mode`; sin él, se aplica al
@@ -639,6 +749,9 @@ impl ChatPane {
         if ended {
             self.view.close_turn();
             self.ended_at = Some(std::time::Instant::now());
+            if self.acp() {
+                out.push(ChatAction::Turn(false));
+            }
         }
         // La salida de una orden de la ventana no se pinta en la lista: va a la ventana.
         if let Some(from) = self.silent_from {
@@ -717,31 +830,55 @@ impl ChatPane {
             Outgoing::Text(t) => engine.send(t),
             Outgoing::Blocks(b) => engine.send_blocks(b),
         };
-        if let Err(e) = sent {
-            let effects = self.state.on_event(Event::Exited { stderr: e.to_string() });
-            self.engine = None;
-            for e in effects {
-                self.apply(e, out);
+        match sent {
+            Ok(()) if self.acp() => out.push(ChatAction::Turn(true)),
+            Ok(()) => {}
+            Err(e) => {
+                let effects = self.state.on_event(Event::Exited { stderr: e.to_string() });
+                self.engine = None;
+                for e in effects {
+                    self.apply(e, out);
+                }
             }
         }
     }
 
     /// Arranca el motor con el `Reader` del historial y le pasa lo que espera en `outbox`. Sin `Reader` (el proceso
     /// anterior salió y se llevó el suyo), vuelve a leer el historial y arranca al llegar.
+    /// Con Codex no hay `Reader`: arranca `AcpChat`, que carga la sesión si ya existe.
     fn start(&mut self, out: &mut Vec<ChatAction>) {
         if self.engine.is_some() || self.history.is_some() {
             return;
         }
-        let Some(reader) = self.reader.take() else {
-            self.view.clear();
-            let w = self.wake.clone();
-            self.history = Some(chat::load_history(self.state.session.clone(), move || w()));
-            return;
-        };
-        let (program, argv) = launch_argv(&self.launch, &self.state.session, self.fresh, self.effort_set.as_deref());
-        self.effort_due = false;
         let w = self.wake.clone();
-        match Chat::spawn(&program, &argv, &self.launch.cwd, reader, move || w()).map(Engine::Claude) {
+        let (program, spawned) = if self.acp() {
+            // `session/load` vuelve a mandar toda la conversación: la que ya se ve se quita para no repetirla.
+            if self.view.item_count() > 0 {
+                self.view.clear();
+                self.state.load_history(&Update::default());
+            }
+            let session = Some(self.state.session.as_str()).filter(|s| !s.is_empty());
+            let real = self.launch.program.clone();
+            let (program, argv) = if self.launch.scope { resources::scoped(&real, &[]) } else { (real.clone(), vec![]) };
+            // Con el scope, el programa es `systemd-run`: un agente que no está se ve aquí y no al salir.
+            let spawned = if on_path(&real) {
+                AcpChat::spawn(&program, &argv, &self.launch.cwd, session, move || w()).map(Engine::Acp)
+            } else {
+                Err(std::io::Error::new(std::io::ErrorKind::NotFound, format!("No se encuentra «{real}». Para instalar codex-acp: {}", acp::INSTALL)))
+            };
+            (real, spawned)
+        } else {
+            let Some(reader) = self.reader.take() else {
+                self.view.clear();
+                self.history = Some(chat::load_history(self.state.session.clone(), move || w()));
+                return;
+            };
+            let (program, argv) = launch_argv(&self.launch, &self.state.session, self.fresh, self.effort_set.as_deref());
+            self.effort_due = false;
+            let spawned = Chat::spawn(&program, &argv, &self.launch.cwd, reader, move || w()).map(Engine::Claude);
+            (program, spawned)
+        };
+        match spawned {
             Ok(engine) => {
                 (self.notice, self.started) = (None, true);
                 out.push(ChatAction::Started(engine.pid()));
@@ -770,7 +907,8 @@ impl ChatPane {
         let input = std::mem::take(&mut self.input);
         let text = self.plan_text(&input).unwrap_or(input);
         // Con adjuntos va como bloques, salvo un `!comando` o una orden que resuelve el chat o la consola.
-        if !self.attachments.is_empty() && bang::parse(&text).is_none() && !chat_state::is_local_command(&text) {
+        let local = !self.state.acp && chat_state::is_local_command(&text);
+        if !self.attachments.is_empty() && bang::parse(&text).is_none() && !local {
             let (mut images, mut files) = (vec![], vec![]);
             for a in std::mem::take(&mut self.attachments) {
                 match a {
@@ -997,7 +1135,7 @@ impl ChatPane {
         st.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(end))));
         st.store(ui.ctx(), id);
         self.popup = None;
-        console_pick(&self.input, item)
+        !self.state.acp && console_pick(&self.input, item)
     }
 
     /// Calcula el menú del frame según la palabra bajo el cursor (`attach::word_at`) y lo pinta sobre el cuadro.
@@ -1032,8 +1170,12 @@ impl ChatPane {
             }
             _ => {
                 // Las de la sesión (`init`) o, antes, las de siempre; más las de consola, que el chat no envía.
-                let mut all: Vec<String> = if self.state.commands.is_empty() { DEFAULT_COMMANDS.iter().map(|c| c.to_string()).collect() } else { self.state.commands.clone() };
-                for c in chat_state::CONSOLE_ONLY {
+                // Con un agente ACP, solo las suyas (`available_commands_update`): las de Claude no le dicen nada.
+                let mut all: Vec<String> = match (self.state.acp, self.state.commands.is_empty()) {
+                    (false, true) => DEFAULT_COMMANDS.iter().map(|c| c.to_string()).collect(),
+                    _ => self.state.commands.clone(),
+                };
+                for c in chat_state::CONSOLE_ONLY.iter().filter(|_| !self.state.acp) {
                     if !all.iter().any(|a| a == c) {
                         all.push(c.to_string());
                     }
@@ -1043,7 +1185,7 @@ impl ChatPane {
         };
         let notes = items
             .iter()
-            .map(|i| match (kind, chat_state::slash(&format!("/{i}"))) {
+            .map(|i| match (kind, self.state.slash_of(&format!("/{i}"))) {
                 ('/', Some(chat_state::Slash::Console)) => "consola",
                 ('/', Some(chat_state::Slash::Model(_) | chat_state::Slash::Plan(_) | chat_state::Slash::Modal(_))) => "chat",
                 _ => "",
@@ -1200,7 +1342,7 @@ impl ChatPane {
 
     /// `/plan texto`: pasa al modo «plan» y devuelve el texto, que sale como un mensaje normal (con los adjuntos).
     fn plan_text(&mut self, text: &str) -> Option<String> {
-        let Some(chat_state::Slash::Plan(Some(rest))) = chat_state::slash(text) else { return None };
+        let Some(chat_state::Slash::Plan(Some(rest))) = self.state.slash_of(text) else { return None };
         self.set_mode("plan");
         Some(rest)
     }
@@ -1235,6 +1377,14 @@ impl ChatPane {
     /// Pinta el panel con la skin `look`. `focused`: es el panel con foco (el cuadro de escribir toma el teclado).
     pub fn ui(&mut self, ui: &mut egui::Ui, pane: PaneId, theme: &Theme, look: &crate::skins::Look, focused: bool, info: &ChatInfo) -> Vec<ChatAction> {
         let mut out = vec![];
+        // Con Codex no salen la cuenta de `cswap` ni el contexto de Claude.
+        let codex_info;
+        let info = if self.acp() {
+            codex_info = ChatInfo { copied: info.copied, ..Default::default() };
+            &codex_info
+        } else {
+            info
+        };
         // El chat se pinta con un tema derivado: el fondo y el texto de la skin. Así el Markdown, las herramientas y el
         // cuadro de escribir la siguen sin tocar cada widget. En «Clásico» es el mismo tema.
         let mut theme = theme.clone();
@@ -1333,14 +1483,15 @@ impl ChatPane {
             p.strip_prefix(&home).map_or_else(|_| p.display().to_string(), |rest| format!("~/{}", rest.display()))
         });
         let mode = if self.state.mode.is_empty() { "--" } else { self.state.mode.as_str() };
-        let ctx = info.context.map_or("--".to_string(), |c| format!("{}%", context_pct(c)));
+        // Sin contexto con Codex: el rótulo se queda vacío y no se pinta.
+        let ctx = if self.acp() { String::new() } else { format!("CTX {}", info.context.map_or("--".to_string(), |c| format!("{}%", context_pct(c)))) };
         let session: String = self.state.session.chars().take(8).collect();
         let parts = [
             (" ÓXIDO//OS 0.9 ".to_string(), retro::ON_GREEN, Some(green)),
             (format!("SESIÓN {session}"), green, None),
             (folder.unwrap_or_default(), dim, None),
             (format!("MODO {mode}"), green, None),
-            (format!("CTX {ctx}"), dim, None),
+            (ctx, dim, None),
         ];
         egui::Panel::top(("chat-cabecera", pane)).resizable(false).frame(Frame::NONE.inner_margin(Margin { left: S3 as i8, right: S3 as i8, top: S2 as i8, bottom: S1 as i8 })).show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -1368,7 +1519,8 @@ impl ChatPane {
             let tail: String = stderr.lines().rev().take(6).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
             Frame::NONE.stroke(Stroke::new(LINE, pal.alert)).corner_radius(RADIUS).inner_margin(S2 as i8).show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
-                ui.label(RichText::new("Claude se ha cerrado. Escribe para reanudar la sesión.").color(pal.alert).size(TEXT));
+                let text = format!("{} se ha cerrado. Escribe para reanudar la sesión.", self.agent_name());
+                ui.label(RichText::new(text).color(pal.alert).size(TEXT));
                 if !tail.trim().is_empty() {
                     ui.label(RichText::new(tail).monospace().size(SMALL).color(pal.weak));
                 }
@@ -1433,7 +1585,7 @@ impl ChatPane {
         }
         // `Shift+Tab` cambia el modo de permisos, como en la consola.
         if has_focus && ui.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::Tab)) {
-            self.set_mode(next_mode(&self.state.mode));
+            self.cycle_mode();
         }
         // `Alt+↑` y `Alt+↓` saltan entre los mensajes del usuario de la lista.
         for (key, up) in [(Key::ArrowUp, true), (Key::ArrowDown, false)] {
@@ -1499,6 +1651,7 @@ impl ChatPane {
         self.attachments_row(ui, pal);
         let mut action = None;
         let pixel = self.skin == crate::skins::Skin::Pixel;
+        let agent_name = self.agent_name();
         let classic = self.skin == crate::skins::Skin::Clasico;
         // «Retro CRT»: sin cuadro; el prompt `TÚ>` y el texto en ámbar sobre una raya.
         let retro = self.view.look.filter(|l| l.skin == crate::skins::Skin::Retro);
@@ -1533,7 +1686,7 @@ impl ChatPane {
                             .desired_width(w)
                             // `Tab` no saca el foco del campo.
                             .lock_focus(true)
-                            .hint_text(if retro.is_some() { "Enter envía · Shift+Enter: otra línea" } else { "Escribe a Claude · Enter envía · Shift+Enter, otra línea" })
+                            .hint_text(if retro.is_some() { "Enter envía · Shift+Enter: otra línea".to_string() } else { format!("Escribe a {} · Enter envía · Shift+Enter, otra línea", agent_name) })
                             .text_color(retro.map_or(fg, |l| rgb(l.accent))),
                     )
                 })
@@ -1608,10 +1761,14 @@ impl ChatPane {
             // Pastillas: modelo (clic: elegir otro), modo (clic o Shift+Tab: el siguiente), cuenta y contexto usado.
             let model = if self.state.model.is_empty() { "modelo".to_string() } else { chat_state::model_label(&self.state.model) };
             let mut chosen = None;
+            let models = self.model_choices();
             ui.menu_button(small(&model), |ui| {
-                for m in MODELS {
-                    if ui.button(*m).clicked() {
-                        chosen = Some(*m);
+                if models.is_empty() {
+                    ui.label(small("Escribe para ver los modelos"));
+                }
+                for (m, name) in &models {
+                    if ui.button(name).clicked() {
+                        chosen = Some(m.clone());
                         ui.close();
                     }
                 }
@@ -1619,7 +1776,7 @@ impl ChatPane {
             .response
             .on_hover_text("Cambiar el modelo");
             if let Some(m) = chosen {
-                self.set_model(m);
+                self.set_model(&m);
             }
             sep(ui);
             // Hasta el primer `init` el modo no se sabe: una sesión reanudada conserva el suyo, que puede no ser «auto».
@@ -1632,23 +1789,26 @@ impl ChatPane {
             // «Terminal de siempre»: como la línea de estado de la consola.
             let label = if self.skin == crate::skins::Skin::Terminal { format!("» {label}") } else { label };
             if ui.add(egui::Button::new(RichText::new(label).size(SMALL).color(color)).small()).on_hover_text("Cambiar el modo de permisos (Shift+Tab)").clicked() {
-                self.set_mode(next_mode(&mode));
+                self.cycle_mode();
             }
-            sep(ui);
-            let mut effort = None;
-            let shown = if self.effort.is_empty() { "esfuerzo".to_string() } else { format!("esfuerzo {}", self.effort) };
-            ui.menu_button(small(&shown), |ui| {
-                for e in EFFORTS {
-                    if ui.selectable_label(self.effort == e, e).clicked() {
-                        effort = Some(e);
-                        ui.close();
+            // El esfuerzo es de Claude Code (`--effort`, `/effort`): con Codex no sale.
+            if !self.acp() {
+                sep(ui);
+                let mut effort = None;
+                let shown = if self.effort.is_empty() { "esfuerzo".to_string() } else { format!("esfuerzo {}", self.effort) };
+                ui.menu_button(small(&shown), |ui| {
+                    for e in EFFORTS {
+                        if ui.selectable_label(self.effort == e, e).clicked() {
+                            effort = Some(e);
+                            ui.close();
+                        }
                     }
+                })
+                .response
+                .on_hover_text("Cambiar el esfuerzo (/effort)");
+                if let Some(e) = effort {
+                    self.set_effort(e, out);
                 }
-            })
-            .response
-            .on_hover_text("Cambiar el esfuerzo (/effort)");
-            if let Some(e) = effort {
-                self.set_effort(e, out);
             }
             // En «Clásico», la ayuda es `? Ayuda` de la línea de teclas.
             if !classic {
@@ -1694,14 +1854,18 @@ impl ChatPane {
         let mode = self.state.mode.clone();
         let label = item(format!("[⇧⇥] MODO: {}", if mode.is_empty() { "--" } else { mode.as_str() }), green);
         if ui.add(Label::new(label).sense(egui::Sense::click()).selectable(false)).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Cambiar el modo de permisos (Shift+Tab)").clicked() {
-            self.set_mode(next_mode(&mode));
+            self.cycle_mode();
         }
         let model = if self.state.model.is_empty() { "--".to_string() } else { chat_state::model_label(&self.state.model) };
         let mut chosen = None;
+        let models = self.model_choices();
         ui.menu_button(item(format!("MODELO: {model}"), dim), |ui| {
-            for m in MODELS {
-                if ui.button(*m).clicked() {
-                    chosen = Some(*m);
+            if models.is_empty() {
+                ui.label("Escribe para ver los modelos");
+            }
+            for (m, name) in &models {
+                if ui.button(name).clicked() {
+                    chosen = Some(m.clone());
                     ui.close();
                 }
             }
@@ -1709,27 +1873,33 @@ impl ChatPane {
         .response
         .on_hover_text("Cambiar el modelo");
         if let Some(m) = chosen {
-            self.set_model(m);
+            self.set_model(&m);
         }
+        // Esfuerzo y contexto son de Claude Code: con Codex no salen.
+        let claude = !self.acp();
         let mut effort = None;
-        ui.menu_button(item(format!("ESFUERZO: {}", if self.effort.is_empty() { "--" } else { self.effort.as_str() }), dim), |ui| {
-            for e in EFFORTS {
-                if ui.selectable_label(self.effort == e, e).clicked() {
-                    effort = Some(e);
-                    ui.close();
+        if claude {
+            ui.menu_button(item(format!("ESFUERZO: {}", if self.effort.is_empty() { "--" } else { self.effort.as_str() }), dim), |ui| {
+                for e in EFFORTS {
+                    if ui.selectable_label(self.effort == e, e).clicked() {
+                        effort = Some(e);
+                        ui.close();
+                    }
                 }
-            }
-        })
-        .response
-        .on_hover_text("Cambiar el esfuerzo (/effort)");
+            })
+            .response
+            .on_hover_text("Cambiar el esfuerzo (/effort)");
+        }
         if let Some(e) = effort {
             self.set_effort(e, out);
         }
         if let Some(a) = info.account {
             ui.add(Label::new(item(format!("CUENTA: {a}"), dim)).selectable(false));
         }
-        let meter = info.context.map_or("--".to_string(), |c| ctx_meter(context_pct(c), 5));
-        ui.add(Label::new(item(format!("CTX {meter}"), dim)).selectable(false));
+        if claude {
+            let meter = info.context.map_or("--".to_string(), |c| ctx_meter(context_pct(c), 5));
+            ui.add(Label::new(item(format!("CTX {meter}"), dim)).selectable(false));
+        }
         let r = ui.add(Label::new(item("[ ]".into(), dim)).sense(egui::Sense::click()).selectable(false));
         paint_copy_icon(ui.painter(), r.rect.center(), info.copied, dim);
         self.copy_button = r.rect;
@@ -1800,7 +1970,7 @@ impl ChatPane {
         match clicked.filter(|&k| active[k]) {
             Some(0) => self.send_input(out),
             Some(1) if self.interrupt() => out.push(ChatAction::Interrupted),
-            Some(2) => self.set_mode(next_mode(&self.state.mode.clone())),
+            Some(2) => self.cycle_mode(),
             // `/` solo abre su menú al principio del mensaje (`active[4]`).
             Some(k @ (3 | 4)) => {
                 let (sep, trigger) = if k == 3 { (!self.input.is_empty() && !self.input.ends_with(char::is_whitespace), "@") } else { (false, "/") };
@@ -1824,16 +1994,20 @@ impl ChatPane {
         let r = character_pill(ui, &model, (&self.state.model, ""), pal.weak).on_hover_text("Cambiar el modelo");
         let mut chosen = None;
         let current = self.state.model.clone();
+        let models = self.model_choices();
         pixel_popup(&r, |ui| {
             ui.ctx().request_repaint_after(crate::mascot::FRAME);
-            for m in MODELS {
-                if pixel_item(ui, &m.to_uppercase(), current.contains(m), (m, ""), pal.weak).clicked() {
-                    chosen = Some(*m);
+            if models.is_empty() {
+                ui.label(RichText::new("Escribe para ver los modelos").color(pal.weak));
+            }
+            for (m, name) in &models {
+                if pixel_item(ui, &name.to_uppercase(), current.contains(m.as_str()), (m, ""), pal.weak).clicked() {
+                    chosen = Some(m.clone());
                 }
             }
         });
         if let Some(m) = chosen {
-            self.set_model(m);
+            self.set_model(&m);
         }
         let mode = self.state.mode.clone();
         let (label, border) = match mode.as_str() {
@@ -1843,25 +2017,27 @@ impl ChatPane {
         };
         let fg = if mode == "auto" { egui::Color32::from_rgb(0x6d, 0xff, 0xa0) } else { pal.weak };
         if pixel_pill(ui, &label, border, fg, pix::TOOL_BG).on_hover_text("Cambiar el modo de permisos (Shift+Tab)").clicked() {
-            self.set_mode(next_mode(&mode));
+            self.cycle_mode();
         }
-        // Esfuerzo: el muñeco levanta más peso cuanto más esfuerzo (`mascot::paint_character`).
-        let text = if self.effort.is_empty() { "ESFUERZO".to_string() } else { self.effort.to_uppercase() };
-        let r = character_pill(ui, &text, ("", &self.effort), pal.weak).on_hover_text("Cambiar el esfuerzo (/effort)");
-        let mut effort = None;
-        let current = self.effort.clone();
-        let model = self.state.model.clone();
-        pixel_popup(&r, |ui| {
-            // Los muñecos se mueven solo mientras el menú está abierto.
-            ui.ctx().request_repaint_after(crate::mascot::FRAME);
-            for e in EFFORTS {
-                if pixel_item(ui, &e.to_uppercase(), current == e, (&model, e), pal.weak).clicked() {
-                    effort = Some(e);
+        // Esfuerzo: el muñeco levanta más peso cuanto más esfuerzo (`mascot::paint_character`). Con Codex no sale.
+        if !self.acp() {
+            let text = if self.effort.is_empty() { "ESFUERZO".to_string() } else { self.effort.to_uppercase() };
+            let r = character_pill(ui, &text, ("", &self.effort), pal.weak).on_hover_text("Cambiar el esfuerzo (/effort)");
+            let mut effort = None;
+            let current = self.effort.clone();
+            let model = self.state.model.clone();
+            pixel_popup(&r, |ui| {
+                // Los muñecos se mueven solo mientras el menú está abierto.
+                ui.ctx().request_repaint_after(crate::mascot::FRAME);
+                for e in EFFORTS {
+                    if pixel_item(ui, &e.to_uppercase(), current == e, (&model, e), pal.weak).clicked() {
+                        effort = Some(e);
+                    }
                 }
+            });
+            if let Some(e) = effort {
+                self.set_effort(e, out);
             }
-        });
-        if let Some(e) = effort {
-            self.set_effort(e, out);
         }
         if let Some(a) = info.account {
             pixel_pill(ui, &a.to_uppercase(), pix::TOOL_BORDER, pal.weak, pix::TOOL_BG);
@@ -1916,7 +2092,7 @@ impl ChatPane {
         };
         card(ui, (theme, pal, look), color, |ui| {
             ui.set_min_width(ui.available_width());
-            card_title(ui, look, &format!("Claude pide permiso: {}", p.tool), color);
+            card_title(ui, look, &format!("{} pide permiso: {}", self.agent_name(), p.tool), color);
             let retro = look.skin == Skin::Retro;
             let summary = conversation::summary(&p.tool, &p.input);
             if !summary.is_empty() {
@@ -1934,6 +2110,27 @@ impl ChatPane {
                 Skin::Pixel => (Some((pix::GREEN, egui::Color32::WHITE)), Some((pix::RED, egui::Color32::WHITE))),
                 _ => (None, None),
             };
+            // Con un agente ACP, un botón por opción del agente, en su orden y con su nombre; 1, 2, 3… las eligen.
+            if self.acp() {
+                let options = acp::options(p);
+                let mut chosen = digit.and_then(|d| acp_pick(&options, d));
+                ui.horizontal_wrapped(|ui| {
+                    for (k, o) in options.iter().enumerate() {
+                        let fill = match option_style(&o.kind) {
+                            Some(true) => yes,
+                            Some(false) => no,
+                            None => None,
+                        };
+                        if button_with(ui, look, &format!("{}  {}", k + 1, o.name), true, fill).clicked() {
+                            chosen = Some(o.id.clone());
+                        }
+                    }
+                });
+                if let Some(id) = chosen {
+                    self.answer(Answer::Select(id), out);
+                }
+                return;
+            }
             ui.horizontal_wrapped(|ui| {
                 if button_with(ui, look, "1  Permitir", true, yes).clicked() || digit == Some(1) {
                     self.answer(Answer::Allow { input: p.input.clone(), permissions: None }, out);
@@ -2402,6 +2599,152 @@ mod tests {
             let text = pinta(&mut pane, skin);
             for want in ["theme", "Hecho", "github: conectado"] {
                 assert!(text.contains(want), "{skin:?}: falta «{want}» en:\n{text}");
+            }
+        }
+    }
+
+    fn codex(program: &str) -> Launch {
+        Launch { program: program.into(), account: None, scope: false, cwd: "/tmp".into(), agent: stats::Agent::Codex }
+    }
+
+    #[test]
+    fn opciones_de_permiso_a_botones_y_teclas() {
+        let o = |id: &str, kind: &str| acp::PermissionOption { id: id.into(), name: id.into(), kind: kind.into() };
+        let opts = [o("si", "allow_once"), o("siempre", "allow_always"), o("no", "reject_once")];
+        assert_eq!(acp_pick(&opts, 1).as_deref(), Some("si"));
+        assert_eq!(acp_pick(&opts, 3).as_deref(), Some("no"));
+        assert_eq!(acp_pick(&opts, 4), None, "una tecla sin opción no contesta");
+        assert_eq!(acp_pick(&opts, 0), None);
+        assert_eq!(opts.map(|o| option_style(&o.kind)), [Some(true), Some(true), Some(false)]);
+        assert_eq!(option_style("otra"), None);
+    }
+
+    #[test]
+    fn el_modo_siguiente_de_un_agente_acp() {
+        let c = |id: &str| acp::Choice { id: id.into(), name: id.into() };
+        let modes = [c("read-only"), c("auto"), c("full-access")];
+        assert_eq!(next_choice(&modes, "auto").as_deref(), Some("full-access"));
+        assert_eq!(next_choice(&modes, "full-access").as_deref(), Some("read-only"), "da la vuelta");
+        assert_eq!(next_choice(&modes, "plan").as_deref(), Some("read-only"), "uno desconocido pasa al primero");
+        assert_eq!(next_choice(&[], "auto"), None);
+    }
+
+    #[test]
+    fn con_codex_las_ordenes_de_claude_van_al_agente() {
+        let mut pane = ChatPane::new(String::new(), String::new(), codex("no-existe-codex-acp"), || {});
+        assert!(pane.history.is_none(), "con Codex no se lee ningún transcript");
+        pane.state.busy = true;
+        for o in ["/config", "/usage", "/hooks", "/plan algo"] {
+            assert!(pane.send_text(o).is_empty(), "{o}");
+        }
+        assert!(pane.modal.is_none() && pane.state.mode.is_empty());
+        let queued: Vec<_> = ["/config", "/usage", "/hooks", "/plan algo"].map(|o| Outgoing::Text(o.into())).into();
+        assert_eq!(pane.state.queue, queued, "todas a la cola del agente, tal cual");
+    }
+
+    #[test]
+    fn codex_sin_programa_dice_como_instalarlo() {
+        let mut pane = ChatPane::new(String::new(), String::new(), codex("no-existe-codex-acp"), || {});
+        assert!(pane.load().is_empty(), "sin sesión no hay nada que cargar");
+        pane.send_text("hola");
+        assert!(pane.engine.is_none());
+        let exited = pane.state.exited.clone().unwrap_or_default();
+        assert!(exited.contains(acp::INSTALL), "{exited}");
+    }
+
+    /// `scripts/acp-falso.py` con un turno corto, en un guion de la carpeta `dir` (`Launch` no lleva argumentos).
+    fn fake_codex(dir: &str) -> (std::path::PathBuf, String) {
+        let dir = std::env::temp_dir().join(format!("oxido-chat-{dir}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("agente");
+        let fake = concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/acp-falso.py");
+        std::fs::write(&script, format!("#!/bin/sh\nexec python3 {fake} --trozos 3 --pausa 0\n")).unwrap();
+        std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let script = script.display().to_string();
+        (dir, script)
+    }
+
+    #[test]
+    fn un_chat_nuevo_de_codex_se_enlaza_con_la_sesion_que_da_el_agente() {
+        let (dir, script) = fake_codex("codex-nuevo");
+        let mut pane = ChatPane::new(String::new(), String::new(), codex(&script), || {});
+        assert!(!pane.session_exists());
+        let out = pane.send_text("hola");
+        assert!(out.iter().any(|a| matches!(a, ChatAction::Started(_))), "el primer mensaje arranca el agente");
+        let t = std::time::Instant::now();
+        let mut linked = None;
+        while linked.is_none() && t.elapsed() < std::time::Duration::from_secs(10) {
+            linked = pane.poll().into_iter().find_map(|a| if let ChatAction::Linked(s) = a { Some(s) } else { None });
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(linked.as_deref(), Some("acp-falso-1"));
+        assert!(pane.session_exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn codex_carga_la_sesion_y_recorre_sus_modos() {
+        let (dir, script) = fake_codex("codex-carga");
+        let mut pane = ChatPane::new("acp-falso-1".into(), String::new(), codex(&script), || {});
+        let out = pane.load();
+        assert!(matches!(out.as_slice(), [ChatAction::Started(pid)] if *pid != 0));
+        assert!(matches!(pane.engine, Some(Engine::Acp(_))));
+        let until = |pane: &mut ChatPane, done: &dyn Fn(&ChatPane) -> bool| {
+            let t = std::time::Instant::now();
+            while !done(pane) && t.elapsed() < std::time::Duration::from_secs(10) {
+                pane.poll();
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        };
+        until(&mut pane, &|p| p.state.mode == "auto");
+        assert_eq!(pane.state.mode, "auto");
+        assert!(pane.view.item_count() >= 4, "la conversación llega por session/load: {}", pane.view.item_count());
+        assert!(pane.model_choices().iter().any(|(id, _)| id == "falso-2"));
+        pane.cycle_mode();
+        until(&mut pane, &|p| p.state.mode == "full-access");
+        assert_eq!(pane.state.mode, "full-access");
+        let started: Vec<_> = pane.send_text("hola").into_iter().filter_map(|a| if let ChatAction::Turn(r) = a { Some(r) } else { None }).collect();
+        assert_eq!(started, [true], "el principio del turno se cuenta al enviar");
+        let t = std::time::Instant::now();
+        let mut turns = vec![];
+        while turns.is_empty() && t.elapsed() < std::time::Duration::from_secs(10) {
+            turns.extend(pane.poll().into_iter().filter_map(|a| if let ChatAction::Turn(r) = a { Some(r) } else { None }));
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(turns, [false], "el fin del turno se cuenta");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tarjeta_de_permiso_de_codex_en_las_cuatro_skins() {
+        use crate::skins::Skin;
+        let options = serde_json::json!([
+            {"optionId": "si", "name": "Permitir", "kind": "allow_once"},
+            {"optionId": "siempre", "name": "Permitir siempre", "kind": "allow_always"},
+            {"optionId": "no", "name": "Rechazar", "kind": "reject_once"}]);
+        for skin in crate::skins::ALL {
+            let mut pane = ChatPane::new(String::new(), String::new(), codex("no-existe-codex-acp"), || {});
+            pane.state.permission = Some(crate::chat::Permission {
+                id: "7".into(),
+                tool: "Edit".into(),
+                input: serde_json::Value::Null,
+                description: Some("Editar /tmp/a.txt".into()),
+                suggestions: options.clone(),
+                tool_use_id: None,
+            });
+            let text = pinta(&mut pane, skin);
+            let mut want = vec!["Editar /tmp/a.txt"];
+            // En «Píxel» el título, los botones y las pastillas van en letra de píxeles (rectángulos, no texto).
+            match skin {
+                Skin::Pixel => {}
+                Skin::Retro => want.extend(["CODEX PIDE PERMISO: EDIT", "1  PERMITIR", "2  PERMITIR SIEMPRE", "3  RECHAZAR"]),
+                _ => want.extend(["Codex pide permiso: Edit", "1  Permitir", "2  Permitir siempre", "3  Rechazar"]),
+            }
+            for w in want {
+                assert!(text.contains(w), "{skin:?}: falta «{w}» en:\n{text}");
+            }
+            for no in ["Qué hacer en su lugar", "esfuerzo", "ESFUERZO", "CTX"] {
+                assert!(!text.contains(no), "{skin:?}: sobra «{no}» en:\n{text}");
             }
         }
     }
