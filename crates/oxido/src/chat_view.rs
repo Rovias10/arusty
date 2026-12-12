@@ -2830,7 +2830,7 @@ mod tests {
         // Con entorno, las variables NO van en el argv (cualquiera lo lee en `/proc/<pid>/cmdline` y `systemd-run`
         // lo deja en el journal): `Chat::spawn_with` las pone en el entorno del proceso.
         let l = Launch { env: vec![("OXIDO_ENTORNO".into(), "prod".into()), ("TOKEN".into(), "s3cr3t".into())], ..launch(Some(2), true) };
-        let (p, a) = launch_argv(&l, "s1", false, None);
+        let (p, a) = launch_argv(&l, "s1", false, None, &Savings::default());
         assert_eq!(p, "systemd-run");
         assert!(!a.iter().any(|x| x.contains("s3cr3t") || x.contains("OXIDO_ENTORNO") || x == "env"), "{a:?}");
     }
