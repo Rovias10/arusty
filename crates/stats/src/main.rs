@@ -21,6 +21,9 @@ struct Args {
     /// Muestra solo esta tabla, completa
     #[arg(long, value_enum)]
     by: Option<By>,
+    /// Muestra solo el mapa de calor de tokens por día de la semana y hora
+    #[arg(long)]
+    calor: bool,
     /// Imprime el resumen en JSON
     #[arg(long)]
     json: bool,
@@ -68,6 +71,10 @@ fn main() {
             "{}",
             serde_json::to_string_pretty(&s).expect("Summary siempre serializa")
         );
+        return;
+    }
+    if args.calor {
+        heatmap(&s.heatmap);
         return;
     }
     match args.by {
@@ -190,6 +197,28 @@ fn day_bars(days: &[Row]) {
         human(max)
     );
     println!("  {bars}");
+}
+
+/// Una fila por día de la semana y dos columnas por hora. Cada celda, en cuartos del máximo.
+fn heatmap(cells: &[[u64; 24]; 7]) {
+    const DAYS: [&str; 7] = ["lun", "mar", "mié", "jue", "vie", "sáb", "dom"];
+    const SHADES: [&str; 5] = ["  ", "░░", "▒▒", "▓▓", "██"];
+    let max = cells.iter().flatten().copied().max().unwrap_or(0);
+    if max == 0 {
+        println!("No hay peticiones en este periodo.");
+        return;
+    }
+    println!("Tokens totales por día de la semana y hora local (máximo {} en una celda)", human(max));
+    let hours: String = (0..24).step_by(3).map(|h| format!("{h:<6}")).collect();
+    println!("      {}", hours.trim_end());
+    for (day, row) in DAYS.iter().zip(cells) {
+        let line: String = row
+            .iter()
+            .map(|&v| SHADES[(v * 4).div_ceil(max) as usize])
+            .collect();
+        println!("  {day} {line}  {}", human(row.iter().sum()));
+    }
+    println!("  ░ hasta el 25 %  ▒ hasta el 50 %  ▓ hasta el 75 %  █ hasta el máximo");
 }
 
 fn rows_table(title: &str, key: &str, rows: &[Row], limit: usize) {

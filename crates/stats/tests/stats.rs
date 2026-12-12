@@ -232,3 +232,28 @@ fn cache_rota_o_sin_permiso_no_falla() {
         sin
     );
 }
+
+#[test]
+fn mapa_de_calor_por_dia_y_hora_local() {
+    let data = load(&all_fixtures());
+    let s = summarize(&data, &Filter::default());
+    let sum: u64 = s.heatmap.iter().flatten().sum();
+    assert_eq!(sum, s.totals.total(), "el mapa reparte todos los tokens");
+
+    // Todo pasó el domingo 2026-11-01 entre las 10:00 y las 10:03 UTC: domingo en cualquier
+    // zona de UTC−10 a UTC+13. La hora sale de la zona local de quien corre el test.
+    let ts: chrono::DateTime<chrono::Utc> = "2026-11-01T10:00:10Z".parse().unwrap();
+    let hour = chrono::Timelike::hour(&ts.with_timezone(&chrono::Local)) as usize;
+    assert_eq!(s.heatmap[6][hour], sum, "fila 6 = domingo");
+
+    // Respeta los filtros: solo Codex.
+    let codex = summarize(
+        &data,
+        &Filter {
+            agent: Some(Agent::Codex),
+            ..Default::default()
+        },
+    );
+    assert_eq!(codex.heatmap.iter().flatten().sum::<u64>(), codex.totals.total());
+    assert!(codex.totals.total() > 0 && codex.totals.total() < sum);
+}

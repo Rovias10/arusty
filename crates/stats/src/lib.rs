@@ -12,7 +12,7 @@ pub use claude::parse_file as parse_claude_file;
 pub use codex::parse_file as parse_codex_file;
 pub use project::resolve_project;
 
-use chrono::{DateTime, Local, Utc};
+use chrono::{DateTime, Datelike, Local, Timelike, Utc};
 use memchr::{memchr, memmem};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -406,6 +406,9 @@ pub struct Summary {
     pub by_day: Vec<Row>,
     /// Hora local `00`..`23`, en orden.
     pub by_hour: Vec<Row>,
+    /// Mapa de calor: tokens totales (`Totals::total`) por día de la semana local
+    /// (0 = lunes … 6 = domingo) y hora local (0..23).
+    pub heatmap: [[u64; 24]; 7],
     pub by_model: Vec<Row>,
     pub by_agent: Vec<Row>,
     pub by_project: Vec<Row>,
@@ -434,9 +437,13 @@ pub fn summarize(data: &Dataset, f: &Filter) -> Summary {
     }
 
     let mut totals = Totals::default();
+    let mut heatmap = [[0u64; 24]; 7];
     let mut sessions: HashMap<&str, SessionRow> = HashMap::new();
     for r in &recs {
         totals.add(r);
+        let t = r.timestamp.with_timezone(&Local);
+        heatmap[t.weekday().num_days_from_monday() as usize][t.hour() as usize] +=
+            r.input + r.cache_read + r.cache_write + r.output;
         let s = sessions.entry(&r.session_id).or_insert_with(|| SessionRow {
             session_id: r.session_id.clone(),
             agent: r.agent,
@@ -465,6 +472,7 @@ pub fn summarize(data: &Dataset, f: &Filter) -> Summary {
         active_secs: active_secs(all_events),
         by_day: group(&recs, |r| local(r, "%Y-%m-%d")),
         by_hour: group(&recs, |r| local(r, "%H")),
+        heatmap,
         by_model: by_total(group(&recs, |r| r.model.clone())),
         by_agent: by_total(group(&recs, |r| r.agent.name().to_string())),
         by_project: by_total(group(&recs, |r| r.project.clone())),
