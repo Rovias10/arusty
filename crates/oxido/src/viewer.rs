@@ -65,6 +65,8 @@ pub enum ViewerAction {
     OpenChangesAt(String),
     /// Desde la conversación: abre el mapa de agentes de la sesión.
     AgentMap,
+    /// Modo Cambios: comentarios para la sesión de los cambios (`review::message`).
+    SendReview(String),
 }
 
 /// Lado máximo, en píxeles, de una imagen del visor: una mayor se reduce al leerla (4 bytes por píxel en la GPU).
@@ -364,6 +366,8 @@ pub struct Viewer {
     edit_missing: bool,
     /// La conversación desde la que se abrió Cambios: sigue viva y la flecha «←» vuelve a ella.
     parked: Option<ConversationView>,
+    /// Modo Cambios: comentarios sobre el diff y ficheros revisados de la sesión.
+    pub review: crate::review::Review,
 }
 
 impl Viewer {
@@ -394,6 +398,7 @@ impl Viewer {
             pending_edit: None,
             edit_missing: false,
             parked: None,
+            review: Default::default(),
         }
     }
 
@@ -402,6 +407,7 @@ impl Viewer {
         self.conversation = None;
         self.parked = None;
         self.edit_missing = false;
+        self.review.open(&session, self.wake.clone());
         self.session = Some(session);
         self.title = title;
         self.session_cwd = PathBuf::new();
@@ -564,6 +570,7 @@ impl Viewer {
     }
 
     pub fn poll(&mut self) {
+        self.review.poll();
         for c in self.conversation.iter_mut().chain(self.parked.iter_mut()) {
             c.poll();
         }
@@ -656,7 +663,7 @@ impl Viewer {
                 if self.edit_missing {
                     ui.colored_label(rgb(theme.ansi[3]), "Esta edición no tiene cambios guardados");
                 }
-                if let Some(a) = changes_ui(ui, turns, toks, turn, file, &self.session_cwd, keys, &font, theme) {
+                if let Some(a) = changes_ui(ui, turns, toks, turn, file, &self.session_cwd, keys, &font, theme, &mut self.review) {
                     action = Some(a);
                 }
             }
@@ -763,7 +770,7 @@ fn back_button(ui: &mut egui::Ui) -> egui::Response {
 
 /// Modo Cambios: desplegable de turnos, lista de ficheros del turno y diff del fichero elegido.
 #[allow(clippy::too_many_arguments)]
-fn changes_ui(ui: &mut egui::Ui, turns: &[(Turn, Vec<FileDiff>)], toks: &[Vec<Vec<Toks>>], turn: &mut usize, file: &mut usize, cwd: &Path, keys: Vec2, font: &FontId, theme: &Theme) -> Option<ViewerAction> {
+fn changes_ui(ui: &mut egui::Ui, turns: &[(Turn, Vec<FileDiff>)], toks: &[Vec<Vec<Toks>>], turn: &mut usize, file: &mut usize, cwd: &Path, keys: Vec2, font: &FontId, theme: &Theme, review: &mut crate::review::Review) -> Option<ViewerAction> {
     let Some((t, diffs)) = turns.get(*turn) else {
         ui.weak("Esta sesión no ha cambiado ficheros con Edit, MultiEdit ni Write.");
         ui.weak("No incluye cambios hechos con Bash");
@@ -794,7 +801,12 @@ fn changes_ui(ui: &mut egui::Ui, turns: &[(Turn, Vec<FileDiff>)], toks: &[Vec<Ve
                     ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.colored_label(del, format!("−{r}"));
                         ui.colored_label(add, format!("+{a}"));
-                        ui.with_layout(Layout::left_to_right(egui::Align::Center), |ui| ui.add(egui::Button::selectable(i == *file, shown.to_string_lossy()).truncate())).inner
+                        // Un fichero revisado en este turno sale tachado.
+                        let mut name = RichText::new(shown.to_string_lossy());
+                        if review.is_reviewed(turns[*turn].0.number, d.path()) {
+                            name = name.strikethrough().weak();
+                        }
+                        ui.with_layout(Layout::left_to_right(egui::Align::Center), |ui| ui.add(egui::Button::selectable(i == *file, name).truncate())).inner
                     })
                     .inner
                 })
@@ -811,17 +823,29 @@ fn changes_ui(ui: &mut egui::Ui, turns: &[(Turn, Vec<FileDiff>)], toks: &[Vec<Ve
     ui.weak("No incluye cambios hechos con Bash");
     ui.separator();
     let Some(d) = diffs.get(*file) else { return action };
+    let number = turns[*turn].0.number;
+    if let Some(text) = review.ui(ui, number, d.path(), rgb(theme.ansi[1])) {
+        action = Some(ViewerAction::SendReview(text));
+    }
     let toks = toks.get(*turn).and_then(|t| t.get(*file)).map_or(&[][..], |t| &t[..]);
-    match d {
-        FileDiff::Whole { lines, .. } if lines.is_empty() => {
-            ui.weak("Sin diferencias");
-        }
-        FileDiff::Whole { lines, .. } => diff_rows(ui, &[&lines[..]], toks, (*turn, *file), keys, font, theme),
-        FileDiff::Separate { edits, .. } => {
-            ui.colored_label(rgb(theme.ansi[3]), "Sin copia de antes del turno: cambios por separado");
-            let blocks: Vec<&[DiffLine]> = edits.iter().map(|e| &e[..]).collect();
-            diff_rows(ui, &blocks, toks, (*turn, *file), keys, font, theme);
-        }
+    let blocks: Vec<&[DiffLine]> = match d {
+        FileDiff::Whole { lines, .. } => vec![&lines[..]],
+        FileDiff::Separate { edits, .. } => edits.iter().map(|e| &e[..]).collect(),
+    };
+    if matches!(d, FileDiff::Whole { lines, .. } if lines.is_empty()) {
+        ui.weak("Sin diferencias");
+        return action;
+    }
+    if matches!(d, FileDiff::Separate { .. }) {
+        ui.colored_label(rgb(theme.ansi[3]), "Sin copia de antes del turno: cambios por separado");
+    }
+    // La captura espera a la carpeta de la sesión (la pone `App` cuando la barra lateral la conoce).
+    if !cwd.as_os_str().is_empty() {
+        review.run_demo(crate::review::shown_path(d.path(), cwd), number, blocks[0]);
+    }
+    // Un clic en una línea abre su comentario (`review::Review::start`).
+    if let Some((b, i)) = diff_rows(ui, &blocks, toks, (*turn, *file), keys, font, theme) {
+        review.start(crate::review::shown_path(d.path(), cwd), number, blocks[b], i);
     }
     action
 }
@@ -837,8 +861,9 @@ fn first_added(d: &FileDiff) -> Option<u32> {
 
 /// Filas de un diff: dos columnas de números (antigua y nueva), la marca `+`/`-` y el texto resaltado.
 /// Con más de un bloque (`Separate`), cada uno lleva antes la fila «cambio i de n». `toks` va por línea,
-/// con los bloques seguidos. Solo se maquetan las filas visibles.
-fn diff_rows(ui: &mut egui::Ui, blocks: &[&[DiffLine]], toks: &[Toks], salt: (usize, usize), keys: Vec2, font: &FontId, theme: &Theme) {
+/// con los bloques seguidos. Solo se maquetan las filas visibles. Devuelve la línea pulsada: (bloque, línea).
+fn diff_rows(ui: &mut egui::Ui, blocks: &[&[DiffLine]], toks: &[Toks], salt: (usize, usize), keys: Vec2, font: &FontId, theme: &Theme) -> Option<(usize, usize)> {
+    let mut clicked = None;
     let row_h = ui.fonts_mut(|f| f.row_height(font));
     let titled = blocks.len() > 1;
     let rows = blocks.iter().map(|b| b.len() + titled as usize).sum();
@@ -882,13 +907,17 @@ fn diff_rows(ui: &mut egui::Ui, blocks: &[&[DiffLine]], toks: &[Toks], salt: (us
                     _ => ' ',
                 };
                 let n = RichText::new(format!("{} {} {mark} ", num(line.old), num(line.new))).font(font.clone()).color(number);
-                ui.add(Label::new(n).selectable(false));
+                let gutter = ui.add(Label::new(n).selectable(false).sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand);
                 let mut job = LayoutJob::default();
                 append_line(&mut job, &line.text, toks.get(first + i), font, theme);
-                ui.add(Label::new(job).extend());
+                // Un clic sin arrastrar en el texto también comenta: arrastrar sigue seleccionando.
+                if gutter.clicked() || ui.add(Label::new(job).extend()).clicked() {
+                    clicked = Some((b, i));
+                }
             });
         });
     });
+    clicked
 }
 
 /// El visor toma el teclado con un clic dentro de él y lo suelta con un clic fuera (o con `Esc`, que

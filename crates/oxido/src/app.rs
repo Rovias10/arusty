@@ -2024,10 +2024,13 @@ impl App {
         let proxy = Mutex::new(self.proxy.clone());
         self.visor_visible = true;
         self.redraw();
+        let db = self.db.clone();
         self.viewer.get_or_insert_with(|| {
-            Viewer::new(move || {
+            let mut v = Viewer::new(move || {
                 let _ = proxy.lock().map(|p| p.send_event(UserEvent::Sessions));
-            })
+            });
+            v.review.db = Some(db);
+            v
         })
     }
 
@@ -2105,7 +2108,36 @@ impl App {
                     self.open_agent_map(session);
                 }
             }
+            ViewerAction::SendReview(text) => self.send_review(&text),
         }
+    }
+
+    /// Manda los comentarios del modo Cambios a la sesión de los cambios: a su chat, como un mensaje; a su consola,
+    /// escritos sin Enter (`review::pty_bytes`), para que el usuario los repase y los envíe él. Sin panel, lo dice.
+    fn send_review(&mut self, text: &str) {
+        let Some(session) = self.viewer.as_ref().and_then(Viewer::changes_session).map(String::from) else { return };
+        let id = self.panes.iter().find(|(_, p)| p.session_id.as_deref() == Some(session.as_str())).map(|(id, _)| *id);
+        let pane = id.and_then(|id| Some((id, self.panes.get_mut(&id)?)));
+        let status = if let Some((id, p)) = pane
+            && let Some(chat) = p.chat_mut()
+        {
+            let actions = chat.send_text(text);
+            self.chat_actions(id, actions);
+            Ok("Enviado al chat de la sesión")
+        } else if let Some(t) = id.and_then(|id| self.panes.get(&id)?.term()) {
+            t.term.lock().scroll_display(Scroll::Bottom);
+            t.write(crate::review::pty_bytes(text, t.mode().contains(TermMode::BRACKETED_PASTE)));
+            Ok("Escrito en la consola de la sesión, sin Enter: repásalo y pulsa Enter allí")
+        } else {
+            Err("Esta sesión no está abierta en ningún panel: ábrela para mandarle los comentarios")
+        };
+        if let Some(r) = self.viewer.as_mut().map(|v| &mut v.review) {
+            match status {
+                Ok(msg) => r.sent(msg.to_string()),
+                Err(msg) => r.status = Some((msg.to_string(), true)),
+            }
+        }
+        self.redraw();
     }
 
     /// Resumen del chat del panel con foco (`chat_summary`); `None` si ese panel no es un chat.
@@ -3427,6 +3459,12 @@ impl ApplicationHandler<UserEvent> for App {
         // Depuración: `OXIDO_VISOR_CAMBIOS=<id de sesión>` abre el visor en modo Cambios al arrancar.
         if let Ok(id) = std::env::var("OXIDO_VISOR_CAMBIOS") {
             self.open_changes(id);
+            // `OXIDO_VISOR_COMENTARIO=<línea>:<texto>`: abre un comentario en esa línea del diff (capturas).
+            if let Some((line, text)) = std::env::var("OXIDO_VISOR_COMENTARIO").ok().as_deref().and_then(|v| v.split_once(':'))
+                && let (Ok(line), Some(v)) = (line.parse(), self.viewer.as_mut())
+            {
+                v.review.demo = Some((line, text.to_string()));
+            }
         }
         // Depuración: `OXIDO_VISOR_CONVERSACION=<id de sesión>` abre el visor en modo Conversación al arrancar.
         if let Ok(id) = std::env::var("OXIDO_VISOR_CONVERSACION") {

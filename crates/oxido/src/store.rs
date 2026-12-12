@@ -1,4 +1,5 @@
-//! Estado local de Óxido en SQLite: sesiones archivadas, alias, caché de títulos y ajustes de apariencia.
+//! Estado local de Óxido en SQLite: sesiones archivadas, alias, caché de títulos, ajustes de apariencia y ficheros
+//! revisados del modo Cambios.
 
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::{HashMap, HashSet};
@@ -28,7 +29,9 @@ impl Store {
              CREATE TABLE IF NOT EXISTS titles (path TEXT PRIMARY KEY, size INTEGER NOT NULL, title TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS shown_projects (project TEXT PRIMARY KEY);
              CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
-             CREATE TABLE IF NOT EXISTS aliases (session_id TEXT PRIMARY KEY, alias TEXT NOT NULL);",
+             CREATE TABLE IF NOT EXISTS aliases (session_id TEXT PRIMARY KEY, alias TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS reviewed (session_id TEXT NOT NULL, turn INTEGER NOT NULL, path TEXT NOT NULL,
+                                                  PRIMARY KEY (session_id, turn, path));",
         )?;
         Ok(Store { db })
     }
@@ -65,6 +68,24 @@ impl Store {
     pub fn aliases(&self) -> HashMap<String, String> {
         let Ok(mut q) = self.db.prepare("SELECT session_id, alias FROM aliases") else { return HashMap::new() };
         q.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map(|rows| rows.flatten().collect()).unwrap_or_default()
+    }
+
+    /// Marca o desmarca como revisado el fichero `path` del turno `turn` de una sesión (modo Cambios del visor).
+    pub fn set_reviewed(&self, session: &str, turn: usize, path: &Path, on: bool) {
+        let p = params![session, turn as i64, path.to_string_lossy()];
+        if on {
+            self.exec("INSERT OR IGNORE INTO reviewed VALUES (?1, ?2, ?3)", p);
+        } else {
+            self.exec("DELETE FROM reviewed WHERE session_id = ?1 AND turn = ?2 AND path = ?3", p);
+        }
+    }
+
+    /// Ficheros revisados de una sesión: (turno, ruta).
+    pub fn reviewed(&self, session: &str) -> HashSet<(usize, std::path::PathBuf)> {
+        let Ok(mut q) = self.db.prepare("SELECT turn, path FROM reviewed WHERE session_id = ?1") else { return HashSet::new() };
+        q.query_map(params![session], |r| Ok((r.get::<_, i64>(0)? as usize, std::path::PathBuf::from(r.get::<_, String>(1)?))))
+            .map(|rows| rows.flatten().collect())
+            .unwrap_or_default()
     }
 
     /// Proyectos que la barra lateral enseña. Vacío: todos.
@@ -149,6 +170,16 @@ mod tests {
         assert_eq!(s.aliases(), [("a".to_string(), "Login nuevo".to_string()), ("b".to_string(), "cambiado".to_string())].into());
         s.set_alias("a", "   ");
         assert_eq!(s.aliases(), [("b".to_string(), "cambiado".to_string())].into());
+    }
+
+    #[test]
+    fn revisados_por_sesion_turno_y_ruta() {
+        let s = Store::open_in_memory().unwrap();
+        s.set_reviewed("a", 2, Path::new("/p/x.rs"), true);
+        s.set_reviewed("a", 3, Path::new("/p/x.rs"), true);
+        s.set_reviewed("b", 2, Path::new("/p/x.rs"), true);
+        s.set_reviewed("a", 3, Path::new("/p/x.rs"), false);
+        assert_eq!(s.reviewed("a"), [(2, std::path::PathBuf::from("/p/x.rs"))].into());
     }
 
     #[test]

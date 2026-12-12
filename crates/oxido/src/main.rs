@@ -33,6 +33,7 @@ mod profile;
 mod render;
 mod resources;
 mod restore;
+mod review;
 mod search;
 mod sessions;
 mod sidebar;
