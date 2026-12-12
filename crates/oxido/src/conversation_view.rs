@@ -643,52 +643,103 @@ struct Ctx<'a> {
     time: f64,
 }
 
-/// Una miniatura leída en un hilo: su ruta y la imagen (`None` si no se pudo leer).
-type Loaded = (std::path::PathBuf, Option<egui::ColorImage>);
+/// Una imagen leída en el hilo de `ImageCache`: su ruta, si es la ampliada y la imagen (`None` si no se pudo leer).
+type Loaded = (std::path::PathBuf, bool, Option<egui::ColorImage>);
+
+/// Miniaturas con textura que guarda `ImageCache` (cada una ocupa hasta 384×96 píxeles, ~150 KB): al pasarse, suelta
+/// la más antigua, que se vuelve a leer si se vuelve a ver.
+const THUMBS_MAX: usize = 32;
 
 /// Miniaturas de las imágenes de los mensajes del chat, cargadas en un hilo la primera vez que se pintan, y la
-/// imagen ampliada.
+/// imagen ampliada. Un solo hilo lee todas, en orden, y acaba al soltar la caché.
 #[derive(Default)]
 pub struct ImageCache {
     slots: std::collections::HashMap<std::path::PathBuf, Option<egui::TextureHandle>>,
-    loaded: Option<(std::sync::mpsc::Sender<Loaded>, std::sync::mpsc::Receiver<Loaded>)>,
+    /// Orden de llegada de `slots`, para soltar la más antigua.
+    order: std::collections::VecDeque<std::path::PathBuf>,
+    /// Peticiones al hilo lector (ruta y, si es para ampliar, el lado máximo de la textura) y sus respuestas.
+    worker: Option<(std::sync::mpsc::Sender<(std::path::PathBuf, Option<u32>)>, std::sync::mpsc::Receiver<Loaded>)>,
     /// Avisa a la interfaz cuando llega una miniatura.
     pub wake: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
     zoom: Option<egui::TextureHandle>,
 }
 
+/// `path` entera, reducida para caber en `max` píxeles de lado (la imagen ampliada).
+fn zoom_image(path: &std::path::Path, max: u32) -> Option<egui::ColorImage> {
+    let img = image::open(path).ok()?;
+    let (w, h) = crate::attach::fit_within(img.width(), img.height(), max);
+    let img = if (w, h) == (img.width(), img.height()) { img } else { img.resize(w, h, image::imageops::FilterType::Triangle) };
+    let rgba = img.to_rgba8();
+    Some(egui::ColorImage::from_rgba_unmultiplied([rgba.width() as usize, rgba.height() as usize], rgba.as_raw()))
+}
+
 impl ImageCache {
+    /// Pide `path` al hilo lector (lo arranca la primera vez): su miniatura o, con `zoom`, la imagen para ampliar.
+    fn request(&mut self, path: &std::path::Path, zoom: Option<u32>) {
+        let wake = self.wake.clone();
+        let (tx, _) = self.worker.get_or_insert_with(|| {
+            let (req_tx, req_rx) = std::sync::mpsc::channel::<(std::path::PathBuf, Option<u32>)>();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::Builder::new()
+                .name("oxido-imagenes".into())
+                .spawn(move || {
+                    for (p, zoom) in req_rx {
+                        let img = match zoom {
+                            Some(max) => zoom_image(&p, max),
+                            None => crate::attach::load_image_file(&p).map(|i| i.thumb),
+                        };
+                        if tx.send((p, zoom.is_some(), img)).is_err() {
+                            break;
+                        }
+                        if let Some(w) = &wake {
+                            w();
+                        }
+                    }
+                })
+                .expect("hilo de imágenes");
+            (req_tx, rx)
+        });
+        let _ = tx.send((path.to_path_buf(), zoom));
+    }
+
+    /// Guarda la textura de `path` y suelta la más antigua si pasa de `THUMBS_MAX`.
+    fn insert(&mut self, path: std::path::PathBuf, tex: Option<egui::TextureHandle>) {
+        if self.slots.insert(path.clone(), tex).is_none() {
+            self.order.push_back(path);
+        }
+        while self.order.len() > THUMBS_MAX {
+            if let Some(old) = self.order.pop_front() {
+                self.slots.remove(&old);
+            }
+        }
+    }
+
+    /// Recoge lo que leyó el hilo: miniaturas (si siguen en la caché) y la imagen ampliada.
+    fn collect(&mut self, ctx: &egui::Context) {
+        while let Some((p, zoom, img)) = self.worker.as_ref().and_then(|(_, rx)| rx.try_recv().ok()) {
+            if zoom {
+                self.zoom = img.map(|i| ctx.load_texture("imagen-ampliada", i, egui::TextureOptions::LINEAR));
+            } else if self.slots.contains_key(&p) {
+                let tex = img.map(|i| ctx.load_texture(p.display().to_string(), i, egui::TextureOptions::LINEAR));
+                self.insert(p, tex);
+            }
+        }
+    }
+
     /// La miniatura de `path` (clic: ampliarla) o, mientras se carga, su hueco.
     fn thumb_ui(&mut self, ui: &mut egui::Ui, path: &std::path::Path, pal: &Palette) {
-        let (tx, rx) = self.loaded.get_or_insert_with(std::sync::mpsc::channel);
-        while let Ok((p, img)) = rx.try_recv() {
-            let tex = img.map(|i| ui.ctx().load_texture(p.display().to_string(), i, egui::TextureOptions::LINEAR));
-            self.slots.insert(p, tex);
-        }
+        self.collect(ui.ctx());
         if !self.slots.contains_key(path) {
-            self.slots.insert(path.to_path_buf(), None);
-            let (tx, p, wake) = (tx.clone(), path.to_path_buf(), self.wake.clone());
-            std::thread::spawn(move || {
-                let thumb = crate::attach::load_image_file(&p).map(|i| i.thumb);
-                let _ = tx.send((p, thumb));
-                if let Some(w) = wake {
-                    w();
-                }
-            });
+            self.insert(path.to_path_buf(), None);
+            self.request(path, None);
         }
         match self.slots.get(path).cloned().flatten() {
             Some(tex) => {
                 let size = tex.resolution_vec2();
                 let r = ui.add(egui::Image::new(&tex).fit_to_exact_size(size).corner_radius(RADIUS).sense(Sense::click()));
-                if r.on_hover_cursor(CursorIcon::ZoomIn).on_hover_text(path.display().to_string()).clicked()
-                    && let Ok(img) = image::open(path)
-                {
+                if r.on_hover_cursor(CursorIcon::ZoomIn).on_hover_text(path.display().to_string()).clicked() {
                     let max = ui.input(|i| i.max_texture_side) as u32;
-                    let (w, h) = crate::attach::fit_within(img.width(), img.height(), max);
-                    let img = if (w, h) == (img.width(), img.height()) { img } else { img.resize(w, h, image::imageops::FilterType::Triangle) };
-                    let rgba = img.to_rgba8();
-                    let color = egui::ColorImage::from_rgba_unmultiplied([rgba.width() as usize, rgba.height() as usize], rgba.as_raw());
-                    self.zoom = Some(ui.ctx().load_texture("imagen-ampliada", color, egui::TextureOptions::LINEAR));
+                    self.request(path, Some(max));
                 }
             }
             None => {
@@ -714,6 +765,7 @@ impl ImageCache {
 
     /// La imagen ampliada, en una ventana sobre todo. Clic o Esc la cierran.
     fn zoom_ui(&mut self, ctx: &egui::Context) {
+        self.collect(ctx);
         let Some(tex) = &self.zoom else { return };
         let max = ctx.content_rect().size() * 0.85;
         let r = egui::Modal::new(egui::Id::unique("imagen-del-chat")).show(ctx, |ui| ui.add(egui::Image::new(tex).max_size(max).sense(Sense::click())).clicked());
@@ -1582,6 +1634,37 @@ fn line_row(ui: &mut egui::Ui, ctx: &Ctx, weak: bool, name: &str, summary: &str,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// La caché de imágenes no guarda más de `THUMBS_MAX` texturas: suelta las más antiguas.
+    #[test]
+    fn la_cache_de_imagenes_suelta_las_mas_antiguas() {
+        let ctx = egui::Context::default();
+        let mut cache = ImageCache::default();
+        for n in 0..THUMBS_MAX + 5 {
+            let tex = ctx.load_texture("t", egui::ColorImage::new([1, 1], vec![egui::Color32::RED]), Default::default());
+            cache.insert(format!("/img/{n}.png").into(), Some(tex));
+        }
+        assert_eq!((cache.slots.len(), cache.order.len()), (THUMBS_MAX, THUMBS_MAX));
+        assert!(!cache.slots.contains_key(std::path::Path::new("/img/0.png")), "la primera se suelta");
+        assert!(cache.slots.contains_key(std::path::Path::new(&format!("/img/{}.png", THUMBS_MAX + 4))));
+    }
+
+    /// Ampliar una imagen la lee en el hilo de la caché, no en el de la interfaz.
+    #[test]
+    fn ampliar_una_imagen_la_lee_en_el_hilo() {
+        let path = std::env::temp_dir().join(format!("oxido-zoom-{}.png", std::process::id()));
+        image::RgbaImage::from_pixel(40, 20, image::Rgba([1, 2, 3, 255])).save(&path).unwrap();
+        let ctx = egui::Context::default();
+        let mut cache = ImageCache::default();
+        cache.request(&path, Some(16));
+        let t = std::time::Instant::now();
+        while !cache.has_zoom() && t.elapsed() < std::time::Duration::from_secs(10) {
+            cache.collect(&ctx);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(cache.zoom.map(|t| t.resolution()), Some([16, 8]), "reducida al lado máximo");
+    }
 
     /// Un `!` lanzado mientras se lee el historial sale detrás del historial, no arriba del todo.
     #[test]
