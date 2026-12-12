@@ -130,7 +130,8 @@ fn quick_copy_ui(
     let red = crate::viewer::rgb(look.error);
     let mut body = |ui: &mut egui::Ui| {
         // Ancho fijo: las filas ocupan `available_width`, y sin tope la lista crecía hasta el borde.
-        ui.set_width(QUICK_COPY_W);
+        // En «Píxel» un poco más ancho: su letra es más ancha y «EDITAR COPIAR.TOML» y «+ NUEVO» no cabían en una línea.
+        ui.set_width(if pixel { QUICK_COPY_PIXEL_W } else { QUICK_COPY_W });
         match items {
             None => {
                 ui.weak(caption(look, "Leyendo…"));
@@ -170,7 +171,7 @@ fn quick_copy_ui(
         };
         let enter = |ui: &egui::Ui, r: &egui::Response| r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
         let w = ui.available_width();
-        let r = ui.add(egui::TextEdit::singleline(name).id(name_id).hint_text(caption(look, "Nombre")).desired_width(w));
+        let r = ui.add(egui::TextEdit::singleline(name).id(name_id).hint_text(caption(look, &label("Nombre"))).desired_width(w));
         if enter(ui, &r) {
             ui.memory_mut(|m| m.request_focus(value_id));
         }
@@ -178,7 +179,7 @@ fn quick_copy_ui(
         if exists {
             ui.colored_label(red, caption(look, "Ya existe"));
         }
-        let r = ui.add(egui::TextEdit::singleline(value).id(value_id).password(true).hint_text(caption(look, "Valor")).desired_width(w));
+        let r = ui.add(egui::TextEdit::singleline(value).id(value_id).password(true).hint_text(caption(look, &label("Valor"))).desired_width(w));
         let ready = !busy && !name.trim().is_empty() && !value.is_empty() && !exists;
         let enter = enter(ui, &r);
         ui.horizontal(|ui| {
@@ -3406,6 +3407,8 @@ impl ApplicationHandler<UserEvent> for App {
 
 /// Ancho de la lista de «Copiar rápido».
 const QUICK_COPY_W: f32 = S2 * 40.0;
+/// Ancho de la lista en «Píxel».
+const QUICK_COPY_PIXEL_W: f32 = S2 * 46.0;
 
 /// Ancho inicial de la barra lateral, en puntos. Depuración: `OXIDO_BARRA=<puntos>` lo fija. Se lee una vez.
 static SIDEBAR_START_W: std::sync::LazyLock<f32> =
