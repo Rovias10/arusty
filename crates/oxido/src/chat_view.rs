@@ -2556,9 +2556,9 @@ impl ChatPane {
     /// «Descartar» (`proposal_card`). `input` es el cuadro de escribir, que «Editar» rellena con el texto.
     #[allow(clippy::too_many_arguments)]
     fn proposal_card(&mut self, ui: &mut egui::Ui, p: &crate::proposal::Proposal, n: usize, parts: (&Theme, &Palette, &Look), max_h: f32, input: egui::Id, out: &mut Vec<ChatAction>) {
-        let title = format!("{} propone:", p.origin);
+        let (title, origin) = card_origin(p, "Mensaje propuesto");
         let extra = counts(p, n);
-        let choice = proposal_card(ui, parts, &title, &extra, &p.text, max_h, &["Enviar", "Editar", "Descartar"], p.shown_at).map(|i| [ProposalChoice::Send, ProposalChoice::Edit, ProposalChoice::Drop][i]);
+        let choice = proposal_card(ui, parts, &title, origin, &extra, &p.text, max_h, &["Enviar", "Editar", "Descartar"], p.shown_at).map(|i| [ProposalChoice::Send, ProposalChoice::Edit, ProposalChoice::Drop][i]);
         match choice {
             Some(ProposalChoice::Send) => out.extend(self.send_external(&p.text)),
             Some(ProposalChoice::Edit) => {
@@ -2644,12 +2644,20 @@ pub(crate) fn counts(p: &crate::proposal::Proposal, n: usize) -> String {
     [(p.count > 1).then(|| format!("×{}", p.count)), (n > 1).then(|| format!("1 de {n}"))].into_iter().flatten().collect::<Vec<_>>().join("  ")
 }
 
-/// Tarjeta de propuesta (reglas y API local) en la skin de `look`: `title` (quién propone), `extra` en gris, `body`
+/// Título y línea de origen de una tarjeta de propuesta. Una regla: «Regla «X» propone:» (su nombre es corto). La API
+/// local: `title` y, debajo, «De <origen>» en una línea que se parte (el título de una sesión no cabe en la letra de
+/// «Píxel» ni de «Retro», que no se parte).
+pub(crate) fn card_origin<'a>(p: &'a crate::proposal::Proposal, title: &str) -> (String, Option<&'a str>) {
+    if p.reply.is_some() { (title.to_string(), Some(p.origin.as_str())) } else { (format!("{} propone:", p.origin), None) }
+}
+
+/// Tarjeta de propuesta (reglas y API local) en la skin de `look`: `title`, `origin` (quién propone, en el color de
+/// aviso de la skin), `extra` en gris, `body`
 /// entero con barra si pasa de `max_h` y `buttons`. El primer botón va relleno («Enviar», «Abrir») y el último, en
 /// rojo en «Píxel» («Descartar»). Devuelve el botón pulsado. Los botones solo responden al ratón (`clicked_by`: ni
 /// Enter ni Espacio los pulsan) y no aceptan clics hasta `CARD_KEYS_DELAY` después de `shown_at`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn proposal_card(ui: &mut egui::Ui, (theme, pal, look): (&Theme, &Palette, &Look), title: &str, extra: &str, body: &str, max_h: f32, buttons: &[&str], shown_at: Option<std::time::Instant>) -> Option<usize> {
+pub(crate) fn proposal_card(ui: &mut egui::Ui, (theme, pal, look): (&Theme, &Palette, &Look), title: &str, origin: Option<&str>, extra: &str, body: &str, max_h: f32, buttons: &[&str], shown_at: Option<std::time::Instant>) -> Option<usize> {
     use crate::conversation_view::pix;
     let chrome = crate::skins::chrome(look.skin, theme, pal);
     // Borde y título: el azul del cuadro de escribir en «Clásico», el acento del tema en «Terminal», ámbar en
@@ -2680,6 +2688,9 @@ pub(crate) fn proposal_card(ui: &mut egui::Ui, (theme, pal, look): (&Theme, &Pal
                 ui.label(RichText::new(crate::module_view::caption(look, extra)).size(SMALL).color(rgb(look.weak)));
             }
         });
+        if let Some(o) = origin {
+            ui.add(Label::new(RichText::new(format!("De {o}")).size(TEXT).strong().color(rgb(chrome.wait))).wrap());
+        }
         ScrollArea::vertical().id_salt("propuesta").max_height(max_h).show(ui, |ui| {
             ui.add(Label::new(RichText::new(body).size(TEXT)).wrap());
         });

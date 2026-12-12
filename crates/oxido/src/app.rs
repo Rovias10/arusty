@@ -4840,13 +4840,14 @@ impl App {
         }
     }
 
-    /// Tarjeta de `abrir_chat` arriba, en el centro de la zona de paneles: «<origen> quiere abrir un chat», los datos
+    /// Tarjeta de `abrir_chat` arriba, en el centro de la zona de paneles: «Chat nuevo propuesto», «De <origen>», los datos
     /// del chat y «Abrir» y «Descartar». «Abrir» crea el chat en una pestaña nueva, en modo `default`.
     fn proposal_area(&mut self, ctx: &egui::Context) {
         let n = self.proposals.count_for(None);
         let Some(p) = self.proposals.first_for(None) else { return };
         let shown = *p.shown_at.get_or_insert_with(Instant::now);
-        let (title, extra, text) = (format!("{} quiere abrir un chat", p.origin), crate::chat_view::counts(p, n), p.text.clone());
+        let (title, extra, text) = ("Chat nuevo propuesto".to_string(), crate::chat_view::counts(p, n), p.text.clone());
+        let origin = p.origin.clone();
         let (theme, pal) = (&self.config.theme, &self.palette);
         let look = crate::skins::look(self.chat_skin, theme, pal);
         let area = self.term_area;
@@ -4858,7 +4859,7 @@ impl App {
             .show(ctx, |ui| {
                 ui.set_width(w);
                 egui::Frame::NONE.fill(crate::viewer::rgb(look.bg)).corner_radius(RADIUS).show(ui, |ui| {
-                    choice = crate::chat_view::proposal_card(ui, (theme, pal, &look), &title, &extra, &text, area.height() / 2.0, &["Abrir", "Descartar"], Some(shown));
+                    choice = crate::chat_view::proposal_card(ui, (theme, pal, &look), &title, Some(&origin), &extra, &text, area.height() / 2.0, &["Abrir", "Descartar"], Some(shown));
                 });
             });
         let Some(i) = choice else { return };
