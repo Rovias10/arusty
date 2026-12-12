@@ -151,11 +151,16 @@ pub fn encode(img: &egui::ColorImage) -> Option<Pasted> {
     Some(Pasted { thumb: thumbnail(&rgba), data: png, media_type: "image/png" })
 }
 
+/// `@ruta` para Claude Code; con espacios, `@"ruta"`, que es como la reconoce (sin comillas cortaría en el espacio).
+pub fn mention(path: &str) -> String {
+    if path.contains(char::is_whitespace) { format!("@\"{path}\"") } else { format!("@{path}") }
+}
+
 /// Contenido de un mensaje con adjuntos: primero el texto, con una línea `@ruta` por fichero delante, y después un
 /// bloque `image` en base64 por imagen.
 pub fn blocks(text: &str, images: &[(Vec<u8>, &str)], files: &[PathBuf]) -> Value {
     use base64::Engine;
-    let mut lines: Vec<String> = files.iter().map(|f| format!("@{}", f.display())).collect();
+    let mut lines: Vec<String> = files.iter().map(|f| mention(&f.display().to_string())).collect();
     if !text.trim().is_empty() {
         lines.push(text.to_string());
     }
@@ -355,6 +360,7 @@ mod tests {
         assert_eq!(b[1], json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AQI="}}));
         assert_eq!(blocks("x", &[], &["/a/b.rs".into()])[0]["text"], "@/a/b.rs\nx");
         assert_eq!(blocks("", &[], &["/a/b.rs".into()])[0]["text"], "@/a/b.rs", "sin texto, solo las rutas");
+        assert_eq!(blocks("", &[], &["/a/Mi fichero.rs".into()])[0]["text"], "@\"/a/Mi fichero.rs\"", "con espacios, entre comillas");
     }
 
     #[test]

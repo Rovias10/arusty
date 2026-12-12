@@ -908,7 +908,7 @@ impl ChatPane {
     /// hay que enviar ya: una orden de consola sola en el cuadro no tiene nada más que escribir (`console_pick`).
     fn choose(&mut self, ui: &egui::Ui, id: egui::Id, range: std::ops::Range<usize>, item: &str) -> bool {
         let Some(p) = &self.popup else { return false };
-        let text = format!("{}{item} ", p.kind);
+        let text = if p.kind == '@' { attach::mention(item) } else { format!("/{item}") } + " ";
         self.input.replace_range(range.clone(), &text);
         let end = self.input[..range.start + text.len()].chars().count();
         let mut st = egui::text_edit::TextEditState::load(ui.ctx(), id).unwrap_or_default();
