@@ -312,6 +312,10 @@ pub struct App {
     /// Depuración: `OXIDO_MARCAS=<órdenes>`. Cuándo toca el paso siguiente y las órdenes que escribir (`None`: ya
     /// escritas; toca saltar e imprimir).
     debug_marks: Option<(Instant, Option<String>)>,
+    /// Selección rápida (`Ctrl+Shift+Q`) sobre un panel; `None` cerrada.
+    quick_select: Option<crate::quick_select::QuickSelect>,
+    /// Depuración: `OXIDO_SELECCION=<ms>` abre la selección rápida en el panel con foco a esos milisegundos del arranque.
+    debug_quick_select: Option<Instant>,
     /// Paleta de órdenes (`Ctrl+Shift+P`): texto escrito y fila elegida. `None` con la paleta cerrada.
     palette_open: Option<(String, usize)>,
     /// Acción elegida en la paleta: se ejecuta al acabar el frame, con la ventana ya devuelta a `gfx`.
@@ -367,6 +371,8 @@ const CONTINUE: &str = "continúa";
 const UNSEEN_RING: f32 = S2 / 2.0 + S1 / 2.0;
 /// Ancho de la raya de salida de una orden, centrada en el margen izquierdo del panel (`paint_exits`).
 const EXIT_MARK_W: f32 = 2.0 * LINE;
+/// Letra de las etiquetas de la selección rápida, como fracción del alto de la celda.
+const HINT_FONT: f32 = 0.75;
 /// Ancho de la paleta de órdenes.
 const PALETTE_W: f32 = 420.0;
 
@@ -478,6 +484,8 @@ pub fn run(mut config: Config, first_command: Vec<String>, db: PathBuf) -> Resul
         },
         search: None,
         debug_search: None,
+        quick_select: None,
+        debug_quick_select: None,
         debug_marks: None,
         palette_open: None,
         palette_run: None,
@@ -1000,7 +1008,69 @@ impl App {
                     self.copy(text, false);
                 }
             }
+            Action::QuickSelect => {
+                if self.quick_select.take().is_none() {
+                    self.open_quick_select();
+                }
+            }
         }
+    }
+
+    /// Abre la selección rápida sobre el panel con foco, con lo que se ve ahora. Sin nada que seleccionar no se abre.
+    fn open_quick_select(&mut self) {
+        let Some(id) = self.focused_id() else { return };
+        let Some(pane) = self.panes.get(&id) else { return };
+        let Some(term) = pane.term() else { return };
+        let snap = grid::snapshot(&term.term.lock(), &self.config.theme);
+        let (cwd, home) = (pane.current_cwd(), home());
+        let found: Vec<_> = snap
+            .lines
+            .iter()
+            .enumerate()
+            .flat_map(|(row, cells)| {
+                let cells: Vec<_> = cells.iter().map(|c| (c.col, c.ch, c.wide)).collect();
+                crate::quick_select::find(&cells, &cwd, &home).into_iter().map(move |(first, last, text)| (row as u16, first, last, text))
+            })
+            .collect();
+        if !found.is_empty() {
+            self.quick_select = Some(crate::quick_select::QuickSelect::new(id, found));
+        }
+    }
+
+    /// Una tecla con la selección rápida abierta. Una letra elige etiqueta (con mayúscula, pega en el panel); `Esc`
+    /// cierra. Otra tecla, o un atajo con `Ctrl` o `Alt`, la cierra y sigue su camino. Devuelve `true` si la consumió.
+    fn quick_select_key(&mut self, key: &Key) -> bool {
+        if matches!(key, Key::Named(NamedKey::Shift | NamedKey::Control | NamedKey::Alt | NamedKey::Super)) {
+            return false;
+        }
+        // Su propio atajo la cierra (si siguiera su camino, `run_action` la volvería a abrir).
+        let own = actions::from_key(key, self.mods) == Some(Action::QuickSelect);
+        let focused = self.focused_id();
+        let Some(q) = self.quick_select.as_mut() else { return false };
+        let ch = match key {
+            Key::Character(s) if !self.mods.ctrl && !self.mods.alt && Some(q.pane) == focused => s.chars().next(),
+            _ => None,
+        };
+        let esc = matches!(key, Key::Named(NamedKey::Escape));
+        let Some(c) = ch else {
+            self.quick_select = None;
+            self.redraw();
+            return esc || own;
+        };
+        match q.press(c) {
+            crate::quick_select::Step::Pick { text, paste } => {
+                let pane = q.pane;
+                self.quick_select = None;
+                if paste {
+                    self.paste_into(pane, &text);
+                } else {
+                    self.copy(text, false);
+                }
+            }
+            crate::quick_select::Step::Wait | crate::quick_select::Step::Miss => {}
+        }
+        self.redraw();
+        true
     }
 
     /// Abre o cierra la lista de «Copiar rápido» junto a `pane`. Al abrirla, un hilo lee `copiar.toml` (el hilo
@@ -2706,6 +2776,9 @@ impl App {
             // Con el teclado en un widget de egui (visor, buscador), el cursor del panel sale hueco.
             let keyboard = *id == focus && self.focused && !ui.ctx().egui_wants_keyboard_input();
             self.paint_cursor(&painter, rect, &snap, (cw, ch), keyboard);
+            if let Some(q) = self.quick_select.as_ref().filter(|q| q.pane == *id) {
+                self.paint_quick_select(&painter, rect, q, (cw, ch));
+            }
             self.update_link_hover(*id, rect, &snap);
             if let Some((_, row, link)) = self.link_hover.as_ref().filter(|h| h.0 == *id) {
                 let x = |col: u16| rect.min.x + col as f32 * cw;
@@ -2782,6 +2855,22 @@ impl App {
             let x = rect.min.x - (PANE_PAD + EXIT_MARK_W) / 2.0;
             let mark = Rect::from_min_size(Pos2::new(x, rect.min.y + row as f32 * ch), Vec2::new(EXIT_MARK_W, ch));
             painter.rect_filled(mark, 0.0, color(if code == 0 { ansi[2] } else { ansi[1] }));
+        }
+    }
+
+    /// Etiquetas de la selección rápida, encima del texto de la rejilla (van después de su `paint_callback`): el texto
+    /// subrayado y la etiqueta en una caja con el color del cursor sobre sus primeras columnas.
+    fn paint_quick_select(&self, painter: &egui::Painter, rect: Rect, q: &crate::quick_select::QuickSelect, (cw, ch): (f32, f32)) {
+        let theme = &self.config.theme;
+        let (bg, fg) = (color(theme.cursor), color(theme.background));
+        let font = egui::FontId::monospace(ch * HINT_FONT);
+        let x = |col: u16| rect.min.x + col as f32 * cw;
+        for h in q.visible() {
+            let y = rect.min.y + h.row as f32 * ch;
+            painter.hline(x(h.first)..=x(h.last + 1), y + ch - LINE, Stroke::new(LINE, bg));
+            let label = Rect::from_min_size(Pos2::new(x(h.first), y), Vec2::new(h.label.chars().count() as f32 * cw, ch));
+            painter.rect_filled(label, RADIUS, bg);
+            painter.text(label.center(), egui::Align2::CENTER_CENTER, h.label.as_str(), font.clone(), fg);
         }
     }
 
@@ -3395,6 +3484,11 @@ impl ApplicationHandler<UserEvent> for App {
             }
             self.redraw();
         }
+        if self.debug_quick_select.is_some_and(|at| at <= now) {
+            self.debug_quick_select = None;
+            self.open_quick_select();
+            self.redraw();
+        }
         if self.debug_search.as_ref().is_some_and(|(at, _)| *at <= now)
             && let Some((_, query)) = self.debug_search.take()
             && let Some(id) = self.focused_id()
@@ -3559,6 +3653,12 @@ impl ApplicationHandler<UserEvent> for App {
         if let Ok(cmds) = std::env::var("OXIDO_MARCAS") {
             let at = Instant::now() + Duration::from_secs(1);
             self.debug_marks = Some((at, Some(cmds)));
+            self.next_repaint = Some(at);
+        }
+        // Depuración: `OXIDO_SELECCION=<ms>` abre la selección rápida en el panel con foco a esos milisegundos.
+        if let Some(ms) = std::env::var("OXIDO_SELECCION").ok().and_then(|v| v.parse().ok()) {
+            let at = Instant::now() + Duration::from_millis(ms);
+            self.debug_quick_select = Some(at);
             self.next_repaint = Some(at);
         }
         // Depuración: `OXIDO_BUSCAR=<texto>` abre la búsqueda con ese texto en el panel con foco.
@@ -3779,7 +3879,8 @@ impl ApplicationHandler<UserEvent> for App {
             if let WindowEvent::KeyboardInput { event, .. } = &event
                 && event.state == ElementState::Pressed
             {
-                if self.shortcut(&event.logical_key) {
+                if self.quick_select_key(&event.logical_key) {
+                } else if self.shortcut(&event.logical_key) {
                     if self.exit_requested {
                         el.exit();
                     }

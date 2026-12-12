@@ -29,6 +29,7 @@ mod live;
 mod pane;
 mod pixel_font;
 mod quick_copy;
+mod quick_select;
 mod profile;
 mod render;
 mod resources;

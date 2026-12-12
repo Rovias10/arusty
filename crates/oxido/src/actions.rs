@@ -39,6 +39,7 @@ pub enum Action {
     NextPrompt,
     CopyOutput,
     Stats,
+    QuickSelect,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -116,6 +117,7 @@ pub const ACTIONS: &[Entry] = &[
     e(Action::CopyOutput, "Copiar la salida de la última orden", &[cs(ch("s"))]),
     // Sin atajo: no queda ninguno libre y natural (`Ctrl+Shift+U` es la entrada Unicode de IBus y GTK).
     e(Action::Stats, "Estadísticas de uso", &[]),
+    e(Action::QuickSelect, "Selección rápida: copiar o pegar URLs, rutas, hashes e IDs con el teclado", &[cs(ch("q"))]),
 ];
 
 /// La acción de una tecla con sus modificadores. `Alt` la descarta; `Ctrl` y `Shift` tienen que coincidir.
@@ -216,6 +218,8 @@ mod tests {
         assert_eq!(from_key(&Key::Named(NamedKey::PageUp), cs), Some(Action::PrevPrompt));
         assert_eq!(from_key(&Key::Named(NamedKey::PageDown), cs), Some(Action::NextPrompt));
         assert_eq!(from_key(&ch("S"), cs), Some(Action::CopyOutput));
+        assert_eq!(from_key(&ch("Q"), cs), Some(Action::QuickSelect));
+        assert_eq!(from_key(&ch("q"), Mods { ctrl: true, ..Mods::default() }), None, "Ctrl+Q llega al programa");
         assert_eq!(from_key(&Key::Named(NamedKey::PageUp), s), None, "Shift+RePág llega al programa");
         assert_eq!(chord_text(&ACTIONS.iter().find(|e| e.action == Action::PrevPrompt).unwrap().chords[0]), "Ctrl+Shift+RePág");
     }
@@ -263,6 +267,7 @@ mod tests {
             NewTab, ClosePane, SplitVertical, SplitHorizontal, FocusLeft, FocusRight, FocusUp, FocusDown, NextTab, PrevTab,
             Copy, Paste, ToggleSidebar, Changes, Conversation, AgentMap, SearchSessions, FontBigger, FontSmaller, FontReset, NextWaiting,
             Palette, SearchHistory, Maximize, NewChat, NewCodexChat, ToggleChat, Fork, QuickCopy, PrevPrompt, NextPrompt, CopyOutput, Stats,
+            QuickSelect,
         ];
         assert_eq!(ACTIONS.iter().map(|e| e.action).collect::<Vec<_>>(), todas);
     }
