@@ -181,22 +181,15 @@ pub struct MarkReader {
     file: File,
     scanner: Scanner,
     cwd: ShellCwd,
-    /// PID de la shell del panel: solo se cree su OSC 7 (`shell_in_foreground`).
+    /// PID de la shell del panel: solo se cree el OSC 7 que coincide con su directorio (`is_shell_cwd`).
     shell: u32,
 }
 
-/// Si, según `/proc/<pid>/stat`, el proceso está en primer plano en su terminal: su grupo (`pgrp`) es el de primer
-/// plano (`tpgid`). Cualquier programa puede escribir un OSC 7; solo se cree el de la shell, que fish manda antes de
-/// cada prompt, con la shell en primer plano. Así un `cat` de un fichero no cambia el directorio de los paneles nuevos.
-pub fn foreground(stat: &str) -> bool {
-    // Tras el `)` del nombre: estado, ppid, pgrp, session, tty_nr, tpgid…
-    let Some(rest) = stat.rfind(')').map(|i| &stat[i + 1..]) else { return false };
-    let f: Vec<&str> = rest.split_whitespace().collect();
-    f.len() > 5 && f[2] == f[5]
-}
-
-fn shell_in_foreground(pid: u32) -> bool {
-    std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| foreground(&s))
+/// Si `cwd` es el directorio real de la shell (`/proc/<pid>/cwd`). Cualquier programa puede escribir un OSC 7 (un
+/// `cat` de un fichero, un trabajo en segundo plano): solo se cree el que coincide, como el que manda fish antes de
+/// cada prompt. Si no, el siguiente panel o chat se abriría donde dijera ese programa.
+fn is_shell_cwd(pid: u32, cwd: &std::path::Path) -> bool {
+    std::fs::read_link(format!("/proc/{pid}/cwd")).is_ok_and(|real| real == cwd)
 }
 
 impl Read for MarkReader {
@@ -211,7 +204,7 @@ impl Read for MarkReader {
         let n = self.file.read(&mut buf[..max])?;
         let out = self.scanner.feed(&buf[..n]);
         if let Some(cwd) = self.scanner.cwd.take()
-            && shell_in_foreground(self.shell)
+            && is_shell_cwd(self.shell, &cwd)
             && let Ok(mut c) = self.cwd.lock()
         {
             *c = Some(cwd);
@@ -365,15 +358,11 @@ pub fn last_output<T>(term: &Term<T>) -> Option<String> {
 mod tests {
 
     #[test]
-    fn solo_se_cree_el_osc7_de_la_shell_en_primer_plano() {
-        // pid (comm) estado ppid pgrp session tty_nr tpgid …
-        assert!(foreground("100 (fish) S 1 100 100 34816 100 4194304"), "la shell espera en el prompt");
-        assert!(!foreground("100 (fish) S 1 100 100 34816 230 4194304"), "un `cat` (grupo 230) en primer plano");
-        assert!(!foreground("100 (a) b) c) S 1 100 100 34816 230 0"), "un nombre con `)` no engaña");
-        assert!(foreground("100 (a) b) S 1 100 100 34816 100 0"));
-        assert!(!foreground("basura"));
-        let me = std::process::id();
-        assert!(std::fs::read_to_string(format!("/proc/{me}/stat")).is_ok(), "el formato existe en esta máquina");
+    fn solo_se_cree_el_osc7_con_el_directorio_real_de_la_shell() {
+        let (me, here) = (std::process::id(), std::env::current_dir().unwrap());
+        assert!(is_shell_cwd(me, &here));
+        assert!(!is_shell_cwd(me, &here.join("no-existe")), "un OSC 7 falso no cambia el directorio");
+        assert!(!is_shell_cwd(u32::MAX, &here), "sin proceso, nada");
     }
     use super::*;
     use alacritty_terminal::event::VoidListener;
