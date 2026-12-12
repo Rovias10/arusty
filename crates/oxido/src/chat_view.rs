@@ -1742,8 +1742,8 @@ impl ChatPane {
         }
         let help = "@ FICHEROS · / ÓRDENES";
         let width = ui.fonts_mut(|f| f.layout_no_wrap(help.into(), egui::FontId::monospace(SMALL), dim).size().x);
-        // Solo si cabe: en un panel estrecho taparía lo demás.
-        if ui.available_width() > width + S2 {
+        // Solo si cabe en lo que queda de la línea (`available_width` da la línea entera): si no, taparía «[?]».
+        if ui.available_size_before_wrap().x > width + S2 {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.add(Label::new(item(help.into(), dim)).selectable(false)));
         }
     }
