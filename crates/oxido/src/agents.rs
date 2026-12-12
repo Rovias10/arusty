@@ -170,9 +170,9 @@ fn sum(a: &Tokens, b: &Tokens) -> Tokens {
 
 /// `session_meta` de un rollout de Codex.
 #[derive(Clone)]
-struct CodexMeta {
-    id: String,
-    parent: Option<String>,
+pub(crate) struct CodexMeta {
+    pub(crate) id: String,
+    pub(crate) parent: Option<String>,
     nickname: String,
     path: String,
     role: Option<String>,
@@ -509,7 +509,7 @@ fn read_codex(path: &Path, p: &mut Parsed) {
 }
 
 /// `session_meta` de la primera línea del rollout.
-fn codex_meta(path: &Path) -> Option<CodexMeta> {
+pub(crate) fn codex_meta(path: &Path) -> Option<CodexMeta> {
     let mut first = None;
     read_lines(path, 0, |l| {
         first = serde_json::from_str::<Value>(l).ok();

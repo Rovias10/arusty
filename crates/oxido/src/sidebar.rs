@@ -43,6 +43,10 @@ pub enum Item {
     Archived(usize, bool),
     /// Índice en `Sidebar::sessions`.
     Row(usize),
+    /// Cabecera de lo encontrado en las conversaciones (búsqueda global), con el número de sesiones.
+    Found(usize),
+    /// Índice en `Sidebar::hits`: una sesión con un mensaje que coincide.
+    Hit(usize),
 }
 
 /// Lo que lee el hilo de uso: Claude (`~/.claude.json`), Codex y las cuentas de `cswap`.
@@ -67,6 +71,8 @@ pub enum SidebarAction {
     /// Visor en modo Cambios con los cambios de la sesión (solo Claude).
     Changes(Session),
     Conversation(Session),
+    /// Modo Conversación de la sesión `session`, en su ítem `item` (búsqueda global).
+    Found { session: String, item: usize },
     /// Ocultar la barra lateral (la tecla `⇧^B` del pie de «Clásico»).
     Hide,
 }
@@ -92,6 +98,13 @@ pub struct Sidebar {
     /// La lista muestra las casillas de «Proyectos» en vez de las sesiones.
     choosing_projects: bool,
     query: String,
+    /// Búsqueda en las conversaciones: el hilo (se crea con la primera búsqueda de `MIN_CHARS` o más), su último
+    /// estado con su versión y las sesiones encontradas que la barra conoce.
+    finder: Option<crate::global_search::Searcher>,
+    found: (u64, crate::global_search::State),
+    hits: Vec<crate::global_search::Hit>,
+    /// Lo mismo que avisa de una lista nueva; el hilo de búsqueda lo llama con cada resultado.
+    wake: std::sync::Arc<dyn Fn() + Send + Sync>,
     /// Sección «Archivadas» al final de la lista desplegada. Empieza desplegada.
     archived_open: bool,
     /// Sesiones que esperan al usuario: van primero en su grupo. Cambiar este conjunto reconstruye la lista.
@@ -138,6 +151,7 @@ impl Sidebar {
     pub fn new(db: PathBuf, wake: impl Fn() + Send + Sync + 'static) -> Sidebar {
         let wake = std::sync::Arc::new(wake);
         let wake_usage = wake.clone();
+        let wake_search: std::sync::Arc<dyn Fn() + Send + Sync> = wake.clone();
         let (tx, rx) = mpsc::channel();
         let thread_db = db.clone();
         std::thread::spawn(move || {
@@ -195,7 +209,9 @@ impl Sidebar {
             }
         });
         let store = Store::open(&db).map_err(|e| eprintln!("aviso: no se podrá archivar: {e}")).ok();
-        Sidebar::build(store, rx, usage_rx, usage_ctl)
+        let mut sidebar = Sidebar::build(store, rx, usage_rx, usage_ctl);
+        sidebar.wake = wake_search;
+        sidebar
     }
 
     /// Arma la barra con lo que ya tiene (la base de datos y los canales de los hilos); no lanza hilos.
@@ -239,6 +255,10 @@ impl Sidebar {
             selected_cwd: None,
             confirm: None,
             focus_search: false,
+            finder: None,
+            found: Default::default(),
+            hits: vec![],
+            wake: std::sync::Arc::new(|| {}),
             expanded: None,
             open: vec![],
             items: vec![],
@@ -269,6 +289,13 @@ impl Sidebar {
 
     /// Recoge la última lista del hilo de descubrimiento.
     pub fn poll(&mut self) {
+        if let Some(finder) = &self.finder
+            && let Ok(state) = finder.state.lock()
+            && state.0 != self.found.0
+        {
+            self.found = state.clone();
+            self.dirty = true;
+        }
         while let Ok(u) = self.usage_rx.try_recv() {
             if let (Some(old), Some(new)) = (&self.usage.accounts, &u.accounts) {
                 expire_live_usage(&mut self.live_usage, old, new);
@@ -477,6 +504,7 @@ impl Sidebar {
         }
         if search.changed() {
             self.dirty = true;
+            self.search_conversations();
         }
         if search.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.query.clear();
@@ -502,6 +530,8 @@ impl Sidebar {
             let expanded = self.expanded.as_ref().unwrap_or(&none);
             self.items =
                 build_items(&self.sessions, &self.archived, &self.query, expanded, &self.shown, &self.aliases, &self.status, self.archived_open, &self.open);
+            let found = self.found_items();
+            self.items.extend(found);
             self.offsets = offsets(&self.items, self.heights.0, self.heights.1);
             self.dirty = false;
         }
@@ -525,6 +555,8 @@ impl Sidebar {
                     Item::Header(project, ..) => format!("proyecto:{project}"),
                     Item::Open(_) => "abiertas".into(),
                     Item::Archived(..) => "archivadas".into(),
+                    Item::Found(_) => "encontradas".into(),
+                    Item::Hit(k) => format!("encontrada:{}", self.hits.get(*k).map_or("", |h| h.session.as_str())),
                 };
                 ui.scope_builder(egui::UiBuilder::new().max_rect(rect).id_salt(salt), |ui| match &items[i] {
                     Item::Open(n) => {
@@ -560,7 +592,18 @@ impl Sidebar {
                     }
                     Item::Row(i) => {
                         let Some(s) = self.sessions.get(*i).cloned() else { return };
-                        if let Some(a) = self.row_ui(ui, &s, self.open.contains(&s.id), focused == Some(s.id.as_str()), now) {
+                        if let Some(a) = self.row_ui(ui, &s, self.open.contains(&s.id), focused == Some(s.id.as_str()), now, None) {
+                            action = Some(a);
+                        }
+                    }
+                    Item::Found(n) => {
+                        let label = self.found_label();
+                        self.header_ui(ui, &label, *n, true, false);
+                    }
+                    Item::Hit(k) => {
+                        let Some(hit) = self.hits.get(*k).cloned() else { return };
+                        let Some(s) = self.sessions.iter().find(|s| s.id == hit.session).cloned() else { return };
+                        if let Some(a) = self.row_ui(ui, &s, false, false, now, Some(&hit)) {
                             action = Some(a);
                         }
                     }
@@ -892,7 +935,50 @@ impl Sidebar {
 
     /// Fila de sesión de dos líneas: punto de estado, título y tiempo; debajo, el estado y la caché en texto.
     /// `focused`: la sesión del panel con foco; lleva una barra del color del agente a la izquierda.
-    fn row_ui(&mut self, ui: &mut egui::Ui, s: &Session, open: bool, focused: bool, now: SystemTime) -> Option<SidebarAction> {
+    /// Escribe `text` en el buscador y lo busca (depuración: `OXIDO_BUSCAR_SESIONES`).
+    pub fn set_query(&mut self, text: String) {
+        self.query = text;
+        self.dirty = true;
+        self.search_conversations();
+    }
+
+    /// Busca lo escrito en las conversaciones si tiene `MIN_CHARS` o más; la primera vez arranca el hilo.
+    fn search_conversations(&mut self) {
+        let q = self.query.trim();
+        if q.chars().count() < crate::global_search::MIN_CHARS {
+            return;
+        }
+        let wake = self.wake.clone();
+        self.finder.get_or_insert_with(|| crate::global_search::Searcher::spawn(wake)).search(q);
+    }
+
+    /// Cabecera y filas de lo encontrado en las conversaciones, tras las sesiones. Mientras se busca otra cosa se
+    /// quedan los resultados anteriores: la lista no parpadea con cada tecla.
+    fn found_items(&mut self) -> Vec<Item> {
+        use crate::global_search::{MIN_CHARS, State};
+        if self.finder.is_none() || self.query.trim().chars().count() < MIN_CHARS {
+            return vec![];
+        }
+        if let State::Ready { hits, .. } = &self.found.1 {
+            self.hits = hits.iter().filter(|h| self.sessions.iter().any(|s| s.id == h.session)).cloned().collect();
+        }
+        std::iter::once(Item::Found(self.hits.len())).chain((0..self.hits.len()).map(Item::Hit)).collect()
+    }
+
+    fn found_label(&self) -> String {
+        use crate::global_search::State;
+        match &self.found.1 {
+            State::Indexing(done, total) => format!("Indexando conversaciones… {done}/{total}"),
+            State::Failed(e) => format!("Búsqueda: {e}"),
+            State::Ready { query, .. } if query == self.query.trim() && self.hits.is_empty() => "Nada en las conversaciones".into(),
+            State::Ready { query, .. } if query == self.query.trim() => "En las conversaciones".into(),
+            _ => "Buscando en las conversaciones…".into(),
+        }
+    }
+
+    /// Fila de una sesión. Con `hit` (búsqueda global), la segunda línea es el fragmento que coincide y el clic abre
+    /// la conversación en ese mensaje.
+    fn row_ui(&mut self, ui: &mut egui::Ui, s: &Session, open: bool, focused: bool, now: SystemTime, hit: Option<&crate::global_search::Hit>) -> Option<SidebarAction> {
         let width = ui.available_width();
         let (rect, response) = ui.allocate_exact_size(egui::vec2(width, self.heights.0), egui::Sense::click());
         // `response.hovered()` se apaga cuando el ratón pasa al botón de la propia fila, y el botón desaparecía
@@ -1018,7 +1104,17 @@ impl Sidebar {
         let (text, tone) = status_line(&status);
         let cache = cache_line(s.cache.as_ref().and_then(|c| c.remaining(now)));
         let usage = self.resources.get(&s.id);
-        if retro || !text.is_empty() || cache.is_some() || usage.is_some() {
+        if let Some(hit) = hit {
+            let font = egui::TextStyle::Small.resolve(ui.style());
+            let mut job = egui::text::LayoutJob::default();
+            for (text, matched) in crate::global_search::spans(&hit.snippet) {
+                let color = rgb(if matched { c.fg } else { c.weak });
+                let underline = if matched { egui::Stroke::new(LINE, color) } else { egui::Stroke::NONE };
+                job.append(text, 0.0, egui::TextFormat { font_id: font.clone(), color, underline, ..Default::default() });
+            }
+            let mut line = ui.new_child(egui::UiBuilder::new().max_rect(second).layout(egui::Layout::left_to_right(egui::Align::Center)));
+            line.add(egui::Label::new(job).truncate().selectable(false));
+        } else if retro || !text.is_empty() || cache.is_some() || usage.is_some() {
             let font = egui::TextStyle::Small.resolve(ui.style());
             let color = match tone {
                 Tone::Agent => rgb(c.run),
@@ -1047,6 +1143,8 @@ impl Sidebar {
         let mut action = None;
         if archive_clicked {
             self.set_archived(&s.id, !archived);
+        } else if response.clicked() && let Some(hit) = hit {
+            action = Some(SidebarAction::Found { session: s.id.clone(), item: hit.item });
         } else if response.clicked() {
             self.selected_cwd = Some(s.cwd.clone());
             action = if open { Some(SidebarAction::Open(s.clone())) } else { self.request_open(s, &status, now) };
@@ -1757,8 +1855,8 @@ pub fn ago(now: SystemTime, t: SystemTime) -> String {
 
 fn item_height(item: &Item, row_h: f32, header_h: f32) -> f32 {
     match item {
-        Item::Row(_) => row_h,
-        Item::Open(_) | Item::Header(..) | Item::Archived(..) => header_h,
+        Item::Row(_) | Item::Hit(_) => row_h,
+        Item::Open(_) | Item::Header(..) | Item::Archived(..) | Item::Found(_) => header_h,
     }
 }
 

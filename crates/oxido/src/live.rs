@@ -184,7 +184,7 @@ pub fn before_dir() -> Option<PathBuf> {
 }
 
 /// `$XDG_CACHE_HOME` o, si no es absoluta, `$HOME/.cache`.
-fn cache_dir(xdg: Option<std::ffi::OsString>, home: Option<std::ffi::OsString>) -> Option<PathBuf> {
+pub(crate) fn cache_dir(xdg: Option<std::ffi::OsString>, home: Option<std::ffi::OsString>) -> Option<PathBuf> {
     let abs = |v: Option<std::ffi::OsString>| v.map(PathBuf::from).filter(|p| p.is_absolute());
     abs(xdg).or_else(|| abs(home).map(|h| h.join(".cache")))
 }

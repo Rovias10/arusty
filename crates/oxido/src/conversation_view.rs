@@ -86,6 +86,9 @@ pub struct ConversationView {
     sel_anchor: Option<usize>,
     /// El próximo frame sube o baja hasta esta fila (clic en el mensaje fijo, `Alt+↑`/`Alt+↓`).
     jump_to: Option<usize>,
+    /// Último salto, la posición a la que fue y los frames que quedan por mirar: las filas se miden al pintarse
+    /// (unas en cada frame), y si esa posición cambia se salta otra vez.
+    settle: Option<(usize, f32, u8)>,
     items: Vec<Item>,
     rows: Vec<Row>,
     /// Dónde empieza cada fila (n + 1 valores); se recalcula con `dirty`.
@@ -105,6 +108,9 @@ pub struct ConversationView {
     to_end: bool,
     width: f32,
 }
+
+/// Frames tras un salto en los que se vuelve a saltar si la posición del ítem cambia al medir las filas.
+const SETTLE_FRAMES: u8 = 4;
 
 /// Índice del último mensaje del usuario que ha quedado entero por encima de `scroll_top`: el del turno que se está
 /// leyendo, que se fija arriba. `None` si se ve (aunque sea una parte) o si no hay ninguno arriba.
@@ -253,6 +259,7 @@ impl ConversationView {
             first_visible: 0,
             sel_anchor: None,
             jump_to: None,
+            settle: None,
             items: vec![],
             rows: vec![],
             offsets: vec![0.0],
@@ -358,7 +365,7 @@ impl ConversationView {
         self.runs.clear();
         self.hidden.clear();
         self.offsets = vec![0.0];
-        (self.first_visible, self.scroll_top, self.jump_to) = (0, 0.0, None);
+        (self.first_visible, self.scroll_top, self.jump_to, self.settle) = (0, 0.0, None, None);
         self.draft.clear();
         self.dirty = false;
     }
@@ -399,11 +406,29 @@ impl ConversationView {
             return None;
         }
         self.refresh_offsets();
-        let mut area = ScrollArea::vertical().id_salt("visor-conversacion").auto_shrink(false).stick_to_bottom(true);
+        // Con un salto en curso no se pega al final: al crecer la lista (filas recién medidas), egui bajaría al final.
+        let stick = self.jump_to.is_none() && self.settle.is_none();
+        let mut area = ScrollArea::vertical().id_salt("visor-conversacion").auto_shrink(false).stick_to_bottom(stick);
         if std::mem::take(&mut self.to_end) {
             area = area.vertical_scroll_offset((self.offsets[self.items.len()] - ui.available_height()).max(0.0));
-        } else if let Some(i) = self.jump_to.take().filter(|&i| i < self.items.len()) {
+        } else if let Some(i) = self.jump_to.filter(|_| !self.items.is_empty()) {
+            // Un salto pedido antes de que llegue el transcript (la búsqueda global abre la vista antes de leerlo)
+            // espera a tener ítems. El hilo lector manda el transcript entero en el primer lote.
+            self.jump_to = None;
+            let i = i.min(self.items.len() - 1);
             area = area.vertical_scroll_offset(self.offsets[i]);
+            self.settle = Some((i, self.offsets[i], SETTLE_FRAMES));
+            ui.ctx().request_repaint();
+        } else if let Some((i, at, left)) = self.settle.take()
+            && let Some(&now) = self.offsets.get(i)
+        {
+            if (now - at).abs() > 0.5 || left > 1 {
+                area = area.vertical_scroll_offset(now);
+            }
+            if left > 1 {
+                self.settle = Some((i, now, left - 1));
+                ui.ctx().request_repaint();
+            }
         }
         let mut action = None;
         let mut remeasured = false;
@@ -534,6 +559,11 @@ impl ConversationView {
             }
         }
         action
+    }
+
+    /// Lleva la lista al ítem `i` en cuanto exista (la búsqueda global).
+    pub fn jump_to_item(&mut self, i: usize) {
+        self.jump_to = Some(i);
     }
 
     /// `Alt+↑` y `Alt+↓`: sube o baja al mensaje del usuario anterior o siguiente al primero que se ve.
@@ -1977,6 +2007,24 @@ mod tests {
         let text = "crates/oxido/Cargo.toml";
         assert!(matches!(click_message(text, egui::Modifiers::NONE), Some(ConvAction::OpenFile(..))), "clic: el visor");
         assert!(matches!(click_message(text, egui::Modifiers::SHIFT), Some(ConvAction::ShowInFolder(_))), "Shift+clic: su carpeta");
+    }
+
+    #[test]
+    fn un_salto_pedido_antes_del_transcript_espera_a_los_items() {
+        let ctx = egui::Context::default();
+        let mut v = ConversationView::detached("s".into(), String::new());
+        v.bubbles = true;
+        v.jump_to_item(2);
+        frame(&ctx, &mut v);
+        assert_eq!(v.jump_to, Some(2), "sin ítems, el salto espera");
+        let long = "línea\n".repeat(30);
+        let items: Vec<Item> = (0..20).map(|k| if k % 2 == 0 { Item::User { text: format!("pregunta {k}"), at_ms: 0 } } else { Item::Reply { text: long.clone(), at_ms: 0 } }).collect();
+        v.push(Update { appended: items, ..Default::default() });
+        for _ in 0..6 {
+            frame(&ctx, &mut v);
+        }
+        assert_eq!(v.jump_to, None);
+        assert!((v.scroll_top - v.offsets[2]).abs() < 1.0, "en el mensaje 2 ({}), no al final: {}", v.offsets[2], v.scroll_top);
     }
 
     #[test]

@@ -1813,6 +1813,12 @@ impl App {
             SidebarAction::AgentMap(s) => self.open_agent_map(s.id),
             SidebarAction::Changes(s) => self.open_changes(s.id),
             SidebarAction::Conversation(s) => self.open_conversation(s.id),
+            SidebarAction::Found { session, item } => {
+                self.open_conversation(session);
+                if let Some(c) = self.viewer.as_mut().and_then(|v| v.conversation_mut()) {
+                    c.jump_to_item(item);
+                }
+            }
             SidebarAction::Hide => self.sidebar_visible = false,
         }
     }
@@ -3094,6 +3100,10 @@ impl ApplicationHandler<UserEvent> for App {
         // Depuración: `OXIDO_MODULO=<ruta a un .toml>` abre ese módulo dividiendo la primera pestaña.
         if let Ok(path) = std::env::var("OXIDO_MODULO") {
             self.open_module(&cwd.join(path));
+        }
+        // Depuración: `OXIDO_BUSCAR_SESIONES=<texto>` escribe ese texto en el buscador de la barra (y en las conversaciones).
+        if let (Ok(q), Some(sb)) = (std::env::var("OXIDO_BUSCAR_SESIONES"), self.sidebar.as_mut()) {
+            sb.set_query(q);
         }
         // Depuración: `OXIDO_PALETA=<texto>` abre la paleta de órdenes con ese texto.
         if let Ok(q) = std::env::var("OXIDO_PALETA") {

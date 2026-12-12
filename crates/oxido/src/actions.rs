@@ -90,7 +90,7 @@ pub const ACTIONS: &[Entry] = &[
     e(Action::Changes, "Cambios de la sesión", &[cs(ch("g"))]),
     e(Action::Conversation, "Conversación de la sesión", &[cs(ch("o"))]),
     e(Action::AgentMap, "Mapa de agentes", &[cs(ch("m"))]),
-    e(Action::SearchSessions, "Buscar sesiones", &[ctrl(ch("k"))]),
+    e(Action::SearchSessions, "Buscar sesiones y conversaciones", &[ctrl(ch("k"))]),
     e(Action::FontBigger, "Letra más grande", &[ctrl(ch("=")), ctrl(ch("+")), cs(ch("+"))]),
     e(Action::FontSmaller, "Letra más pequeña", &[ctrl(ch("-"))]),
     e(Action::FontReset, "Tamaño de letra por defecto", &[ctrl(ch("0"))]),

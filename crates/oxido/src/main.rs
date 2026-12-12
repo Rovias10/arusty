@@ -13,6 +13,7 @@ mod chat_view;
 mod config;
 mod conversation;
 mod conversation_view;
+mod global_search;
 mod grid;
 mod highlight;
 mod input;
