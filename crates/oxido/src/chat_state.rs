@@ -462,7 +462,7 @@ mod tests {
     }
 
     fn perm() -> Permission {
-        Permission { id: "r1".into(), tool: "Write".into(), input: json!({}), description: None, suggestions: json!([]), tool_use_id: None }
+        Permission { id: "r1".into(), tool: "Write".into(), input: json!({}), description: None, suggestions: json!([]), tool_use_id: None, reason: None }
     }
 
     #[test]

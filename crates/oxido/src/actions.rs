@@ -42,6 +42,7 @@ pub enum Action {
     QuickSelect,
     FollowAgent,
     NewTask,
+    EditGuard,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -124,6 +125,8 @@ pub const ACTIONS: &[Entry] = &[
     e(Action::FollowAgent, "Seguir al agente: sí/no", &[]),
     // Sin atajo: también sale en el menú de la cabecera de cada proyecto con un `.toml` de tareas.
     e(Action::NewTask, "Nueva tarea en worktree", &[]),
+    // Sin atajo: se usa poco. Crea `guardia.toml` con reglas de ejemplo comentadas y lo abre.
+    e(Action::EditGuard, "Editar reglas de la guardia", &[]),
 ];
 
 /// La acción de una tecla con sus modificadores. `Alt` la descarta; `Ctrl` y `Shift` tienen que coincidir.
@@ -255,7 +258,7 @@ mod tests {
         let mut seen = std::collections::HashSet::new();
         for e in ACTIONS {
             assert!(!e.label.is_empty(), "{:?}", e.action);
-            assert!(!e.chords.is_empty() || matches!(e.action, Action::NewCodexChat | Action::Stats | Action::Fork | Action::FollowAgent | Action::NewTask), "{:?} sin atajo", e.action);
+            assert!(!e.chords.is_empty() || matches!(e.action, Action::NewCodexChat | Action::Stats | Action::Fork | Action::FollowAgent | Action::NewTask | Action::EditGuard), "{:?} sin atajo", e.action);
             for c in e.chords {
                 assert!(seen.insert(chord_text(c)), "atajo repetido: {}", chord_text(c));
             }
@@ -273,7 +276,7 @@ mod tests {
             NewTab, ClosePane, SplitVertical, SplitHorizontal, FocusLeft, FocusRight, FocusUp, FocusDown, NextTab, PrevTab,
             Copy, Paste, ToggleSidebar, Changes, Conversation, AgentMap, SearchSessions, FontBigger, FontSmaller, FontReset, NextWaiting,
             Palette, SearchHistory, Maximize, NewChat, NewCodexChat, ToggleChat, Fork, QuickCopy, PrevPrompt, NextPrompt, CopyOutput, Stats,
-            QuickSelect, FollowAgent, NewTask,
+            QuickSelect, FollowAgent, NewTask, EditGuard,
         ];
         assert_eq!(ACTIONS.iter().map(|e| e.action).collect::<Vec<_>>(), todas);
     }

@@ -86,6 +86,8 @@ pub struct Permission {
     /// Reglas que Claude Code propone para no volver a preguntar (`permission_suggestions`).
     pub suggestions: Value,
     pub tool_use_id: Option<String>,
+    /// Por qué Claude Code pregunta (`decision_reason`): el `permissionDecisionReason` de un hook, como «Guardia: …».
+    pub reason: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -205,6 +207,7 @@ impl Protocol {
                     description: r["description"].as_str().map(String::from),
                     suggestions: r["permission_suggestions"].clone(),
                     tool_use_id: r["tool_use_id"].as_str().map(String::from),
+                    reason: r["decision_reason"].as_str().filter(|d| !d.is_empty()).map(String::from),
                 }))
             }
             "control_response" => {
@@ -580,6 +583,11 @@ mod tests {
         assert_eq!((perm.id.as_str(), perm.tool.as_str()), ("r1", "Write"));
         assert_eq!(perm.description.as_deref(), Some("prueba.txt"));
         assert_eq!(perm.tool_use_id.as_deref(), Some("t1"));
+        assert_eq!(perm.reason, None);
+        // Un hook que pide preguntar llega en `decision_reason`.
+        let guard = ASK.replace(r#""tool_use_id":"t1""#, r#""tool_use_id":"t1","decision_reason":"Guardia: ECS","decision_reason_type":"hook""#);
+        let Some(Event::Permission(g)) = p.feed(&guard) else { panic!("se esperaba un permiso") };
+        assert_eq!(g.reason.as_deref(), Some("Guardia: ECS"));
         assert_eq!(perm.suggestions[0]["mode"], "acceptEdits");
         let line: Value = serde_json::from_str(&answer_line("r1", &Answer::Allow { input: perm.input.clone(), permissions: None })).unwrap();
         assert_eq!(line["response"]["request_id"], "r1");

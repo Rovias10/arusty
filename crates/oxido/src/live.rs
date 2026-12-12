@@ -34,6 +34,9 @@ pub enum Kind {
     /// El turno acabó por un error de la API (`StopFailure`). `detail` es el tipo de error y, tras `: `, su texto
     /// (`failure_kind`).
     Failure,
+    /// `oxido guardia` pidió preguntar antes de una orden de Bash. `detail` es el motivo («Guardia: <nombre>»): el
+    /// permiso que le sigue lo enseña en vez de la herramienta. No cambia el estado de la sesión.
+    Guard,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -145,7 +148,7 @@ pub fn login_line(at: &str, account: Option<(u32, &str)>, session: &str, cwd: &s
 
 /// Los eventos de subagentes no se guardan como último estado de la sesión: el estado es del agente principal.
 pub fn persists(e: &HookEvent) -> bool {
-    e.agent_id.is_none() && e.kind != Kind::Subagent
+    e.agent_id.is_none() && !matches!(e.kind, Kind::Subagent | Kind::Guard)
 }
 
 /// Padre de un proceso según `<proc_root>/<pid>/stat`. El nombre del proceso va entre paréntesis y puede
@@ -456,6 +459,9 @@ pub struct LiveStates {
     /// Sesiones «sin ver»: acabaron su turno, pidieron permiso o fallaron sin que su panel estuviera a la vista.
     /// Se quitan cuando su panel recibe el foco o la sesión se cierra.
     unseen: HashSet<String>,
+    /// Motivo de la guardia por sesión, con el agente que lanzó la orden (`None`: el principal). Lo usa el siguiente
+    /// permiso de ese agente; lo borran el fin de la herramienta, un mensaje, el fin del turno o de la sesión.
+    guards: HashMap<String, (Option<String>, String)>,
 }
 
 /// Herramientas en marcha de una sesión y la hora de su último evento (ms Unix), de cualquier agente.
@@ -541,8 +547,21 @@ impl LiveStates {
             self.set(&old, Status::Closed, old_pid, e.at, "pid", None);
         }
         self.track_tool(e);
-        if e.kind == Kind::Subagent {
-            return;
+        match e.kind {
+            Kind::Subagent => return,
+            Kind::Guard => {
+                if let Some(reason) = &e.detail {
+                    self.guards.insert(e.session.clone(), (e.agent_id.clone(), reason.clone()));
+                }
+                return;
+            }
+            Kind::ToolDone if self.guards.get(&e.session).is_some_and(|(a, _)| *a == e.agent_id) => {
+                self.guards.remove(&e.session);
+            }
+            Kind::Prompt | Kind::Stop | Kind::End | Kind::Start => {
+                self.guards.remove(&e.session);
+            }
+            _ => {}
         }
         let cur = self.sessions.get(&e.session);
         let stopped = cur.is_none_or(|c| c.stopped);
@@ -570,7 +589,10 @@ impl LiveStates {
             Kind::Tool | Kind::ToolDone if e.agent_id.is_some() && stopped => Status::Waiting(WaitReason::YourTurn),
             Kind::Prompt | Kind::ToolDone => Status::Running { action: None },
             Kind::Tool => Status::Running { action: e.detail.clone() },
-            Kind::Permission => Status::Waiting(WaitReason::Permission(e.detail.clone().unwrap_or_default())),
+            Kind::Permission => {
+                let guard = self.guards.get(&e.session).filter(|(a, _)| *a == e.agent_id).map(|(_, r)| r.clone());
+                Status::Waiting(WaitReason::Permission(guard.or_else(|| e.detail.clone()).unwrap_or_default()))
+            }
             Kind::Failure => Status::Waiting(WaitReason::Failed(e.detail.clone().unwrap_or_default())),
             Kind::Compact => {
                 // Cada `PreCompact` fija la marca de su compactación: una automática borra la de una manual cancelada.
@@ -584,7 +606,7 @@ impl LiveStates {
             Kind::Start if e.detail.as_deref() == Some("compact") && !manual_done => Status::Running { action: None },
             Kind::Start | Kind::Idle | Kind::Stop => Status::Waiting(WaitReason::YourTurn),
             Kind::End => Status::Closed,
-            Kind::Subagent => return, // inalcanzable: `Subagent` ya salió arriba; el `match` pide el brazo
+            Kind::Subagent | Kind::Guard => return, // inalcanzable: ya salieron arriba; el `match` pide el brazo
         };
         // Un subagente que sigue trabajando no mueve `since`: `watched` lo compara con la fecha del transcript
         // para detectar un Esc, y un Esc fuera de Óxido no se vería mientras el subagente emita eventos.
@@ -1197,6 +1219,28 @@ mod tests {
 
     fn corriendo(a: Option<&str>) -> Status {
         Status::Running { action: a.map(String::from) }
+    }
+
+    #[test]
+    fn el_permiso_de_la_guardia_lleva_su_motivo() {
+        let guardia = Status::Waiting(WaitReason::Permission("Guardia: ECS".into()));
+        let mut l = LiveStates::default();
+        l.apply(&ev_at("s1", Kind::Tool, 7, Some("Bash ls")));
+        l.apply(&ev_at("s1", Kind::Guard, 7, Some("Guardia: ECS")));
+        assert_eq!(estado(&l, "s1"), corriendo(Some("Bash ls")), "la guardia sola no cambia el estado");
+        // El permiso de un subagente no se lleva el motivo del principal.
+        l.apply(&ev_sub("s1", Kind::Permission, 7, Some("Bash")));
+        assert_eq!(estado(&l, "s1"), Status::Waiting(WaitReason::Permission("Bash".into())));
+        l.apply(&ev_sub("s1", Kind::ToolDone, 7, Some("Bash")));
+        l.apply(&ev_at("s1", Kind::Permission, 7, Some("Bash")));
+        assert_eq!(estado(&l, "s1"), guardia);
+        // La notificación `permission_prompt` que llega después no lo pisa.
+        l.apply(&ev_at("s1", Kind::Permission, 7, Some("Claude needs your permission to use Bash")));
+        assert_eq!(estado(&l, "s1"), guardia);
+        l.apply(&ev_at("s1", Kind::ToolDone, 7, Some("Bash")));
+        l.apply(&ev_at("s1", Kind::Permission, 7, Some("Bash")));
+        assert_eq!(estado(&l, "s1"), Status::Waiting(WaitReason::Permission("Bash".into())), "acabada la orden, el motivo se borra");
+        assert!(!persists(&ev_at("s1", Kind::Guard, 7, None)));
     }
 
     #[test]

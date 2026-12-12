@@ -595,6 +595,7 @@ impl AcpProtocol {
             description: title,
             suggestions: params["options"].clone(),
             tool_use_id: tc["toolCallId"].as_str().map(String::from),
+            reason: None,
         };
         self.permissions.insert(key, options(&p));
         self.emit(ev, Event::Permission(p));

@@ -17,6 +17,7 @@ mod conversation;
 mod conversation_view;
 mod global_search;
 mod grid;
+mod guard;
 mod highlight;
 mod input;
 #[allow(dead_code)] // Sin conectar: la ventana la abre `Action::Inventory`.
@@ -103,6 +104,10 @@ fn main() {
         Some("ctl") => std::process::exit(ctl::main(&args[2..])),
         Some("mcp") => std::process::exit(mcp::main()),
         _ => {}
+    }
+    // Guardia de producción: hook `PreToolUse` de Claude Code. A diferencia de `hook`, sí responde. No vuelve.
+    if args.get(1).map(String::as_str) == Some("guardia") {
+        guard::run();
     }
     // Lo lanza la ventana «Estadísticas de uso» (`stats_view`): lee los transcripts en otro proceso y no vuelve.
     if args.get(1).map(String::as_str) == Some(stats_view::FLAG) {

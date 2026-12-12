@@ -2401,6 +2401,10 @@ impl ChatPane {
             if let Some(d) = &p.description {
                 ui.add(Label::new(RichText::new(d.as_str()).size(SMALL).color(if retro { crate::skins::retro::WHY } else { pal.weak })).wrap());
             }
+            // El motivo de un hook (la guardia), en el color de la tarjeta; Claude Code a veces ya lo pone en `description`.
+            if let Some(r) = p.reason.as_deref().filter(|r| !p.description.as_deref().is_some_and(|d| d.contains(r))) {
+                ui.add(Label::new(RichText::new(r).size(SMALL).strong().color(color)).wrap());
+            }
             ui.add_space(S1);
             // Como el boceto: en «Retro», «Permitir» relleno de ámbar; en «Píxel», «Permitir» verde y «Denegar» rojo.
             use crate::conversation_view::pix;
@@ -2973,6 +2977,7 @@ mod tests {
             description: Some("Lista la carpeta".into()),
             suggestions: serde_json::json!([{"type": "addRules"}]),
             tool_use_id: None,
+            reason: Some("Guardia: terraform".into()),
         };
         let question = serde_json::json!({"questions": [{"header": "Color", "question": "¿Qué color?", "multiSelect": false,
             "options": [{"label": "Rojo", "description": "Cálido"}, {"label": "Azul", "description": "Frío"}]}]});
@@ -2986,7 +2991,7 @@ mod tests {
                 Skin::Pixel => "ls -la",
                 _ => "Claude pide permiso: Bash",
             };
-            for want in [title, "ls -la", "Lista la carpeta"] {
+            for want in [title, "ls -la", "Lista la carpeta", "Guardia: terraform"] {
                 assert!(text.contains(want), "{skin:?}: falta «{want}» en:\n{text}");
             }
             pane.state.permission = Some(permission("AskUserQuestion", question.clone()));
@@ -3139,6 +3144,7 @@ mod tests {
                 description: Some("Editar /tmp/a.txt".into()),
                 suggestions: options.clone(),
                 tool_use_id: None,
+                reason: None,
             });
             let text = pinta(&mut pane, skin);
             let mut want = vec!["Editar /tmp/a.txt"];

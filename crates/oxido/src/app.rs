@@ -1078,6 +1078,17 @@ impl App {
             }
             Action::FollowAgent => self.toggle_follow(),
             Action::NewTask => self.tasks.open_form(None),
+            Action::EditGuard => {
+                let editor = self.config.editor.clone();
+                // Crear el fichero es E/S: fuera del hilo de la interfaz.
+                std::thread::spawn(move || {
+                    let path = crate::guard::path();
+                    match crate::guard::create(&path) {
+                        Ok(()) => links::open(links::Target::File { path, line: None, col: None }, editor),
+                        Err(e) => eprintln!("aviso: no se pudo crear {}: {e}", path.display()),
+                    }
+                });
+            }
         }
     }
 
