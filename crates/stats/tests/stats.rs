@@ -1,4 +1,4 @@
-use stats::{Agent, Filter, load, load_cached, parse_codex_file, resolve_project, summarize};
+use stats::{Agent, Filter, Pricing, load, load_cached, parse_codex_file, resolve_project, summarize};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -256,4 +256,67 @@ fn mapa_de_calor_por_dia_y_hora_local() {
     );
     assert_eq!(codex.heatmap.iter().flatten().sum::<u64>(), codex.totals.total());
     assert!(codex.totals.total() > 0 && codex.totals.total() < sum);
+}
+
+#[test]
+fn coste_por_modelo_desde_pricing_toml() {
+    let pricing = Pricing::load(&fixtures().join("pricing.toml")).unwrap().unwrap();
+    let mut s = summarize(&load(&all_fixtures()), &Filter::default());
+    let cost = pricing.cost(&s);
+
+    let of = |m: &str| cost.by_model.iter().find(|c| c.model == m).unwrap().usd;
+    // Opus, al precio del patrón exacto y no al de `claude-opus-*`.
+    let t = &s.by_model.iter().find(|r| r.key == "claude-opus-5-5").unwrap().totals;
+    assert!(t.input > 0 && t.cache_read > 0 && t.cache_write > 0 && t.output > 0);
+    let opus = (t.input as f64 * 1.0
+        + t.cache_read as f64 * 0.5
+        + t.cache_write as f64 * 4.0
+        + t.output as f64 * 2.0)
+        / 1e6;
+    assert!((of("claude-opus-5-5").unwrap() - opus).abs() < 1e-12);
+    // El subagente usa Haiku y Codex `gpt-6.1-sol`: ninguno tiene precio.
+    assert_eq!(of("claude-haiku-5-5"), None, "sin precio, no 0 $");
+    assert_eq!(of("gpt-6.1-sol"), None, "sin precio, no 0 $");
+    assert!((cost.usd - opus).abs() < 1e-12, "el total solo suma los modelos con precio");
+
+    // El JSON lleva el coste solo si se ha calculado.
+    assert!(!serde_json::to_string(&s).unwrap().contains("\"cost\""));
+    s.cost = Some(cost);
+    let json = serde_json::to_value(&s).unwrap();
+    assert_eq!(json["cost"]["by_model"].as_array().unwrap().len(), s.by_model.len());
+}
+
+#[test]
+fn pricing_sin_fichero_o_roto() {
+    let dir = temp_dir("pricing");
+    assert!(Pricing::load(&dir.join("no-existe.toml")).unwrap().is_none());
+
+    let roto = |text: &str| {
+        let path = dir.join("roto.toml");
+        fs::write(&path, text).unwrap();
+        Pricing::load(&path).unwrap_err()
+    };
+    let precio = "[[precio]]\nmodelo = \"m\"\nentrada = 1\nsalida = 1\ncache_leida = 1\n";
+    assert!(roto(precio).contains("cache_escrita"), "falta una clave");
+    assert!(roto(&format!("{precio}cache_escrita = 1\nsalda = 2\n")).contains("salda"));
+    assert!(roto(&format!("{precio}cache_escrita = -1\n")).contains("no válido"));
+}
+
+#[test]
+fn el_ejemplo_tiene_precio_para_los_ids_reales() {
+    let text = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("pricing.example.toml")).unwrap();
+    let p = Pricing::parse(&text).unwrap();
+    for id in [
+        "claude-fable-5-2",
+        "claude-opus-5-5",
+        "claude-sonnet-5-5",
+        "claude-haiku-5-5",
+        "claude-haiku-4-5-20251001",
+        "gpt-6.1-sol",
+        "gpt-5.6-luna",
+    ] {
+        assert!(p.find(id).is_some(), "{id} sin precio");
+    }
+    assert_eq!(p.find("claude-opus-5-5").unwrap().entrada, 4.0);
+    assert!(p.find("claude-opus-5").is_none(), "sin `*` el id tiene que ser idéntico");
 }

@@ -2,7 +2,7 @@
 
 use chrono::{DateTime, Duration, Local, NaiveDate, Utc};
 use clap::{Parser, ValueEnum};
-use stats::{Agent, Filter, Row, Summary, Totals, Window};
+use stats::{Agent, Cost, Filter, Row, Summary, Totals, Window};
 
 #[derive(Parser)]
 #[command(
@@ -64,7 +64,12 @@ fn main() {
     };
     let cache = (!args.sin_cache).then(stats::default_cache);
     let data = stats::load_cached(&stats::default_roots(), cache.as_deref());
-    let s = stats::summarize(&data, &filter);
+    let mut s = stats::summarize(&data, &filter);
+    // Sin `pricing.toml` no hay coste; uno roto se avisa y tampoco hay coste.
+    match stats::Pricing::load(&stats::default_pricing()) {
+        Ok(p) => s.cost = p.map(|p| p.cost(&s)),
+        Err(e) => eprintln!("aviso: sin coste: {e}"),
+    }
 
     if args.json {
         println!(
@@ -81,7 +86,7 @@ fn main() {
         None => print_summary(&s, &args),
         Some(By::Day) => rows_table("Por día", "día", &s.by_day, usize::MAX),
         Some(By::Hour) => rows_table("Por hora (local)", "hora", &s.by_hour, usize::MAX),
-        Some(By::Model) => rows_table("Por modelo", "modelo", &s.by_model, usize::MAX),
+        Some(By::Model) => models_table(&s),
         Some(By::Project) => rows_table("Por proyecto", "proyecto", &s.by_project, usize::MAX),
         Some(By::Branch) => rows_table("Por rama", "proyecto · rama", &s.by_branch, usize::MAX),
         Some(By::Session) => sessions_table("Sesiones", &s, usize::MAX),
@@ -125,30 +130,32 @@ fn print_summary(s: &Summary, args: &Args) {
     println!("oxido-stats · {scope}");
 
     let t = &s.totals;
-    table(
-        "",
-        &[
-            "input total",
-            "desde caché",
-            "output",
-            "sesiones",
-            "peticiones",
-            "tiempo activo",
-        ],
-        &[vec![
-            human(t.input_total()),
-            format!("{:.0} %", t.cache_pct()),
-            human(t.output),
-            s.sessions.to_string(),
-            t.requests.to_string(),
-            duration(s.active_secs),
-        ]],
-    );
+    let mut head = vec![
+        "input total",
+        "desde caché",
+        "output",
+        "sesiones",
+        "peticiones",
+        "tiempo activo",
+    ];
+    let mut cells = vec![
+        human(t.input_total()),
+        format!("{:.0} %", t.cache_pct()),
+        human(t.output),
+        s.sessions.to_string(),
+        t.requests.to_string(),
+        duration(s.active_secs),
+    ];
+    if let Some(c) = &s.cost {
+        head.push("coste");
+        cells.push(total_cost(c));
+    }
+    table("", &head, &[cells]);
     if t.requests == 0 {
         println!("\nNo hay peticiones en este periodo.");
     } else {
         day_bars(&s.by_day);
-        rows_table("Por modelo", "modelo", &s.by_model, usize::MAX);
+        models_table(s);
         rows_table("Por agente", "agente", &s.by_agent, usize::MAX);
         rows_table("Por proyecto", "proyecto", &s.by_project, 10);
         rows_table("Por rama", "proyecto · rama", &s.by_branch, 10);
@@ -219,6 +226,45 @@ fn heatmap(cells: &[[u64; 24]; 7]) {
         println!("  {day} {line}  {}", human(row.iter().sum()));
     }
     println!("  ░ hasta el 25 %  ▒ hasta el 50 %  ▓ hasta el 75 %  █ hasta el máximo");
+}
+
+/// La tabla por modelo, con una columna de coste si hay `pricing.toml`.
+fn models_table(s: &Summary) {
+    let mut head = vec![
+        "modelo",
+        "peticiones",
+        "input",
+        "caché leída",
+        "caché escrita",
+        "output",
+        "total",
+    ];
+    let mut body: Vec<Vec<String>> = s
+        .by_model
+        .iter()
+        .map(|r| totals_cells(cut(&r.key, 48), &r.totals))
+        .collect();
+    if let Some(c) = &s.cost {
+        head.push("coste");
+        for (row, m) in body.iter_mut().zip(&c.by_model) {
+            row.push(m.usd.map_or("sin precio".into(), usd));
+        }
+    }
+    table("Por modelo", &head, &body);
+}
+
+/// Un modelo sin precio nunca cuenta como 0 $: se dice que falta.
+fn total_cost(c: &Cost) -> String {
+    let missing = c.by_model.iter().any(|m| m.usd.is_none());
+    match (c.by_model.iter().any(|m| m.usd.is_some()), missing) {
+        (false, true) => "sin precio".into(),
+        (_, true) => format!("{} + sin precio", usd(c.usd)),
+        _ => usd(c.usd),
+    }
+}
+
+fn usd(v: f64) -> String {
+    format!("{v:.2} $")
 }
 
 fn rows_table(title: &str, key: &str, rows: &[Row], limit: usize) {

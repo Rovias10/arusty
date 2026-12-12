@@ -6,10 +6,12 @@
 mod cache;
 mod claude;
 mod codex;
+mod pricing;
 mod project;
 
 pub use claude::parse_file as parse_claude_file;
 pub use codex::parse_file as parse_codex_file;
+pub use pricing::{Cost, ModelCost, Price, Pricing, default_pricing};
 pub use project::resolve_project;
 
 use chrono::{DateTime, Datelike, Local, Timelike, Utc};
@@ -417,6 +419,9 @@ pub struct Summary {
     /// Todas las sesiones, de más a menos tokens.
     pub by_session: Vec<SessionRow>,
     pub codex_limits: Option<RateLimits>,
+    /// Coste en $; `summarize` lo deja en `None` y lo rellena quien tenga un `Pricing`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cost: Option<Cost>,
 }
 
 pub fn summarize(data: &Dataset, f: &Filter) -> Summary {
@@ -483,6 +488,7 @@ pub fn summarize(data: &Dataset, f: &Filter) -> Summary {
         by_session,
         totals,
         codex_limits: data.limits.clone(),
+        cost: None,
     }
 }
 

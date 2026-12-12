@@ -1,0 +1,94 @@
+# Precios para `oxido-stats`. Cópialo a ~/.config/oxido/pricing.toml
+# (o $XDG_CONFIG_HOME/oxido/pricing.toml). Sin ese fichero no se calcula coste.
+#
+# Cada [[precio]] da dólares por millón de tokens de un modelo:
+#   entrada        input sin caché
+#   salida         output (incluye el razonamiento)
+#   cache_leida    lectura de caché
+#   cache_escrita  escritura de caché
+# `modelo` es el id tal como sale en los transcripts (`oxido-stats --by model`).
+# Con `*` al final casa con cualquier id que empiece así. Si casan varios, gana el más largo.
+# Un modelo sin precio sale como «sin precio», nunca como 0 $.
+# Es el precio de la API: con un plan de suscripción no es lo que pagas, sino lo que costaría.
+
+# Claude: tabla «Model pricing» de https://platform.claude.com/docs/en/about-claude/pricing,
+# consultada el 2026-12-12. Precios de la API de Anthropic (no Bedrock ni Vertex).
+# `cache_escrita` es la escritura de 1 h: Claude Code escribe la caché con TTL de 1 h
+# (`ephemeral_1h_input_tokens` en los transcripts). La de 5 min cuesta menos (1,25× la entrada).
+
+[[precio]]
+modelo = "claude-fable-5-2"
+entrada = 8.0
+salida = 40.0
+cache_leida = 0.20
+cache_escrita = 16.0
+
+[[precio]]
+modelo = "claude-opus-5-5"
+entrada = 4.0
+salida = 20.0
+cache_leida = 0.20
+cache_escrita = 8.0
+
+[[precio]]
+modelo = "claude-sonnet-5-5"
+entrada = 2.0
+salida = 10.0
+cache_leida = 0.10
+cache_escrita = 4.0
+
+# Haiku 5.5 cobra más si el prompt pasa de 100.000 tokens (0,50 / 2,50 / 0,05 / 1,00).
+# Aquí va el tramo de hasta 100.000: con prompts largos el coste sale por debajo.
+[[precio]]
+modelo = "claude-haiku-5-5"
+entrada = 0.10
+salida = 0.50
+cache_leida = 0.01
+cache_escrita = 0.20
+
+# Los transcripts guardan Haiku 4.5 con fecha: claude-haiku-4-5-20251001.
+[[precio]]
+modelo = "claude-haiku-4-5*"
+entrada = 1.0
+salida = 5.0
+cache_leida = 0.10
+cache_escrita = 2.0
+
+# OpenAI (Codex): https://developers.openai.com/api/docs/pricing, tabla estándar,
+# tramo de contexto corto (hasta 272.000 tokens de entrada), consultada el 2026-12-12.
+# OpenAI no cobra la escritura de caché: Codex no la registra.
+
+[[precio]]
+modelo = "gpt-6.1-sol"
+entrada = 2.0
+salida = 10.0
+cache_leida = 0.10
+cache_escrita = 0.0
+
+[[precio]]
+modelo = "gpt-6-astra"
+entrada = 10.0
+salida = 50.0
+cache_leida = 1.0
+cache_escrita = 0.0
+
+[[precio]]
+modelo = "gpt-5.6-sol"
+entrada = 5.0
+salida = 30.0
+cache_leida = 0.50
+cache_escrita = 0.0
+
+[[precio]]
+modelo = "gpt-5.6-terra"
+entrada = 2.0
+salida = 12.0
+cache_leida = 0.20
+cache_escrita = 0.0
+
+[[precio]]
+modelo = "gpt-5.6-luna"
+entrada = 0.20
+salida = 1.20
+cache_leida = 0.02
+cache_escrita = 0.0

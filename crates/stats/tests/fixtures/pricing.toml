@@ -1,0 +1,24 @@
+# Precios de prueba. `gpt-6.1-sol` (Codex) no tiene precio a propósito.
+
+# Lo pisa el patrón exacto de abajo, que es más largo.
+[[precio]]
+modelo = "claude-opus-*"
+entrada = 100
+salida = 100
+cache_leida = 100
+cache_escrita = 100
+
+[[precio]]
+modelo = "claude-opus-5-5"
+entrada = 1
+salida = 2
+cache_leida = 0.5
+cache_escrita = 4
+
+# Sin `*`, no casa con `gpt-6.1-sol`.
+[[precio]]
+modelo = "gpt-6"
+entrada = 1
+salida = 1
+cache_leida = 1
+cache_escrita = 1
