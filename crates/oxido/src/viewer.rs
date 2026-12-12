@@ -991,8 +991,6 @@ fn append_line(job: &mut LayoutJob, line: &str, toks: Option<&Toks>, font: &Font
     }
 }
 
-/// Líneas con su número; solo se maquetan las visibles. `mark` es la línea marcada (desde 1).
-#[allow(clippy::too_many_arguments)]
 /// La imagen del modo Fichero a su tamaño real o, si no cabe, ajustada al ancho del visor; una alta se desplaza.
 fn image_ui(ui: &mut egui::Ui, pixels: &mut Option<egui::ColorImage>, tex: &mut Option<egui::TextureHandle>, path: &Path) {
     if let Some(img) = pixels.take() {
@@ -1006,6 +1004,8 @@ fn image_ui(ui: &mut egui::Ui, pixels: &mut Option<egui::ColorImage>, tex: &mut 
     });
 }
 
+/// Líneas con su número; solo se maquetan las visibles. `mark` es la línea marcada (desde 1).
+#[allow(clippy::too_many_arguments)]
 fn code_rows(ui: &mut egui::Ui, lines: &[String], toks: &[Toks], mark: Option<u32>, jump: Option<u32>, keys: Vec2, font: &FontId, theme: &Theme) {
     let row_h = ui.fonts_mut(|f| f.row_height(font));
     let digits = lines.len().max(1).ilog10() as usize + 1;
