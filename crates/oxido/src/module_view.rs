@@ -17,13 +17,13 @@ const STEP: Duration = Duration::from_millis(100);
 /// Ejecuta `leer` en `module.dir` y lee sus bloques. Lo corta si pasa de `timeout`.
 #[cfg(test)]
 pub fn read_once(module: &Module, timeout: Duration) -> Result<Vec<Block>, String> {
-    read_until(module, timeout, &AtomicBool::new(false))
+    read_until(module, timeout, &AtomicBool::new(false), &[])
 }
 
 /// `read_once` que además corta `leer` en cuanto `stop` vale `true`.
-fn read_until(module: &Module, timeout: Duration, stop: &AtomicBool) -> Result<Vec<Block>, String> {
+fn read_until(module: &Module, timeout: Duration, stop: &AtomicBool, vars: &[(String, String)]) -> Result<Vec<Block>, String> {
     let argv = module.read.as_deref().ok_or("el módulo no tiene `leer`")?;
-    let run = crate::bang::spawn_argv(argv, &module.dir, || {}).map_err(|e| format!("no se pudo lanzar `{}`: {e}", argv[0]))?;
+    let run = crate::bang::spawn_argv_env(argv, &module.dir, vars, || {}).map_err(|e| format!("no se pudo lanzar `{}`: {e}", argv[0]))?;
     let start = Instant::now();
     // ponytail: sondeo cada 20 ms mientras corre `leer`; un canal en `wake` si llega a importar.
     while !run.done() {
@@ -88,16 +88,25 @@ pub struct ModulePane {
     /// Este panel tiene la reserva del módulo (`modules::claim`).
     held: bool,
     form: Option<Form>,
+    /// Variables del entorno del panel; las lleva cada botón.
+    vars: Vec<(String, String)>,
 }
 
 impl ModulePane {
+    #[cfg(test)]
     pub fn new(path: PathBuf, wake: impl Fn() + Send + Sync + Clone + 'static) -> ModulePane {
+        ModulePane::with_env(path, vec![], wake)
+    }
+
+    /// `new` con las variables del entorno del panel (`envs::Env::process_vars`): las llevan `leer` y los botones.
+    pub fn with_env(path: PathBuf, vars: Vec<(String, String)>, wake: impl Fn() + Send + Sync + Clone + 'static) -> ModulePane {
         let mut pane = ModulePane::idle(path);
         pane.wake = Arc::new(wake.clone());
+        pane.vars = vars.clone();
         let (path, shared, stop, now) = (pane.path.clone(), pane.shared.clone(), pane.stop.clone(), pane.now.clone());
         std::thread::Builder::new()
             .name("oxido-modulo".into())
-            .spawn(move || run(&path, &shared, &stop, &now, wake))
+            .spawn(move || run(&path, &shared, &stop, &now, &vars, wake))
             .expect("hilo del módulo");
         pane
     }
@@ -114,6 +123,7 @@ impl ModulePane {
             output: None,
             held: false,
             form: None,
+            vars: vec![],
         }
     }
 
@@ -155,7 +165,7 @@ impl ModulePane {
             return Err(format!("«{}» ya está en marcha", crate::modules::running(&self.path).unwrap_or_default()));
         }
         let wake = self.wake.clone();
-        match crate::bang::spawn_argv(&argv, dir, move || wake()) {
+        match crate::bang::spawn_argv_env(&argv, dir, &self.vars, move || wake()) {
             Ok(run) => {
                 (self.held, self.output) = (true, Some(Ok((argv, run))));
                 Ok(())
@@ -653,7 +663,7 @@ fn notify(title: &str, body: &str) {
 }
 
 /// El bucle del hilo: relee el `.toml` si cambia, ejecuta `leer` y espera `cada`.
-fn run(path: &Path, shared: &Mutex<Shared>, stop: &AtomicBool, now: &AtomicBool, wake: impl Fn()) {
+fn run(path: &Path, shared: &Mutex<Shared>, stop: &AtomicBool, now: &AtomicBool, vars: &[(String, String)], wake: impl Fn()) {
     let home = std::env::var_os("HOME").map_or_else(|| PathBuf::from("/"), PathBuf::from);
     let lock = || shared.lock().unwrap_or_else(|e| e.into_inner());
     let mut modified: Option<SystemTime> = None;
@@ -690,7 +700,7 @@ fn run(path: &Path, shared: &Mutex<Shared>, stop: &AtomicBool, now: &AtomicBool,
             && m.read.is_some()
         {
             lock().reading = true;
-            let result = read_until(m, LEER_TIMEOUT, stop);
+            let result = read_until(m, LEER_TIMEOUT, stop, vars);
             if stop.load(Ordering::Relaxed) {
                 return;
             }
@@ -778,6 +788,18 @@ mod tests {
             Duration::from_secs(4),
         );
         assert_eq!(pane.shared().blocks.len(), 1);
+    }
+
+    #[test]
+    fn leer_y_botones_llevan_el_entorno_del_panel() {
+        let dir = carpeta("entorno");
+        let path = modulo(&dir, r#"printf '{"bloques":[{"tipo":"cifra","valor":"%s"}]}' "$OXIDO_ENTORNO""#);
+        let pane = ModulePane::with_env(path, vec![("OXIDO_ENTORNO".into(), "prod".into())], || {});
+        espera(|| pane.shared().blocks.first().is_some_and(|b| format!("{b:?}").contains("prod")), Duration::from_secs(4));
+        let mut boton = ModulePane::with_env(con_boton(&carpeta("entorno-boton"), r#"["sh", "-c", "printf $OXIDO_ENTORNO"]"#), vec![("OXIDO_ENTORNO".into(), "prod".into())], || {});
+        espera(|| boton.shared().module.is_ok(), Duration::from_secs(4));
+        boton.start(0, &HashMap::new()).unwrap();
+        espera(|| salida_de(&boton) == "prod", Duration::from_secs(4));
     }
 
     #[test]

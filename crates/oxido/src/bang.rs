@@ -49,10 +49,10 @@ pub struct Run {
     term_sent: std::sync::atomic::AtomicBool,
 }
 
-/// Lanza `fish -c cmd` (o `sh -c` sin fish) en `cwd`, sin entrada, y lee su salida en hilos. `wake` avisa a la
-/// interfaz con cada trozo y al acabar.
-pub fn spawn(cmd: &str, shared: bool, cwd: &Path, wake: impl Fn() + Send + Sync + Clone + 'static) -> std::io::Result<Run> {
-    let start = |shell: &str| spawn_argv(&[shell.to_string(), "-c".into(), cmd.to_string()], cwd, wake.clone());
+/// Lanza `fish -c cmd` (o `sh -c` sin fish) en `cwd`, sin entrada y con las variables `vars` (el entorno del panel,
+/// `envs::Env::process_vars`), y lee su salida en hilos. `wake` avisa a la interfaz con cada trozo y al acabar.
+pub fn spawn(cmd: &str, shared: bool, cwd: &Path, vars: &[(String, String)], wake: impl Fn() + Send + Sync + Clone + 'static) -> std::io::Result<Run> {
+    let start = |shell: &str| spawn_argv_env(&[shell.to_string(), "-c".into(), cmd.to_string()], cwd, vars, wake.clone());
     let mut run = match start("fish") {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => start("sh")?,
         other => other?,
@@ -64,6 +64,11 @@ pub fn spawn(cmd: &str, shared: bool, cwd: &Path, wake: impl Fn() + Send + Sync 
 /// Lanza `argv` sin shell en `cwd`, sin entrada y en su propio grupo de procesos, y lee su salida en hilos. `wake`
 /// avisa a la interfaz con cada trozo y al acabar.
 pub fn spawn_argv(argv: &[String], cwd: &Path, wake: impl Fn() + Send + Sync + Clone + 'static) -> std::io::Result<Run> {
+    spawn_argv_env(argv, cwd, &[], wake)
+}
+
+/// `spawn_argv` con las variables `vars` (el entorno del panel).
+pub fn spawn_argv_env(argv: &[String], cwd: &Path, vars: &[(String, String)], wake: impl Fn() + Send + Sync + Clone + 'static) -> std::io::Result<Run> {
     use std::io::Read;
     use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
@@ -71,6 +76,7 @@ pub fn spawn_argv(argv: &[String], cwd: &Path, wake: impl Fn() + Send + Sync + C
     let mut child = Command::new(program)
         .args(args)
         .current_dir(cwd)
+        .envs(vars.iter().cloned())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -222,7 +228,7 @@ mod tests {
 
     #[test]
     fn ejecuta_y_recoge_la_salida() {
-        let run = spawn("printf hola; printf mal >&2", false, Path::new("/tmp"), || {}).unwrap();
+        let run = spawn("printf hola; printf mal >&2", false, Path::new("/tmp"), &[], || {}).unwrap();
         wait(&run);
         let s = run.state.lock().unwrap();
         assert_eq!((s.out.as_str(), s.err.as_str(), s.code), ("hola", "mal", Some(0)));
@@ -248,7 +254,7 @@ mod tests {
 
     #[test]
     fn la_salida_se_recorta() {
-        let run = spawn("yes x | head -c 200000", false, Path::new("/tmp"), || {}).unwrap();
+        let run = spawn("yes x | head -c 200000", false, Path::new("/tmp"), &[], || {}).unwrap();
         wait(&run);
         let out = &run.state.lock().unwrap().out;
         assert!(out.len() <= OUTPUT_MAX + 8192 + CUT_NOTICE.len(), "como mucho un trozo de más");
@@ -258,7 +264,7 @@ mod tests {
 
     #[test]
     fn soltar_el_comando_lo_mata() {
-        let run = spawn("sleep 30", false, Path::new("/tmp"), || {}).unwrap();
+        let run = spawn("sleep 30", false, Path::new("/tmp"), &[], || {}).unwrap();
         let pid = run.pid;
         drop(run);
         let t = Instant::now();
@@ -271,7 +277,7 @@ mod tests {
     #[test]
     fn un_hijo_que_se_separa_no_deja_el_comando_en_marcha() {
         // La shell acaba, pero un hijo en otra sesión hereda stdout y lo deja abierto.
-        let run = spawn("setsid sleep 30 &", false, Path::new("/tmp"), || {}).unwrap();
+        let run = spawn("setsid sleep 30 &", false, Path::new("/tmp"), &[], || {}).unwrap();
         wait(&run);
         assert!(run.done(), "el comando acaba cuando acaba su shell");
     }
@@ -279,7 +285,7 @@ mod tests {
     #[test]
     fn el_segundo_esc_usa_sigkill() {
         // La shell misma (y su `sleep`) ignoran SIGTERM.
-        let run = spawn("exec sh -c \"trap '' TERM; echo listo; sleep 30\"", false, Path::new("/tmp"), || {}).unwrap();
+        let run = spawn("exec sh -c \"trap '' TERM; echo listo; sleep 30\"", false, Path::new("/tmp"), &[], || {}).unwrap();
         // Antes de poner su `trap`, SIGTERM sí mataría a la shell: se espera a que lo diga, no un tiempo fijo.
         let deadline = Instant::now() + Duration::from_secs(10);
         while !run.state.lock().unwrap().out.contains("listo") && Instant::now() < deadline {
@@ -299,7 +305,7 @@ mod tests {
     fn con_la_salida_llena_no_despierta_a_la_interfaz() {
         let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let w = wakes.clone();
-        let run = spawn("yes | head -c 2000000", false, Path::new("/tmp"), move || {
+        let run = spawn("yes | head -c 2000000", false, Path::new("/tmp"), &[], move || {
             w.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         })
         .unwrap();
@@ -310,7 +316,7 @@ mod tests {
 
     #[test]
     fn esc_corta_el_comando() {
-        let run = spawn("sleep 30", false, Path::new("/tmp"), || {}).unwrap();
+        let run = spawn("sleep 30", false, Path::new("/tmp"), &[], || {}).unwrap();
         std::thread::sleep(Duration::from_millis(200));
         let t = Instant::now();
         run.kill();

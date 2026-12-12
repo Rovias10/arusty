@@ -37,6 +37,9 @@ pub struct Launch {
     /// Sesión de Claude de la que bifurca este chat: el historial sale de ella y el primer arranque la copia con
     /// `chat::fork_args`. Tras arrancar vale `None` y el chat sigue su propia sesión.
     pub fork: Option<String>,
+    /// Variables del entorno del panel (`envs::Env::process_vars`); vacía sin entorno. Las lleva cada arranque del agente
+    /// y cada `!comando`.
+    pub env: Vec<(String, String)>,
 }
 
 /// El proceso con que habla un chat. Cada motor da los mismos `Event` de `chat`; un motor nuevo es una variante
@@ -137,6 +140,7 @@ pub fn launch_argv(l: &Launch, session: &str, fresh: bool, effort: Option<&str>)
         argv[0] = l.program.clone();
     }
     let (program, args) = argv.split_first().map(|(p, a)| (p.clone(), a.to_vec())).unwrap_or_default();
+    let (program, args) = crate::envs::wrap(program, args, &l.env);
     if l.scope { resources::scoped(&program, &args) } else { (program, args) }
 }
 
@@ -894,7 +898,8 @@ impl ChatPane {
             }
             let session = Some(self.state.session.as_str()).filter(|s| !s.is_empty());
             let real = self.launch.program.clone();
-            let (program, argv) = if self.launch.scope { resources::scoped(&real, &[]) } else { (real.clone(), vec![]) };
+            let (program, argv) = crate::envs::wrap(real.clone(), vec![], &self.launch.env);
+            let (program, argv) = if self.launch.scope { resources::scoped(&program, &argv) } else { (program, argv) };
             // Con el scope, el programa es `systemd-run`: un agente que no está se ve aquí y no al salir.
             let spawned = if on_path(&real) {
                 AcpChat::spawn(&program, &argv, &self.launch.cwd, session, move || w()).map(Engine::Acp)
@@ -1146,7 +1151,7 @@ impl ChatPane {
             bang::Bang::Shared(c) => (c, true),
         };
         let wake = self.wake.clone();
-        match bang::spawn(&cmd, shared, &self.launch.cwd, move || wake()) {
+        match bang::spawn(&cmd, shared, &self.launch.cwd, &self.launch.env, move || wake()) {
             Ok(run) => {
                 let before = self.view.item_count();
                 self.view.runs.push(RunRow { before, cmd: run.cmd.clone(), shared, state: run.state.clone(), open: true });
@@ -2404,7 +2409,7 @@ mod tests {
     use super::*;
 
     fn launch(account: Option<u32>, scope: bool) -> Launch {
-        Launch { program: "claude-falso".into(), account, scope, cwd: "/tmp".into(), agent: stats::Agent::Claude, fork: None }
+        Launch { program: "claude-falso".into(), account, scope, cwd: "/tmp".into(), agent: stats::Agent::Claude, fork: None, env: vec![] }
     }
 
     #[test]
@@ -2565,6 +2570,11 @@ mod tests {
         let (p, a) = launch_argv(&launch(None, true), "s1", false, None);
         assert_eq!(p, "systemd-run");
         assert!(a.iter().any(|x| x == "claude-falso"));
+        // Con entorno, `env` delante del agente y dentro del scope.
+        let l = Launch { env: vec![("OXIDO_ENTORNO".into(), "prod".into())], ..launch(Some(2), true) };
+        let (p, a) = launch_argv(&l, "s1", false, None);
+        assert_eq!(p, "systemd-run");
+        assert!(a.windows(3).any(|w| w == ["env", "OXIDO_ENTORNO=prod", "cswap"]), "{a:?}");
     }
 
     #[test]
@@ -2665,7 +2675,7 @@ mod tests {
     }
 
     fn codex(program: &str) -> Launch {
-        Launch { program: program.into(), account: None, scope: false, cwd: "/tmp".into(), agent: stats::Agent::Codex, fork: None }
+        Launch { program: program.into(), account: None, scope: false, cwd: "/tmp".into(), agent: stats::Agent::Codex, fork: None, env: vec![] }
     }
 
     #[test]

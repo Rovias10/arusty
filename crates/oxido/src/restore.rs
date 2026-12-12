@@ -27,6 +27,9 @@ pub struct SavedPane {
     /// Nombre del `.toml` (sin extensión) si el panel era un módulo. Falta en los estados de antes.
     #[serde(default)]
     pub module: Option<String>,
+    /// Entorno con el que arrancó el panel (solo el nombre). Falta en los estados de antes: sin entorno.
+    #[serde(default)]
+    pub env: Option<String>,
 }
 
 /// Todo lo que Óxido guarda al cerrar: las pestañas con su árbol, la activa y los datos de cada panel.
@@ -119,7 +122,7 @@ mod tests {
     use stats::Agent;
 
     fn pane(id: u64, session: Option<&str>) -> SavedPane {
-        SavedPane { id, cwd: "/tmp".into(), session: session.map(String::from), agent: Agent::Claude, account: None, account_name: None, chat: false, module: None }
+        SavedPane { id, cwd: "/tmp".into(), session: session.map(String::from), agent: Agent::Claude, account: None, account_name: None, chat: false, module: None, env: None }
     }
 
     #[test]
@@ -131,6 +134,21 @@ mod tests {
         let back = parse(&serde_json::to_string(&saved).unwrap()).unwrap();
         assert_eq!(back.panes[1], chat);
         assert!(!back.panes[0].chat);
+    }
+
+    #[test]
+    fn entorno_de_pestaña_y_de_panel_ida_y_vuelta() {
+        let mut t = Tab::new(1);
+        t.env = Some("prod".into());
+        let p = SavedPane { env: Some("staging".into()), ..pane(1, None) };
+        let saved = Saved { version: VERSION, tabs: vec![t], active: 0, panes: vec![p] };
+        let back = parse(&serde_json::to_string(&saved).unwrap()).unwrap();
+        assert_eq!((back.tabs[0].env.as_deref(), back.panes[0].env.as_deref()), (Some("prod"), Some("staging")));
+        // Un estado de antes de los entornos se lee sin entorno.
+        let json = r#"{"version":1,"tabs":[{"root":{"Leaf":1},"focus":1}],"active":0,
+            "panes":[{"id":1,"cwd":"/tmp","session":null,"agent":"claude","account":null,"account_name":null,"chat":false}]}"#;
+        let old = parse(json).unwrap();
+        assert_eq!((old.tabs[0].env.as_deref(), old.panes[0].env.as_deref()), (None, None));
     }
 
     #[test]

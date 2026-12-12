@@ -74,6 +74,57 @@ pub struct Chrome {
     /// Alto de una fila de sesión y de una cabecera de sección.
     pub row_h: f32,
     pub header_h: f32,
+    /// Colores de los entornos (`envs::Color`: rojo, ámbar, verde y azul), en ese orden (`env_color`).
+    pub env: [Rgb; 4],
+}
+
+impl Chrome {
+    /// Tono de la skin para el color de un entorno.
+    pub fn env_color(&self, c: crate::envs::Color) -> Rgb {
+        use crate::envs::Color;
+        self.env[match c {
+            Color::Rojo => 0,
+            Color::Ambar => 1,
+            Color::Verde => 2,
+            Color::Azul => 3,
+        }]
+    }
+
+    /// Texto legible sobre un relleno de entorno: el de la barra, el normal, negro o blanco.
+    pub fn on_env(&self, fill: Rgb) -> Rgb {
+        [self.side_bg, self.fg, [0, 0, 0], [255, 255, 255]].into_iter().find(|&c| crate::themes::contrast(c, fill) >= 4.5).unwrap_or([255, 255, 255])
+    }
+}
+
+/// Etiquetas de entorno con el estilo de la skin, en letra monoespaciada de `size`: «Terminal» `[prod]` en el color
+/// del entorno; las demás en vídeo inverso (` PROD ` sobre el color, como las etiquetas de htop, de «Retro» y las cajas
+/// de «Píxel»). Con `expired`, detrás va «SSO caducada» en el rojo de la skin.
+pub fn env_job(c: &Chrome, tags: &[crate::envs::Tag], expired: bool, size: f32) -> egui::text::LayoutJob {
+    let font = egui::FontId::monospace(size);
+    let mut job = egui::text::LayoutJob::default();
+    for (i, t) in tags.iter().enumerate() {
+        let fill = c.env_color(t.color);
+        if i > 0 {
+            job.append(" ", 0.0, egui::TextFormat::simple(font.clone(), rgb(c.fg)));
+        }
+        if c.skin == Skin::Terminal {
+            job.append(&format!("[{}]", t.name.to_lowercase()), 0.0, egui::TextFormat::simple(font.clone(), rgb(fill)));
+        } else {
+            let format = egui::TextFormat { background: rgb(fill), ..egui::TextFormat::simple(font.clone(), rgb(c.on_env(fill))) };
+            job.append(&format!(" {} ", t.label()), 0.0, format);
+        }
+    }
+    if expired {
+        let red = c.env_color(crate::envs::Color::Rojo);
+        let text = if c.skin == Skin::Retro { " SSO CADUCADA" } else { " SSO caducada" };
+        let format = if c.skin == Skin::Terminal {
+            egui::TextFormat::simple(font, rgb(red))
+        } else {
+            egui::TextFormat { background: rgb(red), ..egui::TextFormat::simple(font, rgb(c.on_env(red))) }
+        };
+        job.append(text, 0.0, format);
+    }
+    job
 }
 
 /// Colores de egui con la skin. En «Clásico», como htop: el botón, la entrada de menú o la pestaña bajo el ratón va en
@@ -113,6 +164,8 @@ pub fn chrome(skin: Skin, theme: &Theme, _pal: &Palette) -> Chrome {
             let band_bg = if classic { mix(side_bg, blue, 0.30) } else { side_bg };
             let on = |c: Rgb, bgs: &[Rgb]| crate::themes::readable(c, bgs, toward, 4.5);
             let both = [side_bg, focus_bg];
+            // Los entornos salen del ANSI del tema, legibles sobre la barra, el foco y la franja de las pestañas.
+            let env = [1, 3, 2, 4].map(|i| on(theme.ansi[i], &[side_bg, focus_bg, band_bg]));
             Chrome {
                 skin,
                 side_bg,
@@ -129,6 +182,7 @@ pub fn chrome(skin: Skin, theme: &Theme, _pal: &Palette) -> Chrome {
                 closed: on(mix(bg, fg, 0.55), &both),
                 row_h: if classic { 44.0 } else { 46.0 },
                 header_h: if classic { 22.0 } else { 28.0 },
+                env,
             }
         }
         Skin::Retro => Chrome {
@@ -147,6 +201,7 @@ pub fn chrome(skin: Skin, theme: &Theme, _pal: &Palette) -> Chrome {
             closed: [0x4a, 0xa5, 0x6b],
             row_h: 46.0,
             header_h: 30.0,
+            env: [[0xff, 0x5f, 0x56], [0xff, 0xb3, 0x47], [0x8d, 0xff, 0xb0], [0x7f, 0xd4, 0xff]],
         },
         Skin::Pixel => Chrome {
             skin,
@@ -165,6 +220,7 @@ pub fn chrome(skin: Skin, theme: &Theme, _pal: &Palette) -> Chrome {
             // La caja de la fila (`sidebar::pixel_rect`) mide esto menos la sombra y el hueco entre filas.
             row_h: 60.0,
             header_h: 30.0,
+            env: [[0xe8, 0x4a, 0x5f], [0xff, 0xd3, 0x4a], [0x2f, 0xbf, 0x6a], [0x4a, 0x9e, 0xe8]],
         },
     }
 }
@@ -391,6 +447,31 @@ mod tests {
                 for (fg, bg, what) in pairs {
                     assert!(crate::themes::contrast(fg, bg) >= 4.5, "{name} {skin:?}: {what} sobre {bg:?}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn entornos_legibles_en_las_cuatro_skins() {
+        use crate::envs::Color;
+        for name in crate::themes::NAMES {
+            let t = crate::themes::by_name(name).unwrap();
+            let p = crate::themes::palette(&t);
+            for skin in ALL {
+                let c = chrome(skin, &t, &p);
+                for color in [Color::Rojo, Color::Ambar, Color::Verde, Color::Azul] {
+                    let fill = c.env_color(color);
+                    assert!(crate::themes::contrast(c.on_env(fill), fill) >= 4.5, "{name} {skin:?}: texto sobre {color:?}");
+                    // «Terminal» pinta el nombre en el color, sobre la barra, el foco y la franja.
+                    if skin == Skin::Terminal {
+                        for bg in [c.side_bg, c.focus_bg, c.band_bg] {
+                            assert!(crate::themes::contrast(fill, bg) >= 4.5, "{name}: {color:?} sobre {bg:?}");
+                        }
+                    }
+                }
+                let job = env_job(&c, &[crate::envs::Tag { name: "prod".into(), color: Color::Rojo }], true, 10.0);
+                assert!(job.text.contains(if skin == Skin::Terminal { "[prod]" } else { " PROD " }), "{skin:?}: {}", job.text);
+                assert!(job.text.to_lowercase().contains("sso caducada"));
             }
         }
     }

@@ -133,6 +133,9 @@ pub struct Pane {
     pub started: u64,
     /// Directorio donde se lanzó. Las pestañas y divisiones nuevas arrancan aquí.
     pub cwd: PathBuf,
+    /// Entorno con el que arrancó su proceso (`envs.rs`). No cambia aunque cambie el de la pestaña: la etiqueta del panel
+    /// es siempre la de su proceso. Un relanzamiento en el mismo panel (`Ctrl+Shift+J`) usa este.
+    pub env: Option<crate::envs::Env>,
 }
 
 /// 256 colores de la paleta (16 del tema + cubo 6×6×6 + grises) y luego texto, fondo y cursor.
@@ -169,7 +172,8 @@ fn command(argv: &[String], scope: bool) -> (String, String, Vec<String>) {
 }
 
 impl Pane {
-    /// Lanza `argv` en `cwd` dentro de un PTY. Con `argv` vacío lanza `$SHELL` o, si no está, `fish`.
+    /// Lanza `argv` en `cwd` dentro de un PTY. Con `argv` vacío lanza `$SHELL` o, si no está, `fish`. `vars`: variables
+    /// del entorno del panel (`envs::Env::process_vars`), además de las de Óxido.
     #[allow(clippy::too_many_arguments)]
     pub fn spawn(
         id: PaneId,
@@ -180,6 +184,7 @@ impl Pane {
         scrollback: usize,
         theme: &Theme,
         scope: bool,
+        vars: &[(String, String)],
         notify: impl Fn(PaneEvent) + Send + Sync + 'static,
     ) -> io::Result<Pane> {
         let listener = Listener {
@@ -197,12 +202,9 @@ impl Pane {
 
         let (label, program, args) = command(argv, scope);
         let shell = tty::Shell::new(program, args);
-        let options = tty::Options {
-            shell: Some(shell),
-            working_directory: Some(cwd.to_path_buf()),
-            drain_on_exit: true,
-            env: HashMap::from([("TERM".into(), "xterm-256color".into()), ("COLORTERM".into(), "truecolor".into())]),
-        };
+        let mut env = HashMap::from([("TERM".into(), "xterm-256color".into()), ("COLORTERM".into(), "truecolor".into())]);
+        env.extend(vars.iter().cloned());
+        let options = tty::Options { shell: Some(shell), working_directory: Some(cwd.to_path_buf()), drain_on_exit: true, env };
         let pty = tty::new(&options, window_size(cols, rows, cell_px), id)?;
         let child_pid = pty.child().id();
         let shell_cwd = crate::marks::ShellCwd::default();
@@ -240,6 +242,7 @@ impl Pane {
             pending_session: None,
             started: crate::live::now_ms(),
             cwd: cwd.to_path_buf(),
+            env: None,
         }
     }
 
@@ -351,7 +354,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let tx = std::sync::Mutex::new(tx);
         let argv: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
-        let p = Pane::spawn(7, &std::env::temp_dir(), &argv, (40, 5), (8.0, 16.0), 100, &Theme::default(), false, move |e| {
+        let p = Pane::spawn(7, &std::env::temp_dir(), &argv, (40, 5), (8.0, 16.0), 100, &Theme::default(), false, &[], move |e| {
             let _ = tx.lock().unwrap().send(e);
         })
         .unwrap();
@@ -383,6 +386,20 @@ mod tests {
         let (p, rx) = spawn(&["sh", "-c", "printf hola"]);
         wait_exit(&rx);
         assert!(t(&p).visible_text().contains("hola"), "{:?}", t(&p).visible_text());
+    }
+
+    #[test]
+    fn panel_arranca_con_las_variables_del_entorno() {
+        let (tx, rx) = mpsc::channel();
+        let tx = std::sync::Mutex::new(tx);
+        let argv: Vec<String> = ["sh", "-c", "printf '<%s %s>' \"$OXIDO_ENTORNO\" \"$AWS_PROFILE\""].map(String::from).to_vec();
+        let vars = [("AWS_PROFILE".to_string(), "prod-perfil".to_string()), ("OXIDO_ENTORNO".to_string(), "prod".to_string())];
+        let p = Pane::spawn(7, &std::env::temp_dir(), &argv, (40, 5), (8.0, 16.0), 100, &Theme::default(), false, &vars, move |e| {
+            let _ = tx.lock().unwrap().send(e);
+        })
+        .unwrap();
+        wait_exit(&rx);
+        assert!(t(&p).visible_text().contains("<prod prod-perfil>"), "{:?}", t(&p).visible_text());
     }
 
     #[test]

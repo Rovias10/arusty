@@ -26,6 +26,7 @@ mod mascot;
 mod modules;
 mod module_view;
 mod live;
+mod envs;
 mod pane;
 mod pixel_font;
 mod quick_copy;

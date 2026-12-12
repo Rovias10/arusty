@@ -129,11 +129,14 @@ pub struct Tab {
     /// El panel con foco ocupa toda la pestaña; el árbol no cambia. No se guarda: una pestaña restaurada arranca sin maximizar.
     #[serde(skip)]
     zoomed: bool,
+    /// Entorno (`entornos.toml`) con el que arrancan los procesos nuevos de esta pestaña. Falta en los estados de antes.
+    #[serde(default)]
+    pub env: Option<String>,
 }
 
 impl Tab {
     pub fn new(pane: PaneId) -> Tab {
-        Tab { root: Node::Leaf(pane), focus: pane, zoomed: false }
+        Tab { root: Node::Leaf(pane), focus: pane, zoomed: false, env: None }
     }
 
     pub fn panes(&self) -> Vec<PaneId> {

@@ -113,6 +113,8 @@ pub struct Sidebar {
     resources: HashMap<String, String>,
     /// `session_id → número de cuenta de cswap` de los paneles abiertos con una cuenta (`Pane.account_number`).
     pane_accounts: HashMap<String, u32>,
+    /// `session_id → entorno` con el que arrancó el panel de cada sesión abierta (`Pane.env`), para su etiqueta.
+    pane_envs: HashMap<String, crate::envs::Tag>,
     /// Sesión que se está renombrando y el texto del campo.
     renaming: Option<(String, String)>,
     /// El campo de renombrar pide el foco en su primer frame.
@@ -264,6 +266,7 @@ impl Sidebar {
             aliases,
             resources: HashMap::new(),
             pane_accounts: HashMap::new(),
+            pane_envs: HashMap::new(),
             renaming: None,
             rename_focus: false,
             shown,
@@ -387,6 +390,13 @@ impl Sidebar {
     pub fn set_pane_accounts(&mut self, by_session: HashMap<String, u32>) {
         if self.pane_accounts != by_session {
             self.pane_accounts = by_session;
+        }
+    }
+
+    /// Entorno del panel de cada sesión abierta (`Pane.env`): la fila lleva su etiqueta («PROD»).
+    pub fn set_pane_envs(&mut self, by_session: HashMap<String, crate::envs::Tag>) {
+        if self.pane_envs != by_session {
+            self.pane_envs = by_session;
         }
     }
 
@@ -1185,6 +1195,11 @@ impl Sidebar {
             archive_clicked = row.small_button(if archived { "Recuperar" } else { "Archivar" }).clicked();
         } else if !retro {
             row.label(RichText::new(ago(now, s.last_activity)).color(rgb(c.weak)));
+        }
+        // Entorno con el que arrancó el panel de la sesión, a la derecha del título, con el estilo de la skin.
+        if let Some(tag) = self.pane_envs.get(&s.id) {
+            row.add_space(S1);
+            row.add(egui::Label::new(crate::skins::env_job(&c, std::slice::from_ref(tag), false, SMALL)).selectable(false));
         }
         row.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
             let title = RichText::new(shown_title(s, &self.aliases));

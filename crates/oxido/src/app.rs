@@ -19,6 +19,10 @@ use crate::store::Store;
 use crate::themes::{self, scale::{LINE, RADIUS, S1, S2, S3, SMALL, TEXT}};
 use crate::viewer::{Viewer, ViewerAction};
 use stats::Agent;
+// Entornos por panel: sus métodos de `App` van en `app_envs.rs`.
+#[path = "app_envs.rs"]
+mod app_envs;
+use app_envs::EnvChoice;
 use alacritty_terminal::grid::Scroll;
 use alacritty_terminal::index::{Column, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
@@ -59,6 +63,8 @@ pub enum UserEvent {
     Module(PaneId),
     /// El hijo `oxido --stats-json` de la ventana «Estadísticas de uso» acabó.
     Stats,
+    /// El hilo de los entornos (`envs::watch`) releyó `entornos.toml` o la caducidad SSO y algo cambió.
+    Envs,
 }
 
 /// Lo elegido en la paleta: una acción o un módulo (su `.toml`).
@@ -66,6 +72,8 @@ pub enum UserEvent {
 enum PaletteChoice {
     Action(Action),
     Module(PathBuf),
+    /// Entorno de la pestaña, «aws sso login» o editar `entornos.toml` (`app_envs.rs`).
+    Env(EnvChoice),
 }
 
 /// La lista de «Copiar rápido» abierta. `items` lo rellena un hilo al abrirla: `None` mientras lee.
@@ -352,6 +360,13 @@ pub struct App {
     continue_after: HashSet<PaneId>,
     /// Paneles entre chat y consola: a qué pasan cuando salga el proceso anterior (`UserEvent::Switch`).
     switching: HashMap<PaneId, Switch>,
+    /// Entornos de `entornos.toml` y su caducidad SSO (`envs::Envs`). Se leen al arrancar y los relee el hilo
+    /// `envs::watch` (`app_envs.rs`).
+    envs: Arc<Mutex<crate::envs::Envs>>,
+    /// Pide al hilo de los entornos que relea ya.
+    envs_tx: Option<std::sync::mpsc::Sender<()>>,
+    /// Aviso «se aplica a los paneles nuevos» al cambiar el entorno de una pestaña, y cuándo salió.
+    env_notice: Option<(String, Instant)>,
 }
 
 /// A qué pasa un panel con `Ctrl+Shift+J`.
@@ -527,6 +542,17 @@ pub fn run(mut config: Config, first_command: Vec<String>, db: PathBuf) -> Resul
         confirm_continue: None,
         continue_after: HashSet::new(),
         switching: HashMap::new(),
+        // Al arrancar se lee aquí, como `config.toml`: los paneles restaurados necesitan ya sus variables.
+        envs: {
+            let mut envs = crate::envs::Envs::default();
+            envs.apply(crate::envs::load(&crate::envs::path()));
+            if let Some(e) = &envs.error {
+                eprintln!("aviso: {e}");
+            }
+            Arc::new(Mutex::new(envs))
+        },
+        envs_tx: None,
+        env_notice: None,
     };
     if let Some((x, y)) = std::env::var("OXIDO_DEBUG_LINK").ok().as_deref().and_then(|v| v.split_once(','))
         && let (Ok(x), Ok(y)) = (x.parse(), y.parse())
@@ -612,16 +638,25 @@ impl App {
         self.panes.get(&self.tabs.get(self.active)?.focus)
     }
 
-    /// Lanza `argv` en `cwd` en un panel nuevo. El tamaño real se fija en el siguiente frame.
+    /// Lanza `argv` en `cwd` en un panel nuevo de la pestaña activa, con su entorno. El tamaño real se fija en el
+    /// siguiente frame.
     pub fn spawn_pane(&mut self, cwd: &Path, argv: &[String]) -> Option<PaneId> {
+        let env = self.tab_env(self.active);
+        self.spawn_pane_with(cwd, argv, env)
+    }
+
+    /// `spawn_pane` con el entorno `env`, que queda como etiqueta del panel.
+    fn spawn_pane_with(&mut self, cwd: &Path, argv: &[String], env: Option<crate::envs::Env>) -> Option<PaneId> {
         let id = self.next_id;
         self.next_id += 1;
         let proxy = Mutex::new(self.proxy.clone());
         let notify = move |e: PaneEvent| {
             let _ = proxy.lock().map(|p| p.send_event(UserEvent::Pane(e)));
         };
-        match Pane::spawn(id, cwd, argv, (80, 24), self.cell_px, self.config.scrollback, &self.config.theme, self.scope, notify) {
-            Ok(p) => {
+        let vars = env.as_ref().map(crate::envs::Env::process_vars).unwrap_or_default();
+        match Pane::spawn(id, cwd, argv, (80, 24), self.cell_px, self.config.scrollback, &self.config.theme, self.scope, &vars, notify) {
+            Ok(mut p) => {
+                p.env = env;
                 self.panes.insert(id, p);
                 Some(id)
             }
@@ -632,9 +667,17 @@ impl App {
         }
     }
 
+    /// Pestaña nueva, sin entorno: se elige en cada pestaña.
     pub fn open_tab(&mut self, cwd: &Path, argv: &[String]) -> Option<PaneId> {
-        let id = self.spawn_pane(cwd, argv)?;
-        self.tabs.push(Tab::new(id));
+        self.open_tab_with(cwd, argv, None)
+    }
+
+    /// Pestaña nueva con el entorno `env` (por nombre) para sus paneles.
+    fn open_tab_with(&mut self, cwd: &Path, argv: &[String], env: Option<String>) -> Option<PaneId> {
+        let id = self.spawn_pane_with(cwd, argv, self.env_named(env.as_deref()))?;
+        let mut tab = Tab::new(id);
+        tab.env = env;
+        self.tabs.push(tab);
         self.active = self.tabs.len() - 1;
         self.redraw();
         Some(id)
@@ -1611,7 +1654,8 @@ impl App {
         let pane = if console {
             self.launch(&cwd, &crate::chat_view::fork_console_argv(account, session, &new), true, Some(new))
         } else {
-            let id = self.new_chat_pane(&cwd, new, account, Agent::Claude, Some(session.to_string()));
+            let env = self.tab_env(self.active);
+            let id = self.new_chat_pane(&cwd, new, account, Agent::Claude, Some(session.to_string()), env);
             if let (Some(id), Some(tab)) = (id, self.tabs.get_mut(self.active)) {
                 tab.split(Dir::Vertical, id);
             }
@@ -1655,6 +1699,7 @@ impl App {
                     account_name: p.account.clone(),
                     chat: p.chat().is_some(),
                     module: p.module().and_then(|m| Some(m.path().file_stem()?.to_string_lossy().into_owned())),
+                    env: p.env.as_ref().map(|e| e.name.clone()),
                 })
             })
             .collect();
@@ -1727,14 +1772,16 @@ impl App {
     /// Lanza un panel guardado. Una sesión que puede seguir abierta en otra parte pregunta antes de reanudarse
     /// (`restore::confirm`). Si su directorio ya no existe, abre la shell con el aviso.
     fn restore_pane(&mut self, saved: Option<SavedPane>, now: SystemTime) -> Option<PaneId> {
-        let p = saved.unwrap_or_else(|| SavedPane { id: 0, cwd: home(), session: None, agent: Agent::Claude, account: None, account_name: None, chat: false, module: None });
+        let p = saved.unwrap_or_else(|| SavedPane { id: 0, cwd: home(), session: None, agent: Agent::Claude, account: None, account_name: None, chat: false, module: None, env: None });
         let (cwd, notice) = restore::pane_cwd(&p);
+        // Cada panel vuelve con el entorno con que arrancó (con su definición de ahora); si ya no está, sin entorno.
+        let env = self.env_named(p.env.as_deref());
         // Un módulo vuelve como módulo; si su fichero ya no existe, el panel enseña el error.
         if let Some(name) = &p.module {
-            return Some(self.new_module_pane(&crate::modules::dir().join(format!("{name}.toml")), &cwd));
+            return Some(self.new_module_pane(&crate::modules::dir().join(format!("{name}.toml")), &cwd, env));
         }
         if let Some(msg) = notice {
-            return self.spawn_pane(&cwd, &notice_argv(&msg));
+            return self.spawn_pane_with(&cwd, &notice_argv(&msg), env);
         }
         let confirm = p.session.as_deref().is_some_and(|s| {
             let last = SystemTime::UNIX_EPOCH + Duration::from_millis(self.live.since(s).unwrap_or(0));
@@ -1744,7 +1791,7 @@ impl App {
         // Codex sin sesión (no se llegó a escribir) vuelve como chat nuevo.
         if restore::reopens_chat(&p) {
             let codex = p.agent == Agent::Codex;
-            let id = self.new_chat_pane(&cwd, p.session.clone().unwrap_or_default(), p.account.filter(|_| !codex), p.agent, None)?;
+            let id = self.new_chat_pane(&cwd, p.session.clone().unwrap_or_default(), p.account.filter(|_| !codex), p.agent, None, env)?;
             if let Some(pane) = self.panes.get_mut(&id) {
                 pane.account = p.account_name.filter(|_| !codex);
                 let notice = if confirm {
@@ -1761,7 +1808,7 @@ impl App {
             }
             return Some(id);
         }
-        let id = self.spawn_pane(&cwd, &restore::pane_argv(&p, confirm))?;
+        let id = self.spawn_pane_with(&cwd, &restore::pane_argv(&p, confirm), env)?;
         if let Some(pane) = self.panes.get_mut(&id) {
             pane.session_cwd = p.session.is_some().then_some(cwd);
             // Con la pregunta en pantalla el panel aún no es de la sesión: si se elige la shell, no debe enlazarse.
@@ -1790,7 +1837,9 @@ impl App {
             eprintln!("aviso: sin id para la sesión nueva (/proc/sys/kernel/random/uuid)");
             return None;
         }
-        let id = self.new_chat_pane(cwd, session, account, agent, None)?;
+        // Dividiendo, el chat es un panel más de la pestaña activa y lleva su entorno; en una pestaña nueva, ninguno.
+        let env = if split { self.tab_env(self.active) } else { None };
+        let id = self.new_chat_pane(cwd, session, account, agent, None, env)?;
         match self.tabs.get_mut(self.active) {
             Some(tab) if split => tab.split(Dir::Vertical, id),
             _ => {
@@ -1805,11 +1854,13 @@ impl App {
 
     /// Crea el panel de chat de `session` en `cwd`, fuera de las pestañas: lo coloca quien lo llama. Una sesión vacía
     /// (Codex nuevo) no enlaza el panel hasta que el agente da su id. `fork`: sesión de la que bifurca (`Launch::fork`).
-    fn new_chat_pane(&mut self, cwd: &Path, session: String, account: Option<u32>, agent: Agent, fork: Option<String>) -> Option<PaneId> {
+    /// `env`: entorno del panel (variables de su agente y de sus `!comando`).
+    fn new_chat_pane(&mut self, cwd: &Path, session: String, account: Option<u32>, agent: Agent, fork: Option<String>, env: Option<crate::envs::Env>) -> Option<PaneId> {
         let id = self.next_id;
         self.next_id += 1;
-        let chat = self.chat_pane(id, cwd, &session, account, agent, fork);
+        let chat = self.chat_pane(id, cwd, &session, account, agent, fork, env.as_ref());
         let mut pane = Pane::from_chat(chat, cwd, 0);
+        pane.env = env;
         pane.session_id = Some(session).filter(|s| !s.is_empty());
         pane.session_cwd = Some(cwd.to_path_buf());
         pane.account_number = account;
@@ -1882,11 +1933,13 @@ impl App {
         let Some(pane) = self.panes.get(&id) else { return };
         let (Some(session), account) = (pane.session_id.clone(), pane.account_number) else { return };
         let cwd = pane.session_cwd.clone().unwrap_or_else(|| pane.cwd.clone());
+        // El mismo panel relanza con el entorno con que arrancó: su etiqueta sigue siendo verdad.
+        let env = pane.env.clone();
         self.sizes.remove(&id);
         let send = self.continue_after.remove(&id);
         match to {
             Switch::Chat(agent) => {
-                let mut chat = self.chat_pane(id, &cwd, &session, account, agent, None);
+                let mut chat = self.chat_pane(id, &cwd, &session, account, agent, None, env.as_ref());
                 // Codex trae la conversación al arrancar: el chat arranca ya, no al escribir.
                 let mut actions = chat.load();
                 if send {
@@ -1910,7 +1963,8 @@ impl App {
                 let notify = move |e: PaneEvent| {
                     let _ = proxy.lock().map(|p| p.send_event(UserEvent::Pane(e)));
                 };
-                match Pane::spawn(id, &cwd, &argv, (80, 24), self.cell_px, self.config.scrollback, &self.config.theme, self.scope, notify) {
+                let vars = env.as_ref().map(crate::envs::Env::process_vars).unwrap_or_default();
+                match Pane::spawn(id, &cwd, &argv, (80, 24), self.cell_px, self.config.scrollback, &self.config.theme, self.scope, &vars, notify) {
                     Ok(new) => {
                         if let Some(pane) = self.panes.get_mut(&id) {
                             (pane.child_pid, pane.label, pane.started) = (new.child_pid, new.label.clone(), new.started);
@@ -1926,14 +1980,16 @@ impl App {
 
     /// El chat de `session` con `agent` para el panel `id`; su agente arranca con el primer mensaje (o con
     /// `ChatPane::load`).
-    fn chat_pane(&self, id: PaneId, cwd: &Path, session: &str, account: Option<u32>, agent: Agent, fork: Option<String>) -> ChatPane {
+    #[allow(clippy::too_many_arguments)]
+    fn chat_pane(&self, id: PaneId, cwd: &Path, session: &str, account: Option<u32>, agent: Agent, fork: Option<String>, env: Option<&crate::envs::Env>) -> ChatPane {
         // Una bifurcación lleva el título de la original: su historial es ese.
         let title = self.sidebar.as_ref().and_then(|sb| sb.title_of(fork.as_deref().unwrap_or(session))).unwrap_or("Chat nuevo").to_string();
         let program = match agent {
             Agent::Claude => std::env::var("OXIDO_CLAUDE").unwrap_or_else(|_| "claude".into()),
             Agent::Codex => crate::acp::program(),
         };
-        let launch = Launch { program, account, scope: self.scope, cwd: cwd.to_path_buf(), agent, fork };
+        let env = env.map(crate::envs::Env::process_vars).unwrap_or_default();
+        let launch = Launch { program, account, scope: self.scope, cwd: cwd.to_path_buf(), agent, fork, env };
         let proxy = Mutex::new(self.proxy.clone());
         ChatPane::new(session.to_string(), title, launch, move || {
             let _ = proxy.lock().map(|p| p.send_event(UserEvent::Chat(id)));
@@ -2255,6 +2311,7 @@ impl App {
         let mut new_tab = false;
         let mut drag = self.tab_drag;
         let mut moved = None;
+        let mut env_choice = None;
         let mut rects = Vec::with_capacity(self.tabs.len());
         ui.horizontal_centered(|ui| {
             if classic || pixel {
@@ -2289,6 +2346,16 @@ impl App {
             }
             for (i, tab) in self.tabs.iter().enumerate() {
                 let dot_id = egui::IdSalt::new("punto");
+                // Tras el título, el entorno con el que arrancó cada panel de la pestaña («PROD»), con el estilo de la skin.
+                let tags = self.tab_tags(tab);
+                let expired = self.tags_expired(ui.ctx(), &tags);
+                let atoms = |text: egui::RichText| {
+                    let mut a = egui::Atoms::new((egui::Atom::custom(dot_id, egui::vec2(S2, S2)), text));
+                    if !tags.is_empty() {
+                        a.push_right(crate::skins::env_job(chrome, &tags, expired, SMALL));
+                    }
+                    a
+                };
                 let (r, fg) = if pixel {
                     let (bg, border, fg) = if i == self.active {
                         (color(chrome.focus_bg), pix::USER_BORDER, color(chrome.fg))
@@ -2296,7 +2363,7 @@ impl App {
                         (pix::TOOL_BG, pix::TOOL_BORDER, color(chrome.weak))
                     };
                     let text = egui::RichText::new(cut(&self.tab_title(tab), 28)).monospace().size(TEXT).color(fg);
-                    let button = egui::Button::new((egui::Atom::custom(dot_id, egui::vec2(S2, S2)), text)).sense(egui::Sense::click_and_drag());
+                    let button = egui::Button::new(atoms(text)).sense(egui::Sense::click_and_drag());
                     (button.fill(bg).stroke(Stroke::new(PIXEL_BORDER, border)).corner_radius(0.0).atom_ui(ui), fg)
                 } else {
                     // Texto monoespaciado sin marco; la activa, en vídeo inverso.
@@ -2310,7 +2377,7 @@ impl App {
                     let label = tmux_label(i, &self.tab_title(tab), active);
                     let label = if retro { label.to_uppercase() } else { label };
                     let text = egui::RichText::new(label).monospace().size(TEXT).color(fg);
-                    let button = egui::Button::new((egui::Atom::custom(dot_id, egui::vec2(S2, S2)), text)).sense(egui::Sense::click_and_drag());
+                    let button = egui::Button::new(atoms(text)).sense(egui::Sense::click_and_drag());
                     // En «Clásico», la pestaña inactiva lleva el relleno de `skins::visuals` bajo el ratón.
                     let button = if htop && !active { button } else { button.fill(bg) };
                     let button = button.stroke(Stroke::NONE).corner_radius(0.0);
@@ -2341,6 +2408,15 @@ impl App {
                     }
                 }
                 let r = r.response;
+                // Clic derecho: el entorno de los paneles nuevos de la pestaña (`app_envs.rs`).
+                if r.secondary_clicked() {
+                    self.nudge_envs();
+                }
+                r.context_menu(|ui| {
+                    if let Some(c) = self.tab_env_menu(ui, i, chrome) {
+                        env_choice = Some(c);
+                    }
+                });
                 rects.push(r.rect);
                 if r.clicked() {
                     select = Some(i);
@@ -2361,7 +2437,8 @@ impl App {
                                 ui.label(format!("{}: {}", p.label, crate::resources::format(u)));
                             }
                         }
-                        ui.label("Clic central: cerrar");
+                        self.tags_tooltip(ui, &tags);
+                        ui.label("Clic central: cerrar · clic derecho: entorno");
                     });
                 }
             }
@@ -2411,6 +2488,9 @@ impl App {
             let cwd = self.focused_cwd();
             self.open_tab(&cwd, &[]);
         }
+        if let Some(c) = env_choice {
+            self.run_env_choice(c);
+        }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui) {
@@ -2432,8 +2512,11 @@ impl App {
             let t = Instant::now();
             // La cuenta de cada panel, para la fila de una sesión parada por el límite o por `/login`.
             let accounts = self.panes.values().filter_map(|p| Some((p.session_id.clone()?, p.account_number?))).collect();
+            // El entorno con que arrancó el panel de cada sesión, para la etiqueta de su fila.
+            let envs = self.panes.values().filter_map(|p| Some((p.session_id.clone()?, p.env.as_ref()?.tag()))).collect();
             if let Some(sb) = self.sidebar.as_mut() {
                 sb.set_pane_accounts(accounts);
+                sb.set_pane_envs(envs);
                 egui::Panel::left("sesiones")
                     .resizable(true)
                     .default_size(*SIDEBAR_START_W)
@@ -2503,6 +2586,7 @@ impl App {
         }
         self.search_bar(ui.ctx());
         self.palette_bar(ui.ctx());
+        self.env_notice_bar(ui.ctx());
         self.quick_copy_bar(ui.ctx());
         self.confirm_switch_modal(ui.ctx());
         self.confirm_continue_modal(ui.ctx());
@@ -2599,6 +2683,7 @@ impl App {
         } else {
             self.palette_open = Some((String::new(), 0));
             self.load_modules();
+            self.nudge_envs();
         }
     }
 
@@ -2617,7 +2702,8 @@ impl App {
     /// Abre el módulo de `path` dividiendo en vertical el panel con foco, como `split`.
     fn open_module(&mut self, path: &Path) {
         let cwd = self.focused_cwd();
-        let id = self.new_module_pane(path, &cwd);
+        let env = self.tab_env(self.active);
+        let id = self.new_module_pane(path, &cwd, env);
         if let Some(tab) = self.tabs.get_mut(self.active) {
             tab.split(Dir::Vertical, id);
         }
@@ -2625,14 +2711,18 @@ impl App {
     }
 
     /// Crea el panel del módulo de `path`, fuera de las pestañas: lo coloca quien lo llama.
-    fn new_module_pane(&mut self, path: &Path, cwd: &Path) -> PaneId {
+    /// `env`: entorno del panel; lo llevan su `leer` y sus botones.
+    fn new_module_pane(&mut self, path: &Path, cwd: &Path, env: Option<crate::envs::Env>) -> PaneId {
         let id = self.next_id;
         self.next_id += 1;
         let proxy = Arc::new(Mutex::new(self.proxy.clone()));
-        let module = crate::module_view::ModulePane::new(path.to_path_buf(), move || {
+        let vars = env.as_ref().map(crate::envs::Env::process_vars).unwrap_or_default();
+        let module = crate::module_view::ModulePane::with_env(path.to_path_buf(), vars, move || {
             let _ = proxy.lock().map(|p| p.send_event(UserEvent::Module(id)));
         });
-        self.panes.insert(id, Pane::from_module(module, cwd));
+        let mut pane = Pane::from_module(module, cwd);
+        pane.env = env;
+        self.panes.insert(id, pane);
         id
     }
 
@@ -2643,6 +2733,7 @@ impl App {
         }
         // «Bifurcar» solo sale con una sesión de Claude en el panel con foco.
         let fork = self.focused_claude_session().is_some();
+        let (envs, active, tab_env) = (self.envs().clone(), self.active, self.tabs.get(self.active).and_then(|t| t.env.clone()));
         let Some((query, sel)) = self.palette_open.as_mut() else { return };
         let id = palette_id();
         // Las flechas y Enter se consumen antes del campo: así no mueven su cursor.
@@ -2650,12 +2741,13 @@ impl App {
             let none = egui::Modifiers::NONE;
             (i.consume_key(none, egui::Key::ArrowDown), i.consume_key(none, egui::Key::ArrowUp), i.consume_key(none, egui::Key::Enter))
         });
-        // Acciones y después módulos: etiqueta, atajo y lo que se ejecuta.
+        // Acciones, módulos y entornos: etiqueta, atajo y lo que se ejecuta.
         let modules = self.modules.lock().unwrap_or_else(|e| e.into_inner());
+        let env_entries = |q: &str| app_envs::env_palette(&envs, active, tab_env.as_deref(), q).into_iter().map(|(l, c, e)| (l, c, PaletteChoice::Env(e)));
         let list = |q: &str| -> Vec<(String, String, PaletteChoice)> {
             let acts = actions::filter(q).into_iter().filter(|e| e.action != Action::Fork || fork).map(|e| (e.label.to_string(), e.chords.first().map(actions::chord_text).unwrap_or_default(), PaletteChoice::Action(e.action)));
             let mods = crate::modules::filter(&modules, q).into_iter().map(|(n, p)| (format!("Módulo: {n}"), String::new(), PaletteChoice::Module(p.clone())));
-            acts.chain(mods).collect()
+            acts.chain(mods).chain(env_entries(q)).collect()
         };
         let mut entries = list(query);
         if down {
@@ -3101,6 +3193,7 @@ impl App {
         match self.palette_run.take() {
             Some(PaletteChoice::Action(a)) => self.run_action(a),
             Some(PaletteChoice::Module(path)) => self.open_module(&path),
+            Some(PaletteChoice::Env(c)) => self.run_env_choice(c),
             None => return,
         }
         self.redraw();
@@ -3575,6 +3668,7 @@ impl ApplicationHandler<UserEvent> for App {
         self.hook_socket = self.listen_hooks();
         self.spawn_tail_reader();
         self.load_modules();
+        self.spawn_env_watch();
         let proxy = Mutex::new(self.proxy.clone());
         self.sidebar = Some(Sidebar::new(self.db.clone(), move || {
             let _ = proxy.lock().map(|p| p.send_event(UserEvent::Sessions));
@@ -3586,7 +3680,9 @@ impl ApplicationHandler<UserEvent> for App {
             std::env::vars_os().map(|(k, _)| k.to_string_lossy().into_owned()),
         ) && self.hook_socket; // sin el socket hay otro Óxido abierto: sus sesiones y su estado guardado son suyos
         let argv = std::mem::take(&mut self.first_command);
-        if !(restore_on && self.restore_saved()) && self.open_tab(&cwd, &argv).is_none() {
+        // Depuración: `OXIDO_ENTORNO_PRUEBA=<nombre>` abre la primera pestaña con ese entorno (capturas).
+        let first_env = std::env::var("OXIDO_ENTORNO_PRUEBA").ok();
+        if !(restore_on && self.restore_saved()) && self.open_tab_with(&cwd, &argv, first_env).is_none() {
             el.exit();
             return;
         }
@@ -3712,7 +3808,7 @@ impl ApplicationHandler<UserEvent> for App {
             }
             UserEvent::Hook(e) => return self.on_hook(*e),
             UserEvent::Switch(id) => return self.finish_switch(id),
-            UserEvent::QuickCopy | UserEvent::Stats => return self.redraw(),
+            UserEvent::QuickCopy | UserEvent::Stats | UserEvent::Envs => return self.redraw(),
             UserEvent::Module(id) => {
                 // La pestaña lleva el `nombre` del módulo, que se conoce al leer su fichero.
                 if let Some(p) = self.panes.get_mut(&id)
@@ -3782,7 +3878,11 @@ impl ApplicationHandler<UserEvent> for App {
             }
             // Tras `Ctrl+Shift+J` el terminal anterior también avisa al salir: el panel sigue, ahora con otro cuerpo.
             PaneEvent::Exit(id) if self.panes.get(&id).is_some_and(|p| p.term().is_none()) => {}
-            PaneEvent::Exit(id) => self.close_pane(id, el),
+            PaneEvent::Exit(id) => {
+                // Un `aws sso login` que acaba cambia la caducidad SSO: que el hilo la relea ya.
+                self.nudge_envs();
+                self.close_pane(id, el)
+            }
             PaneEvent::ClipboardStore(id, text) => {
                 if input::accept_osc52(id, self.focused_id(), self.focused, text.len()) {
                     self.copy(text, false);
