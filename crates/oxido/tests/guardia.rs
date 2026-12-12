@@ -64,8 +64,13 @@ fn guardia_pregunta_solo_si_una_regla_casa() {
     silent(&run(&dir, &hook("aws ecs update-service --cluster c"), Some("dev"))); // otro entorno
     silent(&run(&dir, &hook("aws ecs update-service --cluster c"), None)); // sin entorno
     silent(&run(&dir, &hook("aws ecs describe-services --cluster c | jq ."), Some("prod"))); // solo lee
-    silent(&run(&dir, "no es json", Some("prod")));
-    silent(&run(&dir, "", Some("prod")));
+    // Con reglas que valen en este entorno, una entrada que no se lee pregunta (falla cerrado); sin ellas, nada.
+    for bad in ["no es json", ""] {
+        let out = run(&dir, bad, Some("prod"));
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(v["hookSpecificOutput"]["permissionDecisionReason"], "Guardia: no se pudo comprobar la orden");
+        silent(&run(&dir, bad, Some("dev")));
+    }
     std::fs::write(&rules, "[[regla]\nnombre = ").unwrap();
     silent(&run(&dir, &hook("aws ecs update-service"), Some("prod"))); // fichero roto
     let _ = std::fs::remove_dir_all(&dir);
