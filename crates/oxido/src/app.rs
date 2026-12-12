@@ -1034,9 +1034,18 @@ impl App {
         }
         let copied = chosen.is_some();
         if let Some(value) = chosen {
-            // Solo al portapapeles normal: la selección primaria la pega cualquier clic central. Con `ctx` y no con
-            // `App::copy`: durante el frame `self.gfx` no está (lo tiene `frame`) y `copy` no haría nada.
-            ctx.copy_text(value);
+            // Solo al portapapeles normal: la selección primaria la pega cualquier clic central. En un hilo: en
+            // Wayland, copiar habla con el compositor.
+            let (ui_ctx, proxy) = (ctx.clone(), self.proxy.clone());
+            std::thread::spawn(move || {
+                if let Err(e) = crate::quick_copy::copy_secret(&value) {
+                    // Sin la marca, Klipper lo guardaría, pero el valor se copia igual. Con `ctx` y no con `App::copy`:
+                    // fuera del frame `copy` no tiene `self.gfx`.
+                    eprintln!("aviso: «Copiar rápido» copia sin la marca para Klipper: {e}");
+                    ui_ctx.copy_text(value);
+                    let _ = proxy.send_event(UserEvent::QuickCopy);
+                }
+            });
             self.quick_copied = Some(Instant::now());
             ctx.request_repaint_after(COPIED_FOR);
         }

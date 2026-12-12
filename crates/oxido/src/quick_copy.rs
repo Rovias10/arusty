@@ -106,6 +106,13 @@ pub fn add(path: &Path, item: &Item) -> Result<(), String> {
     std::fs::OpenOptions::new().append(true).open(path).and_then(|mut f| f.write_all(extra.as_bytes())).map_err(fail)
 }
 
+/// Copia `value` al portapapeles normal con la marca `x-kde-passwordManagerHint: secret` (`exclude_from_history` de
+/// `arboard`): Klipper y otros historiales no lo guardan. El proceso sirve el valor hasta que otro copia algo. Hace E/S.
+pub fn copy_secret(value: &str) -> Result<(), arboard::Error> {
+    use arboard::SetExtLinux;
+    arboard::Clipboard::new()?.set().exclude_from_history().text(value)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -119,6 +126,23 @@ mod tests {
         let e = parse("[[copiar]]\nnombre = \"a\"\nvalr = \"s3cr3t\"").unwrap_err();
         assert!(e.starts_with("línea 3:") && e.contains("valr"), "{e}");
         assert!(!e.contains("s3cr3t"), "el error no enseña el valor: {e}");
+    }
+
+    /// Copia de verdad al portapapeles de la sesión (lo deja como estaba): `cargo test -p oxido
+    /// quick_copy::tests::copia_marcada_para_klipper -- --ignored`. Necesita `wl-paste`.
+    #[test]
+    #[ignore]
+    fn copia_marcada_para_klipper() {
+        let paste = |args: &[&str]| std::process::Command::new("wl-paste").args(args).output().unwrap().stdout;
+        let before = paste(&["--no-newline"]);
+        copy_secret("valor-de-prueba").unwrap();
+        let types = String::from_utf8(paste(&["--list-types"])).unwrap();
+        let text = String::from_utf8(paste(&["--no-newline"])).unwrap();
+        // `wl-copy` se queda sirviendo el valor: sin `null`, heredaría la salida del test y la dejaría abierta.
+        let null = std::process::Stdio::null;
+        let _ = std::process::Command::new("wl-copy").arg("--").arg(String::from_utf8_lossy(&before).as_ref()).stdout(null()).stderr(null()).status();
+        assert!(types.contains("x-kde-passwordManagerHint"), "{types}");
+        assert_eq!(text, "valor-de-prueba");
     }
 
     #[test]
