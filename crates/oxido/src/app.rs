@@ -100,11 +100,10 @@ fn load_quick_copy(items: Arc<Mutex<Option<crate::quick_copy::Loaded>>>, proxy: 
     });
 }
 
-/// Lo pulsado en la lista de «Copiar rápido» en un frame: el valor elegido, «Editar copiar.toml» y el formulario.
+/// Lo pulsado en la lista de «Copiar rápido» en un frame: el valor elegido y el formulario de «+ Nuevo».
 #[derive(Default)]
 struct QuickCopyClicks {
     chosen: Option<String>,
-    edit: bool,
     save: bool,
     cancel: bool,
 }
@@ -130,7 +129,7 @@ fn quick_copy_ui(
     let red = crate::viewer::rgb(look.error);
     let mut body = |ui: &mut egui::Ui| {
         // Ancho fijo: las filas ocupan `available_width`, y sin tope la lista crecía hasta el borde.
-        // En «Píxel» un poco más ancho: su letra es más ancha y «EDITAR COPIAR.TOML» y «+ NUEVO» no cabían en una línea.
+        // En «Píxel» un poco más ancho: su letra es más ancha.
         ui.set_width(if pixel { QUICK_COPY_PIXEL_W } else { QUICK_COPY_W });
         match items {
             None => {
@@ -160,13 +159,11 @@ fn quick_copy_ui(
         }
         ui.separator();
         let Some((name, value)) = form else {
-            ui.horizontal_wrapped(|ui| {
-                out.edit = button(ui, look, &label("Editar copiar.toml"), true).clicked();
-                if button(ui, look, &label("+ Nuevo"), true).clicked() {
-                    *form = Some(Default::default());
-                    ui.memory_mut(|m| m.request_focus(name_id));
-                }
-            });
+            // Las entradas se añaden aquí; `copiar.toml` se puede seguir editando a mano.
+            if button(ui, look, &label("+ Nuevo"), true).clicked() {
+                *form = Some(Default::default());
+                ui.memory_mut(|m| m.request_focus(name_id));
+            }
             return;
         };
         let enter = |ui: &egui::Ui, r: &egui::Response| r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -1026,7 +1023,7 @@ impl App {
             .constrain(true)
             .show(ctx, |ui| quick_copy_ui(ui, skin, &items, error, saving == Saving::Busy, &mut qc.form))
             .inner;
-        let QuickCopyClicks { chosen, edit, save, cancel } = clicks;
+        let QuickCopyClicks { chosen, save, cancel } = clicks;
         if save && let Some((name, value)) = &qc.form {
             // Una copia del valor pasa al hilo y se suelta al escribir; no sale en ningún registro. El formulario
             // conserva lo escrito hasta que el hilo escribe bien: si falla, no hay que volver a teclearlo.
@@ -1043,16 +1040,6 @@ impl App {
             });
         } else if cancel {
             qc.form = None;
-        }
-        if edit {
-            let editor = self.config.editor.clone();
-            std::thread::spawn(move || {
-                let path = crate::quick_copy::path();
-                match crate::quick_copy::create(&path) {
-                    Ok(()) => links::open(links::Target::File { path, line: None, col: None }, editor),
-                    Err(e) => eprintln!("aviso: no se pudo crear {}: {e}", path.display()),
-                }
-            });
         }
         let copied = chosen.is_some();
         if let Some(value) = chosen {
@@ -1071,7 +1058,7 @@ impl App {
             self.quick_copied = Some(Instant::now());
             ctx.request_repaint_after(COPIED_FOR);
         }
-        if copied || edit || outside {
+        if copied || outside {
             self.quick_copy = None;
         }
     }
@@ -3547,9 +3534,9 @@ const TAB_BAR_H: f32 = 30.0;
 const SEARCH_W: f32 = 220.0;
 
 /// Ancho de la lista de «Copiar rápido».
-const QUICK_COPY_W: f32 = S2 * 40.0;
+const QUICK_COPY_W: f32 = S2 * 28.0;
 /// Ancho de la lista en «Píxel».
-const QUICK_COPY_PIXEL_W: f32 = S2 * 46.0;
+const QUICK_COPY_PIXEL_W: f32 = S2 * 32.0;
 
 /// Ancho inicial de la barra lateral, en puntos. Depuración: `OXIDO_BARRA=<puntos>` lo fija. Se lee una vez.
 static SIDEBAR_START_W: std::sync::LazyLock<f32> =
