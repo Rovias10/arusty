@@ -719,9 +719,23 @@ pub struct AcpChat {
 impl AcpChat {
     /// Arranca `program argv` en `cwd` y saluda: `initialize` y después `session/load` de `session` (si el agente sabe
     /// cargar sesiones) o `session/new`. `Event::Init` llega con la sesión abierta; un mensaje enviado antes espera.
+    #[cfg(test)]
     pub fn spawn(program: &str, argv: &[String], cwd: &Path, session: Option<&str>, wake: impl Fn() + Send + 'static) -> io::Result<AcpChat> {
+        AcpChat::spawn_with(program, argv, &[], cwd, session, wake)
+    }
+
+    /// Como `spawn`, con `vars` (el entorno del panel) en el entorno del proceso, nunca en el argv.
+    pub fn spawn_with(
+        program: &str,
+        argv: &[String],
+        vars: &[(String, String)],
+        cwd: &Path,
+        session: Option<&str>,
+        wake: impl Fn() + Send + 'static,
+    ) -> io::Result<AcpChat> {
         let mut child = Command::new(program)
             .args(argv)
+            .envs(vars.iter().map(|(k, v)| (k, v)))
             .current_dir(cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

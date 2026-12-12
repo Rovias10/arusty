@@ -659,7 +659,7 @@ fn notify(title: &str, body: &str) {
     if cfg!(test) {
         return;
     }
-    let _ = std::process::Command::new("notify-send").args(["-a", "Óxido", "-i", "oxido", title, body]).spawn().map(|mut c| c.wait());
+    let _ = std::process::Command::new("notify-send").args(["-a", "Óxido", "-i", "oxido", "--", title, body]).spawn().map(|mut c| c.wait());
 }
 
 /// El bucle del hilo: relee el `.toml` si cambia, ejecuta `leer` y espera `cada`.

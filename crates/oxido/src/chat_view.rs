@@ -140,7 +140,6 @@ pub fn launch_argv(l: &Launch, session: &str, fresh: bool, effort: Option<&str>)
         argv[0] = l.program.clone();
     }
     let (program, args) = argv.split_first().map(|(p, a)| (p.clone(), a.to_vec())).unwrap_or_default();
-    let (program, args) = crate::envs::wrap(program, args, &l.env);
     if l.scope { resources::scoped(&program, &args) } else { (program, args) }
 }
 
@@ -898,11 +897,10 @@ impl ChatPane {
             }
             let session = Some(self.state.session.as_str()).filter(|s| !s.is_empty());
             let real = self.launch.program.clone();
-            let (program, argv) = crate::envs::wrap(real.clone(), vec![], &self.launch.env);
-            let (program, argv) = if self.launch.scope { resources::scoped(&program, &argv) } else { (program, argv) };
+            let (program, argv) = if self.launch.scope { resources::scoped(&real, &[]) } else { (real.clone(), vec![]) };
             // Con el scope, el programa es `systemd-run`: un agente que no está se ve aquí y no al salir.
             let spawned = if on_path(&real) {
-                AcpChat::spawn(&program, &argv, &self.launch.cwd, session, move || w()).map(Engine::Acp)
+                AcpChat::spawn_with(&program, &argv, &self.launch.env, &self.launch.cwd, session, move || w()).map(Engine::Acp)
             } else {
                 Err(std::io::Error::new(std::io::ErrorKind::NotFound, format!("No se encuentra «{real}». Para instalar codex-acp: {}", acp::INSTALL)))
             };
@@ -915,7 +913,7 @@ impl ChatPane {
             };
             let (program, argv) = launch_argv(&self.launch, &self.state.session, self.fresh, self.effort_set.as_deref());
             self.effort_due = false;
-            let spawned = Chat::spawn(&program, &argv, &self.launch.cwd, reader, move || w()).map(Engine::Claude);
+            let spawned = Chat::spawn_with(&program, &argv, &self.launch.env, &self.launch.cwd, reader, move || w()).map(Engine::Claude);
             (program, spawned)
         };
         match spawned {
@@ -2570,11 +2568,12 @@ mod tests {
         let (p, a) = launch_argv(&launch(None, true), "s1", false, None);
         assert_eq!(p, "systemd-run");
         assert!(a.iter().any(|x| x == "claude-falso"));
-        // Con entorno, `env` delante del agente y dentro del scope.
-        let l = Launch { env: vec![("OXIDO_ENTORNO".into(), "prod".into())], ..launch(Some(2), true) };
+        // Con entorno, las variables NO van en el argv (cualquiera lo lee en `/proc/<pid>/cmdline` y `systemd-run`
+        // lo deja en el journal): `Chat::spawn_with` las pone en el entorno del proceso.
+        let l = Launch { env: vec![("OXIDO_ENTORNO".into(), "prod".into()), ("TOKEN".into(), "s3cr3t".into())], ..launch(Some(2), true) };
         let (p, a) = launch_argv(&l, "s1", false, None);
         assert_eq!(p, "systemd-run");
-        assert!(a.windows(3).any(|w| w == ["env", "OXIDO_ENTORNO=prod", "cswap"]), "{a:?}");
+        assert!(!a.iter().any(|x| x.contains("s3cr3t") || x.contains("OXIDO_ENTORNO") || x == "env"), "{a:?}");
     }
 
     #[test]

@@ -3429,7 +3429,7 @@ impl App {
                 if token {
                     args.push("--activation-token-fd=2");
                 }
-                std::process::Command::new("notify-send").args(args).args([&title, &body]).output()
+                std::process::Command::new("notify-send").args(args).arg("--").args([&title, &body]).output()
             };
             let Ok(mut o) = run(true) else { return };
             if crate::live::token_fd_unknown(o.status.success(), &String::from_utf8_lossy(&o.stderr)) {
@@ -3454,7 +3454,7 @@ impl App {
         let cmd = || self.panes.get(&id).and_then(Pane::term).and_then(|t| crate::marks::last_command(&t.term.lock()));
         let Some(text) = crate::marks::long_notice(f, min, cmd) else { return };
         std::thread::spawn(move || {
-            let _ = std::process::Command::new("notify-send").args(["-a", "Óxido", "-i", "oxido", &text]).output();
+            let _ = std::process::Command::new("notify-send").args(["-a", "Óxido", "-i", "oxido", "--", &text]).output();
         });
     }
 

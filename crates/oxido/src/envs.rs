@@ -125,17 +125,6 @@ pub fn aws_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".aws"))
 }
 
-/// `program args…` con `vars` delante, por `env`: así lo lanza cualquier `Command` sin tocar su firma. Sin variables,
-/// igual que estaba. `env` hace `exec`: el PID es el del programa.
-pub fn wrap(program: String, args: Vec<String>, vars: &[(String, String)]) -> (String, Vec<String>) {
-    if vars.is_empty() {
-        return (program, args);
-    }
-    let mut out: Vec<String> = vars.iter().map(|(k, v)| format!("{k}={v}")).collect();
-    out.push(program);
-    out.extend(args);
-    ("env".into(), out)
-}
 
 /// Lo que se sabe de los entornos: la última lista buena del fichero, su error si ahora no se lee y la caducidad SSO
 /// de cada perfil (solo los que se pudieron determinar con seguridad).
@@ -416,17 +405,9 @@ AWS_PROFILE = "staging"
     }
 
     #[test]
-    fn envuelve_con_env() {
-        let vars = vec![("A".to_string(), "1 2".to_string())];
-        assert_eq!(wrap("claude".into(), vec!["-p".into()], &vars), ("env".into(), vec!["A=1 2".into(), "claude".into(), "-p".into()]));
-        assert_eq!(wrap("claude".into(), vec![], &[]), ("claude".into(), vec![]));
-    }
-
-    #[test]
     fn el_proceso_recibe_las_variables() {
         let env = &parse(EJEMPLO).unwrap()[0];
-        let (program, args) = wrap("sh".into(), vec!["-c".into(), "echo $OXIDO_ENTORNO $AWS_PROFILE".into()], &env.process_vars());
-        let out = std::process::Command::new(program).args(args).output().unwrap();
+        let out = std::process::Command::new("sh").args(["-c", "echo $OXIDO_ENTORNO $AWS_PROFILE"]).envs(env.process_vars()).output().unwrap();
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "prod prod");
     }
 

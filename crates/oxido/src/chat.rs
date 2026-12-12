@@ -303,9 +303,24 @@ pub struct Chat {
 impl Chat {
     /// Arranca `program` con `argv` (que ya llevan `args`: `claude …` o `cswap run N -- …`) en `cwd`. `reader` es el
     /// que leyó el historial (`load_history`), o uno nuevo.
+    #[cfg(test)]
     pub fn spawn(program: &str, argv: &[String], cwd: &Path, reader: Reader, wake: impl Fn() + Send + 'static) -> io::Result<Chat> {
+        Chat::spawn_with(program, argv, &[], cwd, reader, wake)
+    }
+
+    /// Como `spawn`, con `vars` (el entorno del panel) en el entorno del proceso: nunca en el argv, donde cualquiera
+    /// las leería en `/proc/<pid>/cmdline` y `systemd-run` las dejaría en el journal.
+    pub fn spawn_with(
+        program: &str,
+        argv: &[String],
+        vars: &[(String, String)],
+        cwd: &Path,
+        reader: Reader,
+        wake: impl Fn() + Send + 'static,
+    ) -> io::Result<Chat> {
         let mut child = Command::new(program)
             .args(argv)
+            .envs(vars.iter().map(|(k, v)| (k, v)))
             .current_dir(cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
