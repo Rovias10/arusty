@@ -337,10 +337,12 @@ struct LocalModal {
 
 /// Menú sobre el cuadro de escribir: la palabra que lo abrió (`@` o `/`, su tramo en bytes), lo que se puede elegir y
 /// la fila elegida.
-/// Elegir `item` en el menú `/` deja `input`: si es una orden de consola y no hay nada más escrito, se envía ya (el
-/// panel cambia a la consola) en vez de pedir otro Enter.
-fn console_pick(input: &str, item: &str) -> bool {
-    input.trim() == format!("/{item}") && chat_state::slash(input) == Some(chat_state::Slash::Console)
+/// Elegir `item` en el menú `/` deja `input`: si es una orden de consola (el panel cambia a la consola) o de ventana
+/// (`/usage`, `/config`, `/mcp`) y no hay nada más escrito, se envía ya en vez de pedir otro Enter. Con Codex (`acp`)
+/// todas van al agente y nunca se envían solas.
+fn console_pick(acp: bool, input: &str, item: &str) -> bool {
+    !acp && input.trim() == format!("/{item}")
+        && matches!(chat_state::slash(input), Some(chat_state::Slash::Console | chat_state::Slash::Modal(_)))
 }
 
 /// Tiempo máximo de `claude mcp list` (ventana `/mcp`): comprueba cada servidor y uno colgado lo dejaría esperando.
@@ -1125,7 +1127,7 @@ impl ChatPane {
     }
 
     /// Sustituye la palabra `range` del cuadro por lo elegido en el menú y deja el cursor detrás. Devuelve `true` si
-    /// hay que enviar ya: una orden de consola sola en el cuadro no tiene nada más que escribir (`console_pick`).
+    /// hay que enviar ya: una orden de consola o de ventana sola en el cuadro no tiene nada más que escribir (`console_pick`).
     fn choose(&mut self, ui: &egui::Ui, id: egui::Id, range: std::ops::Range<usize>, item: &str) -> bool {
         let Some(p) = &self.popup else { return false };
         let text = if p.kind == '@' { attach::mention(item) } else { format!("/{item}") } + " ";
@@ -1135,7 +1137,7 @@ impl ChatPane {
         st.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(end))));
         st.store(ui.ctx(), id);
         self.popup = None;
-        !self.state.acp && console_pick(&self.input, item)
+        console_pick(self.state.acp, &self.input, item)
     }
 
     /// Calcula el menú del frame según la palabra bajo el cursor (`attach::word_at`) y lo pinta sobre el cuadro.
@@ -2416,10 +2418,15 @@ mod tests {
 
     #[test]
     fn elegir_una_orden_de_consola_la_envia_ya() {
-        assert!(console_pick("/hooks ", "hooks"));
-        assert!(!console_pick("/compact ", "compact"), "va a Claude: se puede añadir texto");
-        assert!(!console_pick("/hooks algo más", "hooks"));
-        assert!(!console_pick("@src/hooks ", "src/hooks"), "el menú @ no envía");
+        assert!(console_pick(false, "/hooks ", "hooks"));
+        assert!(!console_pick(false, "/compact ", "compact"), "va a Claude: se puede añadir texto");
+        assert!(!console_pick(false, "/hooks algo más", "hooks"));
+        assert!(!console_pick(false, "@src/hooks ", "src/hooks"), "el menú @ no envía");
+        for o in ["usage", "config", "settings", "mcp"] {
+            assert!(console_pick(false, &format!("/{o} "), o), "/{o} abre su ventana sin otro Enter");
+            assert!(!console_pick(true, &format!("/{o} "), o), "con Codex, /{o} va al agente: se puede añadir texto");
+        }
+        assert!(!console_pick(true, "/hooks ", "hooks"), "Codex no tiene órdenes de consola");
     }
 
     #[test]
