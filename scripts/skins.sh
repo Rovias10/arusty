@@ -3,8 +3,9 @@
 # (scripts/probar.sh), con el tema que haya en su base de datos. Sirve para comparar antes y después de un cambio.
 # No escribe en ~/.claude, ~/.codex ni ~/.local/share/oxido: Óxido usa los XDG_* de probar.sh y el chat el fixture
 # de CLAUDE_CONFIG_DIR. Pero la barra lateral de la instancia aislada sí lista las sesiones reales de ~/.claude.
-# El chat habla con scripts/claude-falso.sh.
-# Uso: [ETIQUETA=x] [MS=6000] [ENVIAR=texto] [MODULO=ruta.toml] scripts/skins.sh [skin…]   (sin argumentos: las de `skins::ALL`)
+# El chat habla con scripts/claude-falso.sh; con AGENTE=codex, es un chat de Codex que habla con scripts/acp-falso.py
+# (carga la sesión acp-falso-1: un historial corto con una herramienta). ENVIAR=permiso abre su tarjeta de permiso.
+# Uso: [ETIQUETA=x] [MS=6000] [ENVIAR=texto] [MODULO=ruta.toml] [AGENTE=codex] scripts/skins.sh [skin…]   (sin argumentos: las de `skins::ALL`)
 # Deja las capturas en /tmp/claude-1000/skins/<AAAA-MM-DD-HHMMSS>[-ETIQUETA]/<skin>.png.
 # ENVIAR (por defecto «hola») se envía al chat al abrirlo; ENVIAR= no envía nada y deja solo el historial.
 # MODULO abre ese módulo (OXIDO_MODULO) en vez del chat.
@@ -48,6 +49,7 @@ iso() { date -u -d "$1 minutes ago" +%FT%TZ; }
 
 ENVIAR=${ENVIAR-hola}
 ABRIR=(OXIDO_CHAT=g-corre)
+[ "${AGENTE:-}" = codex ] && ABRIR=(OXIDO_CHAT_CODEX=acp-falso-1 "OXIDO_CODEX_ACP=$ROOT/scripts/acp-falso.py")
 [ -n "$ENVIAR" ] && ABRIR+=("OXIDO_CHAT_ENVIAR=$ENVIAR")
 [ -n "${MODULO:-}" ] && ABRIR=("OXIDO_MODULO=$MODULO")
 FALTAN=0
