@@ -85,6 +85,10 @@ pub enum Answer {
     /// `permissions`: las `suggestions` aceptadas, para no volver a preguntar.
     Allow { input: Value, permissions: Option<Value> },
     Deny { message: String },
+    /// Agentes ACP: la opción del permiso con ese `optionId` (`acp::options`). Claude no la usa: se contesta como
+    /// `Deny`.
+    #[allow(dead_code)] // Hasta que la tarjeta de permiso enseñe las opciones del agente.
+    Select(String),
 }
 
 #[derive(Debug, PartialEq)]
@@ -221,6 +225,7 @@ pub fn answer_line(id: &str, answer: &Answer) -> String {
             json!({"behavior": "allow", "updatedInput": input, "updatedPermissions": p})
         }
         Answer::Deny { message } => json!({"behavior": "deny", "message": message}),
+        Answer::Select(_) => json!({"behavior": "deny", "message": "Respuesta no admitida"}),
     };
     json!({"type": "control_response", "response": {"subtype": "success", "request_id": id, "response": response}})
         .to_string()
@@ -249,7 +254,7 @@ fn write_line(stdin: &Stdin, line: &str) -> io::Result<()> {
 }
 
 /// Lee `stderr` hasta el final y devuelve sus últimos `STDERR_TAIL` bytes, sin guardar el resto.
-fn stderr_tail(mut stderr: impl Read) -> String {
+pub(crate) fn stderr_tail(mut stderr: impl Read) -> String {
     let (mut tail, mut chunk) = (Vec::new(), [0u8; 8192]);
     while let Ok(n @ 1..) = stderr.read(&mut chunk) {
         tail.extend_from_slice(&chunk[..n]);
@@ -262,9 +267,9 @@ fn stderr_tail(mut stderr: impl Read) -> String {
 }
 
 /// Espera máxima a que `claude` salga solo al soltar `Chat`; después se mata.
-const EXIT_GRACE: Duration = Duration::from_secs(5);
+pub(crate) const EXIT_GRACE: Duration = Duration::from_secs(5);
 /// Espera máxima al final de stderr tras cerrarse stdout: un nieto puede heredarlo y no cerrarlo nunca.
-const STDERR_WAIT: Duration = Duration::from_secs(1);
+pub(crate) const STDERR_WAIT: Duration = Duration::from_secs(1);
 
 /// Un proceso `claude` en modo `stream-json`. Los `Event` llegan por `rx`; tras cada uno se llama a `wake`.
 /// Al soltarlo, se corta el turno y se cierra la entrada: Claude sale solo (~1 s).
@@ -369,27 +374,33 @@ impl Chat {
     }
 
     fn shutdown(&mut self) -> mpsc::Receiver<()> {
-        let (tx, rx) = mpsc::channel();
         // Sin `interrupt`, Claude acaba el turno entero antes de salir (20 s en una prueba).
         let _ = self.interrupt();
         self.stdin.lock().unwrap_or_else(|e| e.into_inner()).take();
-        let Some(mut child) = self.child.take() else {
-            let _ = tx.send(());
-            return rx;
-        };
-        std::thread::spawn(move || {
-            let deadline = Instant::now() + EXIT_GRACE;
-            while Instant::now() < deadline && matches!(child.try_wait(), Ok(None)) {
-                std::thread::sleep(Duration::from_millis(100));
-            }
-            if matches!(child.try_wait(), Ok(None)) {
-                let _ = child.kill();
-            }
-            let _ = child.wait();
-            let _ = tx.send(());
-        });
-        rx
+        shutdown_child(self.child.take())
     }
+}
+
+/// Espera en un hilo a que `child` salga solo y lo mata si tarda más de `EXIT_GRACE`. Avisa por el canal al acabar
+/// (al momento si no hay proceso).
+pub(crate) fn shutdown_child(child: Option<Child>) -> mpsc::Receiver<()> {
+    let (tx, rx) = mpsc::channel();
+    let Some(mut child) = child else {
+        let _ = tx.send(());
+        return rx;
+    };
+    std::thread::spawn(move || {
+        let deadline = Instant::now() + EXIT_GRACE;
+        while Instant::now() < deadline && matches!(child.try_wait(), Ok(None)) {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        if matches!(child.try_wait(), Ok(None)) {
+            let _ = child.kill();
+        }
+        let _ = child.wait();
+        let _ = tx.send(());
+    });
+    rx
 }
 
 impl Drop for Chat {

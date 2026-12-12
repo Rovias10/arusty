@@ -1,4 +1,7 @@
 mod agent_map;
+// El chat aún no lo usa: lo conecta la integración de Codex en el chat.
+#[allow(dead_code)]
+mod acp;
 mod accounts;
 mod activate;
 mod actions;

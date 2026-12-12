@@ -152,7 +152,7 @@ pub fn close_turn(items: &mut [Item]) -> bool {
 }
 
 /// Recorta a `max` caracteres y añade la marca si cortó algo.
-fn clip(s: &str, max: usize) -> String {
+pub(crate) fn clip(s: &str, max: usize) -> String {
     match s.char_indices().nth(max) {
         Some((i, _)) => format!("{}{CUT_MARK}", &s[..i]),
         None => s.to_string(),
