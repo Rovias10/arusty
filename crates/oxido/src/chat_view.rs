@@ -139,7 +139,7 @@ fn next_choice(choices: &[acp::Choice], current: &str) -> Option<String> {
 }
 
 /// `program` se puede ejecutar: una ruta a un fichero o un nombre que está en el `PATH`.
-fn on_path(program: &str) -> bool {
+pub(crate) fn on_path(program: &str) -> bool {
     if program.contains('/') {
         return std::path::Path::new(program).is_file();
     }

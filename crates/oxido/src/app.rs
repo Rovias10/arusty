@@ -1457,7 +1457,9 @@ impl App {
             return;
         }
         // Las sesiones se abren en chat: las de Claude con su cuenta, las de Codex por ACP (cargan su conversación).
-        if s.cwd.is_dir() {
+        // Sin `codex-acp` instalado, las de Codex siguen abriéndose en la consola, como antes del chat de Codex.
+        let chat = s.agent == Agent::Claude || crate::chat_view::on_path(&crate::acp::program());
+        if s.cwd.is_dir() && chat {
             let account = account.filter(|_| s.agent == Agent::Claude);
             if let Some(id) = self.open_chat(&s.cwd, Some(s.id.clone()), account, split, s.agent) {
                 let actions = self.panes.get_mut(&id).and_then(Pane::chat_mut).map(ChatPane::load).unwrap_or_default();
