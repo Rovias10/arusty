@@ -58,6 +58,7 @@ nombre = "Contenedores"            # title of the pane and of the palette entry;
 cada = 5                           # seconds between reads; minimum 1; default 10
 leer = ["~/bin/estado-contenedores"]
 carpeta = "~"                      # working folder of every command; default ~
+avisar = true                      # notifies when a block turns `error` and when it is back to `ok`; "aviso" also warns
 
 [[boton]]
 etiqueta = "Reiniciar"
@@ -102,6 +103,11 @@ and an optional `estado` (`ok`, `aviso` or `error`):
 
 If `leer` fails, takes more than 30 s or prints something else, the pane keeps the last good blocks dimmed and
 shows the error on top. `scripts/modulo-falso.sh` prints this format with changing numbers.
+
+With `avisar = true` (or `"error"`), Óxido sends a desktop notification when a block changes to `error`, and another
+one when it leaves it. With `avisar = "aviso"`, `aviso` notifies too. It only notifies on a change, never on every
+read, and never on the first read. Blocks are matched by `titulo` (by position if they have none).
+`scripts/modulo-falso.sh alerta` switches «En marcha» between `ok` and `error` every 10 s to try it.
 
 ## Español
 
@@ -159,6 +165,7 @@ nombre = "Contenedores"            # título del panel y de la entrada de la pal
 cada = 5                           # segundos entre lecturas; mínimo 1; por defecto 10
 leer = ["~/bin/estado-contenedores"]
 carpeta = "~"                      # carpeta de trabajo de todos los comandos; por defecto ~
+avisar = true                      # notifica cuando un bloque pasa a `error` y cuando vuelve a `ok`; "aviso" también avisa
 
 [[boton]]
 etiqueta = "Reiniciar"
@@ -203,6 +210,11 @@ defecto = "100"
 
 Si `leer` falla, tarda más de 30 s o escribe otra cosa, el panel conserva los últimos bloques buenos atenuados y
 enseña el error arriba. `scripts/modulo-falso.sh` escribe este formato con números que cambian.
+
+Con `avisar = true` (o `"error"`), Óxido manda una notificación cuando un bloque pasa a `error` y otra cuando sale
+de él. Con `avisar = "aviso"`, el `aviso` también avisa. Solo avisa al cambiar de estado, nunca en cada lectura ni
+en la primera. Los bloques se reconocen por su `titulo` (por su posición si no lo tienen).
+`scripts/modulo-falso.sh alerta` cambia «En marcha» entre `ok` y `error` cada 10 s para probarlo.
 
 ## Desarrollo / Development
 

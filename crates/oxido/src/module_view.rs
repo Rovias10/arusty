@@ -642,6 +642,16 @@ fn stem(path: &Path) -> String {
     path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
+/// Notificación de un aviso del módulo (`modules::alerts`). `notify-send` sin `-A` sale enseguida; en los tests no
+/// se lanza.
+// ponytail: con el mismo módulo abierto en dos paneles, cada hilo avisa por su cuenta (dos notificaciones iguales).
+fn notify(title: &str, body: &str) {
+    if cfg!(test) {
+        return;
+    }
+    let _ = std::process::Command::new("notify-send").args(["-a", "Óxido", "-i", "oxido", title, body]).spawn().map(|mut c| c.wait());
+}
+
 /// El bucle del hilo: relee el `.toml` si cambia, ejecuta `leer` y espera `cada`.
 fn run(path: &Path, shared: &Mutex<Shared>, stop: &AtomicBool, now: &AtomicBool, wake: impl Fn()) {
     let home = std::env::var_os("HOME").map_or_else(|| PathBuf::from("/"), PathBuf::from);
@@ -686,8 +696,12 @@ fn run(path: &Path, shared: &Mutex<Shared>, stop: &AtomicBool, now: &AtomicBool,
             }
             let mut s = lock();
             let before = (s.blocks.clone(), s.error.clone(), s.read_at.is_some());
+            let mut alerts = Vec::new();
             match result {
-                Ok(blocks) => (s.blocks, s.error) = (blocks, None),
+                Ok(blocks) => {
+                    alerts = crate::modules::alerts(&m.name, m.alert, &s.blocks, &blocks);
+                    (s.blocks, s.error) = (blocks, None);
+                }
                 Err(e) => s.error = Some(e),
             }
             (s.read_at, s.reading) = (Some(Instant::now()), false);
@@ -696,6 +710,9 @@ fn run(path: &Path, shared: &Mutex<Shared>, stop: &AtomicBool, now: &AtomicBool,
             drop(s);
             if changed {
                 wake();
+            }
+            for (title, body) in alerts {
+                notify(&title, &body);
             }
         } else {
             lock().reading = false;

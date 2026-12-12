@@ -14,6 +14,17 @@ pub struct Module {
     pub read: Option<Vec<String>>,
     pub dir: PathBuf,
     pub buttons: Vec<Button>,
+    pub alert: Alert,
+}
+
+/// Qué estados de bloque avisan con una notificación (clave `avisar`): `true` o `"error"`, solo el error;
+/// `"aviso"`, también el aviso. Por defecto, ninguno.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Alert {
+    #[default]
+    Off,
+    Error,
+    Warn,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -46,6 +57,7 @@ struct RawModule {
     cada: Option<i64>,
     leer: Option<Vec<String>>,
     carpeta: Option<String>,
+    avisar: Option<toml::Value>,
     #[serde(default)]
     boton: Vec<RawButton>,
 }
@@ -122,11 +134,18 @@ pub fn parse(text: &str, stem: &str, home: &Path) -> Result<Module, String> {
     if read.is_none() && buttons.is_empty() {
         return Err("falta `leer` o algún `[[boton]]`".into());
     }
+    let alert = match raw.avisar {
+        None | Some(toml::Value::Boolean(false)) => Alert::Off,
+        Some(toml::Value::Boolean(true)) => Alert::Error,
+        Some(toml::Value::String(s)) if s == "error" => Alert::Error,
+        Some(toml::Value::String(s)) if s == "aviso" => Alert::Warn,
+        Some(v) => return Err(format!("`avisar` vale true, false, \"error\" o \"aviso\", no {v}")),
+    };
     let dir = match raw.carpeta.as_deref() {
         None | Some("~") => home.to_path_buf(),
         Some(c) => PathBuf::from(expand(c, home)),
     };
-    Ok(Module { name: raw.nombre.unwrap_or_else(|| stem.to_string()), every: Duration::from_secs(every), read, dir, buttons })
+    Ok(Module { name: raw.nombre.unwrap_or_else(|| stem.to_string()), every: Duration::from_secs(every), read, dir, buttons, alert })
 }
 
 /// Carpeta de módulos: `$XDG_CONFIG_HOME/oxido/modulos` (por defecto `~/.config/oxido/modulos`).
@@ -243,6 +262,61 @@ pub fn parse_output(stdout: &str) -> Result<Vec<Block>, String> {
     let v: serde_json::Value = serde_json::from_str(stdout).map_err(|e| format!("la salida no es JSON: {e}"))?;
     let list = v.get("bloques").and_then(|b| b.as_array()).ok_or("la salida no trae la lista `bloques`")?;
     Ok(list.iter().map(block).collect())
+}
+
+/// Nombre y estado de cada bloque con estado: su `titulo` o, sin él, «bloque N» (su posición, desde 1).
+fn states(blocks: &[Block]) -> Vec<(String, State)> {
+    blocks
+        .iter()
+        .enumerate()
+        .filter_map(|(i, b)| match b {
+            Block::Figure { title, state, .. }
+            | Block::Bar { title, state, .. }
+            | Block::Parts { title, state, .. }
+            | Block::Table { title, state, .. } => {
+                Some((if title.is_empty() { format!("bloque {}", i + 1) } else { title.clone() }, *state))
+            }
+            Block::Unknown(_) => None,
+        })
+        .collect()
+}
+
+fn state_label(s: State) -> &'static str {
+    match s {
+        State::Normal => "sin estado",
+        State::Ok => "ok",
+        State::Warn => "aviso",
+        State::Error => "error",
+    }
+}
+
+/// Notificaciones (título y cuerpo) entre dos lecturas de `leer`: una por bloque que entra en un estado que avisa
+/// (o pasa de aviso a error) y otra por bloque que sale de él. Los bloques se emparejan por nombre (`states`); uno
+/// que no estaba antes no avisa, así que la primera lectura (`before` vacío) nunca avisa.
+pub fn alerts(module: &str, alert: Alert, before: &[Block], after: &[Block]) -> Vec<(String, String)> {
+    let alarming = |s: State| match s {
+        State::Error => alert != Alert::Off,
+        State::Warn => alert == Alert::Warn,
+        _ => false,
+    };
+    let old = states(before);
+    let mut out = Vec::new();
+    for (name, now) in states(after) {
+        let Some(&(_, was)) = old.iter().find(|(n, _)| *n == name) else { continue };
+        let body = if was == now {
+            continue;
+        } else if alarming(now) {
+            format!("Pasa a {}", state_label(now))
+        } else if alarming(was) && now == State::Ok {
+            "Vuelve a ok".to_string()
+        } else if alarming(was) {
+            format!("Ya no está en {}: ahora {}", state_label(was), state_label(now))
+        } else {
+            continue;
+        };
+        out.push((format!("{module}: {name}"), body));
+    }
+    out
 }
 
 /// Índices de bloque por fila: `Figure` y `Bar` seguidos comparten fila hasta `per_row`; el resto va solo.
@@ -412,6 +486,47 @@ defecto = "100"
                 .is_empty(),
             "lista sin opciones"
         );
+    }
+
+    #[test]
+    fn clave_avisar() {
+        let alerta = |t: &str| parse(&format!("leer = [\"x\"]\n{t}"), "m", Path::new("/h")).map(|m| m.alert);
+        assert_eq!(alerta(""), Ok(Alert::Off));
+        assert_eq!(alerta("avisar = false"), Ok(Alert::Off));
+        assert_eq!(alerta("avisar = true"), Ok(Alert::Error));
+        assert_eq!(alerta("avisar = \"error\""), Ok(Alert::Error));
+        assert_eq!(alerta("avisar = \"aviso\""), Ok(Alert::Warn));
+        assert!(alerta("avisar = \"siempre\"").unwrap_err().contains("avisar"));
+        assert!(alerta("avisar = 1").is_err());
+    }
+
+    fn cifra(title: &str, state: State) -> Block {
+        Block::Figure { title: title.into(), value: "1".into(), state }
+    }
+
+    #[test]
+    fn alertas_solo_al_cambiar_de_estado() {
+        let ok = [cifra("Disco", State::Ok)];
+        let error = [cifra("Disco", State::Error)];
+        let aviso = [cifra("Disco", State::Warn)];
+        let avisos = |a: Alert, antes: &[Block], ahora: &[Block]| alerts("Máquina", a, antes, ahora);
+        assert_eq!(avisos(Alert::Error, &ok, &error), [("Máquina: Disco".to_string(), "Pasa a error".to_string())]);
+        assert!(avisos(Alert::Error, &error, &error).is_empty(), "sigue en error: no se repite");
+        assert_eq!(avisos(Alert::Error, &error, &ok)[0].1, "Vuelve a ok");
+        assert!(avisos(Alert::Off, &ok, &error).is_empty(), "sin `avisar`, nada");
+        assert!(avisos(Alert::Error, &ok, &aviso).is_empty(), "el aviso solo avisa con avisar = \"aviso\"");
+        assert_eq!(avisos(Alert::Warn, &ok, &aviso)[0].1, "Pasa a aviso");
+        assert_eq!(avisos(Alert::Warn, &aviso, &error)[0].1, "Pasa a error");
+        assert_eq!(avisos(Alert::Error, &error, &aviso)[0].1, "Ya no está en error: ahora aviso");
+        assert!(avisos(Alert::Error, &[], &error).is_empty(), "la primera lectura no avisa");
+        assert!(avisos(Alert::Error, &ok, &[cifra("Otro", State::Error)]).is_empty(), "un bloque nuevo no avisa");
+    }
+
+    #[test]
+    fn alertas_de_bloques_sin_titulo_van_por_posicion() {
+        let antes = [Block::Unknown("x".into()), cifra("", State::Ok)];
+        let ahora = [Block::Unknown("x".into()), cifra("", State::Error)];
+        assert_eq!(alerts("M", Alert::Error, &antes, &ahora)[0].0, "M: bloque 2");
     }
 
     #[test]
