@@ -2304,7 +2304,7 @@ pub fn status_line(status: &Status) -> (String, Tone) {
     }
 }
 
-/// Contexto desde el que la fila enseña «ctx N · ≈X $/petición» en el color de espera.
+/// Contexto desde el que la fila enseña «ctx N» en el color de espera.
 pub const CONTEXT_WARN: u64 = 200_000;
 /// Contexto desde el que la fila avisa de que la caché caduca pronto: por debajo, reescribirla cuesta poco.
 pub const COLD_CONTEXT: u64 = 100_000;
@@ -2314,7 +2314,7 @@ pub const COLD_WARN: Duration = Duration::from_secs(10 * 60);
 /// Textos de coste de una sesión. Se calculan una vez por lista de sesiones (`cost_text`), no en cada frame.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CostText {
-    /// «ctx 310k · ≈0,06 $/petición»; solo con `CONTEXT_WARN` o más.
+    /// «ctx 310k»; solo con `CONTEXT_WARN` o más.
     pub ctx: Option<String>,
     /// «≈2,15 $»: reescribir el contexto si la caché caduca; solo con `COLD_CONTEXT` o más.
     pub rewrite: Option<String>,
@@ -2322,11 +2322,10 @@ pub struct CostText {
 
 /// Con un modelo sin precio (`savings::price` da `None`), ningún coste.
 pub fn cost_text(c: &CacheInfo) -> CostText {
-    use crate::savings::{approx, price, read_cost, rewrite_cost};
+    use crate::savings::{approx, price, rewrite_cost};
     let p = price(&c.model);
     CostText {
-        ctx: p.filter(|_| c.context >= CONTEXT_WARN)
-            .map(|p| format!("ctx {} · {}/petición", tokens(c.context), approx(read_cost(c.context, p)))),
+        ctx: (c.context >= CONTEXT_WARN).then(|| format!("ctx {}", tokens(c.context))),
         rewrite: p.filter(|_| c.context >= COLD_CONTEXT).map(|p| approx(rewrite_cost(c.context, c.ttl, p))),
     }
 }
@@ -2716,8 +2715,8 @@ mod tests {
         };
         let big = cost_text(&info(269_000, "claude-opus-5-5"));
         assert_eq!(big.rewrite.as_deref(), Some("≈2,15 $"));
-        assert_eq!(cost_text(&info(300_000, "modelo-inventado")), CostText { ctx: None, rewrite: None });
-        assert_eq!(big.ctx.as_deref(), Some("ctx 269k · ≈0,05 $/petición"));
+        assert_eq!(cost_text(&info(300_000, "modelo-inventado")), CostText { ctx: Some("ctx 300k".into()), rewrite: None });
+        assert_eq!(big.ctx.as_deref(), Some("ctx 269k"));
         let mid = cost_text(&info(150_000, "claude-opus-5-5"));
         assert_eq!((mid.ctx, mid.rewrite.as_deref()), (None, Some("≈1,20 $")));
         assert_eq!(cost_text(&info(50_000, "claude-opus-5-5")), CostText { ctx: None, rewrite: None });

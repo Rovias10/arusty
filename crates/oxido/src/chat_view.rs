@@ -145,7 +145,7 @@ pub const SUBAGENTS: [(&str, Option<&str>); 3] = [("heredan", None), ("Sonnet", 
 /// Ayuda de la pastilla «Subagentes»: sin `CLAUDE_CODE_SUBAGENT_MODEL_FORCE`, la variable no anula el `model` del
 /// frontmatter de un subagente.
 const SUBAGENTS_TIP: &str = "Modelo de los subagentes (CLAUDE_CODE_SUBAGENT_MODEL), al arrancar claude. Cambia los que no fijan `model` en su definición (general-purpose, Explore); los que lo fijan no cambian.";
-/// Contexto a partir del cual la pastilla de contexto pasa al color de aviso y enseña el coste por petición.
+/// Contexto a partir del cual la pastilla de contexto pasa al color de aviso.
 pub const CONTEXT_WARN: u64 = 200_000;
 
 /// Cuánto cuesta `f` con el precio de `model` (`savings::price`); `None` si el modelo no tiene precio: no se enseña coste.
@@ -153,17 +153,10 @@ fn cost(model: &str, f: impl Fn(&stats::Price) -> f64) -> Option<f64> {
     crate::savings::price(model).map(f)
 }
 
-/// Texto de la pastilla de contexto y si avisa: `ctx 310k` y, desde `CONTEXT_WARN`, `ctx 310k · ≈0,06 $/petición`
-/// (leer ese contexto de caché una vez, `savings::read_cost`). El aviso sale aunque el modelo no tenga precio.
-pub fn context_label(model: &str, tokens: u64) -> (String, bool) {
-    let k = format!("ctx {}k", tokens / 1000);
-    if tokens < CONTEXT_WARN {
-        return (k, false);
-    }
-    match cost(model, |p| crate::savings::read_cost(tokens, p)) {
-        Some(c) => (format!("{k} · {}/petición", crate::savings::approx(c)), true),
-        None => (k, true),
-    }
+/// Texto de la pastilla de contexto (`ctx 310k`) y si avisa: desde `CONTEXT_WARN`, en el color de aviso. Sin precio:
+/// el usuario lo quitó el 2026-12-12.
+pub fn context_label(tokens: u64) -> (String, bool) {
+    (format!("ctx {}k", tokens / 1000), tokens >= CONTEXT_WARN)
 }
 
 /// Texto de la tarjeta de sesión fría: lo que cuesta reanudar (reescribir el contexto con TTL de 1 h) y compactar
@@ -2096,7 +2089,7 @@ impl ChatPane {
             if !self.acp() {
                 if let Some(c) = info.context {
                     sep(ui);
-                    let (text, high) = context_label(&self.cost_model(info), c);
+                    let (text, high) = context_label(c);
                     ui.label(RichText::new(text).size(SMALL).color(if high { pal.wait } else { pal.weak }));
                 }
                 sep(ui);
@@ -2228,9 +2221,9 @@ impl ChatPane {
         }
         if claude {
             let meter = info.context.map_or("--".to_string(), |c| ctx_meter(context_pct(c), 5));
-            // Desde `CONTEXT_WARN`, la barra pasa a ámbar y lleva el coste por petición.
-            let (meter, color) = match info.context.map(|c| context_label(&self.cost_model(info), c)) {
-                Some((label, true)) => (format!("{meter}{}", label.split_once(" · ").map_or(String::new(), |(_, cost)| format!(" · {cost}"))), rgb(look.accent)),
+            // Desde `CONTEXT_WARN`, la barra pasa a ámbar.
+            let (meter, color) = match info.context.map(context_label) {
+                Some((_, true)) => (meter, rgb(look.accent)),
                 _ => (meter, dim),
             };
             ui.add(Label::new(item(format!("CTX {meter}"), color)).selectable(false));
@@ -2380,8 +2373,8 @@ impl ChatPane {
         }
         if !self.acp() {
             if let Some(c) = info.context {
-                // Desde `CONTEXT_WARN`, borde de aviso y coste por petición.
-                let (text, high) = context_label(&self.cost_model(info), c);
+                // Desde `CONTEXT_WARN`, borde de aviso.
+                let (text, high) = context_label(c);
                 let border = if high { pal.wait } else { pix::TOOL_BORDER };
                 pixel_pill(ui, &text.to_uppercase(), border, pal.weak, pix::TOOL_BG);
             }
@@ -2990,10 +2983,9 @@ mod tests {
     }
 
     #[test]
-    fn el_contexto_alto_avisa_con_el_coste_por_peticion() {
-        assert_eq!(context_label("claude-opus-5-5", 150_000), ("ctx 150k".to_string(), false));
-        assert_eq!(context_label("claude-opus-5-5", 310_000), ("ctx 310k · ≈0,06 $/petición".to_string(), true));
-        assert_eq!(context_label("desconocido", 310_000), ("ctx 310k".to_string(), true));
+    fn el_contexto_alto_avisa_sin_precio() {
+        assert_eq!(context_label(150_000), ("ctx 150k".to_string(), false));
+        assert_eq!(context_label(310_000), ("ctx 310k".to_string(), true));
         assert!(cold_text("claude-opus-5-5", 269_000).contains("Reanudar reescribe 269k tokens: ≈2,15 $"));
     }
 
@@ -3018,7 +3010,7 @@ mod tests {
             let wants: &[&str] = if skin == crate::skins::Skin::Pixel {
                 &["la caché ha caducado", "≈2,15 $", "compactar pierde detalle"]
             } else {
-                &["compactar la conversación", "sesión fría", "sesión nueva con relevo", "≈2,15 $", "≈0,06 $/petición", "autocompactar sin límite", "subagentes heredan"]
+                &["compactar la conversación", "sesión fría", "sesión nueva con relevo", "≈2,15 $", "autocompactar sin límite", "subagentes heredan"]
             };
             for want in wants {
                 assert!(text.contains(want), "{skin:?}: falta «{want}» en {text}");
