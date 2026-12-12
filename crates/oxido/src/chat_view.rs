@@ -126,25 +126,22 @@ impl Engine {
     }
 }
 
-/// Opciones de ahorro del arranque de `claude`, elegidas en las pastillas «Autocompactar» y «Subagentes». Se aplican
-/// al siguiente arranque del proceso. Por defecto, ninguna: Claude Code decide.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+/// Opción de ahorro del arranque de `claude`, elegida en la pastilla «Autocompactar». Se aplica al siguiente
+/// arranque del proceso. Por defecto, 1 millón de tokens (decisión del usuario del 2026-12-12).
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Savings {
-    /// Valor de `--autocompact` (`claude --help`: «auto, or at least 100k tokens»); `None`: sin el flag.
-    pub autocompact: Option<&'static str>,
-    /// Modelo de los subagentes (`CLAUDE_CODE_SUBAGENT_MODEL`); `None`: heredan el del chat.
-    pub subagents: Option<&'static str>,
+    /// Valor de `--autocompact` (`claude --help`: «auto, or at least 100k tokens»).
+    pub autocompact: &'static str,
 }
 
-/// Variable con que Claude Code fija el modelo de todos los subagentes.
-pub const SUBAGENT_VAR: &str = "CLAUDE_CODE_SUBAGENT_MODEL";
-/// Opciones de la pastilla «Autocompactar»: rótulo y valor de `--autocompact`.
-pub const AUTOCOMPACT: [(&str, Option<&str>); 3] = [("sin límite", None), ("400k", Some("400k")), ("200k", Some("200k"))];
-/// Opciones de la pastilla «Subagentes»: rótulo y valor de `SUBAGENT_VAR`.
-pub const SUBAGENTS: [(&str, Option<&str>); 3] = [("heredan", None), ("Sonnet", Some("sonnet")), ("Haiku", Some("haiku"))];
-/// Ayuda de la pastilla «Subagentes»: sin `CLAUDE_CODE_SUBAGENT_MODEL_FORCE`, la variable no anula el `model` del
-/// frontmatter de un subagente.
-const SUBAGENTS_TIP: &str = "Modelo de los subagentes (CLAUDE_CODE_SUBAGENT_MODEL), al arrancar claude. Cambia los que no fijan `model` en su definición (general-purpose, Explore); los que lo fijan no cambian.";
+impl Default for Savings {
+    fn default() -> Savings {
+        Savings { autocompact: AUTOCOMPACT[0].1 }
+    }
+}
+
+/// Opciones de la pastilla «Autocompactar»: rótulo y valor de `--autocompact`; la primera es la de por defecto.
+pub const AUTOCOMPACT: [(&str, &str); 3] = [("1M", "1000000"), ("400k", "400000"), ("200k", "200000")];
 /// Contexto a partir del cual la pastilla de contexto pasa al color de aviso.
 pub const CONTEXT_WARN: u64 = 200_000;
 
@@ -171,11 +168,9 @@ pub fn cold_text(model: &str, tokens: u64) -> String {
     }
 }
 
-/// Rótulos de los valores actuales de «Autocompactar» y «Subagentes».
-fn savings_labels(s: &Savings) -> (&'static str, &'static str) {
-    let auto = AUTOCOMPACT.iter().find(|o| o.1 == s.autocompact).map_or("?", |o| o.0);
-    let subs = SUBAGENTS.iter().find(|o| o.1 == s.subagents).map_or("?", |o| o.0);
-    (auto, subs)
+/// Rótulo del valor actual de «Autocompactar».
+fn autocompact_label(s: &Savings) -> &'static str {
+    AUTOCOMPACT.iter().find(|o| o.1 == s.autocompact).map_or("?", |o| o.0)
 }
 
 /// Programa y argumentos de un arranque. `fresh`: sesión nueva (`chat::new_args`); con `Launch::fork`, la bifurcación
@@ -189,16 +184,10 @@ pub fn launch_argv(l: &Launch, session: &str, fresh: bool, effort: Option<&str>,
     if let Some(e) = effort {
         args.extend(["--effort".to_string(), e.to_string()]);
     }
-    if let Some(n) = savings.autocompact {
-        args.extend(["--autocompact".to_string(), n.to_string()]);
-    }
+    args.extend(["--autocompact".to_string(), savings.autocompact.to_string()]);
     let mut argv = accounts::claude_argv(l.account, &args.iter().map(String::as_str).collect::<Vec<_>>());
     if l.account.is_none() {
         argv[0] = l.program.clone();
-    }
-    // `env` hace `exec`: el PID del hijo sigue siendo el de `claude` (o `cswap`), como sin la variable.
-    if let Some(m) = savings.subagents {
-        argv.splice(0..0, ["env".to_string(), format!("{SUBAGENT_VAR}={m}")]);
     }
     let (program, args) = argv.split_first().map(|(p, a)| (p.clone(), a.to_vec())).unwrap_or_default();
     if l.scope { resources::scoped(&program, &args) } else { (program, args) }
@@ -2106,14 +2095,14 @@ impl ChatPane {
         }
     }
 
-    /// «Compactar…», «Autocompactar» y «Subagentes» de «Clásico», «Terminal» y «Retro». `item` da el rótulo en el estilo
-    /// de la skin. Las dos últimas valen para el siguiente arranque de `claude` y enseñan siempre su valor.
+    /// «Compactar…» y «Autocompactar» de «Clásico», «Terminal» y «Retro». `item` da el rótulo en el estilo
+    /// de la skin. «Autocompactar» vale para el siguiente arranque de `claude` y enseña siempre su valor.
     fn savings_pills(&mut self, ui: &mut egui::Ui, dim: egui::Color32, item: impl Fn(String, egui::Color32) -> RichText) {
         let r = ui.add(Label::new(item("compactar…".into(), dim)).sense(egui::Sense::click()).selectable(false));
         if r.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Compactar con instrucciones (/compact)").clicked() {
             self.open_compact();
         }
-        let (auto, subs) = savings_labels(&self.savings);
+        let auto = autocompact_label(&self.savings);
         let mut pick = None;
         ui.menu_button(item(format!("autocompactar {auto}"), dim), |ui| {
             for (label, v) in AUTOCOMPACT {
@@ -2128,20 +2117,6 @@ impl ChatPane {
         if let Some(v) = pick {
             self.savings.autocompact = v;
         }
-        let mut pick = None;
-        ui.menu_button(item(format!("subagentes {subs}"), dim), |ui| {
-            for (label, v) in SUBAGENTS {
-                if ui.selectable_label(self.savings.subagents == v, label).clicked() {
-                    pick = Some(v);
-                    ui.close();
-                }
-            }
-        })
-        .response
-        .on_hover_text(SUBAGENTS_TIP);
-        if let Some(v) = pick {
-            self.savings.subagents = v;
-        }
     }
 
     /// Las mismas pastillas en «Píxel», en su letra y con su menú.
@@ -2151,15 +2126,11 @@ impl ChatPane {
         if pill(ui, "COMPACTAR…").on_hover_text("Compactar con instrucciones (/compact)").clicked() {
             self.open_compact();
         }
-        let (auto, subs) = savings_labels(&self.savings);
+        let auto = autocompact_label(&self.savings);
         let r = pill(ui, &format!("AUTO {}", auto.to_uppercase())).on_hover_text("--autocompact: se aplica al arrancar claude");
         let current = self.savings;
         if let Some(Some(v)) = pixel_popup(&r, |ui| AUTOCOMPACT.iter().find(|(label, v)| ui.selectable_label(current.autocompact == *v, label.to_uppercase()).clicked()).map(|o| o.1)) {
             self.savings.autocompact = v;
-        }
-        let r = pill(ui, &format!("SUB {}", subs.to_uppercase())).on_hover_text(SUBAGENTS_TIP);
-        if let Some(Some(v)) = pixel_popup(&r, |ui| SUBAGENTS.iter().find(|(label, v)| ui.selectable_label(current.subagents == *v, label.to_uppercase()).clicked()).map(|o| o.1)) {
-            self.savings.subagents = v;
         }
     }
 
@@ -2949,7 +2920,7 @@ mod tests {
         assert!(a.windows(2).any(|w| w == ["--session-id", "s1"]));
         let (p, a) = launch_argv(&launch(None, false), "s1", false, None, &Savings::default());
         assert_eq!(p, "claude-falso");
-        assert!(a.ends_with(&["--resume".to_string(), "s1".to_string()]));
+        assert!(a.windows(2).any(|w| w == ["--resume", "s1"]));
         let (p, a) = launch_argv(&launch(Some(2), false), "s1", false, None, &Savings::default());
         assert_eq!(p, "cswap");
         assert_eq!(&a[..3], ["run", "2", "--"]);
@@ -2966,20 +2937,12 @@ mod tests {
 
     #[test]
     fn el_arranque_lleva_las_opciones_de_ahorro() {
-        let savings = Savings { autocompact: Some("200k"), subagents: Some("sonnet") };
-        let (p, a) = launch_argv(&launch(None, false), "s1", false, None, &savings);
-        assert_eq!(p, "env");
-        assert_eq!(&a[..2], ["CLAUDE_CODE_SUBAGENT_MODEL=sonnet", "claude-falso"]);
-        assert!(a.windows(2).any(|w| w == ["--autocompact", "200k"]));
-        // Con cuenta y scope, la variable va dentro del scope y antes de `cswap`.
-        let (p, a) = launch_argv(&launch(Some(2), true), "s1", false, None, &savings);
-        assert_eq!(p, "systemd-run");
-        let env = a.iter().position(|x| x == "env").unwrap();
-        assert_eq!(a[env + 2], "cswap");
-        // Sin opciones, ni flag ni variable.
-        let (p, a) = launch_argv(&launch(None, false), "s1", false, None, &Savings::default());
+        let (p, a) = launch_argv(&launch(None, false), "s1", false, None, &Savings { autocompact: "200000" });
         assert_eq!(p, "claude-falso");
-        assert!(!a.iter().any(|x| x == "--autocompact"));
+        assert!(a.windows(2).any(|w| w == ["--autocompact", "200000"]));
+        // Por defecto, 1 millón de tokens.
+        let (_, a) = launch_argv(&launch(Some(2), true), "s1", false, None, &Savings::default());
+        assert!(a.windows(2).any(|w| w == ["--autocompact", "1000000"]), "{a:?}");
     }
 
     #[test]
@@ -3010,7 +2973,7 @@ mod tests {
             let wants: &[&str] = if skin == crate::skins::Skin::Pixel {
                 &["la caché ha caducado", "≈2,15 $", "compactar pierde detalle"]
             } else {
-                &["compactar la conversación", "sesión fría", "sesión nueva con relevo", "≈2,15 $", "autocompactar sin límite", "subagentes heredan"]
+                &["compactar la conversación", "sesión fría", "sesión nueva con relevo", "≈2,15 $", "autocompactar 1m"]
             };
             for want in wants {
                 assert!(text.contains(want), "{skin:?}: falta «{want}» en {text}");
@@ -3022,7 +2985,7 @@ mod tests {
     fn las_pastillas_empiezan_apagadas_y_nada_se_envia_sin_un_clic() {
         let (mut pane, _tx) = pane_with_history(vec![]);
         assert_eq!(pane.savings, Savings::default());
-        assert_eq!((pane.savings.autocompact, pane.savings.subagents), (None, None));
+        assert_eq!(pane.savings.autocompact, "1000000");
         // Abrir el formulario, la tarjeta fría y pintar con el contexto alto no envía ni encola nada.
         pane.open_compact();
         pane.set_cold(400_000, String::new(), vec![]);
