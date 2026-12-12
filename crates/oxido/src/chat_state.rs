@@ -387,11 +387,60 @@ impl ChatState {
     pub fn answered(&mut self) -> Option<String> {
         self.permission.take().map(|p| p.id)
     }
+
+    /// «Compactar…»: envía (o encola) `/compact <instrucciones>`, como cualquier mensaje. Nunca es automático.
+    pub fn compact(&mut self, instructions: &str) -> Option<Effect> {
+        self.submit(&compact_command(instructions))
+    }
+}
+
+/// Instrucciones de «Compactar…» antes de que el usuario las edite.
+pub const COMPACT_DEFAULT: &str = "Conserva sin resumir las decisiones tomadas y su motivo, las rutas de los ficheros tocados, los comandos ejecutados, los errores encontrados y las tareas pendientes.";
+
+/// `/compact` con las instrucciones en una sola línea; sin instrucciones, `/compact` solo.
+pub fn compact_command(instructions: &str) -> String {
+    let one_line = instructions.split_whitespace().collect::<Vec<_>>().join(" ");
+    if one_line.is_empty() { "/compact".to_string() } else { format!("/compact {one_line}") }
+}
+
+/// Borrador del relevo a una sesión nueva, sin llamar al modelo: el último texto de Claude y los ficheros cambiados.
+/// El usuario lo edita antes de enviarlo.
+pub fn relay_draft(last_reply: &str, files: &[String]) -> String {
+    let mut out = String::from("Seguimos una sesión anterior. Esto es lo último que dijiste:\n\n");
+    out.push_str(last_reply.trim());
+    if !files.is_empty() {
+        out.push_str("\n\nFicheros cambiados en esa sesión:\n");
+        for f in files {
+            out.push_str(&format!("- {f}\n"));
+        }
+    }
+    out.push_str("\n\nSiguiente paso: ");
+    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compactar_envia_la_orden_con_las_instrucciones() {
+        let mut s = ChatState::new("s1".into());
+        assert_eq!(s.compact("guarda\n los  ficheros"), Some(Effect::Send(Outgoing::Text("/compact guarda los ficheros".into()))));
+        assert_eq!(compact_command("  "), "/compact");
+        // Con un turno en marcha va a la cola, como un mensaje.
+        let mut s = ChatState::new("s1".into());
+        s.busy = true;
+        assert_eq!(s.compact(COMPACT_DEFAULT), None);
+        assert_eq!(s.queue, vec![Outgoing::Text(compact_command(COMPACT_DEFAULT))]);
+    }
+
+    #[test]
+    fn el_relevo_lleva_la_ultima_respuesta_y_los_ficheros() {
+        let d = relay_draft(" Hecho el parser. ", &["src/a.rs".into()]);
+        assert!(d.contains("Hecho el parser.\n\nFicheros cambiados"));
+        assert!(d.contains("- src/a.rs"));
+        assert!(!relay_draft("x", &[]).contains("Ficheros"));
+    }
     use crate::conversation::Item;
     use serde_json::json;
 

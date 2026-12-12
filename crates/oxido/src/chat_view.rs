@@ -124,9 +124,68 @@ impl Engine {
     }
 }
 
+/// Opciones de ahorro del arranque de `claude`, elegidas en las pastillas «Autocompactar» y «Subagentes». Se aplican
+/// al siguiente arranque del proceso. Por defecto, ninguna: Claude Code decide.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Savings {
+    /// Valor de `--autocompact` (`claude --help`: «auto, or at least 100k tokens»); `None`: sin el flag.
+    pub autocompact: Option<&'static str>,
+    /// Modelo de los subagentes (`CLAUDE_CODE_SUBAGENT_MODEL`); `None`: heredan el del chat.
+    pub subagents: Option<&'static str>,
+}
+
+/// Variable con que Claude Code fija el modelo de todos los subagentes.
+pub const SUBAGENT_VAR: &str = "CLAUDE_CODE_SUBAGENT_MODEL";
+/// Opciones de la pastilla «Autocompactar»: rótulo y valor de `--autocompact`.
+pub const AUTOCOMPACT: [(&str, Option<&str>); 3] = [("sin límite", None), ("400k", Some("400k")), ("200k", Some("200k"))];
+/// Opciones de la pastilla «Subagentes»: rótulo y valor de `SUBAGENT_VAR`.
+pub const SUBAGENTS: [(&str, Option<&str>); 3] = [("heredan", None), ("Sonnet", Some("sonnet")), ("Haiku", Some("haiku"))];
+/// Ayuda de la pastilla «Subagentes»: sin `CLAUDE_CODE_SUBAGENT_MODEL_FORCE`, la variable no anula el `model` del
+/// frontmatter de un subagente.
+const SUBAGENTS_TIP: &str = "Modelo de los subagentes (CLAUDE_CODE_SUBAGENT_MODEL), al arrancar claude. Cambia los que no fijan `model` en su definición (general-purpose, Explore); los que lo fijan no cambian.";
+/// Contexto a partir del cual la pastilla de contexto pasa al color de aviso y enseña el coste por petición.
+pub const CONTEXT_WARN: u64 = 200_000;
+
+/// Cuánto cuesta `f` con el precio de `model` (`savings::price`); `None` si el modelo no tiene precio: no se enseña coste.
+fn cost(model: &str, f: impl Fn(&crate::savings::Price) -> f64) -> Option<f64> {
+    crate::savings::price(model).map(f)
+}
+
+/// Texto de la pastilla de contexto y si avisa: `ctx 310k` y, desde `CONTEXT_WARN`, `ctx 310k · ≈0,06 $/petición`
+/// (leer ese contexto de caché una vez, `savings::read_cost`). El aviso sale aunque el modelo no tenga precio.
+pub fn context_label(model: &str, tokens: u64) -> (String, bool) {
+    let k = format!("ctx {}k", tokens / 1000);
+    if tokens < CONTEXT_WARN {
+        return (k, false);
+    }
+    match cost(model, |p| crate::savings::read_cost(tokens, p)) {
+        Some(c) => (format!("{k} · {}/petición", crate::savings::approx(c)), true),
+        None => (k, true),
+    }
+}
+
+/// Texto de la tarjeta de sesión fría: lo que cuesta reanudar (reescribir el contexto con TTL de 1 h) y compactar
+/// al entrar (leerlo sin caché). Solo informa.
+pub fn cold_text(model: &str, tokens: u64) -> String {
+    let head = format!("La caché ha caducado. Reanudar reescribe {}k tokens", tokens / 1000);
+    let rewrite = cost(model, |p| crate::savings::rewrite_cost(tokens, std::time::Duration::from_secs(3600), p));
+    let compact = cost(model, |p| crate::savings::compact_estimate(tokens, p).cold);
+    match (rewrite, compact) {
+        (Some(r), Some(c)) => format!("{head}: {}. Compactar al entrar: {}.", crate::savings::approx(r), crate::savings::approx(c)),
+        _ => format!("{head}."),
+    }
+}
+
+/// Rótulos de los valores actuales de «Autocompactar» y «Subagentes».
+fn savings_labels(s: &Savings) -> (&'static str, &'static str) {
+    let auto = AUTOCOMPACT.iter().find(|o| o.1 == s.autocompact).map_or("?", |o| o.0);
+    let subs = SUBAGENTS.iter().find(|o| o.1 == s.subagents).map_or("?", |o| o.0);
+    (auto, subs)
+}
+
 /// Programa y argumentos de un arranque. `fresh`: sesión nueva (`chat::new_args`); con `Launch::fork`, la bifurcación
 /// (`chat::fork_args`); si no, `--resume`.
-pub fn launch_argv(l: &Launch, session: &str, fresh: bool, effort: Option<&str>) -> (String, Vec<String>) {
+pub fn launch_argv(l: &Launch, session: &str, fresh: bool, effort: Option<&str>, savings: &Savings) -> (String, Vec<String>) {
     let mut args = match &l.fork {
         Some(original) => chat::fork_args(original, session),
         None if fresh => chat::new_args(session),
@@ -135,9 +194,16 @@ pub fn launch_argv(l: &Launch, session: &str, fresh: bool, effort: Option<&str>)
     if let Some(e) = effort {
         args.extend(["--effort".to_string(), e.to_string()]);
     }
+    if let Some(n) = savings.autocompact {
+        args.extend(["--autocompact".to_string(), n.to_string()]);
+    }
     let mut argv = accounts::claude_argv(l.account, &args.iter().map(String::as_str).collect::<Vec<_>>());
     if l.account.is_none() {
         argv[0] = l.program.clone();
+    }
+    // `env` hace `exec`: el PID del hijo sigue siendo el de `claude` (o `cswap`), como sin la variable.
+    if let Some(m) = savings.subagents {
+        argv.splice(0..0, ["env".to_string(), format!("{SUBAGENT_VAR}={m}")]);
     }
     let (program, args) = argv.split_first().map(|(p, a)| (p.clone(), a.to_vec())).unwrap_or_default();
     if l.scope { resources::scoped(&program, &args) } else { (program, args) }
@@ -274,6 +340,12 @@ pub struct ChatPane {
     wake: Arc<dyn Fn() + Send + Sync>,
     /// Dónde se pintó el botón de «Copiar rápido» en el último frame: la lista se abre encima.
     pub copy_button: egui::Rect,
+    /// Pastillas «Autocompactar» y «Subagentes»: van en el siguiente arranque de `claude` (`launch_argv`).
+    pub savings: Savings,
+    /// Formulario de «Compactar…» abierto, con las instrucciones que el usuario edita.
+    compact_form: Option<String>,
+    /// Tarjeta de sesión fría (`set_cold`): contexto en tokens, último texto de Claude y ficheros cambiados (relevo).
+    cold: Option<(u64, String, Vec<String>)>,
 }
 
 /// Lo que el panel enseña bajo el cuadro de escribir y no sale de `claude`: la cuenta (`Pane.account`) y el contexto de
@@ -643,7 +715,117 @@ impl ChatPane {
             started: false,
             wake,
             copy_button: egui::Rect::NOTHING,
+            savings: Savings::default(),
+            compact_form: None,
+            cold: None,
         }
+    }
+
+    /// Enseña la tarjeta de sesión fría sobre el cuadro de escribir: la caché de esta sesión caducó y reanudarla
+    /// reescribe `context` tokens. Para el relevo: `last_reply`, el último texto de Claude (`sessions::Session::preview`),
+    /// y `files`, los ficheros cambiados en la sesión (`changes.rs`).
+    pub fn set_cold(&mut self, context: u64, last_reply: String, files: Vec<String>) {
+        self.cold = Some((context, last_reply, files));
+    }
+
+    /// Abre el formulario de «Compactar…» con las instrucciones por defecto (`chat_state::COMPACT_DEFAULT`).
+    pub fn open_compact(&mut self) {
+        self.compact_form.get_or_insert_with(|| chat_state::COMPACT_DEFAULT.to_string());
+    }
+
+    /// «Sesión nueva con relevo»: el panel pasa a una sesión nueva (`--session-id`) y deja en el cuadro de escribir el
+    /// borrador del relevo (`chat_state::relay_draft`) para editarlo y enviarlo. No llama al modelo.
+    fn relay(&mut self, last_reply: &str, files: &[String], out: &mut Vec<ChatAction>) {
+        let draft = chat_state::relay_draft(last_reply, files);
+        let Ok(id) = std::fs::read_to_string("/proc/sys/kernel/random/uuid") else {
+            return self.notice = Some("Sin id para la sesión nueva (/proc/sys/kernel/random/uuid)".into());
+        };
+        let id = id.trim().to_string();
+        self.engine = None;
+        self.state = ChatState::new(id.clone());
+        self.view.clear();
+        self.view.set_session(id.clone());
+        self.reader = None;
+        self.launch.fork = None;
+        let w = self.wake.clone();
+        self.history = Some(chat::load_history(id.clone(), move || w()));
+        self.input = draft;
+        out.push(ChatAction::Linked(id));
+    }
+
+    /// Envía `/compact <instrucciones>` (o lo encola con un turno en marcha) y arranca `claude` si hace falta.
+    fn compact(&mut self, instructions: &str, out: &mut Vec<ChatAction>) {
+        if let Some(e) = self.state.compact(instructions) {
+            self.apply(e, out);
+        }
+        self.view.pending.clone_from(&self.state.pending);
+    }
+
+    /// Tarjetas de ahorro sobre el cuadro de escribir: la de sesión fría (`set_cold`) y el formulario de «Compactar…».
+    fn savings_cards(&mut self, ui: &mut egui::Ui, (theme, pal, look): (&Theme, &Palette, &Look), info: &ChatInfo, out: &mut Vec<ChatAction>) {
+        let color = match look.skin {
+            Skin::Retro => rgb(look.accent),
+            Skin::Pixel => rgb(crate::skins::chrome(Skin::Pixel, theme, pal).wait),
+            _ => pal.wait,
+        };
+        let model = self.state.model.clone();
+        if let Some((ctx, last_reply, files)) = self.cold.clone() {
+            #[derive(PartialEq)]
+            enum Pick { Compact, Relay, Resume }
+            let pick = card(ui, (theme, pal, look), color, |ui| {
+                ui.set_min_width(ui.available_width());
+                card_title(ui, look, "Sesión fría", color);
+                ui.add(Label::new(RichText::new(cold_text(&model, ctx)).size(SMALL).color(pal.weak)).wrap());
+                ui.add_space(S1);
+                let mut pick = None;
+                ui.horizontal_wrapped(|ui| {
+                    if button(ui, look, "Compactar al entrar", true).clicked() {
+                        pick = Some(Pick::Compact);
+                    }
+                    if button(ui, look, "Sesión nueva con relevo", true).clicked() {
+                        pick = Some(Pick::Relay);
+                    }
+                    if button(ui, look, "Reanudar", true).clicked() {
+                        pick = Some(Pick::Resume);
+                    }
+                });
+                pick
+            });
+            if let Some(p) = pick {
+                self.cold = None;
+                match p {
+                    Pick::Compact => self.compact(chat_state::COMPACT_DEFAULT, out),
+                    Pick::Relay => self.relay(&last_reply, &files, out),
+                    Pick::Resume => {}
+                }
+            }
+            ui.add_space(S1);
+        }
+        let Some(mut text) = self.compact_form.take() else { return };
+        let (mut send, mut cancel) = (false, false);
+        card(ui, (theme, pal, look), color, |ui| {
+            ui.set_min_width(ui.available_width());
+            card_title(ui, look, "Compactar la conversación", color);
+            let costs = info.context.and_then(|c| crate::savings::price(&model).map(|p| crate::savings::compact_estimate(c, p)));
+            let costs = match costs {
+                Some(c) => format!("Ahora {} · con la caché caducada {}. ", crate::savings::approx(c.warm), crate::savings::approx(c.cold)),
+                None => String::new(),
+            };
+            let note = format!("{costs}Compactar pierde detalle: revisa las instrucciones antes de enviar.");
+            ui.add(Label::new(RichText::new(note).size(SMALL).color(pal.weak)).wrap());
+            ui.add(TextEdit::multiline(&mut text).desired_rows(2).desired_width(f32::INFINITY).hint_text("Qué conservar al compactar"));
+            ui.add_space(S1);
+            ui.horizontal_wrapped(|ui| {
+                send = button(ui, look, "Compactar", true).clicked();
+                cancel = button(ui, look, "Cancelar", true).clicked();
+            });
+        });
+        if send {
+            self.compact(&text, out);
+        } else if !cancel {
+            self.compact_form = Some(text);
+        }
+        ui.add_space(S1);
     }
 
     /// La sesión tiene transcript (o `claude` ya arrancó con ella): se puede reanudar con `--resume`. Con Codex, la
@@ -911,7 +1093,7 @@ impl ChatPane {
                 self.history = Some(chat::load_history(self.state.session.clone(), move || w()));
                 return;
             };
-            let (program, argv) = launch_argv(&self.launch, &self.state.session, self.fresh, self.effort_set.as_deref());
+            let (program, argv) = launch_argv(&self.launch, &self.state.session, self.fresh, self.effort_set.as_deref(), &self.savings);
             self.effort_due = false;
             let spawned = Chat::spawn_with(&program, &argv, &self.launch.env, &self.launch.cwd, reader, move || w()).map(Engine::Claude);
             (program, spawned)
@@ -1569,6 +1751,9 @@ impl ChatPane {
             ui.label(RichText::new(n.as_str()).size(SMALL).color(pal.wait));
             ui.add_space(S1);
         }
+        if !self.acp() {
+            self.savings_cards(ui, (theme, pal, look), info, out);
+        }
         let id = input_id(pane);
         let has_focus = ui.memory(|m| m.has_focus(id));
         // Con el cuadro vacío, 1, 2, 3… contestan la tarjeta en pantalla en vez de escribirse.
@@ -1865,9 +2050,14 @@ impl ChatPane {
                 sep(ui);
                 ui.label(small(a));
             }
-            if let Some(c) = info.context {
+            if !self.acp() {
+                if let Some(c) = info.context {
+                    sep(ui);
+                    let (text, high) = context_label(&self.state.model, c);
+                    ui.label(RichText::new(text).size(SMALL).color(if high { pal.wait } else { pal.weak }));
+                }
                 sep(ui);
-                ui.label(small(&format!("{} k de contexto", c / 1000)));
+                self.savings_pills(ui, pal.weak, |t, c| RichText::new(t).size(SMALL).color(c));
             }
             if self.history.is_some() {
                 ui.label(small("cargando…"));
@@ -1877,6 +2067,63 @@ impl ChatPane {
         });
         if classic {
             self.classic_keys(ui, id, (theme, pal), info.copied, out);
+        }
+    }
+
+    /// «Compactar…», «Autocompactar» y «Subagentes» de «Clásico», «Terminal» y «Retro». `item` da el rótulo en el estilo
+    /// de la skin. Las dos últimas valen para el siguiente arranque de `claude` y enseñan siempre su valor.
+    fn savings_pills(&mut self, ui: &mut egui::Ui, dim: egui::Color32, item: impl Fn(String, egui::Color32) -> RichText) {
+        let r = ui.add(Label::new(item("compactar…".into(), dim)).sense(egui::Sense::click()).selectable(false));
+        if r.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Compactar con instrucciones (/compact)").clicked() {
+            self.open_compact();
+        }
+        let (auto, subs) = savings_labels(&self.savings);
+        let mut pick = None;
+        ui.menu_button(item(format!("autocompactar {auto}"), dim), |ui| {
+            for (label, v) in AUTOCOMPACT {
+                if ui.selectable_label(self.savings.autocompact == v, label).clicked() {
+                    pick = Some(v);
+                    ui.close();
+                }
+            }
+        })
+        .response
+        .on_hover_text("--autocompact: se aplica al arrancar claude");
+        if let Some(v) = pick {
+            self.savings.autocompact = v;
+        }
+        let mut pick = None;
+        ui.menu_button(item(format!("subagentes {subs}"), dim), |ui| {
+            for (label, v) in SUBAGENTS {
+                if ui.selectable_label(self.savings.subagents == v, label).clicked() {
+                    pick = Some(v);
+                    ui.close();
+                }
+            }
+        })
+        .response
+        .on_hover_text(SUBAGENTS_TIP);
+        if let Some(v) = pick {
+            self.savings.subagents = v;
+        }
+    }
+
+    /// Las mismas pastillas en «Píxel», en su letra y con su menú.
+    fn pixel_savings_pills(&mut self, ui: &mut egui::Ui, pal: &Palette) {
+        use crate::conversation_view::pix;
+        let pill = |ui: &mut egui::Ui, t: &str| pixel_pill(ui, t, pix::TOOL_BORDER, pal.weak, pix::TOOL_BG);
+        if pill(ui, "COMPACTAR…").on_hover_text("Compactar con instrucciones (/compact)").clicked() {
+            self.open_compact();
+        }
+        let (auto, subs) = savings_labels(&self.savings);
+        let r = pill(ui, &format!("AUTO {}", auto.to_uppercase())).on_hover_text("--autocompact: se aplica al arrancar claude");
+        let current = self.savings;
+        if let Some(Some(v)) = pixel_popup(&r, |ui| AUTOCOMPACT.iter().find(|(label, v)| ui.selectable_label(current.autocompact == *v, label.to_uppercase()).clicked()).map(|o| o.1)) {
+            self.savings.autocompact = v;
+        }
+        let r = pill(ui, &format!("SUB {}", subs.to_uppercase())).on_hover_text(SUBAGENTS_TIP);
+        if let Some(Some(v)) = pixel_popup(&r, |ui| SUBAGENTS.iter().find(|(label, v)| ui.selectable_label(current.subagents == *v, label.to_uppercase()).clicked()).map(|o| o.1)) {
+            self.savings.subagents = v;
         }
     }
 
@@ -1938,7 +2185,13 @@ impl ChatPane {
         }
         if claude {
             let meter = info.context.map_or("--".to_string(), |c| ctx_meter(context_pct(c), 5));
-            ui.add(Label::new(item(format!("CTX {meter}"), dim)).selectable(false));
+            // Desde `CONTEXT_WARN`, la barra pasa a ámbar y lleva el coste por petición.
+            let (meter, color) = match info.context.map(|c| context_label(&self.state.model, c)) {
+                Some((label, true)) => (format!("{meter}{}", label.split_once(" · ").map_or(String::new(), |(_, cost)| format!(" · {cost}"))), rgb(look.accent)),
+                _ => (meter, dim),
+            };
+            ui.add(Label::new(item(format!("CTX {meter}"), color)).selectable(false));
+            self.savings_pills(ui, dim, item);
         }
         let r = ui.add(Label::new(item("[ ]".into(), dim)).sense(egui::Sense::click()).selectable(false));
         paint_copy_icon(ui.painter(), r.rect.center(), info.copied, dim);
@@ -2082,8 +2335,14 @@ impl ChatPane {
         if let Some(a) = info.account {
             pixel_pill(ui, &a.to_uppercase(), pix::TOOL_BORDER, pal.weak, pix::TOOL_BG);
         }
-        if let Some(c) = info.context {
-            pixel_pill(ui, &format!("CTX {}K", c / 1000), pix::TOOL_BORDER, pal.weak, pix::TOOL_BG);
+        if !self.acp() {
+            if let Some(c) = info.context {
+                // Desde `CONTEXT_WARN`, borde de aviso y coste por petición.
+                let (text, high) = context_label(&self.state.model, c);
+                let border = if high { pal.wait } else { pix::TOOL_BORDER };
+                pixel_pill(ui, &text.to_uppercase(), border, pal.weak, pix::TOOL_BG);
+            }
+            self.pixel_savings_pills(ui, pal);
         }
         let busy = self.state.busy;
         let (text, fill) = if busy { ("PARAR", pix::RED) } else { ("ENVIAR", pix::GREEN) };
@@ -2535,11 +2794,11 @@ mod tests {
 
     #[test]
     fn el_esfuerzo_elegido_llega_a_claude() {
-        let (_, a) = launch_argv(&launch(None, false), "s1", true, Some("max"));
+        let (_, a) = launch_argv(&launch(None, false), "s1", true, Some("max"), &Savings::default());
         assert!(a.windows(2).any(|w| w == ["--effort", "max"]));
-        let (_, a) = launch_argv(&launch(None, false), "s1", false, Some("low"));
+        let (_, a) = launch_argv(&launch(None, false), "s1", false, Some("low"), &Savings::default());
         assert!(a.windows(2).any(|w| w == ["--effort", "low"]));
-        let (_, a) = launch_argv(&launch(None, false), "s1", false, None);
+        let (_, a) = launch_argv(&launch(None, false), "s1", false, None, &Savings::default());
         assert!(!a.iter().any(|x| x == "--effort"));
     }
 
@@ -2556,16 +2815,16 @@ mod tests {
 
     #[test]
     fn argv_de_cada_arranque() {
-        let (p, a) = launch_argv(&launch(None, false), "s1", true, None);
+        let (p, a) = launch_argv(&launch(None, false), "s1", true, None, &Savings::default());
         assert_eq!(p, "claude-falso");
         assert!(a.windows(2).any(|w| w == ["--session-id", "s1"]));
-        let (p, a) = launch_argv(&launch(None, false), "s1", false, None);
+        let (p, a) = launch_argv(&launch(None, false), "s1", false, None, &Savings::default());
         assert_eq!(p, "claude-falso");
         assert!(a.ends_with(&["--resume".to_string(), "s1".to_string()]));
-        let (p, a) = launch_argv(&launch(Some(2), false), "s1", false, None);
+        let (p, a) = launch_argv(&launch(Some(2), false), "s1", false, None, &Savings::default());
         assert_eq!(p, "cswap");
         assert_eq!(&a[..3], ["run", "2", "--"]);
-        let (p, a) = launch_argv(&launch(None, true), "s1", false, None);
+        let (p, a) = launch_argv(&launch(None, true), "s1", false, None, &Savings::default());
         assert_eq!(p, "systemd-run");
         assert!(a.iter().any(|x| x == "claude-falso"));
         // Con entorno, las variables NO van en el argv (cualquiera lo lee en `/proc/<pid>/cmdline` y `systemd-run`
@@ -2577,9 +2836,84 @@ mod tests {
     }
 
     #[test]
+    fn el_arranque_lleva_las_opciones_de_ahorro() {
+        let savings = Savings { autocompact: Some("200k"), subagents: Some("sonnet") };
+        let (p, a) = launch_argv(&launch(None, false), "s1", false, None, &savings);
+        assert_eq!(p, "env");
+        assert_eq!(&a[..2], ["CLAUDE_CODE_SUBAGENT_MODEL=sonnet", "claude-falso"]);
+        assert!(a.windows(2).any(|w| w == ["--autocompact", "200k"]));
+        // Con cuenta y scope, la variable va dentro del scope y antes de `cswap`.
+        let (p, a) = launch_argv(&launch(Some(2), true), "s1", false, None, &savings);
+        assert_eq!(p, "systemd-run");
+        let env = a.iter().position(|x| x == "env").unwrap();
+        assert_eq!(a[env + 2], "cswap");
+        // Sin opciones, ni flag ni variable.
+        let (p, a) = launch_argv(&launch(None, false), "s1", false, None, &Savings::default());
+        assert_eq!(p, "claude-falso");
+        assert!(!a.iter().any(|x| x == "--autocompact"));
+    }
+
+    #[test]
+    fn el_contexto_alto_avisa_con_el_coste_por_peticion() {
+        assert_eq!(context_label("claude-opus-5-5", 150_000), ("ctx 150k".to_string(), false));
+        assert_eq!(context_label("claude-opus-5-5", 310_000), ("ctx 310k · ≈0,06 $/petición".to_string(), true));
+        assert_eq!(context_label("desconocido", 310_000), ("ctx 310k".to_string(), true));
+        assert!(cold_text("claude-opus-5-5", 269_000).contains("Reanudar reescribe 269k tokens: ≈2,15 $"));
+    }
+
+    #[test]
+    fn compactar_y_sesion_fria_en_las_cuatro_skins() {
+        for skin in crate::skins::ALL {
+            let (mut pane, _tx) = pane_with_history(vec![]);
+            pane.state.model = "claude-opus-5-5".into();
+            pane.open_compact();
+            pane.set_cold(269_000, String::new(), vec![]);
+            let text = pinta_con(&mut pane, skin, Some(310_000)).to_lowercase();
+            // En «Píxel» títulos, botones y pastillas van en letra de píxeles (rectángulos, no texto).
+            let wants: &[&str] = if skin == crate::skins::Skin::Pixel {
+                &["la caché ha caducado", "≈2,15 $", "compactar pierde detalle"]
+            } else {
+                &["compactar la conversación", "sesión fría", "sesión nueva con relevo", "≈2,15 $", "≈0,06 $/petición", "autocompactar sin límite", "subagentes heredan"]
+            };
+            for want in wants {
+                assert!(text.contains(want), "{skin:?}: falta «{want}» en {text}");
+            }
+        }
+    }
+
+    #[test]
+    fn las_pastillas_empiezan_apagadas_y_nada_se_envia_sin_un_clic() {
+        let (mut pane, _tx) = pane_with_history(vec![]);
+        assert_eq!(pane.savings, Savings::default());
+        assert_eq!((pane.savings.autocompact, pane.savings.subagents), (None, None));
+        // Abrir el formulario, la tarjeta fría y pintar con el contexto alto no envía ni encola nada.
+        pane.open_compact();
+        pane.set_cold(400_000, String::new(), vec![]);
+        for skin in crate::skins::ALL {
+            pinta_con(&mut pane, skin, Some(400_000));
+        }
+        assert!(pane.state.pending.is_empty() && pane.state.queue.is_empty() && pane.outbox.is_empty());
+        assert!(pane.compact_form.is_some() && pane.cold.is_some(), "siguen abiertos hasta un clic");
+        for want in ["decisiones", "rutas", "comandos", "errores", "pendientes"] {
+            assert!(chat_state::COMPACT_DEFAULT.contains(want), "{want}");
+        }
+    }
+
+    #[test]
+    fn la_sesion_nueva_con_relevo_cambia_de_sesion_y_deja_el_borrador() {
+        let (mut pane, _tx) = pane_with_history(vec![]);
+        let mut out = vec![];
+        pane.relay("Hecho.", &["src/a.rs".into()], &mut out);
+        let Some(ChatAction::Linked(id)) = out.first() else { panic!("sin Linked") };
+        assert_ne!(id, "s1");
+        assert_eq!(pane.state.session, *id);
+        assert!(pane.input.contains("Hecho.") && pane.input.contains("- src/a.rs"));
+    }
+
+    #[test]
     fn la_bifurcacion_copia_la_original_con_el_id_nuevo() {
         let l = Launch { fork: Some("orig".into()), ..launch(Some(2), false) };
-        let (p, a) = launch_argv(&l, "nueva", false, None);
+        let (p, a) = launch_argv(&l, "nueva", false, None, &Savings::default());
         assert_eq!(p, "cswap", "con la misma cuenta");
         assert!(a.windows(2).any(|w| w == ["--resume", "orig"]));
         assert!(a.iter().any(|x| x == "--fork-session"));
@@ -2608,9 +2942,13 @@ mod tests {
 
     /// Los textos del chat de `skin` tras dos frames de 500 × 600.
     fn pinta(pane: &mut ChatPane, skin: crate::skins::Skin) -> String {
+        pinta_con(pane, skin, None)
+    }
+
+    fn pinta_con(pane: &mut ChatPane, skin: crate::skins::Skin, context: Option<u64>) -> String {
         let theme = crate::config::Theme::default();
         let look = crate::skins::look(skin, &theme, &crate::themes::palette(&theme));
-        let info = ChatInfo { account: None, context: None, copied: false };
+        let info = ChatInfo { account: None, context, copied: false };
         let ctx = egui::Context::default();
         let mut text = String::new();
         for _ in 0..2 {
