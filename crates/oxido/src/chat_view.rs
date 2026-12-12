@@ -1,5 +1,5 @@
 //! Panel de chat: la conversación con Claude sin consola. La lógica está en `chat_state`; aquí se pinta con egui
-//! y se lleva el motor (`chat::Chat`), que arranca con el primer mensaje.
+//! y se lleva el motor (`Engine`), que arranca con el primer mensaje.
 
 use crate::accounts;
 use crate::attach;
@@ -31,6 +31,73 @@ pub struct Launch {
     /// Lanzar en su scope de systemd (`resources::scoped`).
     pub scope: bool,
     pub cwd: PathBuf,
+    /// Agente del chat. Hoy siempre `Claude`.
+    #[expect(dead_code, reason = "lo leerá el arranque del motor ACP")]
+    pub agent: stats::Agent,
+}
+
+/// El proceso con que habla un chat. Cada motor da los mismos `Event` de `chat`; un motor nuevo es una variante
+/// más y un brazo en cada `match`.
+pub enum Engine {
+    Claude(Chat),
+}
+
+impl Engine {
+    /// El siguiente evento que ya llegó, sin esperar.
+    pub fn try_recv(&self) -> Option<Event> {
+        match self {
+            Engine::Claude(c) => c.rx.try_recv().ok(),
+        }
+    }
+
+    pub fn pid(&self) -> u32 {
+        match self {
+            Engine::Claude(c) => c.pid(),
+        }
+    }
+
+    pub fn send(&self, text: &str) -> std::io::Result<()> {
+        match self {
+            Engine::Claude(c) => c.send(text),
+        }
+    }
+
+    pub fn send_blocks(&self, content: &serde_json::Value) -> std::io::Result<()> {
+        match self {
+            Engine::Claude(c) => c.send_blocks(content),
+        }
+    }
+
+    pub fn answer(&self, id: &str, answer: &Answer) -> std::io::Result<()> {
+        match self {
+            Engine::Claude(c) => c.answer(id, answer),
+        }
+    }
+
+    pub fn interrupt(&mut self) -> std::io::Result<()> {
+        match self {
+            Engine::Claude(c) => c.interrupt().map(drop),
+        }
+    }
+
+    pub fn set_mode(&mut self, mode: &str) -> std::io::Result<()> {
+        match self {
+            Engine::Claude(c) => c.set_mode(mode).map(drop),
+        }
+    }
+
+    pub fn set_model(&mut self, model: &str) -> std::io::Result<()> {
+        match self {
+            Engine::Claude(c) => c.set_model(model).map(drop),
+        }
+    }
+
+    /// Cierra el proceso; el canal avisa cuando ha salido.
+    pub fn close(self) -> mpsc::Receiver<()> {
+        match self {
+            Engine::Claude(c) => c.close(),
+        }
+    }
 }
 
 /// Programa y argumentos de un arranque. `fresh`: sesión nueva (`chat::new_args`); si no, `--resume`.
@@ -79,7 +146,7 @@ pub struct ChatPane {
     pub state: ChatState,
     /// Aviso fijo sobre el cuadro de escribir (sesión que puede seguir abierta en otra parte).
     pub notice: Option<String>,
-    engine: Option<Chat>,
+    engine: Option<Engine>,
     /// Historial que se está leyendo; al llegar da el `Reader` con que arranca el motor.
     history: Option<mpsc::Receiver<(Update, Reader)>>,
     reader: Option<Reader>,
@@ -524,7 +591,7 @@ impl ChatPane {
 
     /// Cierra el proceso `claude`; el canal avisa cuando ha salido. `None` si no había ninguno.
     pub fn close(self) -> Option<mpsc::Receiver<()>> {
-        self.engine.map(Chat::close)
+        self.engine.map(Engine::close)
     }
 
     /// Corta el turno en curso. `false` si no había ninguno.
@@ -557,7 +624,7 @@ impl ChatPane {
             }
         }
         let (mut effects, mut ended) = (vec![], false);
-        while let Some(e) = self.engine.as_ref().and_then(|c| c.rx.try_recv().ok()) {
+        while let Some(e) = self.engine.as_ref().and_then(Engine::try_recv) {
             if matches!(e, Event::Exited { .. }) {
                 // El proceso ya salió: soltarlo solo cierra su entrada.
                 self.engine = None;
@@ -674,7 +741,7 @@ impl ChatPane {
         let (program, argv) = launch_argv(&self.launch, &self.state.session, self.fresh, self.effort_set.as_deref());
         self.effort_due = false;
         let w = self.wake.clone();
-        match Chat::spawn(&program, &argv, &self.launch.cwd, reader, move || w()) {
+        match Chat::spawn(&program, &argv, &self.launch.cwd, reader, move || w()).map(Engine::Claude) {
             Ok(engine) => {
                 (self.notice, self.started) = (None, true);
                 out.push(ChatAction::Started(engine.pid()));
@@ -2103,7 +2170,7 @@ mod tests {
     use super::*;
 
     fn launch(account: Option<u32>, scope: bool) -> Launch {
-        Launch { program: "claude-falso".into(), account, scope, cwd: "/tmp".into() }
+        Launch { program: "claude-falso".into(), account, scope, cwd: "/tmp".into(), agent: stats::Agent::Claude }
     }
 
     #[test]

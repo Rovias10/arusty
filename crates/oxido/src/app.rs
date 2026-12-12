@@ -1752,6 +1752,7 @@ impl App {
             account,
             scope: self.scope,
             cwd: cwd.to_path_buf(),
+            agent: stats::Agent::Claude,
         };
         let proxy = Mutex::new(self.proxy.clone());
         ChatPane::new(session.to_string(), title, launch, move || {
