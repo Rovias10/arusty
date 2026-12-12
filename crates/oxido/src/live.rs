@@ -54,6 +54,9 @@ pub struct HookEvent {
     /// `agent_id` del subagente que lanza el evento; `None` si lo lanza el agente principal.
     #[serde(default)]
     pub agent_id: Option<String>,
+    /// Fichero que va a leer o editar la herramienta (`tool_file`) y la línea, si se sabe. Para «Seguir al agente».
+    #[serde(default)]
+    pub file: Option<(String, Option<u32>)>,
 }
 
 /// Una orden de `Bash` más larga que esto (en caracteres) se corta con `…` en el detalle.
@@ -103,7 +106,19 @@ pub fn parse_hook(agent: Agent, stdin: &str, pid: Option<u32>, now_ms: u64) -> O
     let cwd = v["cwd"].as_str().unwrap_or("").to_string();
     let transcript = v["transcript_path"].as_str().map(String::from);
     let agent_id = v["agent_id"].as_str().filter(|id| !id.is_empty()).map(String::from);
-    Some(HookEvent { agent, session, kind, detail, cwd, pid, at: now_ms, transcript, agent_id })
+    let file = tool_file(&v);
+    Some(HookEvent { agent, session, kind, detail, cwd, pid, at: now_ms, transcript, agent_id, file })
+}
+
+/// En un `PreToolUse` de `Read`, `Edit`, `MultiEdit` o `Write`: el fichero (`file_path`) y, en `Read`, la línea desde
+/// la que lee (`offset`, que empieza en 1).
+fn tool_file(v: &Value) -> Option<(String, Option<u32>)> {
+    if v["hook_event_name"] != "PreToolUse" || !matches!(v["tool_name"].as_str()?, "Read" | "Edit" | "MultiEdit" | "Write") {
+        return None;
+    }
+    let input = &v["tool_input"];
+    let line = input["offset"].as_u64().and_then(|n| u32::try_from(n).ok()).filter(|&n| n > 0);
+    Some((input["file_path"].as_str().filter(|p| !p.is_empty())?.to_string(), line))
 }
 
 /// Detalle de un `StopFailure`: `error` («rate_limit», «authentication_failed»…) y, si llega, `: ` y el texto del
@@ -873,7 +888,7 @@ mod tests {
 
     /// Evento de Claude sin `agent_id` ni PID: con el mismo PID, `apply` cerraría la sesión anterior como un `/clear`.
     fn evento(session: &str, kind: Kind, at: u64) -> HookEvent {
-        HookEvent { agent: Agent::Claude, session: session.into(), kind, detail: Some("Bash".into()), cwd: "/r".into(), pid: None, at, transcript: None, agent_id: None }
+        HookEvent { agent: Agent::Claude, session: session.into(), kind, detail: Some("Bash".into()), cwd: "/r".into(), pid: None, at, transcript: None, agent_id: None, file: None }
     }
 
     #[test]
@@ -1050,7 +1065,7 @@ mod tests {
     }
 
     fn event(session: &str, kind: Kind) -> HookEvent {
-        HookEvent { agent: Agent::Claude, session: session.into(), kind, detail: None, cwd: "/r".into(), pid: Some(1), at: 5, transcript: None, agent_id: None }
+        HookEvent { agent: Agent::Claude, session: session.into(), kind, detail: None, cwd: "/r".into(), pid: Some(1), at: 5, transcript: None, agent_id: None, file: None }
     }
 
     #[test]
@@ -1084,7 +1099,7 @@ mod tests {
 
 
     fn ev_at(session: &str, kind: Kind, pid: u32, detail: Option<&str>) -> HookEvent {
-        HookEvent { agent: Agent::Claude, session: session.into(), kind, detail: detail.map(String::from), cwd: "/r".into(), pid: Some(pid), at: 5, transcript: None, agent_id: None }
+        HookEvent { agent: Agent::Claude, session: session.into(), kind, detail: detail.map(String::from), cwd: "/r".into(), pid: Some(pid), at: 5, transcript: None, agent_id: None, file: None }
     }
 
     fn ev_sub(session: &str, kind: Kind, pid: u32, detail: Option<&str>) -> HookEvent {

@@ -312,6 +312,9 @@ pub struct App {
     /// Depuración: `OXIDO_MARCAS=<órdenes>`. Cuándo toca el paso siguiente y las órdenes que escribir (`None`: ya
     /// escritas; toca saltar e imprimir).
     debug_marks: Option<(Instant, Option<String>)>,
+    /// «Seguir al agente» (`settings.follow_agent`, empieza apagado): con el visor en modo Fichero, cada `Read`,
+    /// `Edit`, `MultiEdit` o `Write` de la sesión del panel con foco abre su fichero en el visor (`on_hook`).
+    follow_agent: bool,
     /// Selección rápida (`Ctrl+Shift+Q`) sobre un panel; `None` cerrada.
     quick_select: Option<crate::quick_select::QuickSelect>,
     /// Depuración: `OXIDO_SELECCION=<ms>` abre la selección rápida en el panel con foco a esos milisegundos del arranque.
@@ -484,6 +487,7 @@ pub fn run(mut config: Config, first_command: Vec<String>, db: PathBuf) -> Resul
         },
         search: None,
         debug_search: None,
+        follow_agent: settings.as_ref().and_then(|s| s.get_setting("follow_agent")).as_deref() == Some("1"),
         quick_select: None,
         debug_quick_select: None,
         debug_marks: None,
@@ -1013,6 +1017,7 @@ impl App {
                     self.open_quick_select();
                 }
             }
+            Action::FollowAgent => self.toggle_follow(),
         }
     }
 
@@ -1956,6 +1961,7 @@ impl App {
                         at: crate::live::now_ms(),
                         transcript: None,
                         agent_id: None,
+                        file: None,
                     };
                     self.on_hook(e);
                 }
@@ -1971,6 +1977,7 @@ impl App {
                         at: crate::live::now_ms(),
                         transcript: None,
                         agent_id: None,
+                        file: None,
                     };
                     self.on_hook(e);
                 }
@@ -2006,6 +2013,7 @@ impl App {
                         at: crate::live::now_ms(),
                         transcript: None,
                         agent_id: None,
+                        file: None,
                     };
                     self.on_hook(e);
                 }
@@ -2181,6 +2189,7 @@ impl App {
                 }
             }
             ViewerAction::SendReview(text) => self.send_review(&text),
+            ViewerAction::ToggleFollow => self.toggle_follow(),
         }
     }
 
@@ -2209,6 +2218,12 @@ impl App {
                 Err(msg) => r.status = Some((msg.to_string(), true)),
             }
         }
+    }
+
+    /// Activa o desactiva «Seguir al agente» y lo guarda en `settings.follow_agent`.
+    fn toggle_follow(&mut self) {
+        self.follow_agent = !self.follow_agent;
+        self.save_setting("follow_agent", if self.follow_agent { "1" } else { "0" });
         self.redraw();
     }
 
@@ -2439,6 +2454,7 @@ impl App {
             if let Some(v) = self.viewer.as_mut() {
                 v.poll();
                 v.cwd = cwd;
+                v.follow = self.follow_agent;
                 egui::Panel::right("visor")
                     .resizable(true)
                     .default_size(0.45 * width)
@@ -3163,6 +3179,15 @@ impl App {
         }
         if crate::live::marks_unseen(e.kind, &before, &after, has_pane, self.in_view(&e.session)) {
             self.live.mark_unseen(&e.session);
+        }
+        // «Seguir al agente» (tras enlazar el panel): el fichero que va a leer o editar la sesión del panel con foco,
+        // en el visor. El foco se queda en el panel (abrir un fichero no se lo quita).
+        if self.follow_agent
+            && self.visor_visible
+            && let Some((path, line)) = crate::viewer::follow_target(&e, self.focused_pane().and_then(|p| p.session_id.as_deref()))
+            && let Some(v) = self.viewer.as_mut()
+        {
+            v.follow_file(path, line);
         }
         // Una sesión que corre o espera un permiso puede interrumpirse sin aviso: se vigila pronto.
         use crate::live::{Status, WaitReason};

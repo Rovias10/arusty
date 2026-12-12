@@ -67,6 +67,8 @@ pub enum ViewerAction {
     AgentMap,
     /// Modo Cambios: comentarios para la sesión de los cambios (`review::message`).
     SendReview(String),
+    /// Botón «Seguir» de la cabecera: activa o desactiva «Seguir al agente».
+    ToggleFollow,
 }
 
 /// Lado máximo, en píxeles, de una imagen del visor: una mayor se reduce al leerla (4 bytes por píxel en la GPU).
@@ -368,6 +370,18 @@ pub struct Viewer {
     parked: Option<ConversationView>,
     /// Modo Cambios: comentarios sobre el diff y ficheros revisados de la sesión.
     pub review: crate::review::Review,
+    /// «Seguir al agente» activado (`settings.follow_agent`): la cabecera del modo Fichero lo enseña. Lo pone `App`.
+    pub follow: bool,
+}
+
+/// Fichero que abre «Seguir al agente» con el evento `e`: el de su herramienta (`HookEvent::file`) si `e` es de
+/// `session`, la sesión del panel con foco. Una ruta relativa se resuelve contra el `cwd` del hook.
+pub fn follow_target(e: &crate::live::HookEvent, session: Option<&str>) -> Option<(PathBuf, Option<u32>)> {
+    if e.kind != crate::live::Kind::Tool || session != Some(e.session.as_str()) {
+        return None;
+    }
+    let (path, line) = e.file.as_ref()?;
+    Some((Path::new(&e.cwd).join(path), *line))
 }
 
 impl Viewer {
@@ -399,6 +413,7 @@ impl Viewer {
             edit_missing: false,
             parked: None,
             review: Default::default(),
+            follow: false,
         }
     }
 
@@ -523,6 +538,15 @@ impl Viewer {
         self.mtime = None;
         self.jump = Some(line.unwrap_or(0));
         self.spawn_load(Duration::ZERO);
+    }
+
+    /// «Seguir al agente»: abre `path` (en `line`, si se sabe) solo con el visor en modo Fichero. El fichero que ya se
+    /// ve no se vuelve a abrir sin una línea nueva: no pierde la posición (`check_file` lo relee si cambia).
+    pub fn follow_file(&mut self, path: PathBuf, line: Option<u32>) {
+        let same = path == self.path && (line.is_none() || line == self.line);
+        if self.conversation.is_none() && !self.changes && !same {
+            self.open_file(path, line);
+        }
     }
 
     /// Lee el fichero, o los cambios en modo Cambios, en un hilo. El contenido anterior se queda a la vista
@@ -732,6 +756,10 @@ impl Viewer {
             ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button("×").on_hover_text("Cerrar el visor").clicked() {
                     action = Some(ViewerAction::Close);
+                }
+                let follow = ui.add(egui::Button::selectable(self.follow, "Seguir"));
+                if follow.on_hover_text("Seguir al agente: abre aquí cada fichero que lee o edita la sesión del panel con foco").clicked() {
+                    action = Some(ViewerAction::ToggleFollow);
                 }
                 if ui.button("Abrir en editor").clicked() {
                     action = Some(ViewerAction::OpenEditor(Target::File { path: self.path.clone(), line: self.line, col: None }));
@@ -1547,6 +1575,7 @@ mod tests {
             at: 0,
             transcript: None,
             agent_id: None,
+            file: None,
         };
         use crate::live::Kind::*;
         for tool in ["Edit", "MultiEdit", "Write"] {
@@ -1556,6 +1585,26 @@ mod tests {
         for (kind, tool) in [(ToolDone, Some("Read")), (ToolDone, Some("Bash")), (ToolDone, None), (Tool, Some("Edit")), (Prompt, None)] {
             assert!(!rereads_changes(&e(kind, tool)), "{kind:?} {tool:?}");
         }
+    }
+
+    #[test]
+    fn seguir_al_agente_abre_el_fichero_de_su_herramienta() {
+        let hook = |name: &str, tool: &str, input: &str| {
+            let json = format!(r#"{{"session_id":"s1","hook_event_name":"{name}","tool_name":"{tool}","tool_input":{input},"cwd":"/repo"}}"#);
+            crate::live::parse_hook(stats::Agent::Claude, &json, None, 0).unwrap()
+        };
+        let read = hook("PreToolUse", "Read", r#"{"file_path":"/repo/src/a.rs","offset":120,"limit":40}"#);
+        assert_eq!(follow_target(&read, Some("s1")), Some((PathBuf::from("/repo/src/a.rs"), Some(120))));
+        assert_eq!(follow_target(&read, Some("otra")), None, "solo la sesión del panel con foco");
+        assert_eq!(follow_target(&read, None), None);
+        for tool in ["Edit", "MultiEdit", "Write"] {
+            let e = hook("PreToolUse", tool, r#"{"file_path":"b.rs","old_string":"x"}"#);
+            assert_eq!(follow_target(&e, Some("s1")), Some((PathBuf::from("/repo/b.rs"), None)), "{tool}: relativa al cwd");
+        }
+        assert_eq!(follow_target(&hook("PreToolUse", "Bash", r#"{"command":"cat a.rs"}"#), Some("s1")), None);
+        assert_eq!(follow_target(&hook("PreToolUse", "Grep", r#"{"pattern":"x","path":"/repo"}"#), Some("s1")), None);
+        assert_eq!(follow_target(&hook("PostToolUse", "Read", r#"{"file_path":"/repo/a.rs"}"#), Some("s1")), None, "solo antes de usarla");
+        assert_eq!(follow_target(&hook("PreToolUse", "Read", r#"{"file_path":"/repo/a.rs","offset":0}"#), Some("s1")).unwrap().1, None);
     }
 
     #[test]

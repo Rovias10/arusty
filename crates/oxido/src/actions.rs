@@ -40,6 +40,7 @@ pub enum Action {
     CopyOutput,
     Stats,
     QuickSelect,
+    FollowAgent,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -118,6 +119,8 @@ pub const ACTIONS: &[Entry] = &[
     // Sin atajo: no queda ninguno libre y natural (`Ctrl+Shift+U` es la entrada Unicode de IBus y GTK).
     e(Action::Stats, "Estadísticas de uso", &[]),
     e(Action::QuickSelect, "Selección rápida: copiar o pegar URLs, rutas, hashes e IDs con el teclado", &[cs(ch("q"))]),
+    // Sin atajo: es un interruptor que se toca poco. También es el botón «Seguir» de la cabecera del visor.
+    e(Action::FollowAgent, "Seguir al agente: sí/no", &[]),
 ];
 
 /// La acción de una tecla con sus modificadores. `Alt` la descarta; `Ctrl` y `Shift` tienen que coincidir.
@@ -249,7 +252,7 @@ mod tests {
         let mut seen = std::collections::HashSet::new();
         for e in ACTIONS {
             assert!(!e.label.is_empty(), "{:?}", e.action);
-            assert!(!e.chords.is_empty() || matches!(e.action, Action::NewCodexChat | Action::Stats | Action::Fork), "{:?} sin atajo", e.action);
+            assert!(!e.chords.is_empty() || matches!(e.action, Action::NewCodexChat | Action::Stats | Action::Fork | Action::FollowAgent), "{:?} sin atajo", e.action);
             for c in e.chords {
                 assert!(seen.insert(chord_text(c)), "atajo repetido: {}", chord_text(c));
             }
@@ -267,7 +270,7 @@ mod tests {
             NewTab, ClosePane, SplitVertical, SplitHorizontal, FocusLeft, FocusRight, FocusUp, FocusDown, NextTab, PrevTab,
             Copy, Paste, ToggleSidebar, Changes, Conversation, AgentMap, SearchSessions, FontBigger, FontSmaller, FontReset, NextWaiting,
             Palette, SearchHistory, Maximize, NewChat, NewCodexChat, ToggleChat, Fork, QuickCopy, PrevPrompt, NextPrompt, CopyOutput, Stats,
-            QuickSelect,
+            QuickSelect, FollowAgent,
         ];
         assert_eq!(ACTIONS.iter().map(|e| e.action).collect::<Vec<_>>(), todas);
     }
