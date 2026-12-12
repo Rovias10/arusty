@@ -323,6 +323,13 @@ fn state_label(s: State) -> &'static str {
     }
 }
 
+/// Bloques que entran en un estado entre dos lecturas de `leer`: nombre (`states`) y estado nuevo. Se emparejan por
+/// nombre; uno que no estaba antes no cuenta, así que la primera lectura (`before` vacío) no da nada.
+pub fn transitions(before: &[Block], after: &[Block]) -> Vec<(String, State)> {
+    let old = states(before);
+    states(after).into_iter().filter(|(name, now)| old.iter().find(|(n, _)| n == name).is_some_and(|(_, was)| was != now)).collect()
+}
+
 /// Notificaciones (título y cuerpo) entre dos lecturas de `leer`: una por bloque que entra en un estado que avisa
 /// (o pasa de aviso a error) y otra por bloque que sale de él. Los bloques se emparejan por nombre (`states`); uno
 /// que no estaba antes no avisa, así que la primera lectura (`before` vacío) nunca avisa.
@@ -334,11 +341,9 @@ pub fn alerts(module: &str, alert: Alert, before: &[Block], after: &[Block]) -> 
     };
     let old = states(before);
     let mut out = Vec::new();
-    for (name, now) in states(after) {
+    for (name, now) in transitions(before, after) {
         let Some(&(_, was)) = old.iter().find(|(n, _)| *n == name) else { continue };
-        let body = if was == now {
-            continue;
-        } else if alarming(now) {
+        let body = if alarming(now) {
             format!("Pasa a {}", state_label(now))
         } else if alarming(was) && now == State::Ok {
             "Vuelve a ok".to_string()
@@ -569,6 +574,16 @@ defecto = "100"
         assert_eq!(avisos(Alert::Error, &error, &aviso)[0].1, "Ya no está en error: ahora aviso");
         assert!(avisos(Alert::Error, &[], &error).is_empty(), "la primera lectura no avisa");
         assert!(avisos(Alert::Error, &ok, &[cifra("Otro", State::Error)]).is_empty(), "un bloque nuevo no avisa");
+    }
+
+    #[test]
+    fn transiciones_de_bloque() {
+        let ok = [cifra("Servicio web", State::Ok), cifra("Servicio api", State::Ok)];
+        let error = [cifra("Servicio web", State::Error), cifra("Servicio api", State::Ok)];
+        assert!(transitions(&[], &error).is_empty(), "la primera lectura no da nada");
+        assert_eq!(transitions(&ok, &error), [("Servicio web".to_string(), State::Error)], "entrar en error sí");
+        assert!(transitions(&error, &error).is_empty(), "seguir en error no");
+        assert_eq!(transitions(&error, &ok), [("Servicio web".to_string(), State::Ok)]);
     }
 
     #[test]

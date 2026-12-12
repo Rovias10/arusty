@@ -109,6 +109,39 @@ one when it leaves it. With `avisar = "aviso"`, `aviso` notifies too. It only no
 read, and never on the first read. Blocks are matched by `titulo` (by position if they have none).
 `scripts/modulo-falso.sh alerta` switches «En marcha» between `ok` and `error` every 10 s to try it.
 
+### Rules
+
+A rule says «when X happens, then Y». Rules live in `~/.config/oxido/reglas.toml`; the palette entry «Editar
+reglas» creates it with commented examples and opens it. Saving the file takes effect without restarting.
+
+```toml
+[[regla]]
+nombre = "Review when done"         # unique name
+espera = 300                        # seconds between two firings for the same session; minimum 10; default 60
+
+[regla.cuando]                      # exactly one trigger: estado, herramienta or modulo
+estado = "tu-turno"                 # tu-turno, permiso, fallo, cerrada, corriendo or colgada
+proyecto = "backend"                # optional filters: proyecto, titulo, cuenta (substrings, any case)
+cuenta = "work"
+
+[regla.entonces]                    # notificar, mensaje or both
+mensaje = "Session «{titulo}» just finished a turn in {proyecto}. Review the last commit."
+
+[regla.entonces.destino]            # which session gets the message; without it, the one that fired
+proyecto = "backend"
+cuenta = "reviewer"
+```
+
+- `herramienta = "git push"` fires when a session is about to run a tool whose detail contains that text.
+  `modulo = "Health"` with `estado = "error"` (and an optional `bloque`) fires when a block of that module turns
+  `error`. With `estado = "fallo"`, `fallo = "rate_limit"` filters by error kind.
+- `notificar` sends a desktop notification. `mensaje` never sends anything by itself: it shows a card in the target
+  pane, and only a mouse click sends it (in a console, «Escribir» types it without Enter). A `mensaje` cannot start
+  with `/` or `!`.
+- Templates: `{titulo}`, `{proyecto}`, `{sesion}`, `{estado}`, `{detalle}`, `{cuenta}`, `{modulo}` and `{bloque}`.
+- A broken rule is skipped and reported with its line; the others keep working. More than 20 firings in a minute
+  pause every rule; resume them from the palette.
+
 ## Español
 
 Con muchas sesiones de Claude Code y Codex abiertas a la vez, no sabes cuál te está esperando. Óxido es una
@@ -215,6 +248,39 @@ Con `avisar = true` (o `"error"`), Óxido manda una notificación cuando un bloq
 de él. Con `avisar = "aviso"`, el `aviso` también avisa. Solo avisa al cambiar de estado, nunca en cada lectura ni
 en la primera. Los bloques se reconocen por su `titulo` (por su posición si no lo tienen).
 `scripts/modulo-falso.sh alerta` cambia «En marcha» entre `ok` y `error` cada 10 s para probarlo.
+
+### Reglas
+
+Una regla dice «cuando pasa X, entonces Y». Las reglas van en `~/.config/oxido/reglas.toml`; la entrada «Editar
+reglas» de la paleta lo crea con ejemplos comentados y lo abre. Al guardar el fichero, el cambio se ve sin reiniciar.
+
+```toml
+[[regla]]
+nombre = "Revisor al acabar"        # nombre único
+espera = 300                        # segundos entre dos disparos para la misma sesión; mínimo 10; por defecto 60
+
+[regla.cuando]                      # un solo disparador: estado, herramienta o modulo
+estado = "tu-turno"                 # tu-turno, permiso, fallo, cerrada, corriendo o colgada
+proyecto = "backend"                # filtros opcionales: proyecto, titulo, cuenta (subcadenas, sin mayúsculas)
+cuenta = "trabajo"
+
+[regla.entonces]                    # notificar, mensaje o los dos
+mensaje = "La sesión «{titulo}» acaba de terminar un turno en {proyecto}. Revisa el último commit."
+
+[regla.entonces.destino]            # qué sesión recibe el mensaje; sin destino, la que disparó
+proyecto = "backend"
+cuenta = "revisor"
+```
+
+- `herramienta = "git push"` dispara cuando una sesión va a usar una herramienta cuyo detalle contiene ese texto.
+  `modulo = "Salud"` con `estado = "error"` (y un `bloque` opcional) dispara cuando un bloque de ese módulo pasa a
+  `error`. Con `estado = "fallo"`, `fallo = "rate_limit"` filtra por el tipo de error.
+- `notificar` manda una notificación. `mensaje` nunca envía nada solo: sale una tarjeta en el panel de destino y solo
+  un clic del ratón lo envía (en una consola, «Escribir» lo escribe sin Enter). Un `mensaje` no puede empezar por `/`
+  ni por `!`.
+- Plantillas: `{titulo}`, `{proyecto}`, `{sesion}`, `{estado}`, `{detalle}`, `{cuenta}`, `{modulo}` y `{bloque}`.
+- Una regla rota se salta y se avisa con su línea; las demás siguen. Más de 20 disparos en un minuto pausan todas
+  las reglas; se reanudan desde la paleta.
 
 ## Desarrollo / Development
 

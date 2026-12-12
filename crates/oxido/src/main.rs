@@ -59,6 +59,9 @@ mod tasks;
 mod usage;
 mod viewer;
 mod themes;
+// Reglas «cuando X, entonces Y» y la tarjeta de mensaje propuesto.
+mod proposal;
+mod rules;
 
 use std::path::{Path, PathBuf};
 

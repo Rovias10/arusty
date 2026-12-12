@@ -67,6 +67,9 @@ pub struct Shared {
     pub error: Option<String>,
     pub read_at: Option<Instant>,
     pub reading: bool,
+    /// Bloques que entraron en un estado (`modules::transitions`): nombre del módulo, bloque y estado nuevo. Los
+    /// guarda el hilo en cada lectura y los vacía la interfaz (reglas de `rules.rs`).
+    pub transitions: Vec<(String, String, crate::modules::State)>,
 }
 
 /// Botón pulsado que espera sus campos o la confirmación.
@@ -113,7 +116,7 @@ impl ModulePane {
 
     /// Panel sin hilo: el estado inicial.
     fn idle(path: PathBuf) -> ModulePane {
-        let shared = Shared { module: Err(String::new()), blocks: vec![], error: None, read_at: None, reading: true };
+        let shared = Shared { module: Err(String::new()), blocks: vec![], error: None, read_at: None, reading: true, transitions: vec![] };
         ModulePane {
             path,
             shared: Arc::new(Mutex::new(shared)),
@@ -710,6 +713,8 @@ fn run(path: &Path, shared: &Mutex<Shared>, stop: &AtomicBool, now: &AtomicBool,
             match result {
                 Ok(blocks) => {
                     alerts = crate::modules::alerts(&m.name, m.alert, &s.blocks, &blocks);
+                    let entered = crate::modules::transitions(&s.blocks, &blocks).into_iter().map(|(b, st)| (m.name.clone(), b, st));
+                    s.transitions.extend(entered);
                     (s.blocks, s.error) = (blocks, None);
                 }
                 Err(e) => s.error = Some(e),
@@ -803,6 +808,23 @@ mod tests {
     }
 
     #[test]
+    fn el_hilo_guarda_las_transiciones_con_el_nombre_del_modulo() {
+        let dir = carpeta("transiciones");
+        let marca = dir.join("marca");
+        // Primera lectura en ok; las siguientes, en error.
+        let sh = format!(
+            r#"e=ok; [ -e {m} ] && e=error; touch {m}; echo '{{"bloques":[{{"tipo":"cifra","titulo":"Servicio web","valor":"1","estado":"'$e'"}}]}}'"#,
+            m = marca.display()
+        );
+        let path = modulo(&dir, &sh);
+        std::fs::write(&path, format!("nombre = \"Salud\"\n{}", std::fs::read_to_string(&path).unwrap())).unwrap();
+        let pane = ModulePane::new(path, || {});
+        espera(|| !pane.shared().transitions.is_empty(), Duration::from_secs(4));
+        let got = std::mem::take(&mut pane.shared().transitions);
+        assert_eq!(got, [("Salud".to_string(), "Servicio web".to_string(), crate::modules::State::Error)]);
+    }
+
+    #[test]
     fn leer_que_no_acaba_se_corta() {
         let m = parse("leer = [\"sh\", \"-c\", \"yes\"]", "m", Path::new("/")).unwrap();
         let t = Instant::now();
@@ -863,6 +885,7 @@ mod tests {
                 error: Some("salió con código 1".into()),
                 read_at: Some(Instant::now()),
                 reading: false,
+                transitions: vec![],
             };
             let mut pane = ModulePane::with_shared(PathBuf::from("/x/modulo.toml"), shared);
             let text = pinta(&mut pane, skin);

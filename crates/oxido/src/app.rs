@@ -74,6 +74,8 @@ pub enum UserEvent {
     Ctl(Box<crate::ctl::CtlCall>),
     /// Una receta tiene algo nuevo (salida de un paso o el fichero releído). Con 0, el hilo de la paleta leyó la lista.
     Recipe(PaneId),
+    /// El hilo `oxido-reglas` leyó `reglas.toml`: las reglas buenas y un error por regla rota (`rules::parse`).
+    Rules(Vec<crate::rules::Rule>, Vec<String>),
 }
 
 /// Lo elegido en la paleta: una acción o un módulo (su `.toml`).
@@ -384,6 +386,15 @@ pub struct App {
     env_notice: Option<(String, Instant)>,
     /// Tareas en worktree: lista, órdenes en marcha, formulario «Nueva tarea» y tarjeta (`task_view.rs`).
     tasks: crate::task_view::Tasks,
+    /// Reglas de `reglas.toml` (las lee el hilo `watch_rules`) y los errores de las rotas, para la paleta.
+    rules: Vec<crate::rules::Rule>,
+    rule_errors: Vec<String>,
+    /// Frenos de las reglas: espera por regla y sesión, tope global y pausa.
+    limiter: crate::rules::Limiter,
+    /// Mensajes propuestos que esperan un clic en su panel.
+    proposals: crate::proposal::Proposals,
+    /// Último estado de regla visto de cada sesión: una regla dispara solo al entrar en un estado.
+    rule_status: HashMap<String, crate::rules::SessionState>,
 }
 
 /// A qué pasa un panel con `Ctrl+Shift+J`.
@@ -579,6 +590,11 @@ pub fn run(mut config: Config, first_command: Vec<String>, db: PathBuf) -> Resul
         },
         envs_tx: None,
         env_notice: None,
+        rules: vec![],
+        rule_errors: vec![],
+        limiter: Default::default(),
+        proposals: Default::default(),
+        rule_status: HashMap::new(),
     };
     if let Some((x, y)) = std::env::var("OXIDO_DEBUG_LINK").ok().as_deref().and_then(|v| v.split_once(','))
         && let (Ok(x), Ok(y)) = (x.parse(), y.parse())
@@ -715,6 +731,7 @@ impl App {
             return;
         }
         self.sizes.remove(&id);
+        self.proposals.drop_pane(id);
         if self.search.as_ref().is_some_and(|s| s.pane == id) {
             self.search = None;
         }
@@ -891,6 +908,7 @@ impl App {
         for id in self.tabs.remove(index).panes() {
             self.panes.remove(&id);
             self.sizes.remove(&id);
+            self.proposals.drop_pane(id);
         }
         self.active = self.active.min(self.tabs.len().saturating_sub(1));
         self.exit_requested |= self.tabs.is_empty();
@@ -1066,6 +1084,8 @@ impl App {
                 self.open_chat(&cwd, None, None, false, Agent::Codex);
             }
             Action::QuickCopy => self.toggle_quick_copy(self.focused_id()),
+            Action::EditRules => self.edit_rules(),
+            Action::ToggleRules => self.toggle_rules(),
             Action::Stats => match self.stats.take() {
                 Some(_) => {}
                 None => self.open_stats(),
@@ -1252,6 +1272,7 @@ impl App {
     /// Quita un panel ya soltado de su pestaña, y la pestaña si queda vacía.
     fn forget_pane(&mut self, id: PaneId) {
         self.sizes.remove(&id);
+        self.proposals.drop_pane(id);
         if self.search.as_ref().is_some_and(|s| s.pane == id) {
             self.search = None;
         }
@@ -2097,6 +2118,13 @@ impl App {
                 ChatAction::Failed(_) => {}
                 ChatAction::Linked(s) => pane.session_id = Some(s),
                 ChatAction::QuickCopy => self.toggle_quick_copy(Some(id)),
+                // El chat ya envió el texto o lo pasó a su cuadro de escribir: la propuesta se quita.
+                ChatAction::Proposal(choice) => {
+                    let p = self.proposals.take(Some(id));
+                    if self.live.debug {
+                        eprintln!("reglas: {choice:?} en el panel {id}: {:?}", p.map(|p| p.origin));
+                    }
+                }
                 ChatAction::Answered => {
                     self.live.on_key(&session, crate::live::LiveKey::Answer, crate::live::now_ms());
                 }
@@ -2705,6 +2733,7 @@ impl App {
             self.stats = None;
         }
         self.search_bar(ui.ctx());
+        self.proposal_bar(ui.ctx());
         self.palette_bar(ui.ctx());
         self.env_notice_bar(ui.ctx());
         self.quick_copy_bar(ui.ctx());
@@ -2861,6 +2890,12 @@ impl App {
         // «Bifurcar» solo sale con una sesión de Claude en el panel con foco.
         let fork = self.focused_claude_session().is_some();
         let (envs, active, tab_env) = (self.envs().clone(), self.active, self.tabs.get(self.active).and_then(|t| t.env.clone()));
+        // Las etiquetas de las reglas dicen su estado: la línea del primer error y si están en pausa.
+        let edit_rules = match crate::rules::error_line(&self.rule_errors) {
+            Some(n) => format!("Editar reglas (error en la línea {n})"),
+            None => "Editar reglas".to_string(),
+        };
+        let toggle_rules = if self.limiter.paused() { "Reanudar reglas" } else { "Pausar reglas" };
         let Some((query, sel)) = self.palette_open.as_mut() else { return };
         let id = palette_id();
         // Las flechas y Enter se consumen antes del campo: así no mueven su cursor.
@@ -2873,7 +2908,12 @@ impl App {
         let recipes = self.recipes.lock().unwrap_or_else(|e| e.into_inner());
         let env_entries = |q: &str| app_envs::env_palette(&envs, active, tab_env.as_deref(), q).into_iter().map(|(l, c, e)| (l, c, PaletteChoice::Env(e)));
         let list = |q: &str| -> Vec<(String, String, PaletteChoice)> {
-            let acts = actions::filter(q).into_iter().filter(|e| e.action != Action::Fork || fork).map(|e| (e.label.to_string(), e.chords.first().map(actions::chord_text).unwrap_or_default(), PaletteChoice::Action(e.action)));
+            let label = |e: &actions::Entry| match e.action {
+                Action::EditRules => edit_rules.clone(),
+                Action::ToggleRules => toggle_rules.to_string(),
+                _ => e.label.to_string(),
+            };
+            let acts = actions::filter(q).into_iter().filter(|e| e.action != Action::Fork || fork).map(|e| (label(e), e.chords.first().map(actions::chord_text).unwrap_or_default(), PaletteChoice::Action(e.action)));
             let mods = crate::modules::filter(&modules, q).into_iter().map(|(n, p)| (format!("Módulo: {n}"), String::new(), PaletteChoice::Module(p.clone())));
             acts.chain(mods).chain(Self::recipe_palette(&recipes, q)).chain(env_entries(q)).collect()
         };
@@ -2970,7 +3010,13 @@ impl App {
                 let (theme, pal) = (&self.config.theme, &self.palette);
                 let context = pane.session_id.as_deref().and_then(|s| self.sidebar.as_ref()?.session(s)?.cache.as_ref()).map(|c| c.context);
                 let copied = self.quick_copied.is_some_and(|t| t.elapsed() < COPIED_FOR);
-                let info = crate::chat_view::ChatInfo { account: pane.account.as_deref(), context, copied };
+                // El mensaje propuesto a este panel cuenta su medio segundo desde que se pinta por primera vez.
+                let count = self.proposals.count_for(Some(*id));
+                let proposal = self.proposals.first_for(Some(*id)).map(|p| {
+                    p.shown_at.get_or_insert_with(Instant::now);
+                    (&*p, count)
+                });
+                let info = crate::chat_view::ChatInfo { account: pane.account.as_deref(), context, copied, proposal };
                 let look = crate::skins::look(self.chat_skin, theme, pal);
                 let actions = ui.scope_builder(egui::UiBuilder::new().id_salt(("chat", *id)).max_rect(outer), |ui| chat.ui(ui, *id, theme, &look, *id == focus, &info)).inner;
                 chat_actions.push((*id, actions));
@@ -3409,6 +3455,7 @@ impl App {
         if crate::live::marks_unseen(e.kind, &before, &after, has_pane, self.in_view(&e.session)) {
             self.live.mark_unseen(&e.session);
         }
+        self.rules_on_hook(&e, &before, &after);
         // «Seguir al agente» (tras enlazar el panel): el fichero que va a leer o editar la sesión del panel con foco,
         // en el visor. El foco se queda en el panel (abrir un fichero no se lo quita).
         if self.follow_agent
@@ -3474,11 +3521,18 @@ impl App {
     /// Notificación de KDE con el título de `session` y `body`. El botón «Ir» lleva a su panel y trae la ventana al frente.
     fn notify(&self, session: &str, body: String) {
         let title = self.sidebar.as_ref().and_then(|sb| sb.title_of(session)).unwrap_or("Sesión").to_string();
-        self.notify_titled(title, session, body);
+        self.notify_titled(title, body, Some(session));
     }
 
-    /// Como `notify`, con otro título.
-    fn notify_titled(&self, title: String, session: &str, body: String) {
+    /// Notificación de KDE con `title` y `body`. Con `session`, el botón «Ir» lleva a su panel y trae la ventana al
+    /// frente; sin ella, no lleva botón.
+    fn notify_titled(&self, title: String, body: String, session: Option<&str>) {
+        let Some(session) = session else {
+            std::thread::spawn(move || {
+                let _ = std::process::Command::new("notify-send").args(["-a", "Óxido", "-i", "oxido", "--", &title, &body]).output();
+            });
+            return;
+        };
         let (proxy, session) = (Mutex::new(self.proxy.clone()), session.to_string());
         // `notify-send -A` espera a que se pulse o se cierre la notificación: va en su propio hilo.
         // Con `--activation-token-fd=2` escribe en stderr el token para traer la ventana al frente. libnotify
@@ -3542,10 +3596,12 @@ impl App {
         // Una herramienta colgada se avisa una vez, solo si su sesión tiene panel y ese panel no está a la vista.
         for (session, text) in self.live.check_stuck(crate::live::now_ms()) {
             changed = true;
+            self.fire_rules(self.fact(&session, crate::rules::SessionState::Stuck, None, Some(text.clone())));
             if self.panes.values().any(|p| p.session_id.as_deref() == Some(session.as_str())) && !self.in_view(&session) {
                 self.notify(&session, text);
             }
         }
+        self.rules_on_check();
         let watched = self.live.watched();
         if !watched.is_empty()
             && let Some(tx) = &self.tail_tx
@@ -3704,6 +3760,299 @@ impl App {
     }
 }
 
+/// Cada cuánto mira el hilo `oxido-reglas` la fecha de `reglas.toml`.
+const RULES_POLL: Duration = Duration::from_secs(2);
+/// Ancho mínimo de la barra de un mensaje propuesto en una consola: con el panel más estrecho, sobresale.
+const PROPOSAL_MIN_W: f32 = 240.0;
+/// Errores de `reglas.toml` que caben en su notificación; el resto, en la paleta («Editar reglas»).
+const RULE_ERRORS_SHOWN: usize = 3;
+
+/// Reglas de `reglas.toml` (`rules.rs`) y sus mensajes propuestos (`proposal.rs`). Todo se evalúa con cada hecho
+/// (hook, comprobación de estados, lectura de un módulo), nunca por frame.
+impl App {
+    /// Hilo `oxido-reglas`: lee `reglas.toml` al arrancar y cada vez que cambia su fecha (la mira cada `RULES_POLL`) y
+    /// manda las reglas ya validadas con `UserEvent::Rules`. El hilo principal no lee el fichero.
+    fn watch_rules(&self) {
+        let proxy = self.proxy.clone();
+        let spawned = std::thread::Builder::new().name("oxido-reglas".into()).spawn(move || {
+            let path = crate::rules::path();
+            let mut seen = None;
+            loop {
+                let stamp = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+                if seen != Some(stamp) {
+                    seen = Some(stamp);
+                    let (rules, errors) = match std::fs::read_to_string(&path) {
+                        Ok(text) => crate::rules::parse(&text),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (vec![], vec![]),
+                        Err(e) => (vec![], vec![format!("no se puede leer {}: {e}", path.display())]),
+                    };
+                    // La ventana se cerró: el hilo acaba.
+                    if proxy.send_event(UserEvent::Rules(rules, errors)).is_err() {
+                        return;
+                    }
+                }
+                std::thread::sleep(RULES_POLL);
+            }
+        });
+        if let Err(e) = spawned {
+            eprintln!("aviso: no se pudo lanzar el hilo de las reglas: {e}");
+        }
+    }
+
+    /// Reglas nuevas. Las rotas se avisan con una notificación cada vez que cambia el fichero; las demás funcionan.
+    fn set_rules(&mut self, rules: Vec<crate::rules::Rule>, errors: Vec<String>) {
+        if self.live.debug {
+            eprintln!("reglas: {} leídas, {} con error", rules.len(), errors.len());
+            errors.iter().for_each(|e| eprintln!("reglas: {e}"));
+        }
+        if !errors.is_empty() {
+            let count = if errors.len() == 1 { "una regla".to_string() } else { format!("{} reglas", errors.len()) };
+            let mut body = format!("reglas.toml: {count} con error; las demás funcionan.");
+            for e in errors.iter().take(RULE_ERRORS_SHOWN) {
+                body.push('\n');
+                body.push_str(e);
+            }
+            self.notify_titled("Óxido · Reglas".into(), body, None);
+        }
+        (self.rules, self.rule_errors) = (rules, errors);
+        self.redraw();
+    }
+
+    /// «Editar reglas»: crea `reglas.toml` con el ejemplo si no existe y lo abre en el editor, en la línea del primer
+    /// error si lo hay. En un hilo: crear el fichero es E/S.
+    fn edit_rules(&self) {
+        let (editor, line) = (self.config.editor.clone(), crate::rules::error_line(&self.rule_errors));
+        std::thread::spawn(move || {
+            let path = crate::rules::path();
+            match crate::rules::create(&path) {
+                Ok(()) => links::open(links::Target::File { path, line, col: None }, editor),
+                Err(e) => {
+                    let body = format!("No se pudo crear {}: {e}", path.display());
+                    let _ = std::process::Command::new("notify-send").args(["-a", "Óxido", "-i", "oxido", "--", "Óxido · Reglas", &body]).output();
+                }
+            }
+        });
+    }
+
+    /// «Pausar reglas» / «Reanudar reglas».
+    fn toggle_rules(&mut self) {
+        if self.limiter.paused() {
+            self.limiter.resume();
+        } else {
+            self.limiter.pause();
+        }
+        if self.live.debug {
+            eprintln!("reglas: {}", if self.limiter.paused() { "en pausa" } else { "reanudadas" });
+        }
+    }
+
+    /// Proyecto y título de la barra lateral y cuenta del panel de `session`: `None` lo que no se sabe.
+    fn session_info(&self, session: &str) -> (Option<String>, Option<String>, Option<String>) {
+        let sb = self.sidebar.as_ref();
+        let project = sb.and_then(|sb| sb.session(session)).map(|s| s.project.clone());
+        let title = sb.and_then(|sb| sb.title_of(session)).map(String::from);
+        let account = self.panes.values().find(|p| p.session_id.as_deref() == Some(session)).and_then(|p| p.account.clone());
+        (project, title, account)
+    }
+
+    /// El hecho «`session` entra en `status`»; `None` sin datos.
+    fn status_fact(&self, session: &str, status: &crate::live::Status) -> Option<crate::rules::Fact> {
+        use crate::live::{Status, WaitReason};
+        let state = crate::rules::session_state(status)?;
+        let (failure, detail) = match status {
+            Status::Waiting(WaitReason::Failed(d)) => (Some(crate::live::failure_kind(d).to_string()), Some(d.clone())),
+            Status::Waiting(WaitReason::Permission(d)) => (None, Some(crate::live::permission_label(d).to_string())),
+            Status::Running { action } => (None, action.clone()),
+            _ => (None, None),
+        };
+        Some(self.fact(session, state, failure, detail))
+    }
+
+    fn fact(&self, session: &str, state: crate::rules::SessionState, failure: Option<String>, detail: Option<String>) -> crate::rules::Fact {
+        let (project, title, account) = self.session_info(session);
+        crate::rules::Fact::Status { session: session.to_string(), state, project, title, account, failure, detail }
+    }
+
+    /// Reglas de un hook: la herramienta que va a usar y, si la sesión entra en otro estado, ese estado. Una sesión sin
+    /// estado anterior no dispara: no se sabe si «entra».
+    fn rules_on_hook(&mut self, e: &crate::live::HookEvent, before: &crate::live::Status, after: &crate::live::Status) {
+        if e.kind == crate::live::Kind::Tool
+            && let Some(detail) = &e.detail
+        {
+            let (project, title, account) = self.session_info(&e.session);
+            self.fire_rules(crate::rules::Fact::Tool { session: e.session.clone(), detail: detail.clone(), project, title, account });
+        }
+        let Some(now) = crate::rules::session_state(after) else { return };
+        let was = self.rule_status.insert(e.session.clone(), now).or_else(|| crate::rules::session_state(before));
+        if was.is_some_and(|w| w != now)
+            && let Some(f) = self.status_fact(&e.session, after)
+        {
+            self.fire_rules(f);
+        }
+    }
+
+    /// Cambios de estado que no llegan por un hook (PID muerto, Esc, una tecla en un permiso): compara las sesiones ya
+    /// vistas con su último estado de regla. Lo llama `check_live`.
+    fn rules_on_check(&mut self) {
+        let now = SystemTime::now();
+        let changed: Vec<(String, crate::live::Status)> = self
+            .rule_status
+            .iter()
+            .map(|(s, was)| (s, was, self.live.status(s, now, now)))
+            .filter(|(_, was, st)| crate::rules::session_state(st).is_some_and(|n| n != **was))
+            .map(|(s, _, st)| (s.clone(), st))
+            .collect();
+        for (session, status) in changed {
+            if let Some(n) = crate::rules::session_state(&status) {
+                self.rule_status.insert(session.clone(), n);
+            }
+            if let Some(f) = self.status_fact(&session, &status) {
+                self.fire_rules(f);
+            }
+        }
+    }
+
+    /// Evalúa las reglas con un hecho: las que casan y pasan los frenos (`Limiter`) notifican o proponen su mensaje.
+    fn fire_rules(&mut self, fact: crate::rules::Fact) {
+        use crate::rules::Verdict;
+        if self.rules.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let key = fact.key();
+        let hits: Vec<crate::rules::Rule> = self.rules.iter().filter(|r| crate::rules::matches(r, &fact)).cloned().collect();
+        for rule in hits {
+            match self.limiter.allow(&rule.name, &key, rule.every, now) {
+                Verdict::Wait => continue,
+                Verdict::Pause => {
+                    if self.live.debug {
+                        eprintln!("reglas: en pausa por el tope ({} disparos en un minuto)", crate::rules::MAX_FIRES);
+                    }
+                    let body = format!("Reglas en pausa: {} disparos en un minuto. ¿Un bucle? Reanúdalas en la paleta", crate::rules::MAX_FIRES);
+                    self.notify_titled("Óxido · Reglas".into(), body, None);
+                    return;
+                }
+                Verdict::Fire => {}
+            }
+            if self.live.debug {
+                eprintln!("reglas: «{}» dispara con {fact:?}", rule.name);
+            }
+            if let Some(t) = &rule.then.notify {
+                self.notify_titled(format!("Óxido · {}", rule.name), crate::rules::render(t, &fact), fact.session());
+            }
+            if let Some(m) = &rule.then.message {
+                self.propose(&rule, crate::rules::render(m, &fact), &fact);
+            }
+        }
+    }
+
+    /// Propone `body` al panel de destino de `rule`: el primero en `layout::pane_order` cuya sesión cumple `destino` y
+    /// no es la que disparó; sin `destino`, el de la sesión que disparó. Nunca lo envía: sale la tarjeta.
+    fn propose(&mut self, rule: &crate::rules::Rule, body: String, fact: &crate::rules::Fact) {
+        let from = fact.session();
+        let target = layout::pane_order(&self.tabs, self.active).into_iter().find_map(|id| {
+            let session = self.panes.get(&id)?.session_id.as_deref()?;
+            let ok = match &rule.then.target {
+                None => Some(session) == from,
+                Some(f) => {
+                    let (project, title, account) = self.session_info(session);
+                    Some(session) != from && f.accepts(project.as_deref(), title.as_deref(), account.as_deref())
+                }
+            };
+            ok.then(|| (id, session.to_string()))
+        });
+        let title = format!("Óxido · {}", rule.name);
+        let Some((id, session)) = target else {
+            self.notify_titled(title, "Ningún panel abierto tiene la sesión de destino: el mensaje no se propone".into(), None);
+            return;
+        };
+        let origin = format!("Regla «{}»", rule.name);
+        let text = format!("Mensaje propuesto por la regla «{}» de Óxido:\n{body}", rule.name);
+        if self.live.debug {
+            eprintln!("reglas: propuesta de «{}» al panel {id} ({session}), {} pendientes antes", rule.name, self.proposals.len());
+        }
+        let dropped = self.proposals.push(crate::proposal::Proposal { origin: origin.clone(), pane: Some(id), text, count: 1, shown_at: None });
+        if let Some(old) = dropped {
+            let body = format!("Hay {} mensajes propuestos sin contestar: se descarta el más antiguo ({})", crate::proposal::MAX, old.origin);
+            self.notify_titled("Óxido · Reglas".into(), body, None);
+        }
+        if !self.in_view(&session) {
+            self.live.mark_unseen(&session);
+            let to = self.sidebar.as_ref().and_then(|sb| sb.title_of(&session)).unwrap_or("Sesión").to_string();
+            self.notify_titled(title, format!("{origin} propone un mensaje a «{to}»"), Some(&session));
+        }
+        self.redraw();
+    }
+
+    /// Barra del mensaje propuesto en lo alto de cada consola a la vista que tiene uno, con los colores de la barra de
+    /// búsqueda: quién lo propone, el texto en una línea (entero en el tooltip), «Escribir» (sin Enter, como
+    /// `send_review`) y «Descartar». Los botones solo responden al ratón y esperan `CARD_KEYS_DELAY` desde que se ve.
+    fn proposal_bar(&mut self, ctx: &egui::Context) {
+        use crate::chat_state::{CARD_KEYS_DELAY, card_keys_ready};
+        if self.proposals.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let mut chosen = None;
+        let pal = &self.palette;
+        for &(id, rect) in &self.pane_rects {
+            if self.panes.get(&id).and_then(Pane::term).is_none() {
+                continue;
+            }
+            let n = self.proposals.count_for(Some(id));
+            let Some(p) = self.proposals.first_for(Some(id)) else { continue };
+            let shown = *p.shown_at.get_or_insert(now);
+            let ready = card_keys_ready(shown, now);
+            if !ready {
+                ctx.request_repaint_after(CARD_KEYS_DELAY.saturating_sub(now - shown));
+            }
+            // Deja sitio a la barra de búsqueda, que va arriba a la derecha del mismo panel.
+            let search = if self.search.as_ref().is_some_and(|s| s.pane == id) { SEARCH_W + 4.0 * S2 } else { 0.0 };
+            let w = (rect.width() - 2.0 * (PANE_PAD + S2) - search).max(PROPOSAL_MIN_W);
+            let extra: Vec<String> = [(p.count > 1).then(|| format!("×{}", p.count)), (n > 1).then(|| format!("1 de {n}"))].into_iter().flatten().collect();
+            egui::Area::new(egui::Id::unique(("propuesta-barra", id)))
+                .order(egui::Order::Foreground)
+                .fixed_pos(Pos2::new(rect.min.x + PANE_PAD + S2, rect.min.y + PANE_PAD + S2))
+                .show(ctx, |ui| {
+                    egui::Frame::NONE
+                        .fill(pal.bar_bg)
+                        .stroke(Stroke::new(LINE, pal.border))
+                        .corner_radius(RADIUS)
+                        .inner_margin(egui::Margin::same(S1 as i8))
+                        .show(ui, |ui| {
+                            ui.set_width(w);
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let mouse = |r: egui::Response| r.clicked_by(egui::PointerButton::Primary);
+                                if mouse(ui.add_enabled(ready, egui::Button::new("Descartar"))) {
+                                    chosen = Some((id, false));
+                                }
+                                let write = ui.add_enabled(ready, egui::Button::new("Escribir")).on_hover_text("Lo escribe en la consola sin Enter: repásalo y pulsa Enter tú");
+                                if mouse(write) {
+                                    chosen = Some((id, true));
+                                }
+                                if !extra.is_empty() {
+                                    ui.label(egui::RichText::new(extra.join("  ")).size(SMALL).color(pal.weak));
+                                }
+                                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                    ui.label(egui::RichText::new(format!("{} propone:", p.origin)).strong().color(pal.wait));
+                                    ui.add(egui::Label::new(p.text.replace('\n', " ")).truncate()).on_hover_text(p.text.as_str());
+                                });
+                            });
+                        });
+                });
+        }
+        let Some((id, write)) = chosen else { return };
+        let p = self.proposals.take(Some(id));
+        if write
+            && let (Some(p), Some(t)) = (p, self.panes.get(&id).and_then(Pane::term))
+        {
+            t.term.lock().scroll_display(Scroll::Bottom);
+            t.write(crate::review::pty_bytes(&p.text, t.mode().contains(TermMode::BRACKETED_PASTE)));
+        }
+        ctx.request_repaint();
+    }
+}
+
 impl ApplicationHandler<UserEvent> for App {
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
         use winit::event_loop::ControlFlow;
@@ -3812,6 +4161,7 @@ impl ApplicationHandler<UserEvent> for App {
             self.listen_ctl();
         }
         self.spawn_tail_reader();
+        self.watch_rules();
         self.load_modules();
         self.load_recipes();
         self.spawn_env_watch();
@@ -3992,14 +4342,20 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::QuickCopy | UserEvent::Stats | UserEvent::Envs => return self.redraw(),
             UserEvent::Tasks => return self.poll_tasks(),
             UserEvent::Recipe(id) => return self.on_recipe(id),
+            UserEvent::Rules(rules, errors) => return self.set_rules(rules, errors),
             UserEvent::Module(id) => {
                 // La pestaña lleva el `nombre` del módulo, que se conoce al leer su fichero.
+                let mut entered = vec![];
                 if let Some(p) = self.panes.get_mut(&id)
                     && let Some(m) = p.module_mut()
                 {
                     // Suelta el botón acabado aunque el panel no esté a la vista.
                     m.poll();
+                    entered = std::mem::take(&mut m.shared().transitions);
                     p.label = m.name();
+                }
+                for (module, block, state) in entered {
+                    self.fire_rules(crate::rules::Fact::Block { module, block, state });
                 }
                 return self.redraw();
             }
@@ -4443,15 +4799,7 @@ impl App {
             return Reply::bad(format!("tope de {} notificaciones por minuto", crate::ctl::NOTIFY_PER_MIN));
         }
         let title = format!("Óxido · {origin}");
-        match session {
-            Some(s) => self.notify_titled(title, &s, text.to_string()),
-            None => {
-                let text = text.to_string();
-                std::thread::spawn(move || {
-                    let _ = std::process::Command::new("notify-send").args(["-a", "Óxido", "-i", "oxido", "--", &title, &text]).output();
-                });
-            }
-        }
+        self.notify_titled(title, text.to_string(), session.as_deref());
         Reply::good(serde_json::json!({}))
     }
 

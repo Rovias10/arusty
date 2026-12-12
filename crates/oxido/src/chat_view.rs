@@ -276,6 +276,17 @@ pub enum ChatAction {
     /// Un agente ACP empezó (`true`) o acabó (`false`) un turno. Claude lo cuenta con sus hooks; con ACP lo cuenta el
     /// chat, para que la barra y la pestaña digan «corriendo» y «tu turno».
     Turn(bool),
+    /// Clic en la tarjeta del mensaje propuesto (`ChatInfo::proposal`). El chat ya lo envió o lo pasó al cuadro de
+    /// escribir; `App` quita la propuesta.
+    Proposal(ProposalChoice),
+}
+
+/// Botón pulsado en la tarjeta de un mensaje propuesto.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProposalChoice {
+    Send,
+    Edit,
+    Drop,
 }
 
 pub struct ChatPane {
@@ -356,6 +367,8 @@ pub struct ChatInfo<'a> {
     pub context: Option<u64>,
     /// «Copiar rápido» acaba de copiar: su botón enseña ✓.
     pub copied: bool,
+    /// Mensaje propuesto que se enseña sobre el cuadro de escribir (el más antiguo del panel) y cuántos hay.
+    pub proposal: Option<(&'a crate::proposal::Proposal, usize)>,
 }
 
 /// Icono de «Copiar rápido» dibujado con formas (la 📋 de la fuente de emojis parece una etiqueta): una tablilla con su
@@ -1584,6 +1597,17 @@ impl ChatPane {
         out
     }
 
+    /// Envía `text` tal cual, como un bloque de texto: sin `bang::parse` (`!comando`) ni las órdenes `/` del chat
+    /// (`ChatState::submit`). Para mensajes que no escribió el usuario en este cuadro (reglas, API local).
+    pub fn send_external(&mut self, text: &str) -> Vec<ChatAction> {
+        let mut out = vec![];
+        if let Some(e) = self.state.submit_blocks(serde_json::json!([{"type": "text", "text": text}])) {
+            self.apply(e, &mut out);
+        }
+        self.view.pending.clone_from(&self.state.pending);
+        out
+    }
+
     fn answer(&mut self, answer: Answer, out: &mut Vec<ChatAction>) {
         let Some(id) = self.state.answered() else { return };
         if let Some(e) = &self.engine {
@@ -1600,7 +1624,7 @@ impl ChatPane {
         // Con Codex no salen la cuenta de `cswap` ni el contexto de Claude.
         let codex_info;
         let info = if self.acp() {
-            codex_info = ChatInfo { copied: info.copied, ..Default::default() };
+            codex_info = ChatInfo { copied: info.copied, proposal: info.proposal, ..Default::default() };
             &codex_info
         } else {
             info
@@ -1771,6 +1795,10 @@ impl ChatPane {
             } else {
                 self.permission_card(ui, &p, (theme, pal, look), digit, out);
             }
+            ui.add_space(S1);
+        }
+        if let Some((p, n)) = info.proposal {
+            self.proposal_card(ui, p, n, (theme, pal, look), max_input, id, out);
             ui.add_space(S1);
         }
         let mut unqueue = None;
@@ -2515,6 +2543,75 @@ impl ChatPane {
             self.question = Some(q);
         }
     }
+
+    /// Tarjeta de un mensaje propuesto (`proposal::Proposal`): quién lo propone, el texto entero que se enviaría y
+    /// «Enviar», «Editar» y «Descartar». Los botones solo responden al ratón (`clicked_by`: ni Enter ni Espacio los
+    /// pulsan) y no aceptan clics hasta `CARD_KEYS_DELAY` después de aparecer la tarjeta. `input` es el cuadro de
+    /// escribir, que «Editar» rellena con el texto.
+    #[allow(clippy::too_many_arguments)]
+    fn proposal_card(&mut self, ui: &mut egui::Ui, p: &crate::proposal::Proposal, n: usize, (theme, pal, look): (&Theme, &Palette, &Look), max_h: f32, input: egui::Id, out: &mut Vec<ChatAction>) {
+        use crate::conversation_view::pix;
+        let chrome = crate::skins::chrome(look.skin, theme, pal);
+        // Borde y título: el azul del cuadro de escribir en «Clásico», el acento del tema en «Terminal», ámbar en
+        // «Retro» y el lila de los mensajes del usuario en «Píxel».
+        let color = match look.skin {
+            Skin::Clasico => rgb(crate::skins::blue(theme)),
+            Skin::Pixel => pix::USER_BORDER,
+            Skin::Terminal | Skin::Retro => rgb(look.accent),
+        };
+        let send_fill = match look.skin {
+            Skin::Clasico => Some((rgb(chrome.focus_bg), rgb(chrome.focus_fg))),
+            Skin::Retro => Some((rgb(look.accent), crate::skins::retro::ON_AMBER)),
+            Skin::Pixel => Some((pix::GREEN, egui::Color32::WHITE)),
+            Skin::Terminal => None,
+        };
+        let drop_fill = (look.skin == Skin::Pixel).then_some((pix::RED, egui::Color32::WHITE));
+        let now = std::time::Instant::now();
+        let shown = p.shown_at.unwrap_or(now);
+        let ready = chat_state::card_keys_ready(shown, now);
+        if !ready {
+            ui.ctx().request_repaint_after(chat_state::CARD_KEYS_DELAY.saturating_sub(now - shown));
+        }
+        let extra: Vec<String> = [(p.count > 1).then(|| format!("×{}", p.count)), (n > 1).then(|| format!("1 de {n}"))].into_iter().flatten().collect();
+        let mut choice = None;
+        card(ui, (theme, pal, look), color, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                card_title(ui, look, &format!("{} propone:", p.origin), color);
+                if !extra.is_empty() {
+                    ui.label(RichText::new(crate::module_view::caption(look, &extra.join("  "))).size(SMALL).color(rgb(look.weak)));
+                }
+            });
+            ScrollArea::vertical().id_salt("propuesta").max_height(max_h).show(ui, |ui| {
+                ui.add(Label::new(RichText::new(p.text.as_str()).size(TEXT)).wrap());
+            });
+            ui.add_space(S1);
+            ui.horizontal_wrapped(|ui| {
+                let mouse = |r: egui::Response| r.clicked_by(egui::PointerButton::Primary);
+                if mouse(button_with(ui, look, "Enviar", ready, send_fill)) {
+                    choice = Some(ProposalChoice::Send);
+                }
+                if mouse(button(ui, look, "Editar", ready)) {
+                    choice = Some(ProposalChoice::Edit);
+                }
+                if mouse(button_with(ui, look, "Descartar", ready, drop_fill)) {
+                    choice = Some(ProposalChoice::Drop);
+                }
+            });
+        });
+        match choice {
+            Some(ProposalChoice::Send) => out.extend(self.send_external(&p.text)),
+            Some(ProposalChoice::Edit) => {
+                self.input = p.text.clone();
+                let mut st = egui::text_edit::TextEditState::load(ui.ctx(), input).unwrap_or_default();
+                st.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(p.text.chars().count()))));
+                st.store(ui.ctx(), input);
+                ui.memory_mut(|m| m.request_focus(input));
+            }
+            _ => {}
+        }
+        out.extend(choice.map(ChatAction::Proposal));
+    }
 }
 
 /// Respuestas en curso a una pregunta de Claude: opciones elegidas y texto libre por pregunta, y la vista previa de
@@ -2952,7 +3049,7 @@ mod tests {
     fn pinta_con(pane: &mut ChatPane, skin: crate::skins::Skin, context: Option<u64>) -> String {
         let theme = crate::config::Theme::default();
         let look = crate::skins::look(skin, &theme, &crate::themes::palette(&theme));
-        let info = ChatInfo { account: None, context, copied: false };
+        let info = ChatInfo { context, ..Default::default() };
         let ctx = egui::Context::default();
         let mut text = String::new();
         for _ in 0..2 {
@@ -3012,6 +3109,114 @@ mod tests {
             let text = pinta(&mut pane, skin);
             for want in ["theme", "Hecho", "github: conectado"] {
                 assert!(text.contains(want), "{skin:?}: falta «{want}» en:\n{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn un_mensaje_de_fuera_no_ejecuta_bang_ni_ordenes() {
+        let (mut pane, _tx) = pane_with_history(vec![]);
+        let mut acts = pane.send_external("!rm x");
+        acts.extend(pane.send_external("/clear"));
+        acts.extend(pane.send_external("/config"));
+        assert!(pane.runs.is_empty(), "«!» no lanza fish");
+        assert!(!acts.iter().any(|a| matches!(a, ChatAction::ToConsole)), "«/clear» no pasa a la consola");
+        assert!(pane.modal.is_none(), "«/config» no abre su ventana");
+        // Los tres van a Claude como bloques de texto: el primero espera al motor y los otros, a que acabe el turno.
+        let text = |o: &Outgoing| match o {
+            Outgoing::Blocks(b) => b[0]["text"].as_str().map(String::from),
+            Outgoing::Text(_) => None,
+        };
+        let sent: Vec<Option<String>> = pane.outbox.iter().chain(&pane.state.queue).map(text).collect();
+        assert_eq!(sent, [Some("!rm x".into()), Some("/clear".into()), Some("/config".into())]);
+    }
+
+    /// Un frame del chat con `events`: textos pintados con su rectángulo y lo que devuelve el chat.
+    fn frame(ctx: &egui::Context, pane: &mut ChatPane, info: &ChatInfo, events: Vec<egui::Event>) -> (Vec<(String, egui::Rect)>, Vec<ChatAction>) {
+        let theme = crate::config::Theme::default();
+        let look = crate::skins::look(crate::skins::Skin::Clasico, &theme, &crate::themes::palette(&theme));
+        let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(500.0, 600.0))), events, ..Default::default() };
+        let mut acts = vec![];
+        let mut out = ctx.run_ui(input, |ui| acts = pane.ui(ui, 0, &theme, &look, true, info));
+        out.textures_delta.clear();
+        let mut texts = vec![];
+        fn walk(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::Shape::Text(t) => out.push((t.galley.text().to_string(), egui::Rect::from_min_size(t.pos, t.galley.size()))),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+                _ => {}
+            }
+        }
+        out.shapes.iter().for_each(|c| walk(&c.shape, &mut texts));
+        (texts, acts)
+    }
+
+    fn click(at: egui::Pos2, pressed: bool) -> Vec<egui::Event> {
+        let button = egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        vec![egui::Event::PointerMoved(at), button]
+    }
+
+    #[test]
+    fn la_propuesta_solo_se_envia_con_un_clic_y_tras_medio_segundo() {
+        let (mut pane, _tx) = pane_with_history(vec![]);
+        let ctx = egui::Context::default();
+        let text = "Mensaje propuesto por la regla «R» de Óxido:\nRevisa el último commit.";
+        let mut p = crate::proposal::Proposal { origin: "Regla «R»".into(), pane: Some(0), text: text.into(), count: 3, shown_at: None };
+        // Recién aparecida: `shown_at` en el futuro (con `now()` el test fallaba si cuatro frames tardaban medio segundo).
+        p.shown_at = Some(std::time::Instant::now() + std::time::Duration::from_secs(3600));
+        fn info(p: &crate::proposal::Proposal) -> ChatInfo<'_> {
+            ChatInfo { proposal: Some((p, 2)), ..Default::default() }
+        }
+        frame(&ctx, &mut pane, &info(&p), vec![]);
+        let (texts, _) = frame(&ctx, &mut pane, &info(&p), vec![]);
+        for want in ["Regla «R» propone:", "×3  1 de 2", "Revisa el último commit."] {
+            assert!(texts.iter().any(|(t, _)| t.contains(want)), "falta «{want}» en {texts:?}");
+        }
+        let enviar = texts.iter().find(|(t, _)| t == "Enviar").expect("botón Enviar").1.center();
+        // Recién aparecida: el clic no cuenta.
+        let mut acts = frame(&ctx, &mut pane, &info(&p), click(enviar, true)).1;
+        acts.extend(frame(&ctx, &mut pane, &info(&p), click(enviar, false)).1);
+        assert!(!acts.iter().any(|a| matches!(a, ChatAction::Proposal(_))) && pane.outbox.is_empty(), "un clic antes de medio segundo no envía");
+        // Lista: Enter y Espacio no la contestan.
+        p.shown_at = Some(std::time::Instant::now() - chat_state::CARD_KEYS_DELAY);
+        let key = |k| egui::Event::Key { key: k, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
+        let acts = frame(&ctx, &mut pane, &info(&p), vec![key(Key::Enter), key(Key::Space), egui::Event::Text("1".into())]).1;
+        assert!(!acts.iter().any(|a| matches!(a, ChatAction::Proposal(_))) && pane.outbox.is_empty(), "el teclado no envía");
+        // Un clic de ratón, sí.
+        let mut acts = frame(&ctx, &mut pane, &info(&p), click(enviar, true)).1;
+        acts.extend(frame(&ctx, &mut pane, &info(&p), click(enviar, false)).1);
+        assert!(acts.iter().any(|a| matches!(a, ChatAction::Proposal(ProposalChoice::Send))), "el clic envía");
+        assert!(matches!(&pane.outbox[..], [Outgoing::Blocks(b)] if b[0]["text"] == text));
+    }
+
+    #[test]
+    fn tarjeta_de_propuesta_en_las_cuatro_skins() {
+        use crate::skins::Skin;
+        let p = crate::proposal::Proposal { origin: "Regla «R»".into(), pane: Some(0), text: "Revisa el último commit.".into(), count: 1, shown_at: None };
+        for skin in crate::skins::ALL {
+            let (mut pane, _tx) = pane_with_history(vec![]);
+            let theme = crate::config::Theme::default();
+            let look = crate::skins::look(skin, &theme, &crate::themes::palette(&theme));
+            let info = ChatInfo { proposal: Some((&p, 1)), ..Default::default() };
+            let ctx = egui::Context::default();
+            let mut text = String::new();
+            for _ in 0..2 {
+                let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(500.0, 600.0))), ..Default::default() };
+                let mut out = ctx.run_ui(input, |ui| {
+                    pane.ui(ui, 0, &theme, &look, true, &info);
+                });
+                out.textures_delta.clear();
+                text.clear();
+                out.shapes.iter().for_each(|c| textos(&c.shape, &mut text));
+            }
+            // En «Píxel» el título y los botones van en letra de píxeles (rectángulos, no texto).
+            let want: &[&str] = match skin {
+                Skin::Retro => &["REGLA «R» PROPONE:", "ENVIAR", "EDITAR", "DESCARTAR"],
+                Skin::Pixel => &[],
+                _ => &["Regla «R» propone:", "Enviar", "Editar", "Descartar"],
+            };
+            for w in want.iter().chain(&["Revisa el último commit."]) {
+                assert!(text.contains(w), "{skin:?}: falta «{w}» en:\n{text}");
             }
         }
     }
