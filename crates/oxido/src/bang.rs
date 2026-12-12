@@ -82,14 +82,22 @@ pub fn spawn_argv(argv: &[String], cwd: &Path, wake: impl Fn() + Send + Sync + C
         let (state, wake) = (state.clone(), wake.clone());
         std::thread::spawn(move || {
             let mut chunk = [0u8; 8192];
-            while let Ok(n @ 1..) = pipe.read(&mut chunk) {
+            // Bytes leídos que aún no se han pasado a texto: el final de una letra partida entre dos lecturas.
+            let mut pending = Vec::new();
+            loop {
+                let n = pipe.read(&mut chunk).unwrap_or(0);
+                pending.extend_from_slice(&chunk[..n]);
+                // Al acabar la salida, lo que quede incompleto sale como `�`.
+                let cut = if n == 0 { pending.len() } else { complete_len(&pending) };
+                let text = String::from_utf8_lossy(&pending[..cut]).into_owned();
+                pending.drain(..cut);
                 // Con la salida llena se sigue leyendo (si no, el comando se bloquearía) pero sin despertar a la
                 // interfaz: con `!yes` redibujaría sin parar.
-                let grew = state.lock().is_ok_and(|mut s| {
+                let grew = !text.is_empty() && state.lock().is_ok_and(|mut s| {
                     let buf = if err { &mut s.err } else { &mut s.out };
                     let room = buf.len() < OUTPUT_MAX;
                     if room {
-                        buf.push_str(&String::from_utf8_lossy(&chunk[..n]));
+                        buf.push_str(&text);
                     } else if !buf.ends_with(CUT_NOTICE) {
                         buf.push_str(CUT_NOTICE);
                         return true;
@@ -98,6 +106,9 @@ pub fn spawn_argv(argv: &[String], cwd: &Path, wake: impl Fn() + Send + Sync + C
                 });
                 if grew {
                     wake();
+                }
+                if n == 0 {
+                    break;
                 }
             }
         })
@@ -124,6 +135,14 @@ pub fn spawn_argv(argv: &[String], cwd: &Path, wake: impl Fn() + Send + Sync + C
         wake_end();
     });
     Ok(Run { cmd: argv.join(" "), shared: false, state, pid, term_sent: Default::default() })
+}
+
+/// Bytes de `bytes` que se pueden pasar ya a texto: todos menos una letra UTF-8 que empieza en los 3 últimos y aún no
+/// ha llegado entera. Un byte inválido no se guarda: sale como `�` en esta lectura.
+fn complete_len(bytes: &[u8]) -> usize {
+    (bytes.len().saturating_sub(3)..bytes.len())
+        .find(|&i| matches!(std::str::from_utf8(&bytes[i..]), Err(e) if e.valid_up_to() == 0 && e.error_len().is_none()))
+        .unwrap_or(bytes.len())
 }
 
 impl Run {
@@ -207,6 +226,24 @@ mod tests {
         wait(&run);
         let s = run.state.lock().unwrap();
         assert_eq!((s.out.as_str(), s.err.as_str(), s.code), ("hola", "mal", Some(0)));
+    }
+
+    #[test]
+    fn una_tilde_partida_entre_dos_lecturas_no_sale_rota() {
+        // `á` es 0xC3 0xA1: el `sleep` hace que cada byte llegue en una lectura distinta. También en un módulo
+        // (`spawn_argv`, sin shell de por medio) y en stderr.
+        let argv = ["sh", "-c", r"printf '\303'; printf '\342\202' >&2; sleep 0.3; printf '\241ñ'; printf '\254' >&2"].map(String::from);
+        let run = spawn_argv(&argv, Path::new("/tmp"), || {}).unwrap();
+        wait(&run);
+        let s = run.state.lock().unwrap();
+        assert_eq!((s.out.as_str(), s.err.as_str()), ("áñ", "€"));
+    }
+
+    #[test]
+    fn una_secuencia_que_no_acaba_sale_como_reemplazo() {
+        let run = spawn_argv(&["sh", "-c", r"printf 'a\303'"].map(String::from), Path::new("/tmp"), || {}).unwrap();
+        wait(&run);
+        assert_eq!(run.state.lock().unwrap().out, "a\u{FFFD}");
     }
 
     #[test]
