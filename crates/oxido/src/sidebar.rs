@@ -89,6 +89,8 @@ pub enum SidebarAction {
     Found { session: String, item: usize },
     /// Ocultar la barra lateral (la tecla `⇧^B` del pie de «Clásico»).
     Hide,
+    /// Ventana «Estadísticas de uso» (enlace al final de «Cuenta y uso» o su menú contextual).
+    Stats,
 }
 
 pub struct Sidebar {
@@ -747,6 +749,17 @@ impl Sidebar {
                 store.set_setting("usage_open", if self.usage_open { "1" } else { "0" });
             }
         }
+        // Plegada, las estadísticas se abren con el clic derecho (o desde la paleta).
+        let mut stats = false;
+        header.context_menu(|ui| {
+            stats = ui.button("Estadísticas de uso").clicked();
+            if stats {
+                ui.close();
+            }
+        });
+        if stats {
+            return Some(SidebarAction::Stats);
+        }
         if !self.usage_open {
             return None;
         }
@@ -772,6 +785,9 @@ impl Sidebar {
                 }
                 if let Some(u) = &codex {
                     plan_ui(ui, Agent::Codex, u, now, pal);
+                }
+                if stats_link(ui, &self.chrome).clicked() {
+                    action = Some(SidebarAction::Stats);
                 }
                 action
             })
@@ -1486,6 +1502,18 @@ fn pixel_header(p: &egui::Painter, rect: egui::Rect, c: &Chrome, label: &str, n:
         x + crate::pixel_font::paint(p, egui::pos2(x, top(crate::pixel_font::height(PIXEL_PX))), label, PIXEL_PX, color)
     };
     crate::pixel_font::paint(p, egui::pos2(end + S2, top(crate::pixel_font::height(PIXEL_PX))), &count, PIXEL_PX, rgb(c.weak));
+}
+
+/// Enlace discreto a «Estadísticas de uso» al final de «Cuenta y uso», en el estilo del pie de cada skin: texto en
+/// «Clásico», `[estadísticas]` en «Terminal», mayúsculas en «Retro» y una caja pequeña en «Píxel».
+fn stats_link(ui: &mut egui::Ui, c: &Chrome) -> egui::Response {
+    let hint = "Mapa de calor por día y hora, totales y coste";
+    match c.skin {
+        Skin::Clasico => link(ui, "Estadísticas de uso".into(), c.weak, hint),
+        Skin::Terminal => link(ui, "[estadísticas]".into(), c.weak, hint),
+        Skin::Retro => link(ui, "ESTADÍSTICAS".into(), c.weak, hint),
+        Skin::Pixel => pixel_chip(ui, "ESTADÍSTICAS".into(), c.weak, hint),
+    }
 }
 
 /// Texto clicable de las barras de texto (sin botón ni marco), con la mano al pasar el ratón.

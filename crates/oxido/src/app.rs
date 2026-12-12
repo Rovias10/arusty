@@ -57,6 +57,8 @@ pub enum UserEvent {
     QuickCopy,
     /// Un módulo tiene datos nuevos. Con 0 (ningún panel), el hilo de la paleta leyó la lista de módulos.
     Module(PaneId),
+    /// El hijo `oxido --stats-json` de la ventana «Estadísticas de uso» acabó.
+    Stats,
 }
 
 /// Lo elegido en la paleta: una acción o un módulo (su `.toml`).
@@ -288,6 +290,10 @@ pub struct App {
     font_families: Vec<String>,
     /// Ventana «Mapa de agentes»; `None` cerrada, y entonces no cuesta nada.
     agent_map: Option<crate::agent_map::AgentMap>,
+    /// Ventana «Estadísticas de uso»; `None` cerrada, y entonces no cuesta nada.
+    stats: Option<crate::stats_view::StatsView>,
+    /// Depuración: `OXIDO_ESTADISTICAS=<s>` cierra la ventana a los `s` segundos (para medir la RAM después).
+    stats_close: Option<Instant>,
     /// Enlace bajo el ratón con `Ctrl` pulsado: panel, fila y enlace. Se calcula al pintar.
     link_hover: Option<(PaneId, u16, links::Link)>,
     /// Última fila analizada y sus enlaces. Solo se vuelve a analizar si cambia su contenido.
@@ -474,6 +480,8 @@ pub fn run(mut config: Config, first_command: Vec<String>, db: PathBuf) -> Resul
         settings,
         font_families: vec![],
         agent_map: None,
+        stats: None,
+        stats_close: None,
         link_hover: None,
         link_row: None,
         debug_link: false,
@@ -959,6 +967,10 @@ impl App {
                 self.open_chat(&cwd, None, None, false, Agent::Codex);
             }
             Action::QuickCopy => self.toggle_quick_copy(self.focused_id()),
+            Action::Stats => match self.stats.take() {
+                Some(_) => {}
+                None => self.open_stats(),
+            },
             Action::PrevPrompt | Action::NextPrompt => {
                 if let Some(t) = self.focused_pane().and_then(Pane::term) {
                     crate::marks::jump(&mut t.term.lock(), a == Action::PrevPrompt);
@@ -1883,6 +1895,7 @@ impl App {
                 self.launch(&cwd, &[], false, None);
             }
             SidebarAction::AgentMap(s) => self.open_agent_map(s.id),
+            SidebarAction::Stats => self.open_stats(),
             SidebarAction::Changes(s) => self.open_changes(s.id),
             SidebarAction::Conversation(s) => self.open_conversation(s.id),
             SidebarAction::Found { session, item } => {
@@ -1900,6 +1913,15 @@ impl App {
         let proxy = Mutex::new(self.proxy.clone());
         self.agent_map = Some(crate::agent_map::AgentMap::new(session, title, move || {
             let _ = proxy.lock().map(|p| p.send_event(UserEvent::Sessions));
+        }));
+        self.redraw();
+    }
+
+    /// Abre «Estadísticas de uso» sobre la carpeta del panel con foco (su proyecto es el del filtro «Solo …»).
+    fn open_stats(&mut self) {
+        let proxy = Mutex::new(self.proxy.clone());
+        self.stats = Some(crate::stats_view::StatsView::new(self.focused_cwd(), move || {
+            let _ = proxy.lock().map(|p| p.send_event(UserEvent::Stats));
         }));
         self.redraw();
     }
@@ -2244,6 +2266,11 @@ impl App {
             }
         }
         self.stage_ms[2] = crate::profile::ms(t);
+        if let Some(st) = self.stats.as_mut()
+            && (!st.show(ui.ctx(), &self.config.theme, &self.palette, self.chat_skin) || self.stats_close.is_some_and(|t| Instant::now() >= t))
+        {
+            self.stats = None;
+        }
         self.search_bar(ui.ctx());
         self.palette_bar(ui.ctx());
         self.quick_copy_bar(ui.ctx());
@@ -3169,6 +3196,12 @@ impl ApplicationHandler<UserEvent> for App {
         if let Ok(id) = std::env::var("OXIDO_AGENT_MAP") {
             self.open_agent_map(id);
         }
+        // Depuración: `OXIDO_ESTADISTICAS=1` abre «Estadísticas de uso» al arrancar; con un número mayor, la cierra a los
+        // tantos segundos.
+        if let Ok(v) = std::env::var("OXIDO_ESTADISTICAS") {
+            self.open_stats();
+            self.stats_close = v.parse::<u64>().ok().filter(|&s| s > 1).map(|s| Instant::now() + Duration::from_secs(s));
+        }
         // Depuración: `OXIDO_VISOR_CAMBIOS=<id de sesión>` abre el visor en modo Cambios al arrancar.
         if let Ok(id) = std::env::var("OXIDO_VISOR_CAMBIOS") {
             self.open_changes(id);
@@ -3265,7 +3298,7 @@ impl ApplicationHandler<UserEvent> for App {
             }
             UserEvent::Hook(e) => return self.on_hook(*e),
             UserEvent::Switch(id) => return self.finish_switch(id),
-            UserEvent::QuickCopy => return self.redraw(),
+            UserEvent::QuickCopy | UserEvent::Stats => return self.redraw(),
             UserEvent::Module(id) => {
                 // La pestaña lleva el `nombre` del módulo, que se conoce al leer su fichero.
                 if let Some(p) = self.panes.get_mut(&id)

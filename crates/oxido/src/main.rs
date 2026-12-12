@@ -37,6 +37,7 @@ mod search;
 mod sessions;
 mod sidebar;
 mod skins;
+mod stats_view;
 mod store;
 mod usage;
 mod viewer;
@@ -83,6 +84,10 @@ fn main() {
     if args.get(1).map(String::as_str) == Some("hook") {
         let agent = if args.get(2).map(String::as_str) == Some("codex") { stats::Agent::Codex } else { stats::Agent::Claude };
         live::run_hook(agent);
+    }
+    // Lo lanza la ventana «Estadísticas de uso» (`stats_view`): lee los transcripts en otro proceso y no vuelve.
+    if args.get(1).map(String::as_str) == Some(stats_view::FLAG) {
+        stats_view::child_main(&args[2..]);
     }
     migrate_from_tuterm();
     if !std::env::args().any(|a| a == "--list-sessions") {

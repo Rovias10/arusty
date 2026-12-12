@@ -37,6 +37,7 @@ pub enum Action {
     PrevPrompt,
     NextPrompt,
     CopyOutput,
+    Stats,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -110,6 +111,8 @@ pub const ACTIONS: &[Entry] = &[
     e(Action::PrevPrompt, "Orden anterior de la shell", &[cs(K::Named(NamedKey::PageUp))]),
     e(Action::NextPrompt, "Orden siguiente de la shell", &[cs(K::Named(NamedKey::PageDown))]),
     e(Action::CopyOutput, "Copiar la salida de la última orden", &[cs(ch("s"))]),
+    // Sin atajo: no queda ninguno libre y natural (`Ctrl+Shift+U` es la entrada Unicode de IBus y GTK).
+    e(Action::Stats, "Estadísticas de uso", &[]),
 ];
 
 /// La acción de una tecla con sus modificadores. `Alt` la descarta; `Ctrl` y `Shift` tienen que coincidir.
@@ -239,7 +242,7 @@ mod tests {
         let mut seen = std::collections::HashSet::new();
         for e in ACTIONS {
             assert!(!e.label.is_empty(), "{:?}", e.action);
-            assert!(!e.chords.is_empty() || e.action == Action::NewCodexChat, "{:?} sin atajo", e.action);
+            assert!(!e.chords.is_empty() || matches!(e.action, Action::NewCodexChat | Action::Stats), "{:?} sin atajo", e.action);
             for c in e.chords {
                 assert!(seen.insert(chord_text(c)), "atajo repetido: {}", chord_text(c));
             }
@@ -256,7 +259,7 @@ mod tests {
         let todas = [
             NewTab, ClosePane, SplitVertical, SplitHorizontal, FocusLeft, FocusRight, FocusUp, FocusDown, NextTab, PrevTab,
             Copy, Paste, ToggleSidebar, Changes, Conversation, AgentMap, SearchSessions, FontBigger, FontSmaller, FontReset, NextWaiting,
-            Palette, SearchHistory, Maximize, NewChat, NewCodexChat, ToggleChat, QuickCopy, PrevPrompt, NextPrompt, CopyOutput,
+            Palette, SearchHistory, Maximize, NewChat, NewCodexChat, ToggleChat, QuickCopy, PrevPrompt, NextPrompt, CopyOutput, Stats,
         ];
         assert_eq!(ACTIONS.iter().map(|e| e.action).collect::<Vec<_>>(), todas);
     }
