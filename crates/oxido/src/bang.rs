@@ -7,6 +7,8 @@ use std::sync::{Arc, Mutex};
 
 /// Bytes que se guardan de cada salida (stdout y stderr) de un comando.
 pub const OUTPUT_MAX: usize = 64 * 1024;
+/// Se añade una vez al final de una salida que llega a `OUTPUT_MAX` y se recorta: lo ven el chat y Claude.
+pub const CUT_NOTICE: &str = "\n[… salida recortada a 64 KB]\n";
 /// Tras acabar la shell, espera máxima a la salida que quede por leer.
 const OUTPUT_GRACE: std::time::Duration = std::time::Duration::from_secs(1);
 
@@ -88,6 +90,9 @@ pub fn spawn_argv(argv: &[String], cwd: &Path, wake: impl Fn() + Send + Sync + C
                     let room = buf.len() < OUTPUT_MAX;
                     if room {
                         buf.push_str(&String::from_utf8_lossy(&chunk[..n]));
+                    } else if !buf.ends_with(CUT_NOTICE) {
+                        buf.push_str(CUT_NOTICE);
+                        return true;
                     }
                     room
                 });
@@ -208,7 +213,10 @@ mod tests {
     fn la_salida_se_recorta() {
         let run = spawn("yes x | head -c 200000", false, Path::new("/tmp"), || {}).unwrap();
         wait(&run);
-        assert!(run.state.lock().unwrap().out.len() <= OUTPUT_MAX + 8192, "como mucho un trozo de más");
+        let out = &run.state.lock().unwrap().out;
+        assert!(out.len() <= OUTPUT_MAX + 8192 + CUT_NOTICE.len(), "como mucho un trozo de más");
+        assert!(out.ends_with(CUT_NOTICE), "el recorte se avisa una vez al final");
+        assert_eq!(out.matches(CUT_NOTICE).count(), 1);
     }
 
     #[test]
