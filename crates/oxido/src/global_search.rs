@@ -43,9 +43,14 @@ pub fn db_path() -> Option<PathBuf> {
 
 /// Abre el índice y lo crea si hace falta. Con otra `VERSION`, lo vacía.
 pub fn open(path: &Path) -> rusqlite::Result<Connection> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
+    // El índice lleva el texto de las conversaciones (puede haber secretos pegados): solo lo lee el usuario. SQLite
+    // crea `-wal` y `-shm` con los permisos de la base de datos.
+    let _ = std::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(path);
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
     let conn = Connection::open(path)?;
     conn.pragma_update(None, "journal_mode", "WAL")?;
     let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
@@ -365,6 +370,10 @@ mod tests {
         write_claude(&dir, "s2", &[user("Arregla el rows_in_view", "2026-12-02T10:00:00Z")]);
         let mut conn = open(&dir.join("busqueda.db")).unwrap();
         update(&mut conn, &r, &|_, _| {}).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        for f in ["busqueda.db", "busqueda.db-wal"] {
+            assert_eq!(std::fs::metadata(dir.join(f)).unwrap().permissions().mode() & 0o777, 0o600, "{f}: solo el usuario");
+        }
         let hits = query(&conn, "cache").unwrap();
         assert_eq!(hits.len(), 1, "sin tildes ni mayúsculas, una sola fila por sesión: {hits:?}");
         assert_eq!((hits[0].session.as_str(), hits[0].item), ("s1", 1), "el mensaje más reciente que coincide");
