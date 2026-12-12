@@ -267,8 +267,8 @@ pub fn list(dir: &Path) -> Vec<(String, PathBuf)> {
 
 /// Recetas de la paleta: las que contienen `query` en «Receta: <nombre>», sin distinguir mayúsculas.
 pub fn filter<'a>(list: &'a [(String, PathBuf)], query: &str) -> Vec<&'a (String, PathBuf)> {
-    let q = query.to_lowercase();
-    list.iter().filter(|(name, _)| format!("receta: {}", name.to_lowercase()).contains(&q)).collect()
+    let q = crate::actions::fold(query);
+    list.iter().filter(|(name, _)| crate::actions::fold(&format!("receta: {name}")).contains(&q)).collect()
 }
 
 /// El «siguiente» paso: el primero sin `[ OK ]` tras el último que acabó bien. `done[i]`: código del paso `i` si acabó.

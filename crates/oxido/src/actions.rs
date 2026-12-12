@@ -195,15 +195,35 @@ pub fn chord_text(c: &Chord) -> String {
 
 /// Entradas cuya etiqueta contiene `query` (sin mayúsculas). La paleta no se lista a sí misma.
 pub fn filter(query: &str) -> Vec<&'static Entry> {
-    let q = query.to_lowercase();
-    ACTIONS
-        .iter()
-        .filter(|en| en.action != Action::Palette && en.label.to_lowercase().contains(&q))
+    let q = fold(query);
+    ACTIONS.iter().filter(|en| en.action != Action::Palette && fold(en.label).contains(&q)).collect()
+}
+
+/// Minúsculas y sin tildes: la paleta encuentra «Módulo» escribiendo «modulo».
+pub fn fold(s: &str) -> String {
+    s.to_lowercase()
+        .chars()
+        .map(|c| match c {
+            'á' | 'à' | 'ä' => 'a',
+            'é' | 'è' | 'ë' => 'e',
+            'í' | 'ì' | 'ï' => 'i',
+            'ó' | 'ò' | 'ö' => 'o',
+            'ú' | 'ù' | 'ü' => 'u',
+            c => c,
+        })
         .collect()
 }
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn la_paleta_no_mira_las_tildes() {
+        assert_eq!(fold("Módulo: Canción"), "modulo: cancion");
+        let list = vec![("Canción".to_string(), std::path::PathBuf::from("/x.toml"))];
+        assert_eq!(crate::modules::filter(&list, "modulo").len(), 1);
+        assert!(!filter("estadisticas").is_empty());
+    }
     use super::*;
 
     fn ch(s: &str) -> Key {

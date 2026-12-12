@@ -179,8 +179,8 @@ pub fn list(dir: &Path) -> Vec<(String, PathBuf)> {
 
 /// Módulos de la paleta: los que contienen `query` en «Módulo: <nombre>», sin distinguir mayúsculas.
 pub fn filter<'a>(list: &'a [(String, PathBuf)], query: &str) -> Vec<&'a (String, PathBuf)> {
-    let q = query.to_lowercase();
-    list.iter().filter(|(name, _)| format!("módulo: {}", name.to_lowercase()).contains(&q)).collect()
+    let q = crate::actions::fold(query);
+    list.iter().filter(|(name, _)| crate::actions::fold(&format!("módulo: {name}")).contains(&q)).collect()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
