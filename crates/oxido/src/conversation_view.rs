@@ -645,6 +645,8 @@ struct Ctx<'a> {
 
 /// Una imagen leída en el hilo de `ImageCache`: su ruta, si es la ampliada y la imagen (`None` si no se pudo leer).
 type Loaded = (std::path::PathBuf, bool, Option<egui::ColorImage>);
+/// Una petición al hilo de `ImageCache`: la ruta y, si es para ampliar, el lado máximo de la textura.
+type Request = (std::path::PathBuf, Option<u32>);
 
 /// Miniaturas con textura que guarda `ImageCache` (cada una ocupa hasta 384×96 píxeles, ~150 KB): al pasarse, suelta
 /// la más antigua, que se vuelve a leer si se vuelve a ver.
@@ -657,8 +659,8 @@ pub struct ImageCache {
     slots: std::collections::HashMap<std::path::PathBuf, Option<egui::TextureHandle>>,
     /// Orden de llegada de `slots`, para soltar la más antigua.
     order: std::collections::VecDeque<std::path::PathBuf>,
-    /// Peticiones al hilo lector (ruta y, si es para ampliar, el lado máximo de la textura) y sus respuestas.
-    worker: Option<(std::sync::mpsc::Sender<(std::path::PathBuf, Option<u32>)>, std::sync::mpsc::Receiver<Loaded>)>,
+    /// Peticiones al hilo lector y sus respuestas.
+    worker: Option<(std::sync::mpsc::Sender<Request>, std::sync::mpsc::Receiver<Loaded>)>,
     /// Avisa a la interfaz cuando llega una miniatura.
     pub wake: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
     zoom: Option<egui::TextureHandle>,
@@ -678,7 +680,7 @@ impl ImageCache {
     fn request(&mut self, path: &std::path::Path, zoom: Option<u32>) {
         let wake = self.wake.clone();
         let (tx, _) = self.worker.get_or_insert_with(|| {
-            let (req_tx, req_rx) = std::sync::mpsc::channel::<(std::path::PathBuf, Option<u32>)>();
+            let (req_tx, req_rx) = std::sync::mpsc::channel::<Request>();
             let (tx, rx) = std::sync::mpsc::channel();
             std::thread::Builder::new()
                 .name("oxido-imagenes".into())
