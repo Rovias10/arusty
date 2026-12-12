@@ -18,6 +18,10 @@ mod global_search;
 mod grid;
 mod highlight;
 mod input;
+#[allow(dead_code)] // Sin conectar: la ventana la abre `Action::Inventory`.
+mod inventory;
+#[allow(dead_code)]
+mod inventory_view;
 mod layout;
 mod links;
 mod markdown;
