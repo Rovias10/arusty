@@ -323,8 +323,11 @@ pub fn focus_id() -> egui::Id {
 /// (un fichero grande llega primero sin resaltar; ver `PLAIN_FIRST`).
 type Loaded = (u64, Content, Option<SystemTime>, bool);
 
-/// Un fichero de más de esto se enseña primero sin resaltar: syntect tarda unos 2,8 s por MB.
-const PLAIN_FIRST: u64 = 256 << 10;
+/// Un fichero de más de esto se enseña primero sin resaltar: syntect tarda unos 2,2 s por MB (`app.rs`, 258 KB,
+/// tardaba 641 ms en salir con 256 KB de umbral).
+const PLAIN_FIRST: u64 = 64 << 10;
+/// Más de esto no se resalta: 1 MB tarda 2,2 s y 5 MB 11 s con +90 MB de RAM en los tramos (medido el 2026-12-12).
+const HIGHLIGHT_MAX: u64 = 1 << 20;
 
 pub struct Viewer {
     /// Se crea en el hilo de la primera carga y se queda cargado hasta cerrar Óxido.
@@ -581,7 +584,11 @@ impl Viewer {
                 None => {
                     let meta = std::fs::metadata(&path).ok();
                     let mtime = meta.as_ref().and_then(|m| m.modified().ok());
-                    // Más de 5 MB no se resalta: basta con una carga.
+                    // Más de `HIGHLIGHT_MAX` no se resalta: basta con una carga.
+                    if meta.as_ref().is_some_and(|m| m.len() > HIGHLIGHT_MAX) {
+                        send(load(&path, None), mtime, true);
+                        return;
+                    }
                     if plain_first && meta.is_some_and(|m| (PLAIN_FIRST + 1..=MAX_BYTES).contains(&m.len())) {
                         // Una imagen o un binario no se resaltan: no hace falta leerlos otra vez.
                         let plain = load(&path, None);
@@ -1647,6 +1654,26 @@ mod tests {
         v.poll();
         assert!(matches!(&v.content, Content::Code { toks, .. } if toks.len() == 1), "el resaltado sustituye al texto plano");
         assert_eq!(v.loaded, 3);
+    }
+
+    #[test]
+    fn mas_de_un_mega_no_se_resalta() {
+        let p = tmp("enorme.rs");
+        let text: String = (0..80_000).map(|i| format!("fn f{i}() {{}}\n")).collect();
+        assert!(text.len() as u64 > HIGHLIGHT_MAX);
+        std::fs::write(&p, text).unwrap();
+        let mut v = Viewer::new(|| {});
+        v.open_file(p.clone(), None);
+        for _ in 0..3000 {
+            v.poll();
+            if v.loaded == v.generation {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(v.loaded, v.generation, "una sola carga, sin esperar al resaltado");
+        assert!(matches!(&v.content, Content::Code { toks, .. } if toks.iter().all(Vec::is_empty)), "sin tramos de color");
+        let _ = std::fs::remove_file(p);
     }
 
     #[test]
