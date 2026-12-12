@@ -2067,7 +2067,7 @@ impl App {
             Agent::Codex => crate::acp::program(),
         };
         let env = env.map(crate::envs::Env::process_vars).unwrap_or_default();
-        let launch = Launch { program, account, scope: self.scope, cwd: cwd.to_path_buf(), agent, fork, env };
+        let launch = Launch { program, account, scope: self.scope, cwd: cwd.to_path_buf(), agent, fork, env, mode: "auto" };
         let proxy = Mutex::new(self.proxy.clone());
         ChatPane::new(session.to_string(), title, launch, move || {
             let _ = proxy.lock().map(|p| p.send_event(UserEvent::Chat(id)));
@@ -2120,10 +2120,17 @@ impl App {
                 ChatAction::QuickCopy => self.toggle_quick_copy(Some(id)),
                 // El chat ya envió el texto o lo pasó a su cuadro de escribir: la propuesta se quita.
                 ChatAction::Proposal(choice) => {
-                    let p = self.proposals.take(Some(id));
+                    use crate::chat_view::ProposalChoice;
+                    let Some(p) = self.proposals.take(Some(id)) else { continue };
                     if self.live.debug {
-                        eprintln!("reglas: {choice:?} en el panel {id}: {:?}", p.map(|p| p.origin));
+                        eprintln!("propuesta: {choice:?} en el panel {id}: {}", p.origin);
                     }
+                    let result = match choice {
+                        ProposalChoice::Send => Ok("enviado"),
+                        ProposalChoice::Edit => Ok("editado"),
+                        ProposalChoice::Drop => Err(crate::ctl::REJECTED),
+                    };
+                    self.answer_proposal(&p, result.map(|r| serde_json::json!({ "resultado": r })));
                 }
                 ChatAction::Answered => {
                     self.live.on_key(&session, crate::live::LiveKey::Answer, crate::live::now_ms());
@@ -2734,6 +2741,7 @@ impl App {
         }
         self.search_bar(ui.ctx());
         self.proposal_bar(ui.ctx());
+        self.proposal_area(ui.ctx());
         self.palette_bar(ui.ctx());
         self.env_notice_bar(ui.ctx());
         self.quick_copy_bar(ui.ctx());
@@ -3764,6 +3772,8 @@ impl App {
 const RULES_POLL: Duration = Duration::from_secs(2);
 /// Ancho mínimo de la barra de un mensaje propuesto en una consola: con el panel más estrecho, sobresale.
 const PROPOSAL_MIN_W: f32 = 240.0;
+/// Ancho máximo de la tarjeta de `abrir_chat` (`proposal_area`): con la zona de paneles más estrecha, ocupa toda.
+const PROPOSAL_AREA_W: f32 = 520.0;
 /// Errores de `reglas.toml` que caben en su notificación; el resto, en la paleta («Editar reglas»).
 const RULE_ERRORS_SHOWN: usize = 3;
 
@@ -3971,7 +3981,7 @@ impl App {
         if self.live.debug {
             eprintln!("reglas: propuesta de «{}» al panel {id} ({session}), {} pendientes antes", rule.name, self.proposals.len());
         }
-        let dropped = self.proposals.push(crate::proposal::Proposal { origin: origin.clone(), pane: Some(id), text, count: 1, shown_at: None });
+        let dropped = self.proposals.push(crate::proposal::Proposal::new(origin.clone(), Some(id), text));
         if let Some(old) = dropped {
             let body = format!("Hay {} mensajes propuestos sin contestar: se descarta el más antiguo ({})", crate::proposal::MAX, old.origin);
             self.notify_titled("Óxido · Reglas".into(), body, None);
@@ -4009,7 +4019,7 @@ impl App {
             // Deja sitio a la barra de búsqueda, que va arriba a la derecha del mismo panel.
             let search = if self.search.as_ref().is_some_and(|s| s.pane == id) { SEARCH_W + 4.0 * S2 } else { 0.0 };
             let w = (rect.width() - 2.0 * (PANE_PAD + S2) - search).max(PROPOSAL_MIN_W);
-            let extra: Vec<String> = [(p.count > 1).then(|| format!("×{}", p.count)), (n > 1).then(|| format!("1 de {n}"))].into_iter().flatten().collect();
+            let extra = crate::chat_view::counts(p, n);
             egui::Area::new(egui::Id::unique(("propuesta-barra", id)))
                 .order(egui::Order::Foreground)
                 .fixed_pos(Pos2::new(rect.min.x + PANE_PAD + S2, rect.min.y + PANE_PAD + S2))
@@ -4031,7 +4041,7 @@ impl App {
                                     chosen = Some((id, true));
                                 }
                                 if !extra.is_empty() {
-                                    ui.label(egui::RichText::new(extra.join("  ")).size(SMALL).color(pal.weak));
+                                    ui.label(egui::RichText::new(extra.as_str()).size(SMALL).color(pal.weak));
                                 }
                                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                                     ui.label(egui::RichText::new(format!("{} propone:", p.origin)).strong().color(pal.wait));
@@ -4042,13 +4052,13 @@ impl App {
                 });
         }
         let Some((id, write)) = chosen else { return };
-        let p = self.proposals.take(Some(id));
-        if write
-            && let (Some(p), Some(t)) = (p, self.panes.get(&id).and_then(Pane::term))
-        {
+        let Some(p) = self.proposals.take(Some(id)) else { return };
+        if write && let Some(t) = self.panes.get(&id).and_then(Pane::term) {
             t.term.lock().scroll_display(Scroll::Bottom);
             t.write(crate::review::pty_bytes(&p.text, t.mode().contains(TermMode::BRACKETED_PASTE)));
         }
+        let result = if write { Ok(serde_json::json!({ "resultado": "escrito_sin_enter" })) } else { Err(crate::ctl::REJECTED) };
+        self.answer_proposal(&p, result);
         ctx.request_repaint();
     }
 }
@@ -4062,6 +4072,7 @@ impl ApplicationHandler<UserEvent> for App {
             if self.check_live() {
                 self.redraw();
             }
+            self.expire_proposals();
             self.save_state();
             if let Some(tx) = &self.res_tx {
                 let _ = tx.send(self.panes.iter().filter(|(_, p)| p.child_pid != 0).map(|(id, p)| (*id, p.child_pid)).collect());
@@ -4720,15 +4731,159 @@ impl App {
     }
 
     fn on_ctl(&mut self, call: crate::ctl::CtlCall) {
-        use crate::ctl::{Op, Reply};
-        let reply = match &call.op {
+        use crate::ctl::Op;
+        let reply = match call.op {
             Op::Sessions { .. } | Op::Status { .. } | Op::Modules { .. } => crate::ctl::answer_read(&call.op, &self.ctl_snapshot()),
-            Op::Notify { text, session } => self.ctl_notify(&call.peer, text, session.as_deref()),
-            // Escrituras: aquí se enchufan la tarjeta de propuesta (`proposal.rs`, con `reply` y `new_chat`) y
-            // `ChatPane::send_external`. Hasta entonces, «aún no disponible».
-            Op::Send { .. } | Op::OpenChat { .. } => Reply::bad(crate::ctl::NOT_YET),
+            Op::Notify { text, session } => self.ctl_notify(&call.peer, &text, session.as_deref()),
+            // Escrituras: una tarjeta que espera el clic. La respuesta sale de `answer_proposal`.
+            Op::Send { session, text } => match self.ctl_send(&call.peer, &session, &text, call.reply.clone()) {
+                Ok(()) => return,
+                Err(r) => r,
+            },
+            Op::OpenChat { dir, account, model, message } => {
+                let chat = crate::proposal::NewChat { dir: dir.into(), account, model, message };
+                match self.ctl_open_chat(&call.peer, chat, call.reply.clone()) {
+                    Ok(()) => return,
+                    Err(r) => r,
+                }
+            }
         };
         let _ = call.reply.send(reply);
+    }
+
+    /// Si la API puede dejar otra propuesta de `origin`: una por origen y `proposal::MAX` en total.
+    fn ctl_room(&mut self, origin: &str) -> Result<(), crate::ctl::Reply> {
+        self.expire_proposals();
+        if self.proposals.has_origin(origin) {
+            return Err(crate::ctl::Reply::bad("ya hay una propuesta tuya esperando"));
+        }
+        if self.proposals.len() >= crate::proposal::MAX {
+            return Err(crate::ctl::Reply::bad(format!("hay {} propuestas sin contestar en Óxido", crate::proposal::MAX)));
+        }
+        Ok(())
+    }
+
+    /// `enviar`: tarjeta de propuesta en el panel de la sesión, con «Mensaje de <origen>, vía Óxido:» delante. Solo
+    /// llega a sesiones con panel en Óxido.
+    fn ctl_send(&mut self, peer: &crate::ctl::Peer, prefix: &str, text: &str, reply: std::sync::mpsc::Sender<crate::ctl::Reply>) -> Result<(), crate::ctl::Reply> {
+        use crate::ctl::Reply;
+        let (origin, _) = self.ctl_origin(peer);
+        // Sin repetidos: una sesión en dos paneles haría ambiguo su prefijo.
+        let open: Vec<&str> = self.panes.values().filter_map(|p| p.session_id.as_deref()).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
+        let session = crate::ctl::resolve_session(prefix, &open).map_err(|e| Reply::bad(format!("{e} (enviar solo llega a sesiones abiertas en Óxido)")))?;
+        self.ctl_room(&origin)?;
+        let id = layout::pane_order(&self.tabs, self.active).into_iter().find(|id| self.panes.get(id).and_then(|p| p.session_id.as_deref()) == Some(session.as_str()));
+        let Some(id) = id else { return Err(Reply::bad("la sesión no tiene panel en Óxido")) };
+        let p = crate::proposal::Proposal { reply: Some((reply, Instant::now())), ..crate::proposal::Proposal::new(origin.clone(), Some(id), format!("Mensaje de {origin}, vía Óxido:\n{text}")) };
+        self.proposals.push(p);
+        if !self.in_view(&session) {
+            self.live.mark_unseen(&session);
+            let to = self.sidebar.as_ref().and_then(|sb| sb.title_of(&session)).unwrap_or("Sesión").to_string();
+            self.notify_titled("Óxido · API local".into(), format!("{origin} propone un mensaje a «{to}»"), Some(&session));
+        }
+        self.redraw();
+        Ok(())
+    }
+
+    /// `abrir_chat`: tarjeta sin panel en lo alto de la zona de paneles (`proposal_area`).
+    fn ctl_open_chat(&mut self, peer: &crate::ctl::Peer, mut chat: crate::proposal::NewChat, reply: std::sync::mpsc::Sender<crate::ctl::Reply>) -> Result<(), crate::ctl::Reply> {
+        let (origin, _) = self.ctl_origin(peer);
+        self.ctl_room(&origin)?;
+        chat.message = chat.message.map(|m| format!("Mensaje de {origin}, vía Óxido:\n{m}"));
+        let account = chat.account.map(|n| match self.sidebar.as_ref().and_then(|sb| sb.account_short(n)) {
+            Some(name) => format!("{n} ({name})"),
+            None => n.to_string(),
+        });
+        let mut text = format!("Carpeta: {}\nCuenta: {}\nModelo: {}\nModo: default (pide permiso para cada herramienta)", chat.dir.display(), account.as_deref().unwrap_or("la global"), chat.model.as_deref().unwrap_or("el de siempre"));
+        if let Some(m) = &chat.message {
+            text += &format!("\nPrimer mensaje:\n{m}");
+        }
+        let p = crate::proposal::Proposal { new_chat: Some(chat), reply: Some((reply, Instant::now())), ..crate::proposal::Proposal::new(origin.clone(), None, text) };
+        self.proposals.push(p);
+        if !self.focused {
+            self.notify_titled("Óxido · API local".into(), format!("{origin} quiere abrir un chat"), None);
+        }
+        self.redraw();
+        Ok(())
+    }
+
+    /// Contesta a la conexión de la API que espera `p` (las de las reglas no esperan) y lo apunta en `ctl.log`.
+    fn answer_proposal(&self, p: &crate::proposal::Proposal, result: Result<serde_json::Value, &str>) {
+        if p.reply.is_none() {
+            return;
+        }
+        let (op, target) = match (&p.new_chat, p.pane) {
+            (Some(c), _) => ("abrir_chat", c.dir.display().to_string()),
+            (None, pane) => ("enviar", pane.and_then(|id| self.panes.get(&id)?.session_id.clone()).unwrap_or_default()),
+        };
+        let word = match &result {
+            Ok(d) => d.get("resultado").and_then(|r| r.as_str()).unwrap_or("abierto").to_string(),
+            Err(e) if *e == crate::ctl::REJECTED => "rechazado".into(),
+            Err(e) => e.to_string(),
+        };
+        self.ctl_log(&p.origin, op, &target, &p.text, &word);
+        p.answer(match result {
+            Ok(d) => crate::ctl::Reply::good(d),
+            Err(e) => crate::ctl::Reply::bad(e),
+        });
+    }
+
+    /// Quita las propuestas de la API que pasaron su `TTL`: su conexión recibe `ctl::NO_ANSWER`.
+    fn expire_proposals(&mut self) {
+        let old = self.proposals.expire(Instant::now());
+        for p in &old {
+            let (op, target) = if p.new_chat.is_some() { ("abrir_chat", "-") } else { ("enviar", "-") };
+            self.ctl_log(&p.origin, op, target, &p.text, "sin respuesta");
+        }
+        if !old.is_empty() {
+            self.redraw();
+        }
+    }
+
+    /// Tarjeta de `abrir_chat` arriba, en el centro de la zona de paneles: «<origen> quiere abrir un chat», los datos
+    /// del chat y «Abrir» y «Descartar». «Abrir» crea el chat en una pestaña nueva, en modo `default`.
+    fn proposal_area(&mut self, ctx: &egui::Context) {
+        let n = self.proposals.count_for(None);
+        let Some(p) = self.proposals.first_for(None) else { return };
+        let shown = *p.shown_at.get_or_insert_with(Instant::now);
+        let (title, extra, text) = (format!("{} quiere abrir un chat", p.origin), crate::chat_view::counts(p, n), p.text.clone());
+        let (theme, pal) = (&self.config.theme, &self.palette);
+        let look = crate::skins::look(self.chat_skin, theme, pal);
+        let area = self.term_area;
+        let w = area.width().min(PROPOSAL_AREA_W);
+        let mut choice = None;
+        egui::Area::new(egui::Id::unique("propuesta-chat"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(Pos2::new(area.center().x - w / 2.0, area.min.y + PANE_PAD + S2))
+            .show(ctx, |ui| {
+                ui.set_width(w);
+                egui::Frame::NONE.fill(crate::viewer::rgb(look.bg)).corner_radius(RADIUS).show(ui, |ui| {
+                    choice = crate::chat_view::proposal_card(ui, (theme, pal, &look), &title, &extra, &text, area.height() / 2.0, &["Abrir", "Descartar"], Some(shown));
+                });
+            });
+        let Some(i) = choice else { return };
+        let Some(p) = self.proposals.take(None) else { return };
+        if i == 1 {
+            return self.answer_proposal(&p, Err(crate::ctl::REJECTED));
+        }
+        let Some(c) = p.new_chat.clone() else { return };
+        let Some(id) = self.open_chat(&c.dir, None, c.account, false, Agent::Claude) else {
+            return self.answer_proposal(&p, Err("no se pudo abrir el chat"));
+        };
+        let mut actions = vec![];
+        let session = self.panes.get(&id).and_then(|p| p.session_id.clone()).unwrap_or_default();
+        if let Some(chat) = self.panes.get_mut(&id).and_then(Pane::chat_mut) {
+            chat.set_launch_mode("default");
+            if let Some(m) = &c.model {
+                chat.set_model(m);
+            }
+            if let Some(m) = &c.message {
+                actions = chat.send_external(m);
+            }
+        }
+        self.chat_actions(id, actions);
+        self.answer_proposal(&p, Ok(serde_json::json!({ "sesion": session })));
+        ctx.request_repaint();
     }
 
     /// Sesiones de la barra lateral y módulos abiertos, en datos simples. Recorre las sesiones una vez por petición.

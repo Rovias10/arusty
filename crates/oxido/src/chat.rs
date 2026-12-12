@@ -34,11 +34,12 @@ pub fn args(resume: Option<&str>) -> Vec<String> {
     v
 }
 
-/// Flags de una sesión nueva: su id lo fija Óxido y arranca en modo auto. Al reanudar no se pasa el modo:
-/// `--resume` conserva el de la sesión.
-pub fn new_args(session: &str) -> Vec<String> {
+/// Flags de una sesión nueva: su id lo fija Óxido y arranca en `mode` («Nueva sesión»: `auto`; un chat que abre la API
+/// local: `default`, que pide permiso para cada herramienta). Al reanudar no se pasa el modo: `--resume` conserva el de
+/// la sesión.
+pub fn new_args(session: &str, mode: &str) -> Vec<String> {
     let mut v = args(None);
-    v.extend(["--session-id", session, "--permission-mode", "auto"].map(String::from));
+    v.extend(["--session-id", session, "--permission-mode", mode].map(String::from));
     v
 }
 
@@ -550,9 +551,11 @@ mod tests {
 
     #[test]
     fn sesion_nueva_en_auto() {
-        let a = new_args("abc");
+        let a = new_args("abc", "auto");
         assert!(a.windows(2).any(|w| w == ["--session-id", "abc"]));
         assert!(a.windows(2).any(|w| w == ["--permission-mode", "auto"]));
+        let d = new_args("abc", "default");
+        assert!(d.windows(2).any(|w| w == ["--permission-mode", "default"]) && !d.iter().any(|x| x == "auto"));
         assert!(!args(Some("abc")).iter().any(|x| x == "--permission-mode"));
     }
 
@@ -709,7 +712,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("oxido-chat-hist-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let id = crate::sidebar::new_session_id();
-        let first = Chat::spawn("claude", &real_argv(new_args(&id)), &dir, Reader::new(stats::Agent::Claude), || {}).unwrap();
+        let first = Chat::spawn("claude", &real_argv(new_args(&id, "auto")), &dir, Reader::new(stats::Agent::Claude), || {}).unwrap();
         let (session, _) = real_turn(&first, "Responde solo: uno");
         assert_eq!(session, id);
         let pid = first.pid();

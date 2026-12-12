@@ -838,7 +838,7 @@ titulo = "A"
             for r in rules.iter().filter(|r| matches(r, &fact)) {
                 match limiter.allow(&r.name, &fact.key(), r.every, t + Duration::from_secs(i)) {
                     Verdict::Fire => {
-                        props.push(Proposal { origin: format!("Regla «{}»", r.name), pane: Some(pane), text: render(r.then.message.as_deref().unwrap(), &fact), count: 1, shown_at: None });
+                        props.push(Proposal::new(format!("Regla «{}»", r.name), Some(pane), render(r.then.message.as_deref().unwrap(), &fact)));
                     }
                     Verdict::Pause => paused = true,
                     Verdict::Wait => {}

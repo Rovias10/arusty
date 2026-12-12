@@ -40,6 +40,8 @@ pub struct Launch {
     /// Variables del entorno del panel (`envs::Env::process_vars`); vacía sin entorno. Las lleva cada arranque del agente
     /// y cada `!comando`.
     pub env: Vec<(String, String)>,
+    /// Modo de permisos de una sesión nueva (`chat::new_args`): `auto`, o `default` si la abre la API local.
+    pub mode: &'static str,
 }
 
 /// El proceso con que habla un chat. Cada motor da los mismos `Event` de `chat`; un motor nuevo es una variante
@@ -188,7 +190,7 @@ fn savings_labels(s: &Savings) -> (&'static str, &'static str) {
 pub fn launch_argv(l: &Launch, session: &str, fresh: bool, effort: Option<&str>, savings: &Savings) -> (String, Vec<String>) {
     let mut args = match &l.fork {
         Some(original) => chat::fork_args(original, session),
-        None if fresh => chat::new_args(session),
+        None if fresh => chat::new_args(session, l.mode),
         None => chat::args(Some(session)),
     };
     if let Some(e) = effort {
@@ -918,6 +920,12 @@ impl ChatPane {
         if self.effort_due && self.send_silent(&format!("/effort {effort}"), out) {
             self.effort_due = false;
         }
+    }
+
+    /// Modo de permisos con que arranca una sesión nueva (`Launch::mode`). Antes del primer arranque.
+    pub fn set_launch_mode(&mut self, mode: &'static str) {
+        self.launch.mode = mode;
+        self.state.mode = mode.to_string();
     }
 
     pub fn set_model(&mut self, model: &str) {
@@ -2544,61 +2552,13 @@ impl ChatPane {
         }
     }
 
-    /// Tarjeta de un mensaje propuesto (`proposal::Proposal`): quién lo propone, el texto entero que se enviaría y
-    /// «Enviar», «Editar» y «Descartar». Los botones solo responden al ratón (`clicked_by`: ni Enter ni Espacio los
-    /// pulsan) y no aceptan clics hasta `CARD_KEYS_DELAY` después de aparecer la tarjeta. `input` es el cuadro de
-    /// escribir, que «Editar» rellena con el texto.
+    /// Tarjeta de un mensaje propuesto (`proposal::Proposal`) sobre el cuadro de escribir, con «Enviar», «Editar» y
+    /// «Descartar» (`proposal_card`). `input` es el cuadro de escribir, que «Editar» rellena con el texto.
     #[allow(clippy::too_many_arguments)]
-    fn proposal_card(&mut self, ui: &mut egui::Ui, p: &crate::proposal::Proposal, n: usize, (theme, pal, look): (&Theme, &Palette, &Look), max_h: f32, input: egui::Id, out: &mut Vec<ChatAction>) {
-        use crate::conversation_view::pix;
-        let chrome = crate::skins::chrome(look.skin, theme, pal);
-        // Borde y título: el azul del cuadro de escribir en «Clásico», el acento del tema en «Terminal», ámbar en
-        // «Retro» y el lila de los mensajes del usuario en «Píxel».
-        let color = match look.skin {
-            Skin::Clasico => rgb(crate::skins::blue(theme)),
-            Skin::Pixel => pix::USER_BORDER,
-            Skin::Terminal | Skin::Retro => rgb(look.accent),
-        };
-        let send_fill = match look.skin {
-            Skin::Clasico => Some((rgb(chrome.focus_bg), rgb(chrome.focus_fg))),
-            Skin::Retro => Some((rgb(look.accent), crate::skins::retro::ON_AMBER)),
-            Skin::Pixel => Some((pix::GREEN, egui::Color32::WHITE)),
-            Skin::Terminal => None,
-        };
-        let drop_fill = (look.skin == Skin::Pixel).then_some((pix::RED, egui::Color32::WHITE));
-        let now = std::time::Instant::now();
-        let shown = p.shown_at.unwrap_or(now);
-        let ready = chat_state::card_keys_ready(shown, now);
-        if !ready {
-            ui.ctx().request_repaint_after(chat_state::CARD_KEYS_DELAY.saturating_sub(now - shown));
-        }
-        let extra: Vec<String> = [(p.count > 1).then(|| format!("×{}", p.count)), (n > 1).then(|| format!("1 de {n}"))].into_iter().flatten().collect();
-        let mut choice = None;
-        card(ui, (theme, pal, look), color, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.horizontal(|ui| {
-                card_title(ui, look, &format!("{} propone:", p.origin), color);
-                if !extra.is_empty() {
-                    ui.label(RichText::new(crate::module_view::caption(look, &extra.join("  "))).size(SMALL).color(rgb(look.weak)));
-                }
-            });
-            ScrollArea::vertical().id_salt("propuesta").max_height(max_h).show(ui, |ui| {
-                ui.add(Label::new(RichText::new(p.text.as_str()).size(TEXT)).wrap());
-            });
-            ui.add_space(S1);
-            ui.horizontal_wrapped(|ui| {
-                let mouse = |r: egui::Response| r.clicked_by(egui::PointerButton::Primary);
-                if mouse(button_with(ui, look, "Enviar", ready, send_fill)) {
-                    choice = Some(ProposalChoice::Send);
-                }
-                if mouse(button(ui, look, "Editar", ready)) {
-                    choice = Some(ProposalChoice::Edit);
-                }
-                if mouse(button_with(ui, look, "Descartar", ready, drop_fill)) {
-                    choice = Some(ProposalChoice::Drop);
-                }
-            });
-        });
+    fn proposal_card(&mut self, ui: &mut egui::Ui, p: &crate::proposal::Proposal, n: usize, parts: (&Theme, &Palette, &Look), max_h: f32, input: egui::Id, out: &mut Vec<ChatAction>) {
+        let title = format!("{} propone:", p.origin);
+        let extra = counts(p, n);
+        let choice = proposal_card(ui, parts, &title, &extra, &p.text, max_h, &["Enviar", "Editar", "Descartar"], p.shown_at).map(|i| [ProposalChoice::Send, ProposalChoice::Edit, ProposalChoice::Drop][i]);
         match choice {
             Some(ProposalChoice::Send) => out.extend(self.send_external(&p.text)),
             Some(ProposalChoice::Edit) => {
@@ -2679,6 +2639,63 @@ fn take_digit(ui: &mut egui::Ui) -> Option<u8> {
 /// Recuadro de las tarjetas y ventanas del chat con `border`: en «Clásico» y «Terminal», un marco fino; en «Retro»,
 /// doble borde sobre el fondo, como el boceto; en «Píxel», una caja de `paint_pixel_box`. En «Retro» y «Píxel», con
 /// los widgets de la skin (`module_view::style`).
+/// «×3» (disparos juntados) y «1 de 2» (propuestas del mismo panel) de una tarjeta de propuesta; vacío si no hay.
+pub(crate) fn counts(p: &crate::proposal::Proposal, n: usize) -> String {
+    [(p.count > 1).then(|| format!("×{}", p.count)), (n > 1).then(|| format!("1 de {n}"))].into_iter().flatten().collect::<Vec<_>>().join("  ")
+}
+
+/// Tarjeta de propuesta (reglas y API local) en la skin de `look`: `title` (quién propone), `extra` en gris, `body`
+/// entero con barra si pasa de `max_h` y `buttons`. El primer botón va relleno («Enviar», «Abrir») y el último, en
+/// rojo en «Píxel» («Descartar»). Devuelve el botón pulsado. Los botones solo responden al ratón (`clicked_by`: ni
+/// Enter ni Espacio los pulsan) y no aceptan clics hasta `CARD_KEYS_DELAY` después de `shown_at`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn proposal_card(ui: &mut egui::Ui, (theme, pal, look): (&Theme, &Palette, &Look), title: &str, extra: &str, body: &str, max_h: f32, buttons: &[&str], shown_at: Option<std::time::Instant>) -> Option<usize> {
+    use crate::conversation_view::pix;
+    let chrome = crate::skins::chrome(look.skin, theme, pal);
+    // Borde y título: el azul del cuadro de escribir en «Clásico», el acento del tema en «Terminal», ámbar en
+    // «Retro» y el lila de los mensajes del usuario en «Píxel».
+    let color = match look.skin {
+        Skin::Clasico => rgb(crate::skins::blue(theme)),
+        Skin::Pixel => pix::USER_BORDER,
+        Skin::Terminal | Skin::Retro => rgb(look.accent),
+    };
+    let first_fill = match look.skin {
+        Skin::Clasico => Some((rgb(chrome.focus_bg), rgb(chrome.focus_fg))),
+        Skin::Retro => Some((rgb(look.accent), crate::skins::retro::ON_AMBER)),
+        Skin::Pixel => Some((pix::GREEN, egui::Color32::WHITE)),
+        Skin::Terminal => None,
+    };
+    let last_fill = (look.skin == Skin::Pixel).then_some((pix::RED, egui::Color32::WHITE));
+    let now = std::time::Instant::now();
+    let ready = chat_state::card_keys_ready(shown_at.unwrap_or(now), now);
+    if !ready {
+        ui.ctx().request_repaint_after(chat_state::CARD_KEYS_DELAY.saturating_sub(now.saturating_duration_since(shown_at.unwrap_or(now))));
+    }
+    let mut choice = None;
+    card(ui, (theme, pal, look), color, |ui| {
+        ui.set_min_width(ui.available_width());
+        ui.horizontal(|ui| {
+            card_title(ui, look, title, color);
+            if !extra.is_empty() {
+                ui.label(RichText::new(crate::module_view::caption(look, extra)).size(SMALL).color(rgb(look.weak)));
+            }
+        });
+        ScrollArea::vertical().id_salt("propuesta").max_height(max_h).show(ui, |ui| {
+            ui.add(Label::new(RichText::new(body).size(TEXT)).wrap());
+        });
+        ui.add_space(S1);
+        ui.horizontal_wrapped(|ui| {
+            for (i, label) in buttons.iter().enumerate() {
+                let fill = if i == 0 { first_fill } else if i + 1 == buttons.len() { last_fill } else { None };
+                if button_with(ui, look, label, ready, fill).clicked_by(egui::PointerButton::Primary) {
+                    choice = Some(i);
+                }
+            }
+        });
+    });
+    choice
+}
+
 pub(crate) fn card<R>(ui: &mut egui::Ui, (theme, pal, look): (&Theme, &Palette, &Look), border: egui::Color32, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
     if !matches!(look.skin, Skin::Retro | Skin::Pixel) {
         return Frame::NONE.stroke(Stroke::new(LINE, border)).corner_radius(RADIUS).inner_margin(S2 as i8).show(ui, add).inner;
@@ -2767,7 +2784,7 @@ mod tests {
     use super::*;
 
     fn launch(account: Option<u32>, scope: bool) -> Launch {
-        Launch { program: "claude-falso".into(), account, scope, cwd: "/tmp".into(), agent: stats::Agent::Claude, fork: None, env: vec![] }
+        Launch { program: "claude-falso".into(), account, scope, cwd: "/tmp".into(), agent: stats::Agent::Claude, fork: None, env: vec![], mode: "auto" }
     }
 
     #[test]
@@ -3161,7 +3178,7 @@ mod tests {
         let (mut pane, _tx) = pane_with_history(vec![]);
         let ctx = egui::Context::default();
         let text = "Mensaje propuesto por la regla «R» de Óxido:\nRevisa el último commit.";
-        let mut p = crate::proposal::Proposal { origin: "Regla «R»".into(), pane: Some(0), text: text.into(), count: 3, shown_at: None };
+        let mut p = crate::proposal::Proposal { count: 3, ..crate::proposal::Proposal::new("Regla «R»".into(), Some(0), text.into()) };
         // Recién aparecida: `shown_at` en el futuro (con `now()` el test fallaba si cuatro frames tardaban medio segundo).
         p.shown_at = Some(std::time::Instant::now() + std::time::Duration::from_secs(3600));
         fn info(p: &crate::proposal::Proposal) -> ChatInfo<'_> {
@@ -3192,7 +3209,7 @@ mod tests {
     #[test]
     fn tarjeta_de_propuesta_en_las_cuatro_skins() {
         use crate::skins::Skin;
-        let p = crate::proposal::Proposal { origin: "Regla «R»".into(), pane: Some(0), text: "Revisa el último commit.".into(), count: 1, shown_at: None };
+        let p = crate::proposal::Proposal::new("Regla «R»".into(), Some(0), "Revisa el último commit.".into());
         for skin in crate::skins::ALL {
             let (mut pane, _tx) = pane_with_history(vec![]);
             let theme = crate::config::Theme::default();
@@ -3222,7 +3239,7 @@ mod tests {
     }
 
     fn codex(program: &str) -> Launch {
-        Launch { program: program.into(), account: None, scope: false, cwd: "/tmp".into(), agent: stats::Agent::Codex, fork: None, env: vec![] }
+        Launch { program: program.into(), account: None, scope: false, cwd: "/tmp".into(), agent: stats::Agent::Codex, fork: None, env: vec![], mode: "auto" }
     }
 
     #[test]

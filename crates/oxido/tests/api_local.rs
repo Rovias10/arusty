@@ -116,8 +116,8 @@ fn contra_la_oxido_de_probar() {
     let out = oxido(rt).args(["ctl", "modulos", "--json"]).output().unwrap();
     assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
     let out = oxido(rt).args(["ctl", "enviar", "12345678", "hola"]).output().unwrap();
-    assert_eq!(out.status.code(), Some(1), "las escrituras aún no están: {}", String::from_utf8_lossy(&out.stderr));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("aún no disponible"));
+    assert_eq!(out.status.code(), Some(1), "una sesión sin panel: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("abiertas en Óxido"));
 
     let (r, code) = mcp_session(rt, "sesiones", json!({}));
     assert_eq!(code, 0);

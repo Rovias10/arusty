@@ -39,9 +39,6 @@ const MAX_LINE: u64 = 128 * 1024;
 pub const NOT_RUNNING: &str = "Óxido no está abierto";
 pub const REJECTED: &str = "rechazado por el usuario";
 pub const NO_ANSWER: &str = "sin respuesta del usuario";
-/// Lo que contestan `enviar` y `abrir_chat` hasta que existan la tarjeta de propuesta (`proposal.rs`) y
-/// `ChatPane::send_external`.
-pub const NOT_YET: &str = "aún no disponible: esta versión de Óxido no acepta enviar ni abrir_chat";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Request {
@@ -817,7 +814,7 @@ mod tests {
     }
 
     /// Servidor real sobre un socket de prueba: `SO_PEERCRED` da nuestro PID y nuestro UID, la lectura vuelve con
-    /// los datos del `Snapshot` y una escritura contesta «aún no disponible».
+    /// los datos del `Snapshot` y una escritura, lo que conteste el hilo principal (aquí, «rechazado»).
     #[test]
     fn socket_de_prueba_con_peercred() {
         let dir = std::env::temp_dir().join(format!("oxido-ctl-prueba-{}", std::process::id()));
@@ -828,7 +825,7 @@ mod tests {
         listen(&path, move |c: CtlCall| {
             seen2.lock().unwrap().push(c.peer.clone());
             let snap = Snapshot { sessions: vec![info("4f1c2a9e-0000", "oxido", 1, true)], modules: vec![] };
-            let reply = if c.op.is_read() { answer_read(&c.op, &snap) } else { Reply::bad(NOT_YET) };
+            let reply = if c.op.is_read() { answer_read(&c.op, &snap) } else { Reply::bad(REJECTED) };
             let _ = c.reply.send(reply);
         })
         .unwrap();
@@ -845,7 +842,7 @@ mod tests {
         assert_eq!(peer.pid, std::process::id());
         assert_eq!(peer.chain.first(), Some(&std::process::id()));
         let r = call(&path, &req("enviar", json!({"sesion": "4f1c2a9e", "texto": "hola"})), Duration::from_secs(5)).unwrap();
-        assert_eq!(r.error.as_deref(), Some(NOT_YET));
+        assert_eq!(r.error.as_deref(), Some(REJECTED));
         let r = call(&path, &req("enviar", json!({"sesion": "4f1c2a9e", "texto": "/clear"})), Duration::from_secs(5)).unwrap();
         assert!(!r.ok && seen.lock().unwrap().len() == 2, "una petición mala no llega al hilo principal");
         let r = call(&path, &Request { v: 9, op: "sesiones".into(), args: json!({}) }, Duration::from_secs(5)).unwrap();
