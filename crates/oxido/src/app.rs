@@ -357,6 +357,8 @@ type SaveMsg = (String, Vec<(PaneId, u32)>);
 
 /// Margen interior de cada panel, en puntos: el texto no toca los bordes.
 const PANE_PAD: f32 = S2;
+/// Radio del anillo que marca una pestaña con una sesión «sin ver» alrededor de su punto (de radio `S2 / 2`).
+const UNSEEN_RING: f32 = S2 / 2.0 + S1 / 2.0;
 /// Ancho de la paleta de órdenes.
 const PALETTE_W: f32 = 420.0;
 
@@ -1385,6 +1387,11 @@ impl App {
         crate::live::tab_dot(&panes)
     }
 
+    /// Algún panel de la pestaña tiene una sesión «sin ver».
+    fn tab_unseen(&self, tab: &Tab) -> bool {
+        tab.panes().into_iter().any(|id| self.panes.get(&id).and_then(|p| p.session_id.as_deref()).is_some_and(|s| self.live.is_unseen(s)))
+    }
+
     /// Ctrl+Shift+Espacio: da el foco a la siguiente sesión que espera (permisos primero). Si no tiene panel,
     /// la reanuda, o muestra la confirmación en la barra lateral.
     fn focus_next_waiting(&mut self) {
@@ -2120,6 +2127,15 @@ impl App {
                     if i == self.active {
                         ui.painter().circle_stroke(rect.center(), S2 / 2.0, egui::Stroke::new(LINE, fg));
                     }
+                    // «Sin ver»: un anillo alrededor del punto, en el color de espera; en «Píxel», un cuadrado, como sus cajas.
+                    if self.tab_unseen(tab) {
+                        let ring = egui::Stroke::new(LINE, self.palette.wait);
+                        if pixel {
+                            ui.painter().rect_stroke(rect.expand(S1 / 2.0), 0.0, ring, egui::StrokeKind::Outside);
+                        } else {
+                            ui.painter().circle_stroke(rect.center(), UNSEEN_RING, ring);
+                        }
+                    }
                 }
                 let r = r.response;
                 rects.push(r.rect);
@@ -2195,6 +2211,11 @@ impl App {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui) {
+        // La sesión del panel con foco, con la ventana activa, ya está a la vista: deja de estar «sin ver».
+        let seen = self.focused_pane().and_then(|p| p.session_id.as_deref()).filter(|s| self.focused && self.live.is_unseen(s)).map(String::from);
+        if let Some(s) = seen {
+            self.live.seen(&s);
+        }
         let bg = color(self.config.theme.background);
         let chrome = crate::skins::chrome(self.chat_skin, &self.config.theme, &self.palette);
         if self.sidebar_visible {
@@ -2821,6 +2842,8 @@ impl App {
     /// Aplica un evento de hook y, si su agente corre dentro de un panel, enlaza ese panel con la sesión
     /// (también tras `/clear`, que cambia de sesión en el mismo proceso).
     fn on_hook(&mut self, e: crate::live::HookEvent) {
+        let now = SystemTime::now();
+        let before = self.live.status(&e.session, now, now);
         self.live.apply(&e);
         if self.visor_visible
             && let Some(v) = self.viewer.as_mut()
@@ -2846,10 +2869,15 @@ impl App {
                 }
             }
         }
+        // Acabó su turno o pidió algo sin que su panel estuviera a la vista: queda «sin ver» hasta que el panel reciba el foco.
+        let after = self.live.status(&e.session, now, now);
+        let has_pane = self.panes.values().any(|p| p.session_id.as_deref() == Some(e.session.as_str()));
+        if crate::live::marks_unseen(e.kind, &before, &after, has_pane, self.in_view(&e.session)) {
+            self.live.mark_unseen(&e.session);
+        }
         // Una sesión que corre o espera un permiso puede interrumpirse sin aviso: se vigila pronto.
         use crate::live::{Status, WaitReason};
-        let now = SystemTime::now();
-        if matches!(self.live.status(&e.session, now, now), Status::Running { .. } | Status::Waiting(WaitReason::Permission(_))) {
+        if matches!(after, Status::Running { .. } | Status::Waiting(WaitReason::Permission(_))) {
             self.next_live_check = self.next_live_check.min(Instant::now() + Duration::from_secs(1));
         }
         self.notify_if_waiting(&e.session);

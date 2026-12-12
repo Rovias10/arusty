@@ -25,6 +25,8 @@ const REFRESH: Duration = Duration::from_secs(2);
 const OPEN_GROUPS: usize = 6;
 /// «Archivar las de más de 5 días» en el menú de cada proyecto.
 const OLD_DAYS: u64 = 5;
+/// Radio del anillo alrededor del punto de una sesión «sin ver» (`row_ui`).
+const UNSEEN_RING: f32 = DOT + S1 / 2.0 + LINE;
 /// Ancho de la barra del color del agente en la fila del panel con foco.
 const FOCUS_BAR: f32 = 3.0;
 /// Alto del pie de «Clásico»: botones, «Proyectos» y la línea de teclas.
@@ -129,6 +131,8 @@ pub struct Sidebar {
     active: HashSet<String>,
     /// Estado en vivo de cada sesión en este frame (pieza 3).
     status: HashMap<String, Status>,
+    /// Sesiones «sin ver» (`LiveStates::is_unseen`); se calcula con `status`.
+    unseen: HashSet<String>,
     /// Texto de la herramienta colgada de cada sesión que tiene una («Bash lleva 12 min: npm run dev»); se calcula con `status`.
     stuck: HashMap<String, String>,
     /// Con qué se calculó `status`: versión de `LiveStates`, lista de sesiones y tramo de 30 s.
@@ -263,6 +267,7 @@ impl Sidebar {
             active: HashSet::new(),
             status: HashMap::new(),
             stuck: HashMap::new(),
+            unseen: HashSet::new(),
             status_key: (u64::MAX, 0, 0),
             sessions_version: 0,
             usage: UsageData::default(),
@@ -444,6 +449,7 @@ impl Sidebar {
             self.status = self.sessions.iter().map(|s| (s.id.clone(), live.status(&s.id, s.last_activity, now_live))).collect();
             let now_ms = crate::live::now_ms();
             self.stuck = self.sessions.iter().filter_map(|s| Some((s.id.clone(), live.stuck(&s.id, now_ms)?))).collect();
+            self.unseen = self.sessions.iter().filter(|s| live.is_unseen(&s.id)).map(|s| s.id.clone()).collect();
             let waiting: HashSet<String> =
                 self.status.iter().filter(|(_, st)| matches!(st, Status::Waiting(_))).map(|(id, _)| id.clone()).collect();
             let active: HashSet<String> = self.status.iter().filter(|(_, st)| is_active(st)).map(|(id, _)| id.clone()).collect();
@@ -1059,6 +1065,7 @@ impl Sidebar {
         // esperando, ámbar; cerrada, círculo hueco; sin datos, relleno del color del agente como antes.
         let status = self.status.get(&s.id).cloned().unwrap_or(Status::NoData);
         let dot = egui::pos2(rect.min.x + S3, first.center().y);
+        let unseen = self.unseen.contains(&s.id);
         // «Clásico» pinta los puntos con los colores de estado de su `Chrome`; ● y ○ dibujados, no letras.
         let (running, waiting, closed, no_data) = (rgb(c.run), rgb(c.wait), rgb(c.closed), rgb(c.accent));
         if retro {
@@ -1068,7 +1075,17 @@ impl Sidebar {
                 Status::Running { .. } => rgb(c.run),
                 Status::Closed | Status::NoData => rgb(c.weak),
             };
-            let tag = ui.painter().text(egui::pos2(rect.min.x + S2, first.center().y), egui::Align2::LEFT_CENTER, retro_tag(&status), egui::FontId::monospace(SMALL), color);
+            // «Sin ver»: la etiqueta en vídeo inverso (fondo del color del estado, letra del de la barra).
+            let (pos, font) = (egui::pos2(rect.min.x + S2, first.center().y), egui::FontId::monospace(SMALL));
+            let tag = if unseen {
+                let galley = ui.painter().layout_no_wrap(retro_tag(&status).to_string(), font, rgb(c.side_bg));
+                let r = egui::Align2::LEFT_CENTER.anchor_size(pos, galley.size());
+                ui.painter().rect_filled(r.expand(LINE), 0.0, color);
+                ui.painter().galley(r.min, galley, rgb(c.side_bg));
+                r
+            } else {
+                ui.painter().text(pos, egui::Align2::LEFT_CENTER, retro_tag(&status), font, color)
+            };
             first.min.x = tag.max.x + S1;
             second.min.x = first.min.x;
         } else if pixel {
@@ -1084,6 +1101,10 @@ impl Sidebar {
                 Status::NoData => no_data,
             };
             ui.painter().rect_filled(square, 0.0, color);
+            // «Sin ver»: un marco claro alrededor del cuadrado, el borde de las cajas con foco.
+            if unseen {
+                ui.painter().rect_stroke(square.expand(S1 / 2.0), 0.0, egui::Stroke::new(LINE, pix::USER_BORDER), egui::StrokeKind::Outside);
+            }
             first.min.x = square.max.x + S1;
             second.min.x = first.min.x;
         } else {
@@ -1102,6 +1123,10 @@ impl Sidebar {
                 Status::NoData => {
                     ui.painter().circle_filled(dot, DOT, no_data);
                 }
+            }
+            // «Sin ver»: un anillo alrededor del punto, en el color de espera.
+            if unseen {
+                ui.painter().circle_stroke(dot, UNSEEN_RING, egui::Stroke::new(LINE, waiting));
             }
         }
         let mut row = ui.new_child(egui::UiBuilder::new().max_rect(first).layout(egui::Layout::right_to_left(egui::Align::Center)));

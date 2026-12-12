@@ -393,6 +393,9 @@ pub struct LiveStates {
     tools: HashMap<String, Tools>,
     /// Una herramienta está colgada si su sesión corre y lleva esto sin ningún evento (ms). 0 no avisa nunca.
     pub stuck_after: u64,
+    /// Sesiones «sin ver»: acabaron su turno, pidieron permiso o fallaron sin que su panel estuviera a la vista.
+    /// Se quitan cuando su panel recibe el foco o la sesión se cierra.
+    unseen: HashSet<String>,
 }
 
 /// Herramientas en marcha de una sesión y la hora de su último evento (ms Unix), de cualquier agente.
@@ -430,6 +433,7 @@ impl LiveStates {
     fn set(&mut self, session: &str, status: Status, pid: Option<u32>, since: u64, cause: &str, by: Option<&str>) {
         if status == Status::Closed {
             self.manual_compact.remove(session);
+            self.unseen.remove(session);
         }
         let old = self.sessions.get(session);
         let before = old.map_or(Status::NoData, |e| e.status.clone());
@@ -593,6 +597,32 @@ impl LiveStates {
         out
     }
 
+    /// Marca `session` como «sin ver». Sube `version` si no lo estaba.
+    pub fn mark_unseen(&mut self, session: &str) {
+        if self.unseen.insert(session.to_string()) {
+            self.version += 1;
+            if self.debug {
+                eprintln!("live: {session} sin-ver");
+            }
+        }
+    }
+
+    /// El panel de `session` recibió el foco: deja de estar «sin ver». Devuelve `true` si lo estaba.
+    pub fn seen(&mut self, session: &str) -> bool {
+        let was = self.unseen.remove(session);
+        if was {
+            self.version += 1;
+            if self.debug {
+                eprintln!("live: {session} vista");
+            }
+        }
+        was
+    }
+
+    pub fn is_unseen(&self, session: &str) -> bool {
+        self.unseen.contains(session)
+    }
+
     /// Agente de `session` según sus hooks. `None` si no ha llegado ninguno.
     pub fn agent(&self, session: &str) -> Option<Agent> {
         self.sessions.get(session).map(|e| e.agent)
@@ -603,15 +633,16 @@ impl LiveStates {
         self.sessions.get(session).map(|e| e.since)
     }
 
-    /// Sesiones que esperan al usuario: primero las que piden permiso y después las de «tu turno» de hace
-    /// `YOUR_TURN_WINDOW` o menos. En cada grupo, de la más antigua a la más reciente; el empate lo decide el id.
+    /// Sesiones que esperan al usuario: primero las que piden permiso, después las «sin ver» y por último las demás
+    /// de hace `YOUR_TURN_WINDOW` o menos. En cada grupo, de la más antigua a la más reciente; el empate lo decide el id.
     pub fn waiting_order(&self, now_ms: u64) -> Vec<String> {
-        let mut found: Vec<(bool, u64, &String)> = self
+        let mut found: Vec<(u8, u64, &String)> = self
             .sessions
             .iter()
             .filter_map(|(id, e)| match &e.status {
-                Status::Waiting(WaitReason::Permission(_)) => Some((false, e.since, id)),
-                Status::Waiting(WaitReason::YourTurn) if now_ms.saturating_sub(e.since) <= YOUR_TURN_WINDOW => Some((true, e.since, id)),
+                Status::Waiting(WaitReason::Permission(_)) => Some((0, e.since, id)),
+                Status::Waiting(_) if self.unseen.contains(id) => Some((1, e.since, id)),
+                Status::Waiting(_) if now_ms.saturating_sub(e.since) <= YOUR_TURN_WINDOW => Some((2, e.since, id)),
                 _ => None,
             })
             .collect();
@@ -726,6 +757,14 @@ pub fn read_tail(path: &Path) -> Option<String> {
     let mut buf = vec![];
     f.read_to_end(&mut buf).ok()?;
     Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+/// Un evento deja la sesión «sin ver» si la hizo acabar su turno (`Stop`) o pedir permiso, tiene panel en Óxido y ese
+/// panel no está a la vista (`in_view`: la ventana tiene el foco y el panel es el del foco). Arrancar o pulsar `Esc`
+/// también dejan «tu turno», pero no son algo nuevo que ver.
+pub fn marks_unseen(kind: Kind, before: &Status, after: &Status, has_pane: bool, in_view: bool) -> bool {
+    let news = matches!((kind, after), (Kind::Stop, Status::Waiting(WaitReason::YourTurn)) | (Kind::Permission, Status::Waiting(WaitReason::Permission(_))));
+    news && has_pane && !in_view && before != after
 }
 
 /// Notificar al pasar a «Esperando»: solo sesiones con panel en Óxido; un permiso siempre, el fin de turno
@@ -1471,6 +1510,49 @@ mod tests {
     /// Evento de Claude en el instante `at` (ms), del agente principal o de un subagente.
     fn ev_ms(kind: Kind, detail: Option<&str>, at: u64, agent: Option<&str>) -> HookEvent {
         HookEvent { at, agent_id: agent.map(String::from), ..ev_at("s1", kind, 7, detail) }
+    }
+
+    #[test]
+    fn sin_ver_al_acabar_o_pedir_permiso_fuera_de_la_vista() {
+        let run = Status::Running { action: None };
+        let turn = Status::Waiting(WaitReason::YourTurn);
+        let perm = Status::Waiting(WaitReason::Permission("Bash".into()));
+        assert!(marks_unseen(Kind::Stop, &run, &turn, true, false));
+        assert!(marks_unseen(Kind::Permission, &run, &perm, true, false));
+        assert!(!marks_unseen(Kind::Stop, &run, &turn, true, true), "a la vista: ya lo ve");
+        assert!(!marks_unseen(Kind::Stop, &run, &turn, false, false), "sin panel en Óxido");
+        assert!(!marks_unseen(Kind::Stop, &turn, &turn, true, false), "ya esperaba: nada nuevo");
+        assert!(!marks_unseen(Kind::Start, &Status::NoData, &turn, true, false), "recién abierta");
+        assert!(!marks_unseen(Kind::ToolDone, &perm, &turn, true, false), "un subagente con el principal parado");
+    }
+
+    #[test]
+    fn sin_ver_hasta_el_foco_o_el_cierre() {
+        let mut l = LiveStates::default();
+        l.apply(&evento("a", Kind::Stop, 1_000));
+        let v = l.version();
+        l.mark_unseen("a");
+        assert!(l.is_unseen("a") && l.version() > v, "la barra y la pestaña lo enseñan ya");
+        l.mark_unseen("a");
+        assert!(l.seen("a"));
+        assert!(!l.seen("a") && !l.is_unseen("a"));
+        l.mark_unseen("a");
+        l.apply(&evento("a", Kind::End, 2_000));
+        assert!(!l.is_unseen("a"), "cerrada: ya no hay nada que ver");
+    }
+
+    #[test]
+    fn siguiente_que_espera_permisos_y_despues_las_sin_ver() {
+        let mut l = LiveStates::default();
+        let now = 10 * 3600 * 1000;
+        l.apply(&evento("turno-viejo", Kind::Stop, now - 3 * 3600 * 1000));
+        l.apply(&evento("turno", Kind::Stop, now - 900_000));
+        l.apply(&evento("sin-ver", Kind::Stop, now - 60_000));
+        l.apply(&evento("sin-ver-vieja", Kind::Stop, now - 4 * 3600 * 1000));
+        l.apply(&evento("permiso", Kind::Permission, now - 30_000));
+        l.mark_unseen("sin-ver");
+        l.mark_unseen("sin-ver-vieja");
+        assert_eq!(l.waiting_order(now), ["permiso", "sin-ver-vieja", "sin-ver", "turno"], "una «sin ver» no caduca a las 2 h");
     }
 
     const LIMITE: u64 = 600_000;
