@@ -270,6 +270,9 @@ impl Sidebar {
     /// Recoge la última lista del hilo de descubrimiento.
     pub fn poll(&mut self) {
         while let Ok(u) = self.usage_rx.try_recv() {
+            if let (Some(old), Some(new)) = (&self.usage.accounts, &u.accounts) {
+                expire_live_usage(&mut self.live_usage, old, new);
+            }
             self.usage = u;
         }
         while let Ok(list) = self.rx.try_recv() {
@@ -2008,9 +2011,40 @@ fn merge_limits(base: &[crate::usage::Limit], live: &[crate::usage::Limit]) -> V
     out
 }
 
+/// `cswap` trae una cifra nueva de una cuenta (otro límite que antes, y no es el último bueno guardado): alguien usó
+/// la cuenta después del chat (por ejemplo, desde la consola). Esa cifra deja de taparse con la del chat; los límites
+/// que `cswap` no cambió siguen con la del chat.
+fn expire_live_usage(live: &mut HashMap<u32, Vec<crate::usage::Limit>>, old: &[crate::accounts::Account], new: &[crate::accounts::Account]) {
+    for a in new.iter().filter(|a| !a.stale) {
+        let (Some(before), Some(l)) = (old.iter().find(|o| o.number == a.number), live.get_mut(&a.number)) else { continue };
+        let moved = |label: &str| {
+            let now = a.limits.iter().find(|x| x.label == label);
+            now.is_some() && now != before.limits.iter().find(|x| x.label == label)
+        };
+        l.retain(|x| !moved(&x.label));
+        if l.is_empty() {
+            live.remove(&a.number);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn una_cifra_nueva_de_cswap_manda_sobre_la_del_chat() {
+        let l = |label: &str, percent| crate::usage::Limit { label: label.into(), percent, resets_at: None };
+        let acc = |limits, stale| crate::accounts::Account { number: 1, email: "a".into(), alias: None, plan: None, active: true, limits, stale };
+        let old = [acc(vec![l("Semanal (7 días)", 5.0)], false)];
+        let mut live = HashMap::from([(1, vec![l("Sesión (5 h)", 4.0), l("Semanal (7 días)", 17.0)])]);
+        expire_live_usage(&mut live, &old, &old);
+        assert_eq!(live[&1].len(), 2, "sin cifras nuevas de cswap, manda el chat");
+        expire_live_usage(&mut live, &old, &[acc(vec![l("Semanal (7 días)", 30.0)], true)]);
+        assert_eq!(live[&1].len(), 2, "el último bueno guardado no es una cifra nueva");
+        expire_live_usage(&mut live, &old, &[acc(vec![l("Semanal (7 días)", 30.0)], false)]);
+        assert_eq!(live[&1], vec![l("Sesión (5 h)", 4.0)], "la semanal la da cswap; la de 5 h, que cswap no trae, el chat");
+    }
 
     #[test]
     fn el_uso_del_chat_manda_sobre_el_de_cswap() {
