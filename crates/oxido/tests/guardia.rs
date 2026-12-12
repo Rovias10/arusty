@@ -1,5 +1,5 @@
-//! `oxido guardia` de extremo a extremo: el binario recibe el JSON del hook `PreToolUse` por stdin, con un `HOME` y un
-//! `XDG_RUNTIME_DIR` temporales.
+//! `oxido guardia` y `oxido contexto` de extremo a extremo: el binario recibe el JSON del hook por stdin, con un `HOME`
+//! y un `XDG_RUNTIME_DIR` temporales.
 
 use std::io::{BufRead, Write};
 use std::path::Path;
@@ -68,5 +68,38 @@ fn guardia_pregunta_solo_si_una_regla_casa() {
     silent(&run(&dir, "", Some("prod")));
     std::fs::write(&rules, "[[regla]\nnombre = ").unwrap();
     silent(&run(&dir, &hook("aws ecs update-service"), Some("prod"))); // fichero roto
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `oxido contexto` (hook `SessionStart`): con `OXIDO_ENTORNO`, el entorno y su aviso; sin él, nada.
+#[test]
+fn contexto_dice_el_entorno_del_panel() {
+    let dir = std::env::temp_dir().join(format!("oxido-contexto-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let config = dir.join("home/.config/oxido");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(config.join("entornos.toml"), "[[entorno]]\nnombre = \"prod\"\ncolor = \"rojo\"\naviso = \"Es producción.\"\nenv = { AWS_PROFILE = \"prod-admin\" }\n").unwrap();
+    let run = |vars: &[(&str, &str)]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_oxido"));
+        cmd.arg("contexto").env("HOME", dir.join("home")).stdin(Stdio::piped()).stdout(Stdio::piped());
+        for k in ["XDG_CONFIG_HOME", "OXIDO_ENTORNO", "AWS_PROFILE", "AWS_REGION", "AWS_DEFAULT_REGION"] {
+            cmd.env_remove(k);
+        }
+        cmd.envs(vars.iter().copied());
+        let mut child = cmd.spawn().unwrap();
+        child.stdin.take().unwrap().write_all(br#"{"session_id":"s1","hook_event_name":"SessionStart","source":"startup"}"#).unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let out = run(&[("OXIDO_ENTORNO", "prod"), ("AWS_PROFILE", "prod-admin"), ("AWS_REGION", "eu-west-1")]);
+    assert_eq!(out.status.code(), Some(0));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["hookSpecificOutput"]["hookEventName"], "SessionStart");
+    assert_eq!(v["hookSpecificOutput"]["additionalContext"], "Este panel usa el entorno prod (AWS_PROFILE=prod-admin, región eu-west-1). Es producción.");
+    let none = run(&[]);
+    assert_eq!(none.status.code(), Some(0));
+    assert!(none.stdout.is_empty());
+    std::fs::write(config.join("entornos.toml"), "roto [[").unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&run(&[("OXIDO_ENTORNO", "prod")]).stdout).unwrap();
+    assert_eq!(v["hookSpecificOutput"]["additionalContext"], "Este panel usa el entorno prod.", "un fichero roto no quita el entorno");
     let _ = std::fs::remove_dir_all(&dir);
 }

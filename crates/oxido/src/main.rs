@@ -12,6 +12,7 @@ mod chat;
 mod chat_state;
 mod chat_view;
 mod config;
+mod context;
 mod ctl;
 mod conversation;
 mod conversation_view;
@@ -108,6 +109,10 @@ fn main() {
     // Guardia de producción: hook `PreToolUse` de Claude Code. A diferencia de `hook`, sí responde. No vuelve.
     if args.get(1).map(String::as_str) == Some("guardia") {
         guard::run();
+    }
+    // Contexto del entorno: hook `SessionStart` de Claude Code. También responde. No vuelve.
+    if args.get(1).map(String::as_str) == Some("contexto") {
+        context::run();
     }
     // Lo lanza la ventana «Estadísticas de uso» (`stats_view`): lee los transcripts en otro proceso y no vuelve.
     if args.get(1).map(String::as_str) == Some(stats_view::FLAG) {
