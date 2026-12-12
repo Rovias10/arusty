@@ -1262,7 +1262,7 @@ impl Sidebar {
         let your_turn = status == Status::Waiting(WaitReason::YourTurn);
         let cache = cache_line(s.cache.as_ref().and_then(|c| c.remaining(now)), cost.and_then(|c| c.rewrite.as_deref()), your_turn);
         let ctx = cost.and_then(|c| c.ctx.clone());
-        let rewrite = cost.and_then(|c| c.rewrite.as_deref()).map_or_else(String::new, |r| format!(" (≈{r})"));
+        let rewrite = cost.and_then(|c| c.rewrite.as_deref()).map_or_else(String::new, |r| format!(" ({r})"));
         let usage = self.resources.get(&s.id);
         if let Some(hit) = hit {
             let font = egui::TextStyle::Small.resolve(ui.style());
@@ -2311,21 +2311,19 @@ pub const COLD_WARN: Duration = Duration::from_secs(10 * 60);
 pub struct CostText {
     /// «ctx 310k · ≈0,06 $/petición»; solo con `CONTEXT_WARN` o más.
     pub ctx: Option<String>,
-    /// «2,15 $»: reescribir el contexto si la caché caduca; solo con `COLD_CONTEXT` o más.
+    /// «≈2,15 $»: reescribir el contexto si la caché caduca; solo con `COLD_CONTEXT` o más.
     pub rewrite: Option<String>,
 }
 
+/// Con un modelo sin precio (`savings::price` da `None`), ningún coste.
 pub fn cost_text(c: &CacheInfo) -> CostText {
+    use crate::savings::{approx, price, read_cost, rewrite_cost};
+    let p = price(&c.model);
     CostText {
-        ctx: (c.context >= CONTEXT_WARN)
-            .then(|| format!("ctx {} · ≈{}/petición", tokens(c.context), dollars(crate::savings::read_cost(&c.model, c.context)))),
-        rewrite: (c.context >= COLD_CONTEXT).then(|| dollars(crate::savings::rewrite_cost(&c.model, c.context, c.ttl))),
+        ctx: p.filter(|_| c.context >= CONTEXT_WARN)
+            .map(|p| format!("ctx {} · {}/petición", tokens(c.context), approx(read_cost(c.context, p)))),
+        rewrite: p.filter(|_| c.context >= COLD_CONTEXT).map(|p| approx(rewrite_cost(c.context, c.ttl, p))),
     }
-}
-
-/// Dólares con dos decimales y coma: «2,15 $».
-pub fn dollars(x: f64) -> String {
-    format!("{x:.2} $").replace('.', ",")
 }
 
 /// «caché N min» con los minutos que le quedan a la caché de prompts, redondeados hacia arriba, y el aviso.
@@ -2333,7 +2331,7 @@ pub fn dollars(x: f64) -> String {
 /// la fila pinta la caché en el color de espera y el aviso al final de la línea. Solo informa.
 pub fn cache_line(left: Option<Duration>, rewrite: Option<&str>, your_turn: bool) -> Option<(String, Option<String>)> {
     let d = left?;
-    let after = rewrite.filter(|_| your_turn && d < COLD_WARN).map(|r| format!("después ≈{r}"));
+    let after = rewrite.filter(|_| your_turn && d < COLD_WARN).map(|r| format!("después {r}"));
     Some((format!("caché {} min", d.as_secs().div_ceil(60)), after))
 }
 
@@ -2696,11 +2694,11 @@ mod tests {
     #[test]
     fn texto_de_cache() {
         let line = |s, r, t| cache_line(Some(Duration::from_secs(s)), r, t);
-        assert_eq!(line(42 * 60, Some("2,15 $"), true), Some(("caché 42 min".into(), None)), "quedan más de 10 min");
+        assert_eq!(line(42 * 60, Some("≈2,15 $"), true), Some(("caché 42 min".into(), None)), "quedan más de 10 min");
         assert_eq!(line(59, None, true), Some(("caché 1 min".into(), None)), "contexto pequeño: sin coste, sin aviso");
-        assert_eq!(line(8 * 60, Some("2,15 $"), true), Some(("caché 8 min".into(), Some("después ≈2,15 $".into()))));
-        assert_eq!(line(8 * 60, Some("2,15 $"), false), Some(("caché 8 min".into(), None)), "solo en «tu turno»");
-        assert_eq!(cache_line(None, Some("2,15 $"), true), None);
+        assert_eq!(line(8 * 60, Some("≈2,15 $"), true), Some(("caché 8 min".into(), Some("después ≈2,15 $".into()))));
+        assert_eq!(line(8 * 60, Some("≈2,15 $"), false), Some(("caché 8 min".into(), None)), "solo en «tu turno»");
+        assert_eq!(cache_line(None, Some("≈2,15 $"), true), None);
     }
 
     #[test]
@@ -2712,10 +2710,11 @@ mod tests {
             model: model.into(),
         };
         let big = cost_text(&info(269_000, "claude-opus-5-5"));
-        assert_eq!(big.rewrite.as_deref(), Some("2,15 $"));
+        assert_eq!(big.rewrite.as_deref(), Some("≈2,15 $"));
+        assert_eq!(cost_text(&info(300_000, "modelo-inventado")), CostText { ctx: None, rewrite: None });
         assert_eq!(big.ctx.as_deref(), Some("ctx 269k · ≈0,05 $/petición"));
         let mid = cost_text(&info(150_000, "claude-opus-5-5"));
-        assert_eq!((mid.ctx, mid.rewrite.as_deref()), (None, Some("1,20 $")));
+        assert_eq!((mid.ctx, mid.rewrite.as_deref()), (None, Some("≈1,20 $")));
         assert_eq!(cost_text(&info(50_000, "claude-opus-5-5")), CostText { ctx: None, rewrite: None });
     }
 
