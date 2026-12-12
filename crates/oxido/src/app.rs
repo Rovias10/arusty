@@ -970,6 +970,10 @@ impl App {
                     self.toggle_chat(id, false);
                 }
             }
+            Action::Fork => match self.focused_claude_session() {
+                Some(s) => self.fork_session(&s),
+                None => self.show_viewer().show_notice("Este panel no tiene una sesión de Claude"),
+            },
             Action::NewChat => {
                 let cwd = self.focused_cwd();
                 self.open_chat(&cwd, None, self.default_account(), false, Agent::Claude);
@@ -1501,6 +1505,45 @@ impl App {
         }
     }
 
+    /// Sesión de Claude del panel con foco, si la tiene: la que bifurca la paleta (`Action::Fork`).
+    fn focused_claude_session(&self) -> Option<String> {
+        let p = self.focused_pane()?;
+        let s = p.session_id.clone()?;
+        let agent = p.chat().map(ChatPane::agent).or_else(|| self.live.agent(&s)).or_else(|| Some(self.sidebar.as_ref()?.session(&s)?.agent));
+        (agent.unwrap_or(Agent::Claude) == Agent::Claude).then_some(s)
+    }
+
+    /// Bifurca la sesión de Claude `session` en un panel nuevo que divide el suyo (o el del foco, si no tiene panel):
+    /// `claude --resume <session> --fork-session --session-id <nueva>`, con la cuenta del panel original. Si la
+    /// original está en la consola, la copia va en la consola; si no, en chat, que arranca al escribir.
+    fn fork_session(&mut self, session: &str) {
+        let original = self.panes.values().find(|p| p.session_id.as_deref() == Some(session));
+        let known = self.sidebar.as_ref().and_then(|sb| sb.session(session));
+        // El transcript está en la carpeta del proyecto: la bifurcación arranca donde arrancó la original.
+        let cwd = known.map(|k| k.cwd.clone()).or_else(|| original.and_then(|p| p.session_cwd.clone())).or_else(|| original.map(|p| p.cwd.clone()));
+        let console = original.is_some_and(|p| p.term().is_some());
+        let account = original.map_or_else(|| self.default_account(), |p| p.account_number);
+        let Some(cwd) = cwd.filter(|c| c.is_dir()) else {
+            return self.show_viewer().show_notice("La carpeta de esta sesión ya no existe: no se puede bifurcar");
+        };
+        let new = sidebar::new_session_id();
+        if new.is_empty() {
+            return eprintln!("aviso: sin id para la bifurcación (/proc/sys/kernel/random/uuid)");
+        }
+        self.focus_session(session);
+        let pane = if console {
+            self.launch(&cwd, &crate::chat_view::fork_console_argv(account, session, &new), true, Some(new))
+        } else {
+            let id = self.new_chat_pane(&cwd, new, account, Agent::Claude, Some(session.to_string()));
+            if let (Some(id), Some(tab)) = (id, self.tabs.get_mut(self.active)) {
+                tab.split(Dir::Vertical, id);
+            }
+            id
+        };
+        self.tag_account(pane, account);
+        self.redraw();
+    }
+
     /// Estado de restauración: las pestañas, la activa y un `SavedPane` por panel. La sesión y el `cwd` de cada
     /// panel los decide `restore::pane_session`; el directorio de arranque de la sesión sale de la barra lateral o,
     /// si aún no la conoce, del primer hook que enlazó el panel.
@@ -1624,7 +1667,7 @@ impl App {
         // Codex sin sesión (no se llegó a escribir) vuelve como chat nuevo.
         if restore::reopens_chat(&p) {
             let codex = p.agent == Agent::Codex;
-            let id = self.new_chat_pane(&cwd, p.session.clone().unwrap_or_default(), p.account.filter(|_| !codex), p.agent)?;
+            let id = self.new_chat_pane(&cwd, p.session.clone().unwrap_or_default(), p.account.filter(|_| !codex), p.agent, None)?;
             if let Some(pane) = self.panes.get_mut(&id) {
                 pane.account = p.account_name.filter(|_| !codex);
                 let notice = if confirm {
@@ -1670,7 +1713,7 @@ impl App {
             eprintln!("aviso: sin id para la sesión nueva (/proc/sys/kernel/random/uuid)");
             return None;
         }
-        let id = self.new_chat_pane(cwd, session, account, agent)?;
+        let id = self.new_chat_pane(cwd, session, account, agent, None)?;
         match self.tabs.get_mut(self.active) {
             Some(tab) if split => tab.split(Dir::Vertical, id),
             _ => {
@@ -1684,11 +1727,11 @@ impl App {
     }
 
     /// Crea el panel de chat de `session` en `cwd`, fuera de las pestañas: lo coloca quien lo llama. Una sesión vacía
-    /// (Codex nuevo) no enlaza el panel hasta que el agente da su id.
-    fn new_chat_pane(&mut self, cwd: &Path, session: String, account: Option<u32>, agent: Agent) -> Option<PaneId> {
+    /// (Codex nuevo) no enlaza el panel hasta que el agente da su id. `fork`: sesión de la que bifurca (`Launch::fork`).
+    fn new_chat_pane(&mut self, cwd: &Path, session: String, account: Option<u32>, agent: Agent, fork: Option<String>) -> Option<PaneId> {
         let id = self.next_id;
         self.next_id += 1;
-        let chat = self.chat_pane(id, cwd, &session, account, agent);
+        let chat = self.chat_pane(id, cwd, &session, account, agent, fork);
         let mut pane = Pane::from_chat(chat, cwd, 0);
         pane.session_id = Some(session).filter(|s| !s.is_empty());
         pane.session_cwd = Some(cwd.to_path_buf());
@@ -1766,7 +1809,7 @@ impl App {
         let send = self.continue_after.remove(&id);
         match to {
             Switch::Chat(agent) => {
-                let mut chat = self.chat_pane(id, &cwd, &session, account, agent);
+                let mut chat = self.chat_pane(id, &cwd, &session, account, agent, None);
                 // Codex trae la conversación al arrancar: el chat arranca ya, no al escribir.
                 let mut actions = chat.load();
                 if send {
@@ -1806,13 +1849,14 @@ impl App {
 
     /// El chat de `session` con `agent` para el panel `id`; su agente arranca con el primer mensaje (o con
     /// `ChatPane::load`).
-    fn chat_pane(&self, id: PaneId, cwd: &Path, session: &str, account: Option<u32>, agent: Agent) -> ChatPane {
-        let title = self.sidebar.as_ref().and_then(|sb| sb.title_of(session)).unwrap_or("Chat nuevo").to_string();
+    fn chat_pane(&self, id: PaneId, cwd: &Path, session: &str, account: Option<u32>, agent: Agent, fork: Option<String>) -> ChatPane {
+        // Una bifurcación lleva el título de la original: su historial es ese.
+        let title = self.sidebar.as_ref().and_then(|sb| sb.title_of(fork.as_deref().unwrap_or(session))).unwrap_or("Chat nuevo").to_string();
         let program = match agent {
             Agent::Claude => std::env::var("OXIDO_CLAUDE").unwrap_or_else(|_| "claude".into()),
             Agent::Codex => crate::acp::program(),
         };
-        let launch = Launch { program, account, scope: self.scope, cwd: cwd.to_path_buf(), agent };
+        let launch = Launch { program, account, scope: self.scope, cwd: cwd.to_path_buf(), agent, fork };
         let proxy = Mutex::new(self.proxy.clone());
         ChatPane::new(session.to_string(), title, launch, move || {
             let _ = proxy.lock().map(|p| p.send_event(UserEvent::Chat(id)));
@@ -1946,6 +1990,7 @@ impl App {
             SidebarAction::Stats => self.open_stats(),
             SidebarAction::Changes(s) => self.open_changes(s.id),
             SidebarAction::Conversation(s) => self.open_conversation(s.id),
+            SidebarAction::Fork(s) => self.fork_session(&s.id),
             SidebarAction::Found { session, item } => {
                 self.open_conversation(session);
                 if let Some(c) = self.viewer.as_mut().and_then(|v| v.conversation_mut()) {
@@ -2473,6 +2518,11 @@ impl App {
 
     /// Paleta de órdenes: campo de texto y, debajo, las acciones que lo cumplen con su atajo.
     fn palette_bar(&mut self, ctx: &egui::Context) {
+        if self.palette_open.is_none() {
+            return;
+        }
+        // «Bifurcar» solo sale con una sesión de Claude en el panel con foco.
+        let fork = self.focused_claude_session().is_some();
         let Some((query, sel)) = self.palette_open.as_mut() else { return };
         let id = palette_id();
         // Las flechas y Enter se consumen antes del campo: así no mueven su cursor.
@@ -2483,7 +2533,7 @@ impl App {
         // Acciones y después módulos: etiqueta, atajo y lo que se ejecuta.
         let modules = self.modules.lock().unwrap_or_else(|e| e.into_inner());
         let list = |q: &str| -> Vec<(String, String, PaletteChoice)> {
-            let acts = actions::filter(q).into_iter().map(|e| (e.label.to_string(), e.chords.first().map(actions::chord_text).unwrap_or_default(), PaletteChoice::Action(e.action)));
+            let acts = actions::filter(q).into_iter().filter(|e| e.action != Action::Fork || fork).map(|e| (e.label.to_string(), e.chords.first().map(actions::chord_text).unwrap_or_default(), PaletteChoice::Action(e.action)));
             let mods = crate::modules::filter(&modules, q).into_iter().map(|(n, p)| (format!("Módulo: {n}"), String::new(), PaletteChoice::Module(p.clone())));
             acts.chain(mods).collect()
         };

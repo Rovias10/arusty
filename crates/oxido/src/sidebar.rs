@@ -89,6 +89,8 @@ pub enum SidebarAction {
     /// Visor en modo Cambios con los cambios de la sesión (solo Claude).
     Changes(Session),
     Conversation(Session),
+    /// Copia la sesión de Claude en una nueva (`--fork-session`) en un panel que divide el suyo.
+    Fork(Session),
     /// Modo Conversación de la sesión `session`, en su ítem `item` (búsqueda global).
     Found { session: String, item: usize },
     /// Ocultar la barra lateral (la tecla `⇧^B` del pie de «Clásico»).
@@ -1311,6 +1313,10 @@ impl Sidebar {
             }
             if ui.button("Abrir en un panel dividido").clicked() {
                 action = Some(SidebarAction::OpenSplit(s.clone()));
+                ui.close();
+            }
+            if s.agent == Agent::Claude && ui.button("Bifurcar en un panel nuevo").clicked() {
+                action = Some(SidebarAction::Fork(s.clone()));
                 ui.close();
             }
             if ui.button("Mapa de agentes").clicked() {

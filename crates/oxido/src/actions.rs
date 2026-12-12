@@ -33,6 +33,7 @@ pub enum Action {
     NewChat,
     NewCodexChat,
     ToggleChat,
+    Fork,
     QuickCopy,
     PrevPrompt,
     NextPrompt,
@@ -107,6 +108,8 @@ pub const ACTIONS: &[Entry] = &[
     // Sin atajo: no queda ninguno libre y natural (`Ctrl+Shift+N` es el de Claude). Sale en la paleta.
     e(Action::NewCodexChat, "Chat nuevo con Codex", &[]),
     e(Action::ToggleChat, "Cambiar el panel entre chat y consola", &[cs(ch("j"))]),
+    // Sin atajo: se usa poco. Sale en la paleta solo con una sesión de Claude en el panel con foco.
+    e(Action::Fork, "Bifurcar la sesión en un panel nuevo", &[]),
     e(Action::QuickCopy, "Copiar rápido", &[cs(ch("y"))]),
     e(Action::PrevPrompt, "Orden anterior de la shell", &[cs(K::Named(NamedKey::PageUp))]),
     e(Action::NextPrompt, "Orden siguiente de la shell", &[cs(K::Named(NamedKey::PageDown))]),
@@ -242,7 +245,7 @@ mod tests {
         let mut seen = std::collections::HashSet::new();
         for e in ACTIONS {
             assert!(!e.label.is_empty(), "{:?}", e.action);
-            assert!(!e.chords.is_empty() || matches!(e.action, Action::NewCodexChat | Action::Stats), "{:?} sin atajo", e.action);
+            assert!(!e.chords.is_empty() || matches!(e.action, Action::NewCodexChat | Action::Stats | Action::Fork), "{:?} sin atajo", e.action);
             for c in e.chords {
                 assert!(seen.insert(chord_text(c)), "atajo repetido: {}", chord_text(c));
             }
@@ -259,7 +262,7 @@ mod tests {
         let todas = [
             NewTab, ClosePane, SplitVertical, SplitHorizontal, FocusLeft, FocusRight, FocusUp, FocusDown, NextTab, PrevTab,
             Copy, Paste, ToggleSidebar, Changes, Conversation, AgentMap, SearchSessions, FontBigger, FontSmaller, FontReset, NextWaiting,
-            Palette, SearchHistory, Maximize, NewChat, NewCodexChat, ToggleChat, QuickCopy, PrevPrompt, NextPrompt, CopyOutput, Stats,
+            Palette, SearchHistory, Maximize, NewChat, NewCodexChat, ToggleChat, Fork, QuickCopy, PrevPrompt, NextPrompt, CopyOutput, Stats,
         ];
         assert_eq!(ACTIONS.iter().map(|e| e.action).collect::<Vec<_>>(), todas);
     }

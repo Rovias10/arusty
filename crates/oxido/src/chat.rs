@@ -42,6 +42,14 @@ pub fn new_args(session: &str) -> Vec<String> {
     v
 }
 
+/// Flags de una bifurcación: `--fork-session` copia `original` en una sesión nueva con id `new`. Claude Code solo
+/// acepta `--session-id` junto a `--resume` si también va `--fork-session`. El modo es el de la original.
+pub fn fork_args(original: &str, new: &str) -> Vec<String> {
+    let mut v = args(Some(original));
+    v.extend(["--fork-session", "--session-id", new].map(String::from));
+    v
+}
+
 /// Lee en un hilo el transcript entero de `session` y envía una sola vez lo leído y el `Reader`, que el motor
 /// sigue usando: así los índices de `Update::changed` cuentan desde el primer mensaje del historial.
 /// Con transcript, `Update::agent` es `Some`; sin él (sesión nueva), el `Update` va vacío con un `Reader` nuevo.

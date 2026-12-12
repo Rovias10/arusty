@@ -34,6 +34,9 @@ pub struct Launch {
     pub cwd: PathBuf,
     /// Agente del chat: Claude por `stream-json` (`Chat`) o Codex por ACP (`AcpChat`).
     pub agent: stats::Agent,
+    /// Sesión de Claude de la que bifurca este chat: el historial sale de ella y el primer arranque la copia con
+    /// `chat::fork_args`. Tras arrancar vale `None` y el chat sigue su propia sesión.
+    pub fork: Option<String>,
 }
 
 /// El proceso con que habla un chat. Cada motor da los mismos `Event` de `chat`; un motor nuevo es una variante
@@ -118,9 +121,14 @@ impl Engine {
     }
 }
 
-/// Programa y argumentos de un arranque. `fresh`: sesión nueva (`chat::new_args`); si no, `--resume`.
+/// Programa y argumentos de un arranque. `fresh`: sesión nueva (`chat::new_args`); con `Launch::fork`, la bifurcación
+/// (`chat::fork_args`); si no, `--resume`.
 pub fn launch_argv(l: &Launch, session: &str, fresh: bool, effort: Option<&str>) -> (String, Vec<String>) {
-    let mut args = if fresh { chat::new_args(session) } else { chat::args(Some(session)) };
+    let mut args = match &l.fork {
+        Some(original) => chat::fork_args(original, session),
+        None if fresh => chat::new_args(session),
+        None => chat::args(Some(session)),
+    };
     if let Some(e) = effort {
         args.extend(["--effort".to_string(), e.to_string()]);
     }
@@ -167,6 +175,11 @@ fn option_style(kind: &str) -> Option<bool> {
 /// sesión aún no existe y `--resume` fallaría: se abre con su id.
 pub fn console_argv(account: Option<u32>, session: &str, exists: bool) -> Vec<String> {
     accounts::claude_argv(account, &[if exists { "--resume" } else { "--session-id" }, session])
+}
+
+/// Orden de la consola que bifurca `original` en la sesión nueva `new`, con la cuenta de `cswap` si hay una.
+pub fn fork_console_argv(account: Option<u32>, original: &str, new: &str) -> Vec<String> {
+    accounts::claude_argv(account, &["--resume", original, "--fork-session", "--session-id", new])
 }
 
 /// Lo que `App` tiene que saber de un chat.
@@ -578,7 +591,7 @@ impl ChatPane {
         let w = wake.clone();
         let acp = launch.agent == stats::Agent::Codex;
         ChatPane {
-            history: (!acp).then(|| chat::load_history(session.clone(), move || w())),
+            history: (!acp).then(|| chat::load_history(launch.fork.clone().unwrap_or_else(|| session.clone()), move || w())),
             view: {
                 let mut v = ConversationView::detached(session.clone(), title);
                 // Las cabeceras de las respuestas dicen el agente («CODEX»); con Codex, `close_turn` no toca nada: el
@@ -633,7 +646,8 @@ impl ChatPane {
     /// La sesión tiene transcript (o `claude` ya arrancó con ella): se puede reanudar con `--resume`. Con Codex, la
     /// sesión existe en cuanto el agente le dio un id.
     pub fn session_exists(&self) -> bool {
-        if self.acp() { !self.state.session.is_empty() } else { !self.fresh || self.started }
+        // Una bifurcación sin arrancar aún no tiene sesión propia: el historial es el de la original.
+        if self.acp() { !self.state.session.is_empty() } else { (!self.fresh && self.launch.fork.is_none()) || self.started }
     }
 
     pub fn agent(&self) -> stats::Agent {
@@ -901,7 +915,7 @@ impl ChatPane {
         };
         match spawned {
             Ok(engine) => {
-                (self.notice, self.started) = (None, true);
+                (self.notice, self.started, self.launch.fork) = (None, true, None);
                 out.push(ChatAction::Started(engine.pid()));
                 self.engine = Some(engine);
                 if let Some(m) = self.pending_mode.take() {
@@ -2390,7 +2404,7 @@ mod tests {
     use super::*;
 
     fn launch(account: Option<u32>, scope: bool) -> Launch {
-        Launch { program: "claude-falso".into(), account, scope, cwd: "/tmp".into(), agent: stats::Agent::Claude }
+        Launch { program: "claude-falso".into(), account, scope, cwd: "/tmp".into(), agent: stats::Agent::Claude, fork: None }
     }
 
     #[test]
@@ -2553,6 +2567,25 @@ mod tests {
         assert!(a.iter().any(|x| x == "claude-falso"));
     }
 
+    #[test]
+    fn la_bifurcacion_copia_la_original_con_el_id_nuevo() {
+        let l = Launch { fork: Some("orig".into()), ..launch(Some(2), false) };
+        let (p, a) = launch_argv(&l, "nueva", false, None);
+        assert_eq!(p, "cswap", "con la misma cuenta");
+        assert!(a.windows(2).any(|w| w == ["--resume", "orig"]));
+        assert!(a.iter().any(|x| x == "--fork-session"));
+        assert!(a.windows(2).any(|w| w == ["--session-id", "nueva"]));
+        assert!(!a.iter().any(|x| x == "--permission-mode"), "conserva el modo de la original");
+        let pane = ChatPane::new("nueva".into(), String::new(), l, || {});
+        assert!(!pane.session_exists(), "sin arrancar, la sesión nueva aún no existe");
+    }
+
+    #[test]
+    fn consola_de_una_bifurcacion() {
+        assert_eq!(fork_console_argv(None, "o", "n"), ["claude", "--resume", "o", "--fork-session", "--session-id", "n"]);
+        assert_eq!(fork_console_argv(Some(3), "o", "n")[..4], ["cswap", "run", "3", "--"]);
+    }
+
     fn textos(shape: &egui::Shape, out: &mut String) {
         match shape {
             egui::Shape::Text(t) => {
@@ -2632,7 +2665,7 @@ mod tests {
     }
 
     fn codex(program: &str) -> Launch {
-        Launch { program: program.into(), account: None, scope: false, cwd: "/tmp".into(), agent: stats::Agent::Codex }
+        Launch { program: program.into(), account: None, scope: false, cwd: "/tmp".into(), agent: stats::Agent::Codex, fork: None }
     }
 
     #[test]
