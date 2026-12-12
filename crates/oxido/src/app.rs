@@ -4392,7 +4392,7 @@ impl App {
             None => {
                 let text = text.to_string();
                 std::thread::spawn(move || {
-                    let _ = std::process::Command::new("notify-send").args(["-a", "Óxido", "-i", "oxido", &title, &text]).output();
+                    let _ = std::process::Command::new("notify-send").args(["-a", "Óxido", "-i", "oxido", "--", &title, &text]).output();
                 });
             }
         }
