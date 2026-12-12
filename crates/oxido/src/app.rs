@@ -956,8 +956,9 @@ impl App {
         }
         let copied = chosen.is_some();
         if let Some(value) = chosen {
-            // Solo al portapapeles normal: la selección primaria la pega cualquier clic central.
-            self.copy(value, false);
+            // Solo al portapapeles normal: la selección primaria la pega cualquier clic central. Con `ctx` y no con
+            // `App::copy`: durante el frame `self.gfx` no está (lo tiene `frame`) y `copy` no haría nada.
+            ctx.copy_text(value);
             self.quick_copied = Some(Instant::now());
             ctx.request_repaint_after(COPIED_FOR);
         }
