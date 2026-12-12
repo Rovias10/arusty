@@ -32,7 +32,7 @@ pub struct Price {
     pub cache_escrita: f64,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Cost {
     /// Suma de los modelos con precio, en $.
     pub usd: f64,
@@ -40,10 +40,33 @@ pub struct Cost {
     pub by_model: Vec<ModelCost>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ModelCost {
     pub model: String,
     pub usd: Option<f64>,
+}
+
+impl Cost {
+    /// El coste total. Un modelo sin precio nunca cuenta como 0 $: se dice que falta.
+    pub fn text(&self) -> String {
+        let missing = self.by_model.iter().any(|m| m.usd.is_none());
+        match (self.by_model.iter().any(|m| m.usd.is_some()), missing) {
+            (false, true) => "sin precio".into(),
+            (_, true) => format!("{} + sin precio", usd(self.usd)),
+            _ => usd(self.usd),
+        }
+    }
+}
+
+impl ModelCost {
+    /// `12.34 $`, o «sin precio» si `pricing.toml` no tiene el modelo.
+    pub fn text(&self) -> String {
+        self.usd.map_or("sin precio".into(), usd)
+    }
+}
+
+pub fn usd(v: f64) -> String {
+    format!("{v:.2} $")
 }
 
 /// `$XDG_CONFIG_HOME/oxido/pricing.toml`, o `~/.config/oxido/pricing.toml`.

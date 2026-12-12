@@ -2,7 +2,7 @@
 
 use chrono::{DateTime, Duration, Local, NaiveDate, Utc};
 use clap::{Parser, ValueEnum};
-use stats::{Agent, Cost, Filter, Row, Summary, Totals, Window};
+use stats::{Agent, Filter, Row, Summary, Totals, Window, human};
 
 #[derive(Parser)]
 #[command(
@@ -148,7 +148,7 @@ fn print_summary(s: &Summary, args: &Args) {
     ];
     if let Some(c) = &s.cost {
         head.push("coste");
-        cells.push(total_cost(c));
+        cells.push(c.text());
     }
     table("", &head, &[cells]);
     if t.requests == 0 {
@@ -247,24 +247,10 @@ fn models_table(s: &Summary) {
     if let Some(c) = &s.cost {
         head.push("coste");
         for (row, m) in body.iter_mut().zip(&c.by_model) {
-            row.push(m.usd.map_or("sin precio".into(), usd));
+            row.push(m.text());
         }
     }
     table("Por modelo", &head, &body);
-}
-
-/// Un modelo sin precio nunca cuenta como 0 $: se dice que falta.
-fn total_cost(c: &Cost) -> String {
-    let missing = c.by_model.iter().any(|m| m.usd.is_none());
-    match (c.by_model.iter().any(|m| m.usd.is_some()), missing) {
-        (false, true) => "sin precio".into(),
-        (_, true) => format!("{} + sin precio", usd(c.usd)),
-        _ => usd(c.usd),
-    }
-}
-
-fn usd(v: f64) -> String {
-    format!("{v:.2} $")
 }
 
 fn rows_table(title: &str, key: &str, rows: &[Row], limit: usize) {
@@ -381,16 +367,6 @@ fn cut(s: &str, max: usize) -> String {
         s.to_string()
     } else {
         s.chars().take(max - 1).chain(['…']).collect()
-    }
-}
-
-fn human(n: u64) -> String {
-    let f = n as f64;
-    match n {
-        1_000_000_000.. => format!("{:.2}B", f / 1e9),
-        1_000_000.. => format!("{:.1}M", f / 1e6),
-        1_000.. => format!("{:.1}k", f / 1e3),
-        _ => n.to_string(),
     }
 }
 

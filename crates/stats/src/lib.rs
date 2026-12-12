@@ -11,7 +11,7 @@ mod project;
 
 pub use claude::parse_file as parse_claude_file;
 pub use codex::parse_file as parse_codex_file;
-pub use pricing::{Cost, ModelCost, Price, Pricing, default_pricing};
+pub use pricing::{Cost, ModelCost, Price, Pricing, default_pricing, usd};
 pub use project::resolve_project;
 
 use chrono::{DateTime, Datelike, Local, Timelike, Utc};
@@ -344,7 +344,7 @@ impl Filter {
     }
 }
 
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Totals {
     pub requests: u64,
     pub input: u64,
@@ -379,7 +379,7 @@ impl Totals {
     }
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Row {
     pub key: String,
     #[serde(flatten)]
@@ -489,6 +489,17 @@ pub fn summarize(data: &Dataset, f: &Filter) -> Summary {
         totals,
         codex_limits: data.limits.clone(),
         cost: None,
+    }
+}
+
+/// Tokens en corto: `950`, `12.3k`, `4.5M`, `1.20B`.
+pub fn human(n: u64) -> String {
+    let f = n as f64;
+    match n {
+        1_000_000_000.. => format!("{:.2}B", f / 1e9),
+        1_000_000.. => format!("{:.1}M", f / 1e6),
+        1_000.. => format!("{:.1}k", f / 1e3),
+        _ => n.to_string(),
     }
 }
 

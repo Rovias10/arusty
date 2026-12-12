@@ -287,6 +287,19 @@ fn coste_por_modelo_desde_pricing_toml() {
 }
 
 #[test]
+fn texto_del_coste() {
+    use stats::{Cost, ModelCost, human};
+    let m = |usd| ModelCost { model: "m".into(), usd };
+    let cost = |by_model: Vec<ModelCost>| Cost { usd: by_model.iter().filter_map(|m| m.usd).sum(), by_model };
+    assert_eq!(cost(vec![m(Some(1.5)), m(Some(2.0))]).text(), "3.50 $");
+    assert_eq!(cost(vec![m(Some(1.5)), m(None)]).text(), "1.50 $ + sin precio", "uno sin precio no cuenta como 0 $");
+    assert_eq!(cost(vec![m(None)]).text(), "sin precio");
+    assert_eq!(m(None).text(), "sin precio");
+    assert_eq!(m(Some(0.004)).text(), "0.00 $");
+    assert_eq!([human(950), human(12_345), human(4_560_000), human(1_200_000_000)], ["950", "12.3k", "4.6M", "1.20B"]);
+}
+
+#[test]
 fn pricing_sin_fichero_o_roto() {
     let dir = temp_dir("pricing");
     assert!(Pricing::load(&dir.join("no-existe.toml")).unwrap().is_none());
