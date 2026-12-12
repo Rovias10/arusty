@@ -94,6 +94,8 @@ pub struct TermPane {
     pty: EventLoopSender,
     /// La misma paleta que tiene el `Listener`.
     colors: Arc<RwLock<Vec<Rgb>>>,
+    /// Directorio que anunció la shell con OSC 7 (`marks::MarkedPty`).
+    pub shell_cwd: crate::marks::ShellCwd,
 }
 
 pub enum Body {
@@ -201,12 +203,14 @@ impl Pane {
         };
         let pty = tty::new(&options, window_size(cols, rows, cell_px), id)?;
         let child_pid = pty.child().id();
+        let shell_cwd = crate::marks::ShellCwd::default();
+        let pty = crate::marks::MarkedPty::new(pty, shell_cwd.clone())?;
         let event_loop = EventLoop::new(term.clone(), listener.clone(), pty, true, false)?;
         let tx = event_loop.channel();
         let _ = listener.pty.set(tx.clone());
         event_loop.spawn();
         let colors = listener.colors.clone();
-        Ok(Pane::with_body(Body::Term(TermPane { term, pty: tx, colors }), cwd, child_pid, label))
+        Ok(Pane::with_body(Body::Term(TermPane { term, pty: tx, colors, shell_cwd }), cwd, child_pid, label))
     }
 
     /// Panel de chat. `child_pid` es el del proceso `claude` (0 mientras no ha arrancado).
@@ -241,6 +245,16 @@ impl Pane {
             Body::Term(t) => Some(t),
             _ => None,
         }
+    }
+
+    /// Directorio actual: el que anunció la shell con OSC 7 o, sin él, el de arranque.
+    pub fn current_cwd(&self) -> PathBuf {
+        self.shell_cwd().unwrap_or_else(|| self.cwd.clone())
+    }
+
+    /// Directorio que anunció la shell con OSC 7, si lo anunció.
+    pub fn shell_cwd(&self) -> Option<PathBuf> {
+        self.term()?.shell_cwd.lock().ok()?.clone()
     }
 
     pub fn chat(&self) -> Option<&crate::chat_view::ChatPane> {
@@ -397,6 +411,42 @@ mod tests {
         t(&p).set_theme(&crate::themes::by_name("Nord").unwrap());
         wait_exit(&rx);
         assert!(t(&p).visible_text().contains("2   e   2   e"), "{:?}", t(&p).visible_text());
+    }
+
+    /// fish de verdad en el PTY de Óxido: sus OSC 133 y OSC 7 llegan como marcas y como `shell_cwd`.
+    /// Sin fish instalado no se comprueba nada.
+    #[test]
+    fn fish_deja_marcas_y_cwd() {
+        if std::process::Command::new("fish").arg("--version").output().is_err() {
+            return eprintln!("sin fish: no se prueba");
+        }
+        // Configuración vacía y modo privado: ni la configuración ni el historial del usuario.
+        let config = std::env::temp_dir().join(format!("oxido-fish-{}", std::process::id()));
+        std::fs::create_dir_all(&config).unwrap();
+        let env = format!("XDG_CONFIG_HOME={}", config.display());
+        let (p, _rx) = spawn(&["env", env.as_str(), "fish", "--private"]);
+        let term = t(&p);
+        let wait = |what: &str, ok: &dyn Fn() -> bool| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while !ok() {
+                assert!(std::time::Instant::now() < deadline, "{what}: {:?}", term.visible_text());
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        };
+        let prompts = || crate::marks::prompt_lines(&term.term.lock()).len();
+        wait("primer prompt", &|| prompts() == 1);
+        for (i, cmd) in ["cd /usr\r", "echo uno; echo dos\r", "printf tres\r"].iter().enumerate() {
+            term.write(cmd.as_bytes().to_vec());
+            wait(cmd, &|| prompts() == i + 2);
+        }
+        assert_eq!(p.shell_cwd(), Some(PathBuf::from("/usr")));
+        assert_eq!(p.current_cwd(), PathBuf::from("/usr"));
+        assert_eq!(crate::marks::last_output(&term.term.lock()).as_deref(), Some("tres"));
+        term.write(b"echo uno; echo dos\r".to_vec());
+        wait("cuarta orden", &|| prompts() == 5);
+        assert_eq!(crate::marks::last_output(&term.term.lock()).as_deref(), Some("uno\ndos"));
+        drop(p);
+        let _ = std::fs::remove_dir_all(&config);
     }
 
     #[test]

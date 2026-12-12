@@ -86,8 +86,9 @@ pub fn snapshot<T: EventListener>(term: &Term<T>, theme: &Theme) -> Snapshot {
         if flags.contains(Flags::HIDDEN) {
             fg = bg;
         }
-        // Celdas seguidas de la misma fila con el mismo URI forman un tramo.
-        if let Some(link) = cell.hyperlink() {
+        // Celdas seguidas de la misma fila con el mismo URI forman un tramo. Las marcas de orden de
+        // `marks` (`oxido:`) no son enlaces.
+        if let Some(link) = cell.hyperlink().filter(|l| !l.uri().starts_with(crate::marks::SCHEME)) {
             let (row, col) = (row as u16, item.point.column.0 as u16);
             let last = col + flags.contains(Flags::WIDE_CHAR) as u16;
             match hyperlinks.last_mut() {
@@ -214,6 +215,12 @@ mod tests {
         let t = term(20, 2, &format!("a {}ver 漢{} z\r\n{}y{}", osc("https://a.b"), osc(""), osc("file:///x"), osc("")));
         let s = snapshot(&t, &Theme::default());
         assert_eq!(s.hyperlinks, [(0, 2, 7, "https://a.b".to_string()), (1, 0, 0, "file:///x".to_string())]);
+    }
+
+    #[test]
+    fn las_marcas_de_orden_no_son_enlaces() {
+        let s = snapshot(&term(20, 2, "\x1b]8;;oxido:prompt\x1b\\$ \x1b]8;;oxido:cmd\x1b\\ls\x1b]8;;\x1b\\"), &Theme::default());
+        assert!(s.hyperlinks.is_empty(), "{:?}", s.hyperlinks);
     }
 
     #[test]

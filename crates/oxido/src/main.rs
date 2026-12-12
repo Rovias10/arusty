@@ -20,6 +20,7 @@ mod input;
 mod layout;
 mod links;
 mod markdown;
+mod marks;
 mod mascot;
 mod modules;
 mod module_view;

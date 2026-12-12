@@ -33,6 +33,9 @@ pub enum Action {
     NewChat,
     ToggleChat,
     QuickCopy,
+    PrevPrompt,
+    NextPrompt,
+    CopyOutput,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -101,6 +104,9 @@ pub const ACTIONS: &[Entry] = &[
     e(Action::NewChat, "Chat nuevo con Claude", &[cs(ch("n"))]),
     e(Action::ToggleChat, "Cambiar el panel entre chat y consola", &[cs(ch("j"))]),
     e(Action::QuickCopy, "Copiar rápido", &[cs(ch("y"))]),
+    e(Action::PrevPrompt, "Orden anterior de la shell", &[cs(K::Named(NamedKey::PageUp))]),
+    e(Action::NextPrompt, "Orden siguiente de la shell", &[cs(K::Named(NamedKey::PageDown))]),
+    e(Action::CopyOutput, "Copiar la salida de la última orden", &[cs(ch("s"))]),
 ];
 
 /// La acción de una tecla con sus modificadores. `Alt` la descarta; `Ctrl` y `Shift` tienen que coincidir.
@@ -148,6 +154,8 @@ pub fn chord_text(c: &Chord) -> String {
         K::Named(NamedKey::ArrowRight) => s.push_str("flecha derecha"),
         K::Named(NamedKey::ArrowUp) => s.push_str("flecha arriba"),
         K::Named(NamedKey::ArrowDown) => s.push_str("flecha abajo"),
+        K::Named(NamedKey::PageUp) => s.push_str("RePág"),
+        K::Named(NamedKey::PageDown) => s.push_str("AvPág"),
         K::Named(n) => s.push_str(&format!("{n:?}")),
     }
     s
@@ -193,6 +201,17 @@ mod tests {
     }
 
     #[test]
+    fn marcas_de_la_shell() {
+        let cs = Mods { ctrl: true, shift: true, alt: false };
+        let s = Mods { shift: true, ..Mods::default() };
+        assert_eq!(from_key(&Key::Named(NamedKey::PageUp), cs), Some(Action::PrevPrompt));
+        assert_eq!(from_key(&Key::Named(NamedKey::PageDown), cs), Some(Action::NextPrompt));
+        assert_eq!(from_key(&ch("S"), cs), Some(Action::CopyOutput));
+        assert_eq!(from_key(&Key::Named(NamedKey::PageUp), s), None, "Shift+RePág llega al programa");
+        assert_eq!(chord_text(&ACTIONS.iter().find(|e| e.action == Action::PrevPrompt).unwrap().chords[0]), "Ctrl+Shift+RePág");
+    }
+
+    #[test]
     fn ctrl_espacio_sin_shift_llega_al_programa() {
         let cs = Mods { ctrl: true, shift: true, alt: false };
         let c = Mods { ctrl: true, ..Mods::default() };
@@ -233,7 +252,7 @@ mod tests {
         let todas = [
             NewTab, ClosePane, SplitVertical, SplitHorizontal, FocusLeft, FocusRight, FocusUp, FocusDown, NextTab, PrevTab,
             Copy, Paste, ToggleSidebar, Changes, Conversation, AgentMap, SearchSessions, FontBigger, FontSmaller, FontReset, NextWaiting,
-            Palette, SearchHistory, Maximize, NewChat, ToggleChat, QuickCopy,
+            Palette, SearchHistory, Maximize, NewChat, ToggleChat, QuickCopy, PrevPrompt, NextPrompt, CopyOutput,
         ];
         assert_eq!(ACTIONS.iter().map(|e| e.action).collect::<Vec<_>>(), todas);
     }

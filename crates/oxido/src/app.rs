@@ -306,6 +306,9 @@ pub struct App {
     /// Depuración: `OXIDO_BUSCAR=<texto>` abre la búsqueda con ese texto 1,5 s después de arrancar
     /// (cuando el panel ya tiene salida).
     debug_search: Option<(Instant, String)>,
+    /// Depuración: `OXIDO_MARCAS=<órdenes>`. Cuándo toca el paso siguiente y las órdenes que escribir (`None`: ya
+    /// escritas; toca saltar e imprimir).
+    debug_marks: Option<(Instant, Option<String>)>,
     /// Paleta de órdenes (`Ctrl+Shift+P`): texto escrito y fila elegida. `None` con la paleta cerrada.
     palette_open: Option<(String, usize)>,
     /// Acción elegida en la paleta: se ejecuta al acabar el frame, con la ventana ya devuelta a `gfx`.
@@ -459,6 +462,7 @@ pub fn run(mut config: Config, first_command: Vec<String>, db: PathBuf) -> Resul
         },
         search: None,
         debug_search: None,
+        debug_marks: None,
         palette_open: None,
         palette_run: None,
         modules: Default::default(),
@@ -763,8 +767,9 @@ impl App {
         Some(self.tabs.get(self.active)?.focus)
     }
 
+    /// Directorio del panel con foco (el de OSC 7 si su shell lo anuncia): ahí arrancan las pestañas y divisiones nuevas.
     fn focused_cwd(&self) -> PathBuf {
-        self.focused_pane().map_or_else(home, |p| p.cwd.clone())
+        self.focused_pane().map_or_else(home, Pane::current_cwd)
     }
 
     /// Divide el panel con foco y lanza la shell en el panel nuevo, en el mismo directorio.
@@ -952,6 +957,17 @@ impl App {
                 self.open_chat(&cwd, None, self.default_account(), false);
             }
             Action::QuickCopy => self.toggle_quick_copy(self.focused_id()),
+            Action::PrevPrompt | Action::NextPrompt => {
+                if let Some(t) = self.focused_pane().and_then(Pane::term) {
+                    crate::marks::jump(&mut t.term.lock(), a == Action::PrevPrompt);
+                }
+            }
+            Action::CopyOutput => {
+                let text = self.focused_pane().and_then(Pane::term).and_then(|t| crate::marks::last_output(&t.term.lock()));
+                if let Some(text) = text {
+                    self.copy(text, false);
+                }
+            }
         }
     }
 
@@ -1238,7 +1254,7 @@ impl App {
         let fresh = matches!(&self.link_row, Some((p, r, c, _)) if *p == id && *r == row && c == cells);
         if !fresh {
             let text: Vec<_> = cells.iter().map(|c| (c.col, c.ch, c.wide)).collect();
-            let cwd = self.panes.get(&id).map(|p| p.cwd.clone()).unwrap_or_default();
+            let cwd = self.panes.get(&id).map(Pane::current_cwd).unwrap_or_default();
             self.link_row = Some((id, row, cells.clone(), links::find(&text, &cwd, &home())));
         }
         let osc8 = snap.hyperlinks.iter().find(|h| h.0 == row && (h.1..=h.2).contains(&col));
@@ -1480,7 +1496,7 @@ impl App {
                     .filter(|s| p.chat().is_none() && self.live.status(s, now, now) == Status::Closed)
                     .and_then(|s| self.live.since(s));
                 let session_cwd = known.map(|k| k.cwd.as_path()).or(p.session_cwd.as_deref());
-                let (session, cwd) = restore::pane_session(s, closed_since, p.started, &p.cwd, session_cwd);
+                let (session, cwd) = restore::pane_session(s, closed_since, p.started, &p.current_cwd(), session_cwd);
                 let agent = s.and_then(|s| self.live.agent(s)).or(known.map(|k| k.agent));
                 Some(SavedPane {
                     id,
@@ -1498,11 +1514,17 @@ impl App {
     }
 
     /// Serializa el estado y lo manda al hilo de guardado con los `(panel, child_pid)` de los paneles que se
-    /// guardan sin sesión. Una vez por comprobación (1-2 s); el hilo resuelve los `cwd` y decide si escribe.
+    /// guardan sin sesión y cuya shell no anuncia su directorio con OSC 7 (el de OSC 7 ya va en `saved`). Una vez
+    /// por comprobación (1-2 s); el hilo resuelve los `cwd` de `/proc` y decide si escribe.
     fn save_state(&self) {
         let Some((tx, _)) = &self.saver else { return };
         let saved = self.saved();
-        let shells = saved.panes.iter().filter(|p| p.session.is_none()).filter_map(|p| Some((p.id, self.panes.get(&p.id)?.child_pid))).collect();
+        let shells = saved
+            .panes
+            .iter()
+            .filter(|p| p.session.is_none())
+            .filter_map(|p| self.panes.get(&p.id).filter(|pane| pane.shell_cwd().is_none()).map(|pane| (p.id, pane.child_pid)))
+            .collect();
         if let Ok(json) = serde_json::to_string(&saved) {
             let _ = tx.send((json, shells));
         }
@@ -2998,6 +3020,31 @@ impl ApplicationHandler<UserEvent> for App {
                 let _ = tx.send(self.panes.iter().filter(|(_, p)| p.child_pid != 0).map(|(id, p)| (*id, p.child_pid)).collect());
             }
         }
+        // Depuración: `OXIDO_MARCAS` escribe las órdenes en cuanto hay un prompt (antes, la shell las mezclaría con las
+        // respuestas a sus consultas) y, 2 s después, salta al prompt anterior e imprime las marcas.
+        if self.debug_marks.as_ref().is_some_and(|(at, _)| *at <= now)
+            && let Some((_, cmds)) = self.debug_marks.take()
+        {
+            match (cmds, self.focused_pane().and_then(Pane::term)) {
+                (Some(cmds), Some(t)) => {
+                    let ready = !crate::marks::prompt_lines(&t.term.lock()).is_empty();
+                    if ready {
+                        t.write(cmds.replace('\n', "\r").into_bytes());
+                    }
+                    let at = now + Duration::from_millis(if ready { 2000 } else { 200 });
+                    self.debug_marks = Some((at, (!ready).then_some(cmds)));
+                    self.next_repaint = Some(at);
+                }
+                (None, Some(t)) => {
+                    let mut term = t.term.lock();
+                    crate::marks::jump(&mut term, true);
+                    let (n, out) = (crate::marks::prompt_lines(&term).len(), crate::marks::last_output(&term));
+                    eprintln!("marcas: {n} prompts, cwd {:?}, salida {out:?}", self.focused_pane().and_then(Pane::shell_cwd));
+                }
+                _ => {}
+            }
+            self.redraw();
+        }
         if self.debug_search.as_ref().is_some_and(|(at, _)| *at <= now)
             && let Some((_, query)) = self.debug_search.take()
             && let Some(id) = self.focused_id()
@@ -3125,6 +3172,14 @@ impl ApplicationHandler<UserEvent> for App {
             if let Some(qc) = self.quick_copy.as_mut().filter(|_| v == "nuevo") {
                 qc.form = Some(Default::default());
             }
+        }
+        // Depuración: `OXIDO_MARCAS=<órdenes>` las escribe en el panel con foco en cuanto su shell pinta el primer prompt
+        // (`\n` es Enter); 2 s más tarde salta al prompt anterior e imprime en stderr los prompts, el `cwd` de OSC 7 y la
+        // última salida.
+        if let Ok(cmds) = std::env::var("OXIDO_MARCAS") {
+            let at = Instant::now() + Duration::from_secs(1);
+            self.debug_marks = Some((at, Some(cmds)));
+            self.next_repaint = Some(at);
         }
         // Depuración: `OXIDO_BUSCAR=<texto>` abre la búsqueda con ese texto en el panel con foco.
         if let Ok(q) = std::env::var("OXIDO_BUSCAR") {

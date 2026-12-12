@@ -2130,6 +2130,8 @@ dependencies = [
  "egui-winit",
  "glyphon",
  "image",
+ "memchr",
+ "polling",
  "pollster",
  "pulldown-cmark",
  "rusqlite",
