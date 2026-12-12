@@ -7,7 +7,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use egui::text::LayoutJob;
 use egui::{Color32, FontId, Label, Layout, RichText, ScrollArea, Sense, Stroke, TextFormat, Vec2, vec2};
@@ -372,6 +372,10 @@ pub struct Viewer {
     pub review: crate::review::Review,
     /// «Seguir al agente» activado (`settings.follow_agent`): la cabecera del modo Fichero lo enseña. Lo pone `App`.
     pub follow: bool,
+    /// Con `OXIDO_PROFILE`: cuándo empezó la última carga, para imprimir en stderr cuánto tardó en llegar.
+    load_started: Option<Instant>,
+    /// Depuración: `OXIDO_VISOR_DESPLAZAR=1` baja tres filas por frame en el modo Fichero (coste por frame al desplazar).
+    demo_scroll: bool,
 }
 
 /// Fichero que abre «Seguir al agente» con el evento `e`: el de su herramienta (`HookEvent::file`) si `e` es de
@@ -414,6 +418,8 @@ impl Viewer {
             parked: None,
             review: Default::default(),
             follow: false,
+            load_started: None,
+            demo_scroll: std::env::var_os("OXIDO_VISOR_DESPLAZAR").is_some(),
         }
     }
 
@@ -553,6 +559,7 @@ impl Viewer {
     /// hasta que llega el nuevo. El hilo espera `delay` antes de leer.
     fn spawn_load(&mut self, delay: Duration) {
         self.generation += 1;
+        self.load_started = std::env::var_os("OXIDO_PROFILE").map(|_| Instant::now());
         let (generation, path, hl, tx, wake) = (self.generation, self.path.clone(), self.hl.clone(), self.tx.clone(), self.wake.clone());
         let session = self.changes_session().map(String::from);
         // Solo la primera carga enseña antes el texto plano: una recarga deja a la vista el resaltado anterior.
@@ -620,6 +627,10 @@ impl Viewer {
                 }
                 self.mtime = mtime;
                 self.md_heights.clear();
+                if let Some(t) = self.load_started {
+                    let what = if done { "carga completa" } else { "texto plano" };
+                    eprintln!("visor: {what} a los {:.0} ms de pedirla ({})", crate::profile::ms(t), self.path.display());
+                }
                 if !done {
                     continue;
                 }
@@ -650,7 +661,11 @@ impl Viewer {
         let font = FontId::monospace(font_pt * 4.0 / 3.0);
         let row_h = ui.fonts_mut(|f| f.row_height(&font));
         let page = (ui.available_height() - 2.0 * row_h).max(row_h);
-        let keys = if focused { key_scroll(ui, row_h, page) } else { Vec2::ZERO };
+        let mut keys = if focused { key_scroll(ui, row_h, page) } else { Vec2::ZERO };
+        if self.demo_scroll && matches!(self.content, Content::Code { .. }) {
+            keys.y -= 3.0 * row_h;
+            ui.ctx().request_repaint();
+        }
         if let Some(c) = self.conversation.as_mut() {
             let from_conversation = c.ui(ui, theme, pal, keys).map(|a| match a {
                 ConvAction::OpenChanges { tool_use_id } => ViewerAction::OpenChangesAt(tool_use_id),
