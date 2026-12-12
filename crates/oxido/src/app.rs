@@ -69,12 +69,23 @@ enum PaletteChoice {
 /// La lista de «Copiar rápido» abierta. `items` lo rellena un hilo al abrirla: `None` mientras lee.
 struct QuickCopy {
     items: Arc<Mutex<Option<crate::quick_copy::Loaded>>>,
-    /// Error al guardar una entrada nueva; lo pone el hilo que escribe.
-    error: Arc<Mutex<Option<String>>>,
-    /// Formulario de «+ Nuevo» abierto: nombre y valor.
+    /// Guardado de una entrada nueva; lo actualiza el hilo que escribe.
+    saving: Arc<Mutex<Saving>>,
+    /// Formulario de «+ Nuevo» abierto: nombre y valor. Sigue abierto hasta que el hilo escribe bien.
     form: Option<(String, String)>,
     /// Panel junto al que se abre: sobre su botón 📋 si es un chat.
     pane: Option<PaneId>,
+}
+
+/// Estado del guardado de «+ Nuevo». Con `Busy`, «Guardar» está desactivado: dos guardados seguidos con el mismo
+/// nombre escribirían dos bloques.
+#[derive(Clone, Default, PartialEq)]
+enum Saving {
+    #[default]
+    Idle,
+    Busy,
+    Failed(String),
+    Done,
 }
 
 /// Lee `copiar.toml` en un hilo (el hilo principal no hace E/S), deja el resultado en `items` y avisa con `UserEvent::QuickCopy`.
@@ -106,6 +117,7 @@ fn quick_copy_ui(
     (theme, pal, look): (&crate::config::Theme, &themes::Palette, &crate::skins::Look),
     items: &Option<crate::quick_copy::Loaded>,
     error: Option<&str>,
+    busy: bool,
     form: &mut Option<(String, String)>,
 ) -> QuickCopyClicks {
     use crate::module_view::{button, caption};
@@ -167,7 +179,7 @@ fn quick_copy_ui(
             ui.colored_label(red, caption(look, "Ya existe"));
         }
         let r = ui.add(egui::TextEdit::singleline(value).id(value_id).password(true).hint_text(caption(look, "Valor")).desired_width(w));
-        let ready = !name.trim().is_empty() && !value.is_empty() && !exists;
+        let ready = !busy && !name.trim().is_empty() && !value.is_empty() && !exists;
         let enter = enter(ui, &r);
         ui.horizontal(|ui| {
             out.save = button(ui, look, &label("Guardar"), ready).clicked() || (enter && ready);
@@ -950,7 +962,7 @@ impl App {
         }
         let items = Arc::new(Mutex::new(None));
         load_quick_copy(items.clone(), self.proxy.clone());
-        self.quick_copy = Some(QuickCopy { items, error: Arc::default(), form: None, pane });
+        self.quick_copy = Some(QuickCopy { items, saving: Arc::default(), form: None, pane });
         self.redraw();
     }
 
@@ -973,7 +985,15 @@ impl App {
             && ctx.input(|i| i.pointer.any_pressed())
             && ctx.pointer_interact_pos().is_some_and(|p| !button.contains(p) && !ctx.memory(|m| m.area_rect(area_id)).is_some_and(|r| r.contains(p)));
         let items = qc.items.lock().ok().and_then(|g| g.clone());
-        let error = qc.error.lock().ok().and_then(|g| g.clone());
+        let saving = qc.saving.lock().map(|g| g.clone()).unwrap_or_default();
+        if saving == Saving::Done {
+            qc.form = None;
+            let _ = qc.saving.lock().map(|mut g| *g = Saving::Idle);
+        }
+        let error = match &saving {
+            Saving::Failed(e) => Some(e.as_str()),
+            _ => None,
+        };
         let look = crate::skins::look(self.chat_skin, &self.config.theme, &self.palette);
         let skin = (&self.config.theme, &self.palette, &look);
         // `constrain`: la lista no sale de la ventana aunque el botón esté en un borde.
@@ -982,19 +1002,21 @@ impl App {
             .fixed_pos(pos)
             .pivot(pivot)
             .constrain(true)
-            .show(ctx, |ui| quick_copy_ui(ui, skin, &items, error.as_deref(), &mut qc.form))
+            .show(ctx, |ui| quick_copy_ui(ui, skin, &items, error, saving == Saving::Busy, &mut qc.form))
             .inner;
         let QuickCopyClicks { chosen, edit, save, cancel } = clicks;
-        if save && let Some((name, value)) = qc.form.take() {
-            // El valor pasa al hilo y se suelta al escribir: no queda en el formulario ni sale en ningún registro.
-            let item = crate::quick_copy::Item { nombre: name.trim().to_string(), valor: value };
-            let (items, error, proxy) = (qc.items.clone(), qc.error.clone(), self.proxy.clone());
-            let _ = error.lock().map(|mut e| *e = None);
-            std::thread::spawn(move || match crate::quick_copy::add(&crate::quick_copy::path(), &item) {
-                Ok(()) => load_quick_copy(items, proxy),
-                Err(e) => {
-                    let _ = error.lock().map(|mut g| *g = Some(e));
-                    let _ = proxy.send_event(UserEvent::QuickCopy);
+        if save && let Some((name, value)) = &qc.form {
+            // Una copia del valor pasa al hilo y se suelta al escribir; no sale en ningún registro. El formulario
+            // conserva lo escrito hasta que el hilo escribe bien: si falla, no hay que volver a teclearlo.
+            let item = crate::quick_copy::Item { nombre: name.trim().to_string(), valor: value.clone() };
+            let (items, saving, proxy) = (qc.items.clone(), qc.saving.clone(), self.proxy.clone());
+            let _ = saving.lock().map(|mut g| *g = Saving::Busy);
+            std::thread::spawn(move || {
+                let result = crate::quick_copy::add(&crate::quick_copy::path(), &item);
+                let _ = saving.lock().map(|mut g| *g = result.clone().map_or_else(Saving::Failed, |()| Saving::Done));
+                match result {
+                    Ok(()) => load_quick_copy(items, proxy),
+                    Err(_) => drop(proxy.send_event(UserEvent::QuickCopy)),
                 }
             });
         } else if cancel {
@@ -2085,8 +2107,7 @@ impl App {
             if let Some(sb) = self.sidebar.as_mut() {
                 egui::Panel::left("sesiones")
                     .resizable(true)
-                    // Depuración: `OXIDO_BARRA=<puntos>` fija el ancho inicial de la barra.
-                    .default_size(std::env::var("OXIDO_BARRA").ok().and_then(|v| v.parse().ok()).unwrap_or(270.0))
+                    .default_size(*SIDEBAR_START_W)
                     .size_range(220.0..=560.0)
                     .frame(egui::Frame::NONE.fill(fill).inner_margin(margin))
                     .show(ui, |ui| action = sb.ui(ui, &open, focused.as_deref(), &self.live, &self.palette, &chrome));
@@ -3366,6 +3387,10 @@ impl ApplicationHandler<UserEvent> for App {
 
 /// Ancho de la lista de «Copiar rápido».
 const QUICK_COPY_W: f32 = S2 * 40.0;
+
+/// Ancho inicial de la barra lateral, en puntos. Depuración: `OXIDO_BARRA=<puntos>` lo fija. Se lee una vez.
+static SIDEBAR_START_W: std::sync::LazyLock<f32> =
+    std::sync::LazyLock::new(|| std::env::var("OXIDO_BARRA").ok().and_then(|v| v.parse().ok()).unwrap_or(270.0));
 /// Tiempo que el botón de «Copiar rápido» dice «Copiado» tras copiar.
 const COPIED_FOR: Duration = Duration::from_millis(1500);
 
@@ -3441,7 +3466,7 @@ mod tests {
             for mut form in [None, Some(("Nuevo".to_string(), "otro".to_string()))] {
                 let ctx = egui::Context::default();
                 let mut out = ctx.run_ui(Default::default(), |ui| {
-                    super::quick_copy_ui(ui, (&theme, &pal, &look), &items, Some("fallo"), &mut form);
+                    super::quick_copy_ui(ui, (&theme, &pal, &look), &items, Some("fallo"), false, &mut form);
                 });
                 out.textures_delta.clear();
                 assert!(!format!("{:?}", out.shapes).contains("secreto"), "{skin:?}: la lista no enseña los valores");

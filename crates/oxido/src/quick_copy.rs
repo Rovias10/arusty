@@ -38,9 +38,15 @@ pub fn path() -> PathBuf {
         .join("oxido/copiar.toml")
 }
 
-/// Los elementos de `text`, en su orden. El error trae la línea.
+/// Los elementos de `text`, en su orden. El error trae el número de línea pero no su texto, que podría llevar un valor.
 pub fn parse(text: &str) -> Result<Vec<Item>, String> {
-    toml::from_str::<File>(text).map(|f| f.copiar).map_err(|e| e.to_string())
+    toml::from_str::<File>(text).map(|f| f.copiar).map_err(|e| match e.span() {
+        Some(s) => {
+            let line = text.as_bytes()[..s.start.min(text.len())].iter().filter(|&&b| b == b'\n').count() + 1;
+            format!("línea {line}: {}", e.message())
+        }
+        None => e.message().to_string(),
+    })
 }
 
 /// Los elementos del fichero; sin fichero, ninguno. Hace E/S: fuera del hilo de la interfaz.
@@ -66,8 +72,9 @@ pub fn create(path: &Path) -> std::io::Result<()> {
     }
 }
 
-/// Texto que hay que añadir al final de `text` para que tenga `item` como último elemento. Error si `text` no se lee
-/// o si ya hay un elemento con ese nombre (no se pisa ninguno).
+/// Texto que hay que añadir al final de `text` para que tenga `item` como último elemento. Error si `text` no se lee,
+/// si ya hay un elemento con ese nombre (no se pisa ninguno) o si el resultado no se leería (`copiar = [...]` escrito
+/// a mano no admite un `[[copiar]]` detrás).
 pub fn addition(text: &str, item: &Item) -> Result<String, String> {
     if parse(text)?.iter().any(|i| i.nombre == item.nombre) {
         return Err("Ya existe".into());
@@ -83,7 +90,9 @@ pub fn addition(text: &str, item: &Item) -> Result<String, String> {
         t if t.ends_with('\n') => "\n",
         _ => "\n\n",
     };
-    Ok(format!("{sep}{block}"))
+    let extra = format!("{sep}{block}");
+    parse(&format!("{text}{extra}"))?;
+    Ok(extra)
 }
 
 /// Añade `item` al final del fichero sin tocar lo que ya tiene; sin fichero, lo crea antes (`create`, 0600). Los
@@ -107,7 +116,9 @@ mod tests {
         assert_eq!(items.iter().map(|i| i.nombre.as_str()).collect::<Vec<_>>(), ["b", "a"]);
         assert_eq!(items[1].valor, "1 ' \" $x");
         assert_eq!(parse(EXAMPLE).unwrap(), vec![], "el ejemplo no tiene elementos");
-        assert!(parse("[[copiar]]\nnombre = \"a\"\nvalr = \"1\"").unwrap_err().contains("valr"));
+        let e = parse("[[copiar]]\nnombre = \"a\"\nvalr = \"s3cr3t\"").unwrap_err();
+        assert!(e.starts_with("línea 3:") && e.contains("valr"), "{e}");
+        assert!(!e.contains("s3cr3t"), "el error no enseña el valor: {e}");
     }
 
     #[test]
@@ -138,6 +149,7 @@ mod tests {
         let dup = Item { nombre: "viejo".into(), valor: "2".into() };
         assert_eq!(addition(&text, &dup), Err("Ya existe".into()));
         assert!(addition("[[copiar]]\nnombre = 1", &dup).is_err(), "no añade a un fichero roto");
+        assert!(addition("copiar = [{ nombre = \"a\", valor = \"1\" }]\n", &dup).is_err(), "no rompe un fichero que se leía");
         assert_eq!(parse(&addition("", &dup).unwrap()).unwrap(), vec![dup]);
     }
 
