@@ -105,6 +105,8 @@ pub enum Body {
     Chat(Box<crate::chat_view::ChatPane>),
     /// Módulo personal (`module_view::ModulePane`).
     Module(Box<crate::module_view::ModulePane>),
+    /// Receta ejecutable (`recipe_view::RecipePane`).
+    Recipe(Box<crate::recipe_view::RecipePane>),
     /// Entre chat y consola (`Ctrl+Shift+J`): el proceso anterior aún no ha salido.
     Switching,
 }
@@ -229,6 +231,12 @@ impl Pane {
         Pane::with_body(Body::Module(Box::new(m)), cwd, 0, label)
     }
 
+    /// Panel de una receta: sin proceso ni sesión.
+    pub fn from_recipe(r: crate::recipe_view::RecipePane, cwd: &Path) -> Pane {
+        let label = r.name();
+        Pane::with_body(Body::Recipe(Box::new(r)), cwd, 0, label)
+    }
+
     fn with_body(body: Body, cwd: &Path, child_pid: u32, label: String) -> Pane {
         Pane {
             body,
@@ -280,6 +288,20 @@ impl Pane {
     pub fn module(&self) -> Option<&crate::module_view::ModulePane> {
         match &self.body {
             Body::Module(m) => Some(m),
+            _ => None,
+        }
+    }
+
+    pub fn recipe(&self) -> Option<&crate::recipe_view::RecipePane> {
+        match &self.body {
+            Body::Recipe(r) => Some(r),
+            _ => None,
+        }
+    }
+
+    pub fn recipe_mut(&mut self) -> Option<&mut crate::recipe_view::RecipePane> {
+        match &mut self.body {
+            Body::Recipe(r) => Some(r),
             _ => None,
         }
     }

@@ -23,6 +23,9 @@ use stats::Agent;
 #[path = "app_envs.rs"]
 mod app_envs;
 use app_envs::EnvChoice;
+// Recetas: sus métodos de `App` van en `app_recipes.rs`.
+#[path = "app_recipes.rs"]
+mod app_recipes;
 use alacritty_terminal::grid::Scroll;
 use alacritty_terminal::index::{Column, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
@@ -69,6 +72,8 @@ pub enum UserEvent {
     Tasks,
     /// Petición de la API local (`oxido ctl`, `oxido mcp`) por `oxido-ctl.sock` (`ctl.rs`).
     Ctl(Box<crate::ctl::CtlCall>),
+    /// Una receta tiene algo nuevo (salida de un paso o el fichero releído). Con 0, el hilo de la paleta leyó la lista.
+    Recipe(PaneId),
 }
 
 /// Lo elegido en la paleta: una acción o un módulo (su `.toml`).
@@ -78,6 +83,8 @@ enum PaletteChoice {
     Module(PathBuf),
     /// Entorno de la pestaña, «aws sso login» o editar `entornos.toml` (`app_envs.rs`).
     Env(EnvChoice),
+    /// Receta (su `.md`).
+    Recipe(PathBuf),
 }
 
 /// La lista de «Copiar rápido» abierta. `items` lo rellena un hilo al abrirla: `None` mientras lee.
@@ -337,6 +344,8 @@ pub struct App {
     palette_run: Option<PaletteChoice>,
     /// Módulos de la carpeta (`modules::list`), para la paleta. Los rellena un hilo (`load_modules`).
     modules: Arc<Mutex<Vec<(String, PathBuf)>>>,
+    /// Recetas de la carpeta (`recipes::list`), para la paleta. Las rellena un hilo (`load_recipes`).
+    recipes: Arc<Mutex<Vec<(String, PathBuf)>>>,
     /// «Copiar rápido» (`Ctrl+Shift+Y`, botón 📋 del chat). `None` con la lista cerrada.
     quick_copy: Option<QuickCopy>,
     /// Cuándo copió algo «Copiar rápido» por última vez: durante `COPIED_FOR` el botón del chat enseña ✓.
@@ -524,6 +533,7 @@ pub fn run(mut config: Config, first_command: Vec<String>, db: PathBuf) -> Resul
         palette_open: None,
         palette_run: None,
         modules: Default::default(),
+        recipes: Default::default(),
         quick_copy: None,
         quick_copied: None,
         next_live_check: Instant::now(),
@@ -1473,6 +1483,16 @@ impl App {
     }
 
     fn key_to_pane(&mut self, event: &KeyEvent) {
+        // `Esc` en un panel de receta cierra su confirmación o corta el paso en marcha.
+        if matches!(event.logical_key, Key::Named(NamedKey::Escape))
+            && let Some(id) = self.focused_id()
+            && let Some(r) = self.panes.get_mut(&id).and_then(Pane::recipe_mut)
+        {
+            if r.escape() {
+                self.redraw();
+            }
+            return;
+        }
         // `Esc` en un panel de módulo corta su botón en marcha.
         if matches!(event.logical_key, Key::Named(NamedKey::Escape))
             && let Some(id) = self.focused_id()
@@ -1727,6 +1747,7 @@ impl App {
                     account_name: p.account.clone(),
                     chat: p.chat().is_some(),
                     module: p.module().and_then(|m| Some(m.path().file_stem()?.to_string_lossy().into_owned())),
+                    recipe: p.recipe().and_then(|r| Some(r.path().file_stem()?.to_string_lossy().into_owned())),
                     env: p.env.as_ref().map(|e| e.name.clone()),
                 })
             })
@@ -1800,13 +1821,17 @@ impl App {
     /// Lanza un panel guardado. Una sesión que puede seguir abierta en otra parte pregunta antes de reanudarse
     /// (`restore::confirm`). Si su directorio ya no existe, abre la shell con el aviso.
     fn restore_pane(&mut self, saved: Option<SavedPane>, now: SystemTime) -> Option<PaneId> {
-        let p = saved.unwrap_or_else(|| SavedPane { id: 0, cwd: home(), session: None, agent: Agent::Claude, account: None, account_name: None, chat: false, module: None, env: None });
+        let p = saved.unwrap_or_else(|| SavedPane { id: 0, cwd: home(), session: None, agent: Agent::Claude, account: None, account_name: None, chat: false, module: None, env: None, recipe: None });
         let (cwd, notice) = restore::pane_cwd(&p);
         // Cada panel vuelve con el entorno con que arrancó (con su definición de ahora); si ya no está, sin entorno.
         let env = self.env_named(p.env.as_deref());
         // Un módulo vuelve como módulo; si su fichero ya no existe, el panel enseña el error.
         if let Some(name) = &p.module {
             return Some(self.new_module_pane(&crate::modules::dir().join(format!("{name}.toml")), &cwd, env));
+        }
+        // Una receta vuelve limpia (sin salidas ni valores fijos); si su fichero ya no existe, enseña el error.
+        if let Some(name) = &p.recipe {
+            return Some(self.new_recipe_pane(&crate::recipes::dir().join(format!("{name}.md")), &cwd, env));
         }
         if let Some(msg) = notice {
             return self.spawn_pane_with(&cwd, &notice_argv(&msg), env);
@@ -1939,6 +1964,10 @@ impl App {
             }
             crate::pane::Body::Switching => return,
             // Un módulo no tiene sesión: no llega aquí, pero si llega, se queda como estaba.
+            other @ crate::pane::Body::Recipe(_) => {
+                pane.body = other;
+                return;
+            }
             module @ crate::pane::Body::Module(_) => {
                 pane.body = module;
                 return;
@@ -2780,6 +2809,7 @@ impl App {
         } else {
             self.palette_open = Some((String::new(), 0));
             self.load_modules();
+            self.load_recipes();
             self.nudge_envs();
         }
     }
@@ -2840,11 +2870,12 @@ impl App {
         });
         // Acciones, módulos y entornos: etiqueta, atajo y lo que se ejecuta.
         let modules = self.modules.lock().unwrap_or_else(|e| e.into_inner());
+        let recipes = self.recipes.lock().unwrap_or_else(|e| e.into_inner());
         let env_entries = |q: &str| app_envs::env_palette(&envs, active, tab_env.as_deref(), q).into_iter().map(|(l, c, e)| (l, c, PaletteChoice::Env(e)));
         let list = |q: &str| -> Vec<(String, String, PaletteChoice)> {
             let acts = actions::filter(q).into_iter().filter(|e| e.action != Action::Fork || fork).map(|e| (e.label.to_string(), e.chords.first().map(actions::chord_text).unwrap_or_default(), PaletteChoice::Action(e.action)));
             let mods = crate::modules::filter(&modules, q).into_iter().map(|(n, p)| (format!("Módulo: {n}"), String::new(), PaletteChoice::Module(p.clone())));
-            acts.chain(mods).chain(env_entries(q)).collect()
+            acts.chain(mods).chain(Self::recipe_palette(&recipes, q)).chain(env_entries(q)).collect()
         };
         let mut entries = list(query);
         if down {
@@ -2909,6 +2940,7 @@ impl App {
                     });
             });
         drop(modules);
+        drop(recipes);
         if chosen.is_some() || outside {
             self.palette_run = chosen;
             self.palette_open = None;
@@ -2948,6 +2980,12 @@ impl App {
             if let Some(m) = self.panes.get_mut(id).and_then(Pane::module_mut) {
                 let look = crate::skins::look(self.chat_skin, &self.config.theme, &self.palette);
                 ui.scope_builder(egui::UiBuilder::new().id_salt(("modulo", *id)).max_rect(outer), |ui| m.ui(ui, &look, chrome, *id == focus));
+                self.pane_frame(ui, outer, area, *id != focus && rects.len() > 1);
+                continue;
+            }
+            if let Some(r) = self.panes.get_mut(id).and_then(Pane::recipe_mut) {
+                let look = crate::skins::look(self.chat_skin, &self.config.theme, &self.palette);
+                ui.scope_builder(egui::UiBuilder::new().id_salt(("receta", *id)).max_rect(outer), |ui| r.ui(ui, &self.config.theme, &look, chrome, *id == focus));
                 self.pane_frame(ui, outer, area, *id != focus && rects.len() > 1);
                 continue;
             }
@@ -3290,6 +3328,7 @@ impl App {
         match self.palette_run.take() {
             Some(PaletteChoice::Action(a)) => self.run_action(a),
             Some(PaletteChoice::Module(path)) => self.open_module(&path),
+            Some(PaletteChoice::Recipe(path)) => self.open_recipe(&path),
             Some(PaletteChoice::Env(c)) => self.run_env_choice(c),
             None => return,
         }
@@ -3774,6 +3813,7 @@ impl ApplicationHandler<UserEvent> for App {
         }
         self.spawn_tail_reader();
         self.load_modules();
+        self.load_recipes();
         self.spawn_env_watch();
         let proxy = Mutex::new(self.proxy.clone());
         self.sidebar = Some(Sidebar::new(self.db.clone(), move || {
@@ -3858,6 +3898,10 @@ impl ApplicationHandler<UserEvent> for App {
         // Depuración: `OXIDO_MODULO=<ruta a un .toml>` abre ese módulo dividiendo la primera pestaña.
         if let Ok(path) = std::env::var("OXIDO_MODULO") {
             self.open_module(&cwd.join(path));
+        }
+        // Depuración: `OXIDO_RECETA=<ruta a un .md>` abre esa receta dividiendo la primera pestaña.
+        if let Ok(path) = std::env::var("OXIDO_RECETA") {
+            self.open_recipe(&cwd.join(path));
         }
         // Depuración: `OXIDO_BUSCAR_SESIONES=<texto>` escribe ese texto en el buscador de la barra (y en las conversaciones).
         if let (Ok(q), Some(sb)) = (std::env::var("OXIDO_BUSCAR_SESIONES"), self.sidebar.as_mut()) {
@@ -3947,6 +3991,7 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Switch(id) => return self.finish_switch(id),
             UserEvent::QuickCopy | UserEvent::Stats | UserEvent::Envs => return self.redraw(),
             UserEvent::Tasks => return self.poll_tasks(),
+            UserEvent::Recipe(id) => return self.on_recipe(id),
             UserEvent::Module(id) => {
                 // La pestaña lleva el `nombre` del módulo, que se conoce al leer su fichero.
                 if let Some(p) = self.panes.get_mut(&id)

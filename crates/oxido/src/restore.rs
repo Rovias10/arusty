@@ -27,6 +27,9 @@ pub struct SavedPane {
     /// Nombre del `.toml` (sin extensión) si el panel era un módulo. Falta en los estados de antes.
     #[serde(default)]
     pub module: Option<String>,
+    /// Nombre del `.md` (sin extensión) si el panel era una receta. Falta en los estados de antes.
+    #[serde(default)]
+    pub recipe: Option<String>,
     /// Entorno con el que arrancó el panel (solo el nombre). Falta en los estados de antes: sin entorno.
     #[serde(default)]
     pub env: Option<String>,
@@ -122,7 +125,7 @@ mod tests {
     use stats::Agent;
 
     fn pane(id: u64, session: Option<&str>) -> SavedPane {
-        SavedPane { id, cwd: "/tmp".into(), session: session.map(String::from), agent: Agent::Claude, account: None, account_name: None, chat: false, module: None, env: None }
+        SavedPane { id, cwd: "/tmp".into(), session: session.map(String::from), agent: Agent::Claude, account: None, account_name: None, chat: false, module: None, env: None, recipe: None }
     }
 
     #[test]
@@ -159,6 +162,16 @@ mod tests {
         let json = r#"{"version":1,"tabs":[{"root":{"Leaf":1},"focus":1}],"active":0,
             "panes":[{"id":1,"cwd":"/tmp","session":null,"agent":"claude","account":null,"account_name":null,"chat":false}]}"#;
         assert_eq!(parse(json).expect("estado guardado antes de los módulos").panes[0].module, None);
+    }
+
+    #[test]
+    fn panel_de_receta_se_guarda_y_se_lee() {
+        let r = SavedPane { recipe: Some("desplegar".into()), ..pane(1, None) };
+        let back: SavedPane = serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
+        assert_eq!(back, r);
+        let json = r#"{"version":1,"tabs":[{"root":{"Leaf":1},"focus":1}],"active":0,
+            "panes":[{"id":1,"cwd":"/tmp","session":null,"agent":"claude","account":null,"account_name":null,"chat":false}]}"#;
+        assert_eq!(parse(json).expect("estado guardado antes de las recetas").panes[0].recipe, None);
     }
 
     #[test]

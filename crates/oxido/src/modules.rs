@@ -75,7 +75,7 @@ struct RawButton {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RawField {
+pub(crate) struct RawField {
     id: String,
     etiqueta: String,
     tipo: String,
@@ -84,7 +84,7 @@ struct RawField {
 }
 
 /// `~/` al principio se cambia por la carpeta personal; nada más se expande.
-fn expand(s: &str, home: &Path) -> String {
+pub(crate) fn expand(s: &str, home: &Path) -> String {
     match s.strip_prefix("~/") {
         Some(rest) => home.join(rest).to_string_lossy().into_owned(),
         None => s.to_string(),
@@ -98,7 +98,7 @@ fn argv_of(v: Vec<String>, what: &str, home: &Path) -> Result<Vec<String>, Strin
     Ok(v.iter().map(|s| expand(s, home)).collect())
 }
 
-fn field_of(raw: RawField) -> Result<Field, String> {
+pub(crate) fn field_of(raw: RawField) -> Result<Field, String> {
     if raw.id.is_empty() || !raw.id.bytes().all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_')) {
         return Err(format!("el id de campo `{}` solo admite [a-z0-9_]", raw.id));
     }

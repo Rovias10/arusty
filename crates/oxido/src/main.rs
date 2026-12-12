@@ -36,6 +36,8 @@ mod module_view;
 mod live;
 mod envs;
 mod pane;
+mod recipes;
+mod recipe_view;
 mod pixel_font;
 mod quick_copy;
 mod quick_select;
