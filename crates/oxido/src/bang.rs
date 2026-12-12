@@ -234,11 +234,16 @@ mod tests {
     #[test]
     fn el_segundo_esc_usa_sigkill() {
         // La shell misma (y su `sleep`) ignoran SIGTERM.
-        let run = spawn("exec sh -c \"trap '' TERM; sleep 30\"", false, Path::new("/tmp"), || {}).unwrap();
-        // Con la máquina cargada, la shell tarda en poner su `trap`: antes, SIGTERM sí la mataría.
-        std::thread::sleep(Duration::from_millis(1000));
+        let run = spawn("exec sh -c \"trap '' TERM; echo listo; sleep 30\"", false, Path::new("/tmp"), || {}).unwrap();
+        // Antes de poner su `trap`, SIGTERM sí mataría a la shell: se espera a que lo diga, no un tiempo fijo.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !run.state.lock().unwrap().out.contains("listo") && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(run.state.lock().unwrap().out.contains("listo"), "la shell no puso su trap en 10 s");
         run.kill();
-        std::thread::sleep(Duration::from_millis(500));
+        // Una señal ignorada se descarta al enviarla: si la shell no la ignorase, ya estaría muriendo.
+        std::thread::sleep(Duration::from_millis(300));
         assert!(!run.done(), "SIGTERM no basta");
         run.kill();
         wait(&run);
