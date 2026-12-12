@@ -217,6 +217,12 @@ struct LocalModal {
 
 /// Menú sobre el cuadro de escribir: la palabra que lo abrió (`@` o `/`, su tramo en bytes), lo que se puede elegir y
 /// la fila elegida.
+/// Elegir `item` en el menú `/` deja `input`: si es una orden de consola y no hay nada más escrito, se envía ya (el
+/// panel cambia a la consola) en vez de pedir otro Enter.
+fn console_pick(input: &str, item: &str) -> bool {
+    input.trim() == format!("/{item}") && chat_state::slash(input) == Some(chat_state::Slash::Console)
+}
+
 struct Popup {
     kind: char,
     range: std::ops::Range<usize>,
@@ -898,9 +904,10 @@ impl ChatPane {
         }
     }
 
-    /// Sustituye la palabra `range` del cuadro por lo elegido en el menú y deja el cursor detrás.
-    fn choose(&mut self, ui: &egui::Ui, id: egui::Id, range: std::ops::Range<usize>, item: &str) {
-        let Some(p) = &self.popup else { return };
+    /// Sustituye la palabra `range` del cuadro por lo elegido en el menú y deja el cursor detrás. Devuelve `true` si
+    /// hay que enviar ya: una orden de consola sola en el cuadro no tiene nada más que escribir (`console_pick`).
+    fn choose(&mut self, ui: &egui::Ui, id: egui::Id, range: std::ops::Range<usize>, item: &str) -> bool {
+        let Some(p) = &self.popup else { return false };
         let text = format!("{}{item} ", p.kind);
         self.input.replace_range(range.clone(), &text);
         let end = self.input[..range.start + text.len()].chars().count();
@@ -908,10 +915,12 @@ impl ChatPane {
         st.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(end))));
         st.store(ui.ctx(), id);
         self.popup = None;
+        console_pick(&self.input, item)
     }
 
     /// Calcula el menú del frame según la palabra bajo el cursor (`attach::word_at`) y lo pinta sobre el cuadro.
-    fn update_popup(&mut self, ui: &mut egui::Ui, id: egui::Id, input_rect: egui::Rect, pal: &Palette) {
+    /// Devuelve `true` si un clic eligió una orden que se envía ya (ver `choose`).
+    fn update_popup(&mut self, ui: &mut egui::Ui, id: egui::Id, input_rect: egui::Rect, pal: &Palette) -> bool {
         let cursor = egui::text_edit::TextEditState::load(ui.ctx(), id).and_then(|s| s.cursor.char_range()).map(|r| r.primary.index.0);
         let byte = cursor.map(|c| self.input.char_indices().nth(c).map_or(self.input.len(), |(b, _)| b));
         let word = byte.and_then(|b| attach::word_at(&self.input, b)).filter(|(_, r)| self.popup_dismissed != Some(r.start));
@@ -920,7 +929,7 @@ impl ChatPane {
         }
         let Some((kind, range)) = word.filter(|_| ui.memory(|m| m.has_focus(id))) else {
             self.popup = None;
-            return;
+            return false;
         };
         let query = &self.input[range.start + 1..range.end];
         let items: Vec<String> = match kind {
@@ -961,7 +970,7 @@ impl ChatPane {
         let sel = self.popup.as_ref().filter(|p| p.range.start == range.start).map_or(0, |p| p.sel.min(items.len().saturating_sub(1)));
         let loading = kind == '@' && self.files.is_none();
         self.popup = Some(Popup { kind, range, items, notes, sel });
-        let Some(p) = &self.popup else { return };
+        let Some(p) = &self.popup else { return false };
         let mut clicked = None;
         egui::Area::new(ui.scope_id().with("menu-chat"))
             .order(egui::Order::Foreground)
@@ -989,11 +998,10 @@ impl ChatPane {
                     }
                 });
             });
-        if let Some(item) = clicked {
-            let range = p.range.clone();
-            self.choose(ui, id, range, &item);
-            ui.memory_mut(|m| m.request_focus(id));
-        }
+        let Some(item) = clicked else { return false };
+        let range = p.range.clone();
+        ui.memory_mut(|m| m.request_focus(id));
+        self.choose(ui, id, range, &item)
     }
 
     /// Adjunta un fichero (arrastrado sobre el chat): irá como `@ruta` en el próximo mensaje.
@@ -1336,7 +1344,9 @@ impl ChatPane {
             }
             if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Tab) || take_plain_enter(i)) {
                 let (range, item) = (p.range.clone(), p.items[p.sel].clone());
-                self.choose(ui, id, range, &item);
+                if self.choose(ui, id, range, &item) {
+                    self.send_input(out);
+                }
             }
         }
         // `Shift+Tab` cambia el modo de permisos, como en la consola.
@@ -1478,7 +1488,9 @@ impl ChatPane {
         if pixel {
             crate::conversation_view::pixel_corners(ui, edit.response.rect, rgb(theme.background), if has_focus { crate::conversation_view::pix::USER_BORDER } else { crate::conversation_view::pix::INPUT_BORDER });
         }
-        self.update_popup(ui, id, resp.rect, pal);
+        if self.update_popup(ui, id, resp.rect, pal) {
+            self.send_input(out);
+        }
         if focused && !has_focus && ui.memory(|m| m.focused().is_none()) {
             resp.request_focus();
         } else if !focused && has_focus {
@@ -2111,6 +2123,14 @@ mod tests {
         pane.poll();
         assert!(!pane.view.is_hidden(0) && !pane.view.is_hidden(1), "el historial se ve");
         assert_eq!(pane.silent_from, Some(2), "lo que oculta empieza tras el historial");
+    }
+
+    #[test]
+    fn elegir_una_orden_de_consola_la_envia_ya() {
+        assert!(console_pick("/hooks ", "hooks"));
+        assert!(!console_pick("/compact ", "compact"), "va a Claude: se puede añadir texto");
+        assert!(!console_pick("/hooks algo más", "hooks"));
+        assert!(!console_pick("@src/hooks ", "src/hooks"), "el menú @ no envía");
     }
 
     #[test]
