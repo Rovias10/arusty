@@ -41,6 +41,8 @@ pub struct CacheInfo {
     pub ttl: Duration,
     /// Tokens de contexto de la última petición: los que se reescriben si se reanuda con la caché caducada.
     pub context: u64,
+    /// Modelo de la última petición (`claude-opus-5-5`…): fija el precio de leer y reescribir el contexto.
+    pub model: String,
 }
 
 impl CacheInfo {
@@ -224,7 +226,7 @@ fn claude_session(path: &Path, store: &Store) -> Option<Session> {
 /// Caché de la última petición y último texto del modelo, en un solo recorrido del final del transcript.
 fn claude_tail(path: &Path) -> (Option<CacheInfo>, Option<String>) {
     let Some(tail) = read_tail(path) else { return (None, None) };
-    let mut last: Option<(SystemTime, u64)> = None;
+    let mut last: Option<(SystemTime, u64, String)> = None;
     let mut ttl = None;
     let mut cache_done = false;
     let mut preview = None;
@@ -245,7 +247,8 @@ fn claude_tail(path: &Path) -> (Option<CacheInfo>, Option<String>) {
         if wants_cache && context > 0 {
             if last.is_none() {
                 let ts = v["timestamp"].as_str().and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok());
-                last = ts.map(|ts| (SystemTime::from(ts), context));
+                let model = v["message"]["model"].as_str().unwrap_or_default().to_string();
+                last = ts.map(|ts| (SystemTime::from(ts), context, model));
                 cache_done = last.is_none(); // sin hora no hay caché
             }
             if n("cache_creation_input_tokens") > 0 {
@@ -258,10 +261,11 @@ fn claude_tail(path: &Path) -> (Option<CacheInfo>, Option<String>) {
             break;
         }
     }
-    let cache = last.map(|(last_request, context)| CacheInfo {
+    let cache = last.map(|(last_request, context, model)| CacheInfo {
         last_request,
         ttl: ttl.unwrap_or(Duration::from_secs(300)),
         context,
+        model,
     });
     (cache, preview)
 }

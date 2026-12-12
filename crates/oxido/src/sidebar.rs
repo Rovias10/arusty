@@ -2,7 +2,7 @@
 //! Un hilo aparte relee los transcripts cada 2 s; la interfaz solo pinta la última lista recibida.
 
 use crate::config::Rgb;
-use crate::sessions::{Discovery, Roots, Session};
+use crate::sessions::{CacheInfo, Discovery, Roots, Session};
 use crate::live::{LiveStates, Status, WaitReason};
 use crate::store::Store;
 use crate::conversation_view::pix;
@@ -117,6 +117,8 @@ pub struct Sidebar {
     aliases: HashMap<String, String>,
     /// `session_id → «1,2 GB · 35 %»`: consumo del panel de cada sesión abierta, ya formateado.
     resources: HashMap<String, String>,
+    /// `session_id → textos de coste` (contexto y reescritura), calculados al llegar la lista, no en cada frame.
+    costs: HashMap<String, CostText>,
     /// `session_id → número de cuenta de cswap` de los paneles abiertos con una cuenta (`Pane.account_number`).
     pane_accounts: HashMap<String, u32>,
     /// `session_id → entorno` con el que arrancó el panel de cada sesión abierta (`Pane.env`), para su etiqueta.
@@ -274,6 +276,7 @@ impl Sidebar {
             archived,
             aliases,
             resources: HashMap::new(),
+            costs: HashMap::new(),
             pane_accounts: HashMap::new(),
             pane_envs: HashMap::new(),
             renaming: None,
@@ -364,6 +367,7 @@ impl Sidebar {
             self.usage = u;
         }
         while let Ok(list) = self.rx.try_recv() {
+            self.costs = list.iter().filter_map(|s| Some((s.id.clone(), cost_text(s.cache.as_ref()?)))).collect();
             self.sessions = list;
             self.sessions_version += 1;
             self.dirty = true;
@@ -1254,7 +1258,11 @@ impl Sidebar {
             Status::Waiting(WaitReason::Failed(d)) => (self.failure_text(&s.id, d, now), Tone::Wait),
             _ => second_line(&status, self.stuck.get(&s.id).map(String::as_str)),
         };
-        let cache = cache_line(s.cache.as_ref().and_then(|c| c.remaining(now)));
+        let cost = self.costs.get(&s.id);
+        let your_turn = status == Status::Waiting(WaitReason::YourTurn);
+        let cache = cache_line(s.cache.as_ref().and_then(|c| c.remaining(now)), cost.and_then(|c| c.rewrite.as_deref()), your_turn);
+        let ctx = cost.and_then(|c| c.ctx.clone());
+        let rewrite = cost.and_then(|c| c.rewrite.as_deref()).map_or_else(String::new, |r| format!(" (≈{r})"));
         let usage = self.resources.get(&s.id);
         if let Some(hit) = hit {
             let font = egui::TextStyle::Small.resolve(ui.style());
@@ -1266,7 +1274,7 @@ impl Sidebar {
             }
             let mut line = ui.new_child(egui::UiBuilder::new().max_rect(second).layout(egui::Layout::left_to_right(egui::Align::Center)));
             line.add(egui::Label::new(job).truncate().selectable(false));
-        } else if retro || !text.is_empty() || cache.is_some() || usage.is_some() {
+        } else if retro || !text.is_empty() || cache.is_some() || ctx.is_some() || usage.is_some() {
             let font = egui::TextStyle::Small.resolve(ui.style());
             let color = match tone {
                 Tone::Agent => rgb(c.run),
@@ -1276,9 +1284,11 @@ impl Sidebar {
             let weak = rgb(c.weak);
             let mut job = egui::text::LayoutJob::default();
             job.append(&text, 0.0, egui::TextFormat::simple(font.clone(), color));
-            if let Some(cache) = &cache {
+            // La caché a punto de caducar y los costes van en el color de espera de la skin; lo demás, atenuado.
+            let warn = rgb(c.wait);
+            if let Some((cache, after)) = &cache {
                 let sep = if text.is_empty() { "" } else { " · " };
-                job.append(&format!("{sep}{cache}"), 0.0, egui::TextFormat::simple(font.clone(), weak));
+                job.append(&format!("{sep}{cache}"), 0.0, egui::TextFormat::simple(font.clone(), if after.is_some() { warn } else { weak }));
             }
             // «Retro» pone la hora en esta línea, no a la derecha del título, antes de RAM y CPU: al recortar, se pierden estos primero.
             if retro {
@@ -1287,7 +1297,12 @@ impl Sidebar {
             }
             if let Some(usage) = usage {
                 let sep = if job.text.is_empty() { "" } else { " · " };
-                job.append(&format!("{sep}{usage}"), 0.0, egui::TextFormat::simple(font, weak));
+                job.append(&format!("{sep}{usage}"), 0.0, egui::TextFormat::simple(font.clone(), weak));
+            }
+            // Los costes van al final: si la línea no cabe, se recortan ellos antes que el estado, la caché o RAM y CPU.
+            for cost in [ctx, cache.and_then(|(_, after)| after)].into_iter().flatten() {
+                let sep = if job.text.is_empty() { "" } else { " · " };
+                job.append(&format!("{sep}{cost}"), 0.0, egui::TextFormat::simple(font.clone(), warn));
             }
             let mut line = ui.new_child(egui::UiBuilder::new().max_rect(second).layout(egui::Layout::left_to_right(egui::Align::Center)));
             line.add(egui::Label::new(job).truncate().selectable(false));
@@ -1311,7 +1326,7 @@ impl Sidebar {
                     tokens(c.context)
                 ),
                 None => format!(
-                    "\nCaché caducada ({}): reanudarla reescribe ~{} tokens",
+                    "\nCaché caducada ({}): reanudarla reescribe ~{} tokens{rewrite}",
                     ago(now, c.last_request + c.ttl),
                     tokens(c.context)
                 ),
@@ -2284,9 +2299,42 @@ pub fn status_line(status: &Status) -> (String, Tone) {
     }
 }
 
-/// «caché N min» con los minutos que le quedan a la caché de prompts, redondeados hacia arriba.
-pub fn cache_line(left: Option<Duration>) -> Option<String> {
-    left.map(|d| format!("caché {} min", d.as_secs().div_ceil(60)))
+/// Contexto desde el que la fila enseña «ctx N · ≈X $/petición» en el color de espera.
+pub const CONTEXT_WARN: u64 = 200_000;
+/// Contexto desde el que la fila avisa de que la caché caduca pronto: por debajo, reescribirla cuesta poco.
+pub const COLD_CONTEXT: u64 = 100_000;
+/// Caché restante por debajo de la cual se avisa.
+pub const COLD_WARN: Duration = Duration::from_secs(10 * 60);
+
+/// Textos de coste de una sesión. Se calculan una vez por lista de sesiones (`cost_text`), no en cada frame.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CostText {
+    /// «ctx 310k · ≈0,06 $/petición»; solo con `CONTEXT_WARN` o más.
+    pub ctx: Option<String>,
+    /// «2,15 $»: reescribir el contexto si la caché caduca; solo con `COLD_CONTEXT` o más.
+    pub rewrite: Option<String>,
+}
+
+pub fn cost_text(c: &CacheInfo) -> CostText {
+    CostText {
+        ctx: (c.context >= CONTEXT_WARN)
+            .then(|| format!("ctx {} · ≈{}/petición", tokens(c.context), dollars(crate::savings::read_cost(&c.model, c.context)))),
+        rewrite: (c.context >= COLD_CONTEXT).then(|| dollars(crate::savings::rewrite_cost(&c.model, c.context, c.ttl))),
+    }
+}
+
+/// Dólares con dos decimales y coma: «2,15 $».
+pub fn dollars(x: f64) -> String {
+    format!("{x:.2} $").replace('.', ",")
+}
+
+/// «caché N min» con los minutos que le quedan a la caché de prompts, redondeados hacia arriba, y el aviso.
+/// En «tu turno», con menos de `COLD_WARN` y un coste de reescritura (`rewrite`), el aviso es «después ≈2,15 $»:
+/// la fila pinta la caché en el color de espera y el aviso al final de la línea. Solo informa.
+pub fn cache_line(left: Option<Duration>, rewrite: Option<&str>, your_turn: bool) -> Option<(String, Option<String>)> {
+    let d = left?;
+    let after = rewrite.filter(|_| your_turn && d < COLD_WARN).map(|r| format!("después ≈{r}"));
+    Some((format!("caché {} min", d.as_secs().div_ceil(60)), after))
 }
 
 /// Una sesión cuenta en la cabecera de su proyecto si corre o espera al usuario («permiso» o «tu turno»).
@@ -2647,9 +2695,28 @@ mod tests {
 
     #[test]
     fn texto_de_cache() {
-        assert_eq!(cache_line(Some(Duration::from_secs(42 * 60))).as_deref(), Some("caché 42 min"));
-        assert_eq!(cache_line(Some(Duration::from_secs(59))).as_deref(), Some("caché 1 min"));
-        assert_eq!(cache_line(None), None);
+        let line = |s, r, t| cache_line(Some(Duration::from_secs(s)), r, t);
+        assert_eq!(line(42 * 60, Some("2,15 $"), true), Some(("caché 42 min".into(), None)), "quedan más de 10 min");
+        assert_eq!(line(59, None, true), Some(("caché 1 min".into(), None)), "contexto pequeño: sin coste, sin aviso");
+        assert_eq!(line(8 * 60, Some("2,15 $"), true), Some(("caché 8 min".into(), Some("después ≈2,15 $".into()))));
+        assert_eq!(line(8 * 60, Some("2,15 $"), false), Some(("caché 8 min".into(), None)), "solo en «tu turno»");
+        assert_eq!(cache_line(None, Some("2,15 $"), true), None);
+    }
+
+    #[test]
+    fn textos_de_coste() {
+        let info = |context, model: &str| CacheInfo {
+            last_request: SystemTime::UNIX_EPOCH,
+            ttl: Duration::from_secs(3600),
+            context,
+            model: model.into(),
+        };
+        let big = cost_text(&info(269_000, "claude-opus-5-5"));
+        assert_eq!(big.rewrite.as_deref(), Some("2,15 $"));
+        assert_eq!(big.ctx.as_deref(), Some("ctx 269k · ≈0,05 $/petición"));
+        let mid = cost_text(&info(150_000, "claude-opus-5-5"));
+        assert_eq!((mid.ctx, mid.rewrite.as_deref()), (None, Some("1,20 $")));
+        assert_eq!(cost_text(&info(50_000, "claude-opus-5-5")), CostText { ctx: None, rewrite: None });
     }
 
     #[test]
