@@ -132,7 +132,7 @@ fn blocks_text(b: &serde_json::Value) -> Option<String> {
 
 /// `text` sin espacios en los extremos y con cada imagen (`![imagen](ruta)`, como la deja `conversation::Reader`) como
 /// `[imagen]`: así se reconoce un mensaje pendiente cuando Claude lo devuelve.
-fn plain(text: &str) -> String {
+pub fn plain(text: &str) -> String {
     text.trim().split("\n\n").map(|p| if p.starts_with("![imagen](") { "[imagen]" } else { p }).collect::<Vec<_>>().join("\n\n")
 }
 
@@ -296,10 +296,12 @@ impl ChatState {
     /// Guarda los mensajes del usuario de `u` (historial al abrir o los que devuelve Claude) para ↑ y ↓.
     pub fn remember(&mut self, u: &Update) {
         for item in &u.appended {
-            if let crate::conversation::Item::User { text, .. } = item
-                && self.history.last() != Some(text)
-            {
-                self.history.push(text.clone());
+            // Sin las imágenes (`![imagen](ruta)`): ↑ recupera lo que se escribió; un mensaje solo con imagen no se guarda.
+            if let crate::conversation::Item::User { text, .. } = item {
+                let text = text.trim().split("\n\n").filter(|p| !p.starts_with("![imagen](")).collect::<Vec<_>>().join("\n\n");
+                if !text.is_empty() && self.history.last() != Some(&text) {
+                    self.history.push(text);
+                }
             }
         }
     }
@@ -577,6 +579,15 @@ mod tests {
 
     /// Lo enviado sale en la lista al momento, sin esperar a que Claude arranque o lo devuelva: también con el proceso
     /// cerrado y con adjuntos. Un `!-comando` no, porque ya sale en su fila.
+    #[test]
+    fn las_imagenes_no_salen_en_el_historial_del_cuadro() {
+        let mut s = ChatState::new("s".into());
+        s.on_event(user_items(&["mira\n\n![imagen](/tmp/x.png)", "![imagen](/tmp/y.png)"]));
+        assert_eq!(s.history_prev(""), Some("mira".to_string()));
+        assert_eq!(s.history_prev("mira"), None, "el mensaje solo con imagen no se guarda");
+        assert_eq!(plain("mira\n\n![imagen](/tmp/x.png)"), "mira\n\n[imagen]", "«Copiar» y la línea fija");
+    }
+
     #[test]
     fn lo_enviado_se_pinta_sin_esperar_a_claude() {
         let mut s = ChatState::new("s".into());

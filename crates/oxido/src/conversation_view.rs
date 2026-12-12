@@ -553,7 +553,7 @@ impl ConversationView {
         let Item::User { text, .. } = &self.items[i] else { return };
         let pixel = self.look.is_some_and(|l| l.skin == crate::skins::Skin::Pixel);
         let retro = self.look.filter(|l| l.skin == crate::skins::Skin::Retro);
-        let first = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim().to_string();
+        let first = crate::chat_state::plain(text).lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim().to_string();
         // «Retro CRT»: dónde quedaron `[↑]` y `[↓]` (el clic en ellos salta; en el resto de la línea, sube a este mensaje).
         let mut nav: Option<[egui::Rect; 2]> = None;
         let r = egui::Area::new(ui.scope_id().with("fijo"))
@@ -942,7 +942,9 @@ fn image_paths(blocks: &[Block]) -> Vec<std::path::PathBuf> {
 
 /// «Copiar» de la cabecera del mensaje `i` (`viewer::copy_button`).
 fn copy_button(ui: &mut egui::Ui, pal: &Palette, i: usize, text: &str) {
-    crate::viewer::copy_button(ui, ui.scope_id().with(("copiar-mensaje", i)), text, SMALL, pal.weak);
+    // Una imagen de un mensaje se copia como `[imagen]`, no como la ruta de la caché.
+    let text = if text.contains("![imagen](") { std::borrow::Cow::Owned(crate::chat_state::plain(text)) } else { text.into() };
+    crate::viewer::copy_button(ui, ui.scope_id().with(("copiar-mensaje", i)), &text, SMALL, pal.weak);
 }
 
 /// Un comando `!` del chat en la lista: delante de qué ítem va, el comando, si Claude lo verá y su salida en marcha.
