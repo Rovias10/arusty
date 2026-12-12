@@ -1108,6 +1108,14 @@ impl App {
                 None => self.open_inventory(self.focused_cwd()),
             },
             Action::Compact => self.open_compact(),
+            // Con la lista a la vista, cierra el visor.
+            Action::Modules => {
+                if self.visor_visible && self.viewer.as_ref().is_some_and(|v| v.modules.is_some()) {
+                    self.viewer_action(ViewerAction::Close);
+                } else {
+                    self.open_module_list();
+                }
+            }
             Action::PrevPrompt | Action::NextPrompt => {
                 if let Some(t) = self.focused_pane().and_then(Pane::term) {
                     crate::marks::jump(&mut t.term.lock(), a == Action::PrevPrompt);
@@ -2424,6 +2432,7 @@ impl App {
             }
             ViewerAction::SendReview(text) => self.send_review(&text),
             ViewerAction::ToggleFollow => self.toggle_follow(),
+            ViewerAction::Modules(pick) => self.on_module_pick(pick),
         }
     }
 
@@ -2717,6 +2726,9 @@ impl App {
                 v.poll();
                 v.cwd = cwd;
                 v.follow = self.follow_agent;
+                if let Some(m) = v.modules.as_mut() {
+                    m.skin = Some((crate::skins::look(self.chat_skin, &self.config.theme, &self.palette), chrome));
+                }
                 egui::Panel::right("visor")
                     .resizable(true)
                     .default_size(0.45 * width)
@@ -2886,6 +2898,34 @@ impl App {
             }
             let _ = proxy.lock().map(|p| p.send_event(UserEvent::Module(0)));
         });
+    }
+
+    /// Modo Módulos del visor: la lista de módulos y recetas, leída en un hilo (`module_list.rs`).
+    fn open_module_list(&mut self) {
+        let proxy = Mutex::new(self.proxy.clone());
+        let list = crate::module_list::ModuleList::new(move || {
+            let _ = proxy.lock().map(|p| p.send_event(UserEvent::Sessions));
+        });
+        let v = self.show_viewer();
+        v.close();
+        v.modules = Some(list);
+    }
+
+    /// Un clic en la lista de módulos: abre el módulo o la receta dividiendo el panel con foco, o su carpeta.
+    fn on_module_pick(&mut self, pick: crate::module_list::Pick) {
+        use crate::module_list::Pick;
+        match pick {
+            Pick::Show => self.open_module_list(),
+            Pick::Module(path) => self.open_module(&path),
+            Pick::Recipe(path) => self.open_recipe(&path),
+            // La carpeta se crea si no existe (sin ella no hay nada que abrir); en un hilo: el principal no hace E/S.
+            Pick::Folder(dir) => {
+                std::thread::spawn(move || {
+                    let _ = std::fs::create_dir_all(&dir);
+                    links::open_folder(dir);
+                });
+            }
+        }
     }
 
     /// Abre el módulo de `path` dividiendo en vertical el panel con foco, como `split`.
@@ -4259,6 +4299,10 @@ impl ApplicationHandler<UserEvent> for App {
         // Depuración: `OXIDO_VISOR_CONVERSACION=<id de sesión>` abre el visor en modo Conversación al arrancar.
         if let Ok(id) = std::env::var("OXIDO_VISOR_CONVERSACION") {
             self.open_conversation(id);
+        }
+        // Depuración: `OXIDO_MODULOS=1` abre el visor en modo Módulos al arrancar.
+        if std::env::var_os("OXIDO_MODULOS").is_some() {
+            self.open_module_list();
         }
         // Depuración: `OXIDO_VISOR=<ruta>[:línea]` abre el visor al arrancar.
         if let Ok(spec) = std::env::var("OXIDO_VISOR") {

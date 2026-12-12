@@ -31,6 +31,7 @@ mod mcp;
 mod mascot;
 mod modules;
 mod module_view;
+mod module_list;
 mod live;
 mod envs;
 mod pane;

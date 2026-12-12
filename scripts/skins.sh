@@ -5,12 +5,13 @@
 # de CLAUDE_CONFIG_DIR. Pero la barra lateral de la instancia aislada sí lista las sesiones reales de ~/.claude.
 # El chat habla con scripts/claude-falso.sh; con AGENTE=codex, es un chat de Codex que habla con scripts/acp-falso.py
 # (carga la sesión acp-falso-1: un historial corto con una herramienta). ENVIAR=permiso abre su tarjeta de permiso.
-# Uso: [ETIQUETA=x] [MS=6000] [ENVIAR=texto] [MODULO=ruta.toml] [RECETA=ruta.md [PULSAR=1,3,4]] [ESTADISTICAS=1] [AGENTE=codex] scripts/skins.sh [skin…]   (sin argumentos: las de `skins::ALL`)
+# Uso: [ETIQUETA=x] [MS=6000] [ENVIAR=texto] [MODULO=ruta.toml] [RECETA=ruta.md [PULSAR=1,3,4]] [ESTADISTICAS=1] [MODULOS=1] [AGENTE=codex] scripts/skins.sh [skin…]   (sin argumentos: las de `skins::ALL`)
 # Deja las capturas en /tmp/claude-1000/skins/<AAAA-MM-DD-HHMMSS>[-ETIQUETA]/<skin>.png.
 # ENVIAR (por defecto «hola») se envía al chat al abrirlo; ENVIAR= no envía nada y deja solo el historial.
 # MODULO abre ese módulo (OXIDO_MODULO) en vez del chat. ESTADISTICAS=1 abre «Estadísticas de uso» (OXIDO_ESTADISTICAS)
 # sobre los transcripts del fixture. RECETA abre esa receta (OXIDO_RECETA) y pulsa los pasos de PULSAR (por defecto
 # 1,3,4: con scripts/receta-ejemplo.md, uno bien, uno que falla y la ventana de confirmación abierta).
+# MODULOS=1 abre el visor en modo Módulos (OXIDO_MODULOS): lista $BASE/config/oxido/modulos y recetas.
 # sobre los transcripts del fixture. INVENTARIO=<carpeta> abre «Carga inicial» sobre ella (OXIDO_INVENTARIO; lee ~/.claude,
 # sin escribir). FRIA=1 abre en chat la sesión g-fria del fixture (269.000 tokens de contexto hace 2 h y un fichero
 # cambiado) con su tarjeta de sesión fría (OXIDO_FRIA). ENVIAR=contexto hace que claude-falso.sh apunte 310.000 tokens
@@ -61,6 +62,7 @@ ABRIR=(OXIDO_CHAT=g-corre)
 [ -n "${MODULO:-}" ] && ABRIR=("OXIDO_MODULO=$MODULO")
 [ -n "${RECETA:-}" ] && ABRIR=("OXIDO_RECETA=$RECETA" "OXIDO_RECETA_PULSAR=${PULSAR-1,3,4}")
 [ -n "${ESTADISTICAS:-}" ] && ABRIR=(OXIDO_ESTADISTICAS=1)
+[ -n "${MODULOS:-}" ] && ABRIR=(OXIDO_MODULOS=1)
 [ -n "${INVENTARIO:-}" ] && ABRIR=("OXIDO_INVENTARIO=$INVENTARIO")
 if [ -n "${FRIA:-}" ]; then
   # Sesión fría: la última petición hace 2 h con 269.000 tokens de contexto y una edición de un fichero del repo.

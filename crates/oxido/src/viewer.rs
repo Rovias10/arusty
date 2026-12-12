@@ -69,6 +69,8 @@ pub enum ViewerAction {
     SendReview(String),
     /// Botón «Seguir» de la cabecera: activa o desactiva «Seguir al agente».
     ToggleFollow,
+    /// Modo Módulos (`module_list.rs`) y su botón en la cabecera de los otros modos.
+    Modules(crate::module_list::Pick),
 }
 
 /// Lado máximo, en píxeles, de una imagen del visor: una mayor se reduce al leerla (4 bytes por píxel en la GPU).
@@ -379,6 +381,8 @@ pub struct Viewer {
     load_started: Option<Instant>,
     /// Depuración: `OXIDO_VISOR_DESPLAZAR=1` baja tres filas por frame en el modo Fichero (coste por frame al desplazar).
     demo_scroll: bool,
+    /// Modo Módulos: la lista de módulos y recetas. Si está, es lo que se pinta.
+    pub modules: Option<crate::module_list::ModuleList>,
 }
 
 /// Fichero que abre «Seguir al agente» con el evento `e`: el de su herramienta (`HookEvent::file`) si `e` es de
@@ -423,11 +427,13 @@ impl Viewer {
             follow: false,
             load_started: None,
             demo_scroll: std::env::var_os("OXIDO_VISOR_DESPLAZAR").is_some(),
+            modules: None,
         }
     }
 
     /// Enseña los cambios de `session`, con el último turno y su primer fichero elegidos.
     pub fn open_changes(&mut self, session: String, title: String) {
+        self.modules = None;
         self.conversation = None;
         self.parked = None;
         self.edit_missing = false;
@@ -497,6 +503,7 @@ impl Viewer {
 
     /// Al cerrar el visor: olvida los cambios (y la flecha «←» hacia ellos) y tira la carga en marcha.
     pub fn close(&mut self) {
+        self.modules = None;
         self.conversation = None;
         self.parked = None;
         self.edit_missing = false;
@@ -535,6 +542,7 @@ impl Viewer {
     /// Enseña `path` y, con `line`, marca esa línea. Un Markdown con línea se abre como fuente.
     /// Si se abre desde el modo Cambios, la flecha «←» vuelve a ellos.
     pub fn open_file(&mut self, path: PathBuf, line: Option<u32>) {
+        self.modules = None;
         self.conversation = None;
         let prev = std::mem::replace(&mut self.content, Content::Loading);
         // Con el aviso de `show_notice` (sin sesión) no hay cambios a los que volver.
@@ -553,7 +561,7 @@ impl Viewer {
     /// ve no se vuelve a abrir sin una línea nueva: no pierde la posición (`check_file` lo relee si cambia).
     pub fn follow_file(&mut self, path: PathBuf, line: Option<u32>) {
         let same = path == self.path && (line.is_none() || line == self.line);
-        if self.conversation.is_none() && !self.changes && !same {
+        if self.conversation.is_none() && self.modules.is_none() && !self.changes && !same {
             self.open_file(path, line);
         }
     }
@@ -653,7 +661,7 @@ impl Viewer {
     /// Con una carga en marcha no hace nada: una carga nueva tiraría la anterior, y un fichero que tarda
     /// más de 2 s en cargarse no se actualizaría nunca.
     pub fn check_file(&mut self) {
-        if self.conversation.is_some() || self.changes || self.loaded != self.generation || self.path.as_os_str().is_empty() {
+        if self.conversation.is_some() || self.modules.is_some() || self.changes || self.loaded != self.generation || self.path.as_os_str().is_empty() {
             return;
         }
         if std::fs::metadata(&self.path).and_then(|m| m.modified()).ok() != self.mtime {
@@ -663,6 +671,9 @@ impl Viewer {
 
     pub fn ui(&mut self, ui: &mut egui::Ui, theme: &Theme, pal: &Palette, font_pt: f32) -> Option<ViewerAction> {
         let focused = take_focus(ui);
+        if let Some(m) = self.modules.as_mut() {
+            return m.ui(ui);
+        }
         let mut action = self.header(ui);
         ui.separator();
         let font = FontId::monospace(font_pt * 4.0 / 3.0);
@@ -730,6 +741,9 @@ impl Viewer {
                     if ui.button("×").on_hover_text("Cerrar el visor").clicked() {
                         action = Some(ViewerAction::Close);
                     }
+                    if crate::module_list::header_button(ui) {
+                        action = Some(ViewerAction::Modules(crate::module_list::Pick::Show));
+                    }
                     let title = if c.title.is_empty() { "Conversación".to_string() } else { format!("Conversación · «{}»", c.title) };
                     ui.add(Label::new(RichText::new(title).strong()).truncate());
                 });
@@ -746,6 +760,9 @@ impl Viewer {
                 ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button("×").on_hover_text("Cerrar el visor").clicked() {
                         action = Some(ViewerAction::Close);
+                    }
+                    if crate::module_list::header_button(ui) {
+                        action = Some(ViewerAction::Modules(crate::module_list::Pick::Show));
                     }
                     if let Content::Changes { turns, turn, file, .. } = &self.content
                         && let Some(d) = turns.get(*turn).and_then(|(_, d)| d.get(*file))
@@ -778,6 +795,9 @@ impl Viewer {
             ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button("×").on_hover_text("Cerrar el visor").clicked() {
                     action = Some(ViewerAction::Close);
+                }
+                if crate::module_list::header_button(ui) {
+                    action = Some(ViewerAction::Modules(crate::module_list::Pick::Show));
                 }
                 let follow = ui.add(egui::Button::selectable(self.follow, "Seguir"));
                 if follow.on_hover_text("Seguir al agente: abre aquí cada fichero que lee o edita la sesión del panel con foco").clicked() {
