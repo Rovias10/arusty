@@ -2496,6 +2496,7 @@ impl App {
         let mut select = None;
         let mut close = None;
         let mut new_tab = false;
+        let mut modules = false;
         let mut drag = self.tab_drag;
         let mut moved = None;
         let mut env_choice = None;
@@ -2650,6 +2651,8 @@ impl App {
             new_tab = ui.add(plain("+")).on_hover_text("Ctrl+Shift+T").clicked();
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 self.appearance_menu(ui);
+                // Siempre a la vista: abre (o cierra) el modo «Módulos» del visor.
+                modules = ui.add(plain("Módulos")).on_hover_text("Módulos y recetas").clicked();
                 // Solo si cabe en lo que dejan las pestañas: si no, se pintaría encima de ellas.
                 if let Some(text) = &summary {
                     let galley = ui.painter().layout_no_wrap(text.clone(), egui::FontId::monospace(TEXT), bar_fg);
@@ -2670,6 +2673,9 @@ impl App {
         }
         if let Some(i) = close {
             self.close_tab(i);
+        }
+        if modules {
+            self.run_action(Action::Modules);
         }
         if new_tab {
             let cwd = self.focused_cwd();
