@@ -41,6 +41,8 @@ pub enum Content {
     /// Aviso que no es un error: se pinta en el color del texto.
     Notice(String),
     Binary,
+    /// PNG o JPEG decodificado en el hilo (`pixels`). El primer frame lo sube a la GPU (`tex`) y suelta `pixels`.
+    Image { pixels: Option<egui::ColorImage>, tex: Option<egui::TextureHandle> },
     /// Líneas listas para pintar (ver `prepare`). `toks` va vacío si el fichero se cortó (`cut`) o no hay resaltador.
     Code { lines: Vec<String>, toks: Vec<Toks>, cut: bool },
     /// `code` tiene una entrada por bloque: las líneas preparadas de los `Block::Code`, vacías en los demás.
@@ -64,6 +66,18 @@ pub enum ViewerAction {
     AgentMap,
 }
 
+/// Lado máximo, en píxeles, de una imagen del visor: una mayor se reduce al leerla (4 bytes por píxel en la GPU).
+const IMAGE_MAX: u32 = 2048;
+
+/// `bytes` como imagen si es un PNG o un JPEG que se puede decodificar, reducida a `IMAGE_MAX` de lado.
+fn decode_image(bytes: &[u8]) -> Option<egui::ColorImage> {
+    let img = image::load_from_memory(bytes).ok()?;
+    let (w, h) = crate::attach::fit_within(img.width(), img.height(), IMAGE_MAX);
+    let img = if (w, h) == (img.width(), img.height()) { img } else { img.resize_exact(w, h, image::imageops::FilterType::Triangle) };
+    let rgba = img.to_rgba8();
+    Some(egui::ColorImage::from_rgba_unmultiplied([rgba.width() as usize, rgba.height() as usize], rgba.as_raw()))
+}
+
 /// Hay un byte `0` en el principio del fichero.
 pub fn is_binary(head: &[u8]) -> bool {
     head.contains(&0)
@@ -77,6 +91,10 @@ pub fn load(path: &Path, hl: Option<&Highlighter>) -> Content {
     }
     let cut = bytes.len() as u64 > MAX_BYTES;
     bytes.truncate(MAX_BYTES as usize);
+    // Una imagen de más de 5 MB llega cortada y no se decodifica: sale como binaria.
+    if !cut && image::guess_format(&bytes).is_ok() {
+        return decode_image(&bytes).map_or(Content::Binary, |i| Content::Image { pixels: Some(i), tex: None });
+    }
     if is_binary(&bytes[..bytes.len().min(8 << 10)]) {
         return Content::Binary;
     }
@@ -527,7 +545,13 @@ impl Viewer {
                     let mtime = meta.as_ref().and_then(|m| m.modified().ok());
                     // Más de 5 MB no se resalta: basta con una carga.
                     if plain_first && meta.is_some_and(|m| (PLAIN_FIRST + 1..=MAX_BYTES).contains(&m.len())) {
-                        send(load(&path, None), mtime, false);
+                        // Una imagen o un binario no se resaltan: no hace falta leerlos otra vez.
+                        let plain = load(&path, None);
+                        let done = matches!(plain, Content::Image { .. } | Content::Binary);
+                        send(plain, mtime, done);
+                        if done {
+                            return;
+                        }
                     }
                     send(load(&path, Some(hl.get_or_init(Highlighter::load))), mtime, true);
                 }
@@ -619,6 +643,7 @@ impl Viewer {
             Content::Binary => {
                 ui.label("Fichero binario");
             }
+            Content::Image { pixels, tex } => image_ui(ui, pixels, tex, &self.path),
             Content::Code { lines, toks, cut } => {
                 if *cut {
                     ui.colored_label(rgb(theme.ansi[3]), "El fichero pasa de 5 MB: se ven los primeros 5 MB, sin resaltado.");
@@ -968,6 +993,19 @@ fn append_line(job: &mut LayoutJob, line: &str, toks: Option<&Toks>, font: &Font
 
 /// Líneas con su número; solo se maquetan las visibles. `mark` es la línea marcada (desde 1).
 #[allow(clippy::too_many_arguments)]
+/// La imagen del modo Fichero a su tamaño real o, si no cabe, ajustada al ancho del visor; una alta se desplaza.
+fn image_ui(ui: &mut egui::Ui, pixels: &mut Option<egui::ColorImage>, tex: &mut Option<egui::TextureHandle>, path: &Path) {
+    if let Some(img) = pixels.take() {
+        *tex = Some(ui.ctx().load_texture(format!("visor:{}", path.display()), img, egui::TextureOptions::LINEAR));
+    }
+    let Some(tex) = tex else { return };
+    let real = tex.resolution_vec2() / ui.pixels_per_point();
+    let w = real.x.min(ui.available_width()).max(1.0);
+    ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+        ui.add(egui::Image::new(&*tex).fit_to_exact_size(vec2(w, real.y * w / real.x)));
+    });
+}
+
 fn code_rows(ui: &mut egui::Ui, lines: &[String], toks: &[Toks], mark: Option<u32>, jump: Option<u32>, keys: Vec2, font: &FontId, theme: &Theme) {
     let row_h = ui.fonts_mut(|f| f.row_height(font));
     let digits = lines.len().max(1).ilog10() as usize + 1;
@@ -1282,6 +1320,23 @@ mod tests {
     fn detecta_binarios() {
         assert!(is_binary(b"abc\0d"));
         assert!(!is_binary("año, canción y ñandú".as_bytes()));
+    }
+
+    #[test]
+    fn una_imagen_se_ve_y_una_rota_es_binaria() {
+        let png = tmp("foto.png");
+        image::RgbaImage::from_pixel(40, 20, image::Rgba([1, 2, 3, 255])).save(&png).unwrap();
+        assert!(matches!(load(&png, None), Content::Image { pixels: Some(i), .. } if i.resolution() == [40, 20]));
+        let jpg = tmp("foto.jpg");
+        image::RgbImage::from_pixel(3000, 1000, image::Rgb([9, 9, 9])).save(&jpg).unwrap();
+        let side = IMAGE_MAX as usize;
+        assert!(matches!(load(&jpg, None), Content::Image { pixels: Some(i), .. } if i.resolution() == [side, side / 3]), "se reduce a IMAGE_MAX");
+        let rota = tmp("rota.png");
+        std::fs::write(&rota, b"\x89PNG\r\n\x1a\n\0\0basura").unwrap();
+        assert!(matches!(load(&rota, None), Content::Binary));
+        for p in [png, jpg, rota] {
+            std::fs::remove_file(p).unwrap();
+        }
     }
 
     #[test]
