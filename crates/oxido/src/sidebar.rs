@@ -129,6 +129,8 @@ pub struct Sidebar {
     active: HashSet<String>,
     /// Estado en vivo de cada sesión en este frame (pieza 3).
     status: HashMap<String, Status>,
+    /// Texto de la herramienta colgada de cada sesión que tiene una («Bash lleva 12 min: npm run dev»); se calcula con `status`.
+    stuck: HashMap<String, String>,
     /// Con qué se calculó `status`: versión de `LiveStates`, lista de sesiones y tramo de 30 s.
     status_key: (u64, u64, u64),
     /// Sube con cada lista de sesiones nueva.
@@ -260,6 +262,7 @@ impl Sidebar {
             waiting: HashSet::new(),
             active: HashSet::new(),
             status: HashMap::new(),
+            stuck: HashMap::new(),
             status_key: (u64::MAX, 0, 0),
             sessions_version: 0,
             usage: UsageData::default(),
@@ -439,6 +442,8 @@ impl Sidebar {
         if key != self.status_key {
             self.status_key = key;
             self.status = self.sessions.iter().map(|s| (s.id.clone(), live.status(&s.id, s.last_activity, now_live))).collect();
+            let now_ms = crate::live::now_ms();
+            self.stuck = self.sessions.iter().filter_map(|s| Some((s.id.clone(), live.stuck(&s.id, now_ms)?))).collect();
             let waiting: HashSet<String> =
                 self.status.iter().filter(|(_, st)| matches!(st, Status::Waiting(_))).map(|(id, _)| id.clone()).collect();
             let active: HashSet<String> = self.status.iter().filter(|(_, st)| is_active(st)).map(|(id, _)| id.clone()).collect();
@@ -1134,7 +1139,7 @@ impl Sidebar {
             ui.add(egui::Label::new(title).truncate().selectable(false));
         });
         // Segunda línea: el estado en su color y, si la caché sigue viva, «caché N min»; después RAM y CPU del panel.
-        let (text, tone) = status_line(&status);
+        let (text, tone) = second_line(&status, self.stuck.get(&s.id).map(String::as_str));
         let cache = cache_line(s.cache.as_ref().and_then(|c| c.remaining(now)));
         let usage = self.resources.get(&s.id);
         if let Some(hit) = hit {
@@ -2027,6 +2032,14 @@ pub enum Tone {
     Weak,
 }
 
+/// Texto de la segunda línea de una fila: la herramienta colgada, si hay una, o el estado en vivo; y su color.
+pub fn second_line(status: &Status, stuck: Option<&str>) -> (String, Tone) {
+    match stuck {
+        Some(text) => (text.to_string(), Tone::Wait),
+        None => status_line(status),
+    }
+}
+
 /// Texto de la segunda línea de una fila según el estado en vivo, y su color.
 pub fn status_line(status: &Status) -> (String, Tone) {
     match status {
@@ -2319,6 +2332,13 @@ mod tests {
         assert_eq!(status_line(&Status::Waiting(WaitReason::YourTurn)), ("tu turno".into(), Tone::Wait));
         assert_eq!(status_line(&Status::Closed), ("cerrada".into(), Tone::Weak));
         assert_eq!(status_line(&Status::NoData), (String::new(), Tone::Weak));
+    }
+
+    #[test]
+    fn la_herramienta_colgada_manda_en_la_segunda_linea() {
+        let run = Status::Running { action: Some("Bash npm run dev".into()) };
+        assert_eq!(second_line(&run, Some("Bash lleva 12 min: npm run dev")), ("Bash lleva 12 min: npm run dev".into(), Tone::Wait));
+        assert_eq!(second_line(&run, None), ("Bash npm run dev".into(), Tone::Agent));
     }
 
     #[test]

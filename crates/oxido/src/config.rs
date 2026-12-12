@@ -24,6 +24,8 @@ pub struct Config {
     pub editor: Option<String>,
     /// Reabrir al arrancar las pestañas y paneles de la vez anterior (`restore`).
     pub restore: bool,
+    /// Minutos sin eventos con una herramienta en marcha para darla por colgada (`stuck_tool_minutes`). 0 no avisa.
+    pub stuck_tool_minutes: f64,
 }
 
 #[derive(Clone, Debug)]
@@ -78,6 +80,7 @@ impl Default for Config {
             overrides: vec![],
             editor: None,
             restore: true,
+            stuck_tool_minutes: 10.0,
         }
     }
 }
@@ -90,6 +93,7 @@ struct Raw {
     dim_unfocused: Option<f32>,
     editor: Option<String>,
     restore: Option<bool>,
+    stuck_tool_minutes: Option<f64>,
     #[serde(default)]
     theme: HashMap<String, String>,
 }
@@ -134,6 +138,10 @@ impl Config {
         c.editor = raw.editor;
         if let Some(r) = raw.restore {
             c.restore = r;
+        }
+        // Un número negativo o no finito no es una duración: se queda el valor por defecto.
+        if let Some(m) = raw.stuck_tool_minutes.filter(|m| m.is_finite() && *m >= 0.0) {
+            c.stuck_tool_minutes = m;
         }
         for (key, value) in raw.theme {
             let Some(rgb) = parse_hex(&value) else {
@@ -232,6 +240,14 @@ mod tests {
         assert!(Config::default().restore);
         assert!(!Config::load(&temp_file("restore-off", "restore = false\n")).restore);
         assert!(Config::load(&temp_file("restore-on", "restore = true\n")).restore);
+    }
+
+    #[test]
+    fn minutos_de_herramienta_colgada() {
+        assert_eq!(Config::default().stuck_tool_minutes, 10.0);
+        assert_eq!(Config::load(&temp_file("colgada", "stuck_tool_minutes = 12\n")).stuck_tool_minutes, 12.0, "un entero vale");
+        assert_eq!(Config::load(&temp_file("colgada-0", "stuck_tool_minutes = 0\n")).stuck_tool_minutes, 0.0);
+        assert_eq!(Config::load(&temp_file("colgada-neg", "stuck_tool_minutes = -3.0\n")).stuck_tool_minutes, 10.0);
     }
 
     #[test]

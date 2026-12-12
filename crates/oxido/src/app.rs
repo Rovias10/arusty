@@ -426,6 +426,7 @@ pub fn run(mut config: Config, first_command: Vec<String>, db: PathBuf) -> Resul
     let chat_skin = crate::skins::Skin::from_setting(&settings.as_ref().and_then(|s| s.get_setting("chat_skin")).unwrap_or_default());
     let event_loop = EventLoop::<UserEvent>::with_user_event().build().map_err(|e| e.to_string())?;
     let palette = themes::palette(&config.theme);
+    let stuck_after = (config.stuck_tool_minutes * 60_000.0) as u64;
     let mut app = App {
         chat_skin,
         zoom,
@@ -462,6 +463,7 @@ pub fn run(mut config: Config, first_command: Vec<String>, db: PathBuf) -> Resul
         live: {
             let mut live = crate::live::LiveStates::default();
             live.debug = std::env::var_os("OXIDO_DEBUG_LIVE").is_some();
+            live.stuck_after = stuck_after;
             live
         },
         search: None,
@@ -2865,11 +2867,21 @@ impl App {
             return;
         }
         self.notified.insert(session.to_string(), at);
-        let title = self.sidebar.as_ref().and_then(|sb| sb.title_of(session)).unwrap_or("Sesión").to_string();
         let body = match &reason {
             WaitReason::Permission(d) => format!("Pide permiso: {}", crate::live::permission_label(d)),
             WaitReason::YourTurn => "Ha terminado su turno".to_string(),
         };
+        self.notify(session, body);
+    }
+
+    /// El panel de `session` está a la vista: la ventana tiene el foco y ese panel es el del foco.
+    fn in_view(&self, session: &str) -> bool {
+        self.focused && self.focused_pane().and_then(|p| p.session_id.as_deref()) == Some(session)
+    }
+
+    /// Notificación de KDE con el título de `session` y `body`. El botón «Ir» lleva a su panel y trae la ventana al frente.
+    fn notify(&self, session: &str, body: String) {
+        let title = self.sidebar.as_ref().and_then(|sb| sb.title_of(session)).unwrap_or("Sesión").to_string();
         let (proxy, session) = (Mutex::new(self.proxy.clone()), session.to_string());
         // `notify-send -A` espera a que se pulse o se cierre la notificación: va en su propio hilo.
         // Con `--activation-token-fd=2` escribe en stderr el token para traer la ventana al frente. libnotify
@@ -2915,6 +2927,13 @@ impl App {
             }
         }
         changed |= self.live.check_pids(|p| Path::new(&format!("/proc/{p}")).exists());
+        // Una herramienta colgada se avisa una vez, solo si su sesión tiene panel y ese panel no está a la vista.
+        for (session, text) in self.live.check_stuck(crate::live::now_ms()) {
+            changed = true;
+            if self.panes.values().any(|p| p.session_id.as_deref() == Some(session.as_str())) && !self.in_view(&session) {
+                self.notify(&session, text);
+            }
+        }
         let watched = self.live.watched();
         if !watched.is_empty()
             && let Some(tx) = &self.tail_tx

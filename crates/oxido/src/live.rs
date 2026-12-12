@@ -53,14 +53,21 @@ pub struct HookEvent {
     pub agent_id: Option<String>,
 }
 
-/// «Edit app.rs», «Bash cargo»: herramienta y, si se puede, a qué afecta.
+/// Una orden de `Bash` más larga que esto (en caracteres) se corta con `…` en el detalle.
+const MAX_COMMAND: usize = 60;
+
+/// «Edit app.rs», «Bash cargo test -p oxido»: herramienta y, si se puede, a qué afecta. De una orden de `Bash`
+/// se queda la primera línea, cortada a `MAX_COMMAND` caracteres.
 fn tool_detail(v: &Value) -> Option<String> {
     let tool = v["tool_name"].as_str()?;
     let input = &v["tool_input"];
-    let target = input["file_path"]
-        .as_str()
-        .and_then(|p| Path::new(p).file_name()?.to_str())
-        .or_else(|| input["command"].as_str().and_then(|c| c.split_whitespace().next()));
+    let target = match input["file_path"].as_str().and_then(|p| Path::new(p).file_name()?.to_str()) {
+        Some(file) => Some(file.to_string()),
+        None => input["command"].as_str().and_then(|c| c.lines().next()).map(str::trim).filter(|c| !c.is_empty()).map(|c| match c.char_indices().nth(MAX_COMMAND) {
+            Some((i, _)) => format!("{}…", &c[..i]),
+            None => c.to_string(),
+        }),
+    };
     Some(match target {
         Some(t) => format!("{tool} {t}"),
         None => tool.to_string(),
@@ -75,7 +82,8 @@ pub fn parse_hook(agent: Agent, stdin: &str, pid: Option<u32>, now_ms: u64) -> O
         "SessionStart" => (Kind::Start, (v["source"] == "compact").then(|| "compact".to_string())),
         "UserPromptSubmit" => (Kind::Prompt, None),
         "PreToolUse" => (Kind::Tool, tool_detail(&v)),
-        "PostToolUse" => (Kind::ToolDone, v["tool_name"].as_str().map(String::from)),
+        // Una herramienta que falla lanza `PostToolUseFailure` en vez de `PostToolUse`: también la cierra.
+        "PostToolUse" | "PostToolUseFailure" => (Kind::ToolDone, v["tool_name"].as_str().map(String::from)),
         "PermissionRequest" => (Kind::Permission, v["tool_name"].as_str().map(String::from)),
         "Notification" => match v["notification_type"].as_str()? {
             "permission_prompt" => (Kind::Permission, v["message"].as_str().map(String::from)),
@@ -381,6 +389,35 @@ pub struct LiveStates {
     pub debug: bool,
     /// Sesiones que están compactando por orden del usuario (`/compact`): al acabar esperan su turno.
     manual_compact: HashSet<String>,
+    /// Herramientas lanzadas (`PreToolUse`) que aún no han acabado, por sesión.
+    tools: HashMap<String, Tools>,
+    /// Una herramienta está colgada si su sesión corre y lleva esto sin ningún evento (ms). 0 no avisa nunca.
+    pub stuck_after: u64,
+}
+
+/// Herramientas en marcha de una sesión y la hora de su último evento (ms Unix), de cualquier agente.
+#[derive(Default)]
+struct Tools {
+    last: u64,
+    pending: Vec<Pending>,
+}
+
+/// Una herramienta en marcha: quién la lanzó (`None`: el agente principal), su detalle («Bash npm run dev»), desde
+/// cuándo y si ya se avisó de que está colgada.
+struct Pending {
+    agent: Option<String>,
+    detail: String,
+    at: u64,
+    notified: bool,
+}
+
+/// «Bash lleva 12 min: npm run dev». `detail` es el de `tool_detail`; `elapsed`, los ms desde su `PreToolUse`.
+pub fn stuck_text(detail: &str, elapsed: u64) -> String {
+    let min = elapsed / 60_000;
+    match detail.split_once(' ') {
+        Some((tool, target)) => format!("{tool} lleva {min} min: {target}"),
+        None => format!("{detail} lleva {min} min"),
+    }
 }
 
 impl LiveStates {
@@ -416,6 +453,19 @@ impl LiveStates {
             Some(e) if e.status == status && matches!(status, Status::Waiting(_)) => e.since,
             _ => since,
         };
+        // Al volver a correr (un permiso concedido) el reloj de las herramientas cuenta desde ahora; un permiso las
+        // deja en marcha; parada o cerrada, la sesión ya no tiene ninguna.
+        match &status {
+            Status::Running { .. } => {
+                if let Some(t) = self.tools.get_mut(session) {
+                    t.last = t.last.max(since);
+                }
+            }
+            Status::Waiting(WaitReason::Permission(_)) => {}
+            _ => {
+                self.tools.remove(session);
+            }
+        }
         self.sessions.insert(session.to_string(), Entry { status, pid, since, asker, stopped, agent });
     }
 
@@ -426,6 +476,7 @@ impl LiveStates {
         {
             self.set(&old, Status::Closed, old_pid, e.at, "pid", None);
         }
+        self.track_tool(e);
         if e.kind == Kind::Subagent {
             return;
         }
@@ -487,6 +538,59 @@ impl LiveStates {
         {
             self.transcripts.insert(e.session.clone(), t.clone());
         }
+    }
+
+    /// Apunta las herramientas que empiezan y acaban y la hora del último evento de la sesión, de cualquier agente.
+    /// Un `PostToolUse` cierra la más antigua del mismo agente con esa herramienta (o, si no hay, la más antigua del
+    /// agente). Un mensaje del usuario las cierra todas: el turno anterior ya acabó.
+    fn track_tool(&mut self, e: &HookEvent) {
+        let t = self.tools.entry(e.session.clone()).or_default();
+        t.last = t.last.max(e.at);
+        match e.kind {
+            Kind::Tool => t.pending.push(Pending { agent: e.agent_id.clone(), detail: e.detail.clone().unwrap_or_default(), at: e.at, notified: false }),
+            Kind::ToolDone => {
+                let tool = e.detail.as_deref().unwrap_or_default();
+                let same = |p: &Pending| p.agent == e.agent_id;
+                let i = t.pending.iter().position(|p| same(p) && p.detail.split(' ').next() == Some(tool)).or_else(|| t.pending.iter().position(same));
+                if let Some(i) = i {
+                    t.pending.remove(i);
+                }
+            }
+            Kind::Prompt if e.agent_id.is_none() => t.pending.clear(),
+            _ => {}
+        }
+    }
+
+    /// La herramienta colgada de `session`: la sesión corre, tiene alguna herramienta en marcha y no llega ningún evento
+    /// desde hace `stuck_after` o más. Da el texto de la más antigua («Bash lleva 12 min: npm run dev»).
+    pub fn stuck(&self, session: &str, now_ms: u64) -> Option<String> {
+        let t = self.tools.get(session)?;
+        let p = t.pending.first()?;
+        let running = matches!(self.sessions.get(session), Some(Entry { status: Status::Running { .. }, .. }));
+        (self.stuck_after > 0 && running && now_ms.saturating_sub(t.last) >= self.stuck_after).then(|| stuck_text(&p.detail, now_ms.saturating_sub(p.at)))
+    }
+
+    /// Herramientas que acaban de quedar colgadas (`stuck`): `(sesión, texto)`, una sola vez por herramienta. Si hay
+    /// alguna, sube `version` para que la barra lateral la enseñe ya.
+    pub fn check_stuck(&mut self, now_ms: u64) -> Vec<(String, String)> {
+        let found: Vec<String> = self.tools.keys().filter(|s| self.stuck(s, now_ms).is_some()).cloned().collect();
+        let mut out = vec![];
+        for s in found {
+            let text = self.stuck(&s, now_ms);
+            if let (Some(p), Some(text)) = (self.tools.get_mut(&s).and_then(|t| t.pending.first_mut()), text)
+                && !p.notified
+            {
+                p.notified = true;
+                if self.debug {
+                    eprintln!("live: {s} colgada ({text})");
+                }
+                out.push((s, text));
+            }
+        }
+        if !out.is_empty() {
+            self.version += 1;
+        }
+        out
     }
 
     /// Agente de `session` según sus hooks. `None` si no ha llegado ninguno.
@@ -754,7 +858,10 @@ mod tests {
         assert_eq!(kind("SessionStart", r#","source":"startup""#), Some((Kind::Start, None)));
         assert_eq!(kind("UserPromptSubmit", r#","prompt":"hola""#), Some((Kind::Prompt, None)));
         assert_eq!(kind("PreToolUse", r#","tool_name":"Edit","tool_input":{"file_path":"/r/crates/x/app.rs"}"#), Some((Kind::Tool, Some("Edit app.rs".into()))));
-        assert_eq!(kind("PreToolUse", r#","tool_name":"Bash","tool_input":{"command":"cargo test -p oxido"}"#), Some((Kind::Tool, Some("Bash cargo".into()))));
+        assert_eq!(kind("PreToolUse", r#","tool_name":"Bash","tool_input":{"command":"cargo test -p oxido"}"#), Some((Kind::Tool, Some("Bash cargo test -p oxido".into()))));
+        let long = format!(r#","tool_name":"Bash","tool_input":{{"command":"{}\necho dos"}}"#, "x".repeat(70));
+        assert_eq!(kind("PreToolUse", &long), Some((Kind::Tool, Some(format!("Bash {}…", "x".repeat(60))))), "primera línea, cortada");
+        assert_eq!(kind("PostToolUseFailure", r#","tool_name":"Bash","error":"exit 1""#), Some((Kind::ToolDone, Some("Bash".into()))));
         assert_eq!(kind("PostToolUse", r#","tool_name":"Bash""#), Some((Kind::ToolDone, Some("Bash".into()))));
         assert_eq!(kind("PermissionRequest", r#","tool_name":"Bash""#), Some((Kind::Permission, Some("Bash".into()))));
         assert_eq!(kind("Notification", r#","notification_type":"permission_prompt","message":"Claude needs your permission to use Bash""#), Some((Kind::Permission, Some("Claude needs your permission to use Bash".into()))));
@@ -1359,5 +1466,62 @@ mod tests {
         let out = d.join("copias");
         assert_eq!(save_before(&out, &entrada("Edit", &a, Some("t")), 1).unwrap(), None);
         assert!(!out.exists());
+    }
+
+    /// Evento de Claude en el instante `at` (ms), del agente principal o de un subagente.
+    fn ev_ms(kind: Kind, detail: Option<&str>, at: u64, agent: Option<&str>) -> HookEvent {
+        HookEvent { at, agent_id: agent.map(String::from), ..ev_at("s1", kind, 7, detail) }
+    }
+
+    const LIMITE: u64 = 600_000;
+
+    fn colgadas() -> LiveStates {
+        LiveStates { stuck_after: LIMITE, ..Default::default() }
+    }
+
+    #[test]
+    fn herramienta_colgada_una_vez() {
+        let mut l = colgadas();
+        l.apply(&ev_ms(Kind::Prompt, None, 0, None));
+        l.apply(&ev_ms(Kind::Tool, Some("Bash npm run dev"), 1_000, None));
+        assert_eq!(l.stuck("s1", 1_000 + LIMITE - 1), None);
+        assert_eq!(l.stuck("s1", 1_000 + 12 * 60_000).as_deref(), Some("Bash lleva 12 min: npm run dev"));
+        let v = l.version();
+        assert_eq!(l.check_stuck(1_000 + LIMITE), [("s1".to_string(), "Bash lleva 10 min: npm run dev".to_string())]);
+        assert!(l.version() > v, "la barra lo enseña ya");
+        assert!(l.check_stuck(1_000 + 2 * LIMITE).is_empty(), "una sola notificación por herramienta");
+        l.apply(&ev_ms(Kind::ToolDone, Some("Bash"), 2_000 + LIMITE, None));
+        assert_eq!(l.stuck("s1", 2_000 + 3 * LIMITE), None);
+        assert_eq!(LiveStates::default().stuck_after, 0, "sin configurar no avisa");
+    }
+
+    #[test]
+    fn herramienta_colgada_en_paralelo_y_con_subagentes() {
+        let mut l = colgadas();
+        l.apply(&ev_ms(Kind::Tool, Some("Bash sleep 900"), 0, None));
+        l.apply(&ev_ms(Kind::Tool, Some("Read a.rs"), 10, None));
+        l.apply(&ev_ms(Kind::ToolDone, Some("Read"), 20, None));
+        assert_eq!(l.stuck("s1", 20 + LIMITE).as_deref(), Some("Bash lleva 10 min: sleep 900"), "el Read que acabó no cierra el Bash");
+        // Un subagente que sigue trabajando no está colgado: sus eventos cuentan como actividad.
+        let mut l = colgadas();
+        l.apply(&ev_ms(Kind::Tool, Some("Agent"), 0, None));
+        l.apply(&ev_ms(Kind::Tool, Some("Read b.rs"), LIMITE - 10, Some("a1")));
+        l.apply(&ev_ms(Kind::ToolDone, Some("Read"), LIMITE - 5, Some("a1")));
+        assert_eq!(l.stuck("s1", LIMITE + 5), None);
+        assert_eq!(l.stuck("s1", 2 * LIMITE).as_deref(), Some("Agent lleva 20 min"));
+    }
+
+    #[test]
+    fn herramienta_colgada_no_cuenta_el_permiso_ni_el_turno_acabado() {
+        let mut l = colgadas();
+        l.apply(&ev_ms(Kind::Tool, Some("Bash rm x"), 0, None));
+        l.apply(&ev_ms(Kind::Permission, Some("Bash"), 10, None));
+        assert_eq!(l.stuck("s1", 3 * LIMITE), None, "esperando permiso no corre");
+        assert!(l.on_key("s1", LiveKey::Answer, 3 * LIMITE));
+        assert_eq!(l.stuck("s1", 4 * LIMITE - 1), None, "el reloj cuenta desde el permiso concedido");
+        assert!(l.stuck("s1", 4 * LIMITE).is_some());
+        l.apply(&ev_ms(Kind::Stop, None, 4 * LIMITE, None));
+        l.apply(&ev_ms(Kind::Prompt, None, 4 * LIMITE + 1, None));
+        assert_eq!(l.stuck("s1", 9 * LIMITE), None, "el turno acabó: no queda ninguna en marcha");
     }
 }
