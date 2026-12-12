@@ -1085,6 +1085,15 @@ fn paint_pending(ui: &mut egui::Ui, ctx: &Ctx, text: &str) {
     ui.add_space(S2);
 }
 
+/// Rótulo en mayúsculas del autor de las respuestas: `CLAUDE`, `CODEX` o, sin agente, `AGENTE`.
+fn agent_tag(agent: Option<stats::Agent>) -> &'static str {
+    match agent {
+        Some(stats::Agent::Claude) => "CLAUDE",
+        Some(stats::Agent::Codex) => "CODEX",
+        None => "AGENTE",
+    }
+}
+
 /// Texto que el modelo está escribiendo: como un `Reply`, sin Markdown (se parsea cuando llega entero).
 fn paint_draft(ui: &mut egui::Ui, ctx: &Ctx, text: &str) {
     if let Some(l) = ctx.look.filter(|l| l.skin == crate::skins::Skin::Pixel) {
@@ -1093,7 +1102,7 @@ fn paint_draft(ui: &mut egui::Ui, ctx: &Ctx, text: &str) {
             ui.set_max_width(max);
             let r = pixel_frame(pix::CLAUDE_BG, rgb(l.accent)).show(ui, |ui| {
                 ui.vertical(|ui| {
-                    pixel_header(ui, ctx, "CLAUDE", ctx.pose, 0);
+                    pixel_header(ui, ctx, agent_tag(ctx.agent), ctx.pose, 0);
                     ui.add(Label::new(RichText::new(text).size(TEXT).color(rgb(ctx.theme.foreground))).wrap());
                 });
             });
@@ -1103,13 +1112,13 @@ fn paint_draft(ui: &mut egui::Ui, ctx: &Ctx, text: &str) {
         return;
     }
     if ctx.retro() {
-        retro_head(ui, ctx, "CLAUDE›", 0, false, "", None);
+        retro_head(ui, ctx, &format!("{}›", agent_tag(ctx.agent)), 0, false, "", None);
         ui.add(Label::new(RichText::new(text).size(TEXT).color(rgb(ctx.theme.foreground))).wrap());
         ui.add_space(S2);
         return;
     }
     if ctx.classic() {
-        classic_head(ui, ctx, "CLAUDE", ctx.look.map_or(ctx.theme.ansi[1], |l| l.accent), 0, &crate::chat_state::model_label(ctx.character.0), None);
+        classic_head(ui, ctx, agent_tag(ctx.agent), ctx.look.map_or(ctx.theme.ansi[1], |l| l.accent), 0, &crate::chat_state::model_label(ctx.character.0), None);
         ui.add(Label::new(RichText::new(text).size(TEXT).color(rgb(ctx.theme.foreground))).wrap());
         ui.add_space(S2);
         return;
@@ -1282,14 +1291,10 @@ fn paint_row(ui: &mut egui::Ui, ctx: &Ctx, i: usize, item: &Item, head: bool, ro
                 return markdown_body(ui, ctx, i, text, row);
             }
             if ctx.retro() {
-                retro_head(ui, ctx, "CLAUDE›", *at_ms, false, "", Some((i, text)));
+                retro_head(ui, ctx, &format!("{}›", agent_tag(ctx.agent)), *at_ms, false, "", Some((i, text)));
                 return markdown_body(ui, ctx, i, text, row);
             }
-            let name = match ctx.agent {
-                Some(stats::Agent::Codex) => "CODEX",
-                Some(stats::Agent::Claude) => "CLAUDE",
-                None => "AGENTE",
-            };
+            let name = agent_tag(ctx.agent);
             let fill = ctx.look.map_or(ctx.theme.ansi[1], |l| l.accent);
             classic_head(ui, ctx, name, fill, *at_ms, &crate::chat_state::model_label(ctx.character.0), Some((i, text)));
             markdown_body(ui, ctx, i, text, row)
@@ -1390,7 +1395,7 @@ fn paint_row(ui: &mut egui::Ui, ctx: &Ctx, i: usize, item: &Item, head: bool, ro
                     ui.set_max_width(max);
                     let r = pixel_frame(pix::CLAUDE_BG, rgb(l.accent)).show(ui, |ui| {
                         ui.vertical(|ui| {
-                            pixel_header(ui, ctx, "CLAUDE", pose, *at_ms);
+                            pixel_header(ui, ctx, agent_tag(ctx.agent), pose, *at_ms);
                             ui.horizontal(|ui| copy_button(ui, pal, i, text));
                             markdown_body(ui, ctx, i, text, row)
                         })
