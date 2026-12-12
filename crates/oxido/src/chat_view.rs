@@ -223,6 +223,25 @@ fn console_pick(input: &str, item: &str) -> bool {
     input.trim() == format!("/{item}") && chat_state::slash(input) == Some(chat_state::Slash::Console)
 }
 
+/// Tiempo máximo de `claude mcp list` (ventana `/mcp`): comprueba cada servidor y uno colgado lo dejaría esperando.
+const MCP_LIST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// stdout y stderr de `argv` (en `cwd`, sin entrada). Si tarda más de `timeout`, lo corta (soltar `bang::Run` lo mata
+/// con su grupo) y lo dice al final.
+fn output_within(argv: &[String], cwd: &std::path::Path, timeout: std::time::Duration) -> String {
+    let run = match bang::spawn_argv(argv, cwd, || {}) {
+        Ok(run) => run,
+        Err(e) => return format!("No se pudo ejecutar {}: {e}", argv.join(" ")),
+    };
+    let start = std::time::Instant::now();
+    // ponytail: sondeo cada 50 ms, como `module_view::read_until`.
+    while !run.done() && start.elapsed() < timeout {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let s = run.state.lock().map(|s| format!("{}{}", s.out, s.err)).unwrap_or_default();
+    if run.done() { s } else { format!("{s}\nSin respuesta en {} s: cortado.", timeout.as_secs()) }
+}
+
 struct Popup {
     kind: char,
     range: std::ops::Range<usize>,
@@ -727,12 +746,7 @@ impl ChatPane {
             let argv = accounts::claude_argv(self.launch.account, &["mcp", "list"]);
             let (cwd, wake) = (self.launch.cwd.clone(), self.wake.clone());
             std::thread::spawn(move || {
-                let out = std::process::Command::new(&argv[0]).args(&argv[1..]).current_dir(cwd).stdin(std::process::Stdio::null()).output();
-                let text = match out {
-                    Ok(o) => format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)),
-                    Err(e) => format!("No se pudo ejecutar claude mcp list: {e}"),
-                };
-                let _ = tx.send(text);
+                let _ = tx.send(output_within(&argv, &cwd, MCP_LIST_TIMEOUT));
                 wake();
             });
             m.mcp = Some(Err(rx));
@@ -2123,6 +2137,16 @@ mod tests {
         pane.poll();
         assert!(!pane.view.is_hidden(0) && !pane.view.is_hidden(1), "el historial se ve");
         assert_eq!(pane.silent_from, Some(2), "lo que oculta empieza tras el historial");
+    }
+
+    #[test]
+    fn una_orden_colgada_se_corta() {
+        let t = std::time::Instant::now();
+        let argv = ["sh", "-c", "echo hola; sleep 30"].map(String::from);
+        let text = output_within(&argv, std::path::Path::new("/tmp"), std::time::Duration::from_secs(2));
+        assert!(t.elapsed() < std::time::Duration::from_secs(15), "{:?}", t.elapsed());
+        assert!(text.starts_with("hola\n") && text.ends_with("cortado."), "{text}");
+        assert_eq!(output_within(&["true".to_string()], std::path::Path::new("/tmp"), std::time::Duration::from_secs(10)), "");
     }
 
     #[test]
