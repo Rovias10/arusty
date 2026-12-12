@@ -115,6 +115,27 @@ impl ChatState {
     }
 }
 
+/// Lo que se pinta de un mensaje con adjuntos hasta que Claude lo devuelve: su texto y `[imagen]` por imagen. `None`
+/// con los bloques de un `!-comando`, que ya salen en su fila.
+fn blocks_text(b: &serde_json::Value) -> Option<String> {
+    let parts: Vec<&str> = b
+        .as_array()?
+        .iter()
+        .filter_map(|x| match x["type"].as_str()? {
+            "text" => x["text"].as_str().filter(|t| !t.trim().is_empty()),
+            "image" => Some("[imagen]"),
+            _ => None,
+        })
+        .collect();
+    (!parts.first()?.starts_with("<bash-input>")).then(|| parts.join("\n\n"))
+}
+
+/// `text` sin espacios en los extremos y con cada imagen (`![imagen](ruta)`, como la deja `conversation::Reader`) como
+/// `[imagen]`: así se reconoce un mensaje pendiente cuando Claude lo devuelve.
+fn plain(text: &str) -> String {
+    text.trim().split("\n\n").map(|p| if p.starts_with("![imagen](") { "[imagen]" } else { p }).collect::<Vec<_>>().join("\n\n")
+}
+
 /// La orden `/` de un mensaje; `None` si no empieza por `/`.
 pub fn slash(text: &str) -> Option<Slash> {
     let rest = text.trim().strip_prefix('/')?;
@@ -204,7 +225,7 @@ impl ChatState {
                 self.remember(&u);
                 for item in &u.appended {
                     if let crate::conversation::Item::User { text, .. } = item
-                        && let Some(i) = self.pending.iter().position(|p| p.trim() == text.trim())
+                        && let Some(i) = self.pending.iter().position(|p| plain(p) == plain(text))
                     {
                         self.pending.remove(i);
                     }
@@ -257,11 +278,12 @@ impl ChatState {
     fn send(&mut self, o: Outgoing) -> Effect {
         (self.busy, self.exited) = (true, None);
         // Una orden `/` no vuelve como mensaje del usuario: su burbuja no se quitaría hasta el final del turno.
-        if let Outgoing::Text(t) = &o
-            && !t.trim_start().starts_with('/')
-        {
-            self.pending.push(t.clone());
-        }
+        let shown = match &o {
+            Outgoing::Text(t) if !t.trim_start().starts_with('/') => Some(t.clone()),
+            Outgoing::Text(_) => None,
+            Outgoing::Blocks(b) => blocks_text(b),
+        };
+        self.pending.extend(shown);
         Effect::Send(o)
     }
 
@@ -551,6 +573,24 @@ mod tests {
         assert!(!card_keys_ready(t, t), "una tecla que ya se estaba escribiendo no contesta la tarjeta");
         assert!(!card_keys_ready(t, t + std::time::Duration::from_millis(300)));
         assert!(card_keys_ready(t, t + CARD_KEYS_DELAY));
+    }
+
+    /// Lo enviado sale en la lista al momento, sin esperar a que Claude arranque o lo devuelva: también con el proceso
+    /// cerrado y con adjuntos. Un `!-comando` no, porque ya sale en su fila.
+    #[test]
+    fn lo_enviado_se_pinta_sin_esperar_a_claude() {
+        let mut s = ChatState::new("s".into());
+        s.on_event(Event::Exited { stderr: String::new() });
+        s.submit("hola");
+        assert_eq!(s.pending, ["hola"], "con el proceso cerrado");
+        s.on_event(turn_end(false));
+        s.submit_blocks(crate::attach::blocks("mira", &[(vec![1, 2, 3], "image/png")], &[]));
+        assert_eq!(s.pending, ["mira\n\n[imagen]"], "con una imagen");
+        s.on_event(user_items(&["mira\n\n![imagen](/tmp/x.png)"]));
+        assert!(s.pending.is_empty(), "al volver de Claude, con la imagen en la caché");
+        s.on_event(turn_end(false));
+        s.submit_blocks(crate::bang::blocks("ls", "a", ""));
+        assert!(s.pending.is_empty(), "un !-comando sale en su fila");
     }
 
     #[test]

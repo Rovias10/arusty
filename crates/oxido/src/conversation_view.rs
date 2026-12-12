@@ -416,7 +416,7 @@ impl ConversationView {
                 ui.scroll_with_delta_animation(keys, egui::style::ScrollAnimation::none());
             }
             ui.spacing_mut().item_spacing.y = 0.0;
-            let range: Range<usize> = crate::sidebar::visible(offsets, viewport.min.y, viewport.max.y);
+            let range = rows_in_view(offsets, viewport.min.y, viewport.max.y);
             *first_visible = range.start;
             let (range, opened) = crate::sidebar::follow_selection(ui, sel_anchor, |y| crate::sidebar::row_at(offsets, y), range);
             ui.add_space(offsets[range.start]);
@@ -931,6 +931,18 @@ fn paint_run(ui: &mut egui::Ui, ctx: &Ctx, run: &mut RunRow) {
         run.open = !run.open;
     }
     ui.add_space(S2);
+}
+
+/// Filas que se pintan: las de `sidebar::visible` y, con el final de la lista a la vista, también las del final sin
+/// alto (un `Thinking` vacío, las ocultas). `visible` las deja fuera porque empiezan en el borde de abajo, y sin ellas
+/// no se pinta lo que va detrás: el mensaje recién enviado ni el fin del turno.
+fn rows_in_view(offsets: &[f32], top: f32, bottom: f32) -> Range<usize> {
+    let mut range = crate::sidebar::visible(offsets, top, bottom);
+    let n = offsets.len() - 1;
+    if offsets[n] <= bottom + 0.5 {
+        range.end = n;
+    }
+    range
 }
 
 /// Mensaje del usuario ya enviado que Claude aún no ha devuelto: burbuja como la de `User`, sin Markdown y con
@@ -1585,6 +1597,16 @@ mod tests {
         }
         assert_eq!(view.rows[1].h, 0.0);
         assert!(view.rows[2].h > 0.0, "con texto sí se pinta");
+    }
+
+    /// Con la lista al final, las filas sin alto del final se pintan aunque empiecen en el borde de abajo (también con el
+    /// error de redondeo de egui): detrás va el mensaje recién enviado. Antes no salía hasta que Claude lo devolvía.
+    #[test]
+    fn las_filas_sin_alto_del_final_se_pintan() {
+        let offsets = [0.0, 100.0, 200.0, 200.0];
+        assert_eq!(rows_in_view(&offsets, 0.0, 200.0), 0..3);
+        assert_eq!(rows_in_view(&offsets, 0.0, 199.9998), 0..3);
+        assert_eq!(rows_in_view(&offsets, 0.0, 150.0), 0..2, "sin el final a la vista, nada cambia");
     }
 
     /// Arrastrar una selección por debajo de la lista la desplaza hacia abajo, y la selección sigue viva aunque la

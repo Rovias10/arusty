@@ -1196,7 +1196,12 @@ impl ChatPane {
             // El sol y su rótulo no caben en un cuadro de escribir bajo: el relleno sube su contenido hasta `SUN_H`.
             let pad = if sun { (SUN_H - self.composer_h).max(0.0) } else { 0.0 };
             ui.add_space(pad);
+            let queued = self.state.queue.len();
             self.composer(ui, pane, (theme, pal, look), focused, max_input, info, &mut out);
+            // La cola se pinta antes que el cuadro de escribir: un mensaje que se acaba de encolar sale en el frame siguiente.
+            if self.state.queue.len() > queued {
+                ui.ctx().request_repaint();
+            }
             if sun {
                 let h = ui.min_rect().height() - pad;
                 if (h - self.composer_h).abs() > 0.5 {
