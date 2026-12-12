@@ -26,6 +26,9 @@ use app_envs::EnvChoice;
 // Recetas: sus métodos de `App` van en `app_recipes.rs`.
 #[path = "app_recipes.rs"]
 mod app_recipes;
+// Ahorro de tokens: «Carga inicial», tarjeta de sesión fría y «Compactar la sesión…» van en `app_savings.rs`.
+#[path = "app_savings.rs"]
+mod app_savings;
 use alacritty_terminal::grid::Scroll;
 use alacritty_terminal::index::{Column, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
@@ -315,6 +318,13 @@ pub struct App {
     stats: Option<crate::stats_view::StatsView>,
     /// Depuración: `OXIDO_ESTADISTICAS=<s>` cierra la ventana a los `s` segundos (para medir la RAM después).
     stats_close: Option<Instant>,
+    /// Ventana «Carga inicial» (`app_savings.rs`); `None` cerrada.
+    inventory: Option<crate::inventory_view::InventoryView>,
+    /// Chats que esperan a que la barra conozca su sesión para decidir la tarjeta de sesión fría
+    /// (`App::check_cold`): panel, sesión y si se fuerza (`OXIDO_FRIA`).
+    cold_pending: Vec<(PaneId, String, bool)>,
+    /// Lo que leen los hilos de la tarjeta de sesión fría; `App::poll_cold` lo pasa al chat.
+    cold: (std::sync::mpsc::Sender<app_savings::Cold>, std::sync::mpsc::Receiver<app_savings::Cold>),
     /// Enlace bajo el ratón con `Ctrl` pulsado: panel, fila y enlace. Se calcula al pintar.
     link_hover: Option<(PaneId, u16, links::Link)>,
     /// Última fila analizada y sus enlaces. Solo se vuelve a analizar si cambia su contenido.
@@ -557,6 +567,9 @@ pub fn run(mut config: Config, first_command: Vec<String>, db: PathBuf) -> Resul
         agent_map: None,
         stats: None,
         stats_close: None,
+        inventory: None,
+        cold_pending: vec![],
+        cold: std::sync::mpsc::channel(),
         link_hover: None,
         link_row: None,
         debug_link: false,
@@ -1090,6 +1103,11 @@ impl App {
                 Some(_) => {}
                 None => self.open_stats(),
             },
+            Action::Inventory => match self.inventory.take() {
+                Some(_) => {}
+                None => self.open_inventory(self.focused_cwd()),
+            },
+            Action::Compact => self.open_compact(),
             Action::PrevPrompt | Action::NextPrompt => {
                 if let Some(t) = self.focused_pane().and_then(Pane::term) {
                     crate::marks::jump(&mut t.term.lock(), a == Action::PrevPrompt);
@@ -1673,6 +1691,9 @@ impl App {
             if let Some(id) = self.open_chat(&s.cwd, Some(s.id.clone()), account, split, s.agent) {
                 let actions = self.panes.get_mut(&id).and_then(Pane::chat_mut).map(ChatPane::load).unwrap_or_default();
                 self.chat_actions(id, actions);
+                if s.agent == Agent::Claude {
+                    self.watch_cold(id, s.id.clone(), false);
+                }
             }
             return;
         }
@@ -1879,6 +1900,9 @@ impl App {
                 if let (Some(n), Some(chat)) = (notice, pane.chat_mut()) {
                     chat.notice = Some(n.into());
                 }
+            }
+            if let Some(s) = p.session.filter(|_| !codex) {
+                self.watch_cold(id, s, false);
             }
             return Some(id);
         }
@@ -2739,6 +2763,7 @@ impl App {
         {
             self.stats = None;
         }
+        self.inventory_ui(ui.ctx());
         self.search_bar(ui.ctx());
         self.proposal_bar(ui.ctx());
         self.proposal_area(ui.ctx());
@@ -2897,6 +2922,8 @@ impl App {
         }
         // «Bifurcar» solo sale con una sesión de Claude en el panel con foco.
         let fork = self.focused_claude_session().is_some();
+        // «Compactar la sesión…» solo sale con un chat de Claude en el panel con foco.
+        let compact = self.focused_claude_chat();
         let (envs, active, tab_env) = (self.envs().clone(), self.active, self.tabs.get(self.active).and_then(|t| t.env.clone()));
         // Las etiquetas de las reglas dicen su estado: la línea del primer error y si están en pausa.
         let edit_rules = match crate::rules::error_line(&self.rule_errors) {
@@ -2921,7 +2948,7 @@ impl App {
                 Action::ToggleRules => toggle_rules.to_string(),
                 _ => e.label.to_string(),
             };
-            let acts = actions::filter(q).into_iter().filter(|e| e.action != Action::Fork || fork).map(|e| (label(e), e.chords.first().map(actions::chord_text).unwrap_or_default(), PaletteChoice::Action(e.action)));
+            let acts = actions::filter(q).into_iter().filter(|e| e.action != Action::Fork || fork).filter(|e| e.action != Action::Compact || compact).map(|e| (label(e), e.chords.first().map(actions::chord_text).unwrap_or_default(), PaletteChoice::Action(e.action)));
             let mods = crate::modules::filter(&modules, q).into_iter().map(|(n, p)| (format!("Módulo: {n}"), String::new(), PaletteChoice::Module(p.clone())));
             acts.chain(mods).chain(Self::recipe_palette(&recipes, q)).chain(env_entries(q)).collect()
         };
@@ -3016,7 +3043,8 @@ impl App {
                 && let Body::Chat(chat) = &mut pane.body
             {
                 let (theme, pal) = (&self.config.theme, &self.palette);
-                let context = pane.session_id.as_deref().and_then(|s| self.sidebar.as_ref()?.session(s)?.cache.as_ref()).map(|c| c.context);
+                let cache = pane.session_id.as_deref().and_then(|s| self.sidebar.as_ref()?.session(s)?.cache.as_ref());
+                let (context, model) = (cache.map(|c| c.context), cache.map_or("", |c| c.model.as_str()));
                 let copied = self.quick_copied.is_some_and(|t| t.elapsed() < COPIED_FOR);
                 // El mensaje propuesto a este panel cuenta su medio segundo desde que se pinta por primera vez.
                 let count = self.proposals.count_for(Some(*id));
@@ -3024,7 +3052,7 @@ impl App {
                     p.shown_at.get_or_insert_with(Instant::now);
                     (&*p, count)
                 });
-                let info = crate::chat_view::ChatInfo { account: pane.account.as_deref(), context, copied, proposal };
+                let info = crate::chat_view::ChatInfo { account: pane.account.as_deref(), context, copied, proposal, model };
                 let look = crate::skins::look(self.chat_skin, theme, pal);
                 let actions = ui.scope_builder(egui::UiBuilder::new().id_salt(("chat", *id)).max_rect(outer), |ui| chat.ui(ui, *id, theme, &look, *id == focus, &info)).inner;
                 chat_actions.push((*id, actions));
@@ -4207,6 +4235,17 @@ impl ApplicationHandler<UserEvent> for App {
             self.open_stats();
             self.stats_close = v.parse::<u64>().ok().filter(|&s| s > 1).map(|s| Instant::now() + Duration::from_secs(s));
         }
+        // Depuración: `OXIDO_INVENTARIO=<carpeta>` abre «Carga inicial» sobre esa carpeta al arrancar (relativa al cwd).
+        if let Ok(dir) = std::env::var("OXIDO_INVENTARIO") {
+            self.open_inventory(cwd.join(dir));
+        }
+        // Depuración: `OXIDO_FRIA=<id de sesión>` abre esa sesión en chat dividiendo la primera pestaña, en el cwd
+        // actual, con la tarjeta de sesión fría aunque su caché no haya caducado (capturas).
+        if let Ok(session) = std::env::var("OXIDO_FRIA")
+            && let Some(id) = self.open_chat(&cwd, Some(session.clone()), None, true, Agent::Claude)
+        {
+            self.watch_cold(id, session, true);
+        }
         // Depuración: `OXIDO_VISOR_CAMBIOS=<id de sesión>` abre el visor en modo Cambios al arrancar.
         if let Ok(id) = std::env::var("OXIDO_VISOR_CAMBIOS") {
             self.open_changes(id);
@@ -4345,6 +4384,8 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Pane(e) => e,
             UserEvent::Sessions => {
                 self.sync_changes_session();
+                self.check_cold();
+                self.poll_cold();
                 return self.redraw();
             }
             UserEvent::Hook(e) => return self.on_hook(*e),

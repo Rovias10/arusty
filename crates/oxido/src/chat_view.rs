@@ -371,6 +371,8 @@ pub struct ChatInfo<'a> {
     pub copied: bool,
     /// Mensaje propuesto que se enseña sobre el cuadro de escribir (el más antiguo del panel) y cuántos hay.
     pub proposal: Option<(&'a crate::proposal::Proposal, usize)>,
+    /// Modelo de la última petición (`CacheInfo.model`): da el precio de los costes mientras `claude` no ha dicho el suyo.
+    pub model: &'a str,
 }
 
 /// Icono de «Copiar rápido» dibujado con formas (la 📋 de la fuente de emojis parece una etiqueta): una tablilla con su
@@ -743,6 +745,11 @@ impl ChatPane {
         self.cold = Some((context, last_reply, files));
     }
 
+    /// Modelo con el que se calculan los costes: el del proceso o, sin él (antes de arrancar), el de la última petición.
+    fn cost_model(&self, info: &ChatInfo) -> String {
+        if self.state.model.is_empty() { info.model.to_string() } else { self.state.model.clone() }
+    }
+
     /// Abre el formulario de «Compactar…» con las instrucciones por defecto (`chat_state::COMPACT_DEFAULT`).
     pub fn open_compact(&mut self) {
         self.compact_form.get_or_insert_with(|| chat_state::COMPACT_DEFAULT.to_string());
@@ -783,7 +790,7 @@ impl ChatPane {
             Skin::Pixel => rgb(crate::skins::chrome(Skin::Pixel, theme, pal).wait),
             _ => pal.wait,
         };
-        let model = self.state.model.clone();
+        let model = self.cost_model(info);
         if let Some((ctx, last_reply, files)) = self.cold.clone() {
             #[derive(PartialEq)]
             enum Pick { Compact, Relay, Resume }
@@ -2089,7 +2096,7 @@ impl ChatPane {
             if !self.acp() {
                 if let Some(c) = info.context {
                     sep(ui);
-                    let (text, high) = context_label(&self.state.model, c);
+                    let (text, high) = context_label(&self.cost_model(info), c);
                     ui.label(RichText::new(text).size(SMALL).color(if high { pal.wait } else { pal.weak }));
                 }
                 sep(ui);
@@ -2222,7 +2229,7 @@ impl ChatPane {
         if claude {
             let meter = info.context.map_or("--".to_string(), |c| ctx_meter(context_pct(c), 5));
             // Desde `CONTEXT_WARN`, la barra pasa a ámbar y lleva el coste por petición.
-            let (meter, color) = match info.context.map(|c| context_label(&self.state.model, c)) {
+            let (meter, color) = match info.context.map(|c| context_label(&self.cost_model(info), c)) {
                 Some((label, true)) => (format!("{meter}{}", label.split_once(" · ").map_or(String::new(), |(_, cost)| format!(" · {cost}"))), rgb(look.accent)),
                 _ => (meter, dim),
             };
@@ -2374,7 +2381,7 @@ impl ChatPane {
         if !self.acp() {
             if let Some(c) = info.context {
                 // Desde `CONTEXT_WARN`, borde de aviso y coste por petición.
-                let (text, high) = context_label(&self.state.model, c);
+                let (text, high) = context_label(&self.cost_model(info), c);
                 let border = if high { pal.wait } else { pix::TOOL_BORDER };
                 pixel_pill(ui, &text.to_uppercase(), border, pal.weak, pix::TOOL_BG);
             }
@@ -2988,6 +2995,15 @@ mod tests {
         assert_eq!(context_label("claude-opus-5-5", 310_000), ("ctx 310k · ≈0,06 $/petición".to_string(), true));
         assert_eq!(context_label("desconocido", 310_000), ("ctx 310k".to_string(), true));
         assert!(cold_text("claude-opus-5-5", 269_000).contains("Reanudar reescribe 269k tokens: ≈2,15 $"));
+    }
+
+    #[test]
+    fn sin_proceso_los_costes_usan_el_modelo_de_la_ultima_peticion() {
+        let (mut pane, _tx) = pane_with_history(vec![]);
+        let info = ChatInfo { model: "claude-opus-5-5", ..Default::default() };
+        assert_eq!(pane.cost_model(&info), "claude-opus-5-5");
+        pane.state.model = "claude-sonnet-5".into();
+        assert_eq!(pane.cost_model(&info), "claude-sonnet-5", "el del proceso manda");
     }
 
     #[test]

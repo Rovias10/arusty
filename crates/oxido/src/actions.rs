@@ -45,6 +45,8 @@ pub enum Action {
     EditGuard,
     EditRules,
     ToggleRules,
+    Inventory,
+    Compact,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -133,6 +135,10 @@ pub const ACTIONS: &[Entry] = &[
     // o «Reanudar reglas».
     e(Action::EditRules, "Editar reglas", &[]),
     e(Action::ToggleRules, "Pausar o reanudar reglas", &[]),
+    // Sin atajo: se abre poco. Lo que Claude Code carga en cada petición, con sus tokens estimados.
+    e(Action::Inventory, "Carga inicial de Claude", &[]),
+    // Sin atajo, y solo con un chat de Claude con foco: abre el formulario de «Compactar…», que necesita otro clic.
+    e(Action::Compact, "Compactar la sesión…", &[]),
 ];
 
 /// La acción de una tecla con sus modificadores. `Alt` la descarta; `Ctrl` y `Shift` tienen que coincidir.
@@ -264,7 +270,7 @@ mod tests {
         let mut seen = std::collections::HashSet::new();
         for e in ACTIONS {
             assert!(!e.label.is_empty(), "{:?}", e.action);
-            assert!(!e.chords.is_empty() || matches!(e.action, Action::NewCodexChat | Action::Stats | Action::Fork | Action::FollowAgent | Action::NewTask | Action::EditGuard | Action::EditRules | Action::ToggleRules), "{:?} sin atajo", e.action);
+            assert!(!e.chords.is_empty() || matches!(e.action, Action::NewCodexChat | Action::Stats | Action::Fork | Action::FollowAgent | Action::NewTask | Action::EditGuard | Action::EditRules | Action::ToggleRules | Action::Inventory | Action::Compact), "{:?} sin atajo", e.action);
             for c in e.chords {
                 assert!(seen.insert(chord_text(c)), "atajo repetido: {}", chord_text(c));
             }
@@ -282,7 +288,7 @@ mod tests {
             NewTab, ClosePane, SplitVertical, SplitHorizontal, FocusLeft, FocusRight, FocusUp, FocusDown, NextTab, PrevTab,
             Copy, Paste, ToggleSidebar, Changes, Conversation, AgentMap, SearchSessions, FontBigger, FontSmaller, FontReset, NextWaiting,
             Palette, SearchHistory, Maximize, NewChat, NewCodexChat, ToggleChat, Fork, QuickCopy, PrevPrompt, NextPrompt, CopyOutput, Stats,
-            QuickSelect, FollowAgent, NewTask, EditGuard, EditRules, ToggleRules,
+            QuickSelect, FollowAgent, NewTask, EditGuard, EditRules, ToggleRules, Inventory, Compact,
         ];
         assert_eq!(ACTIONS.iter().map(|e| e.action).collect::<Vec<_>>(), todas);
     }

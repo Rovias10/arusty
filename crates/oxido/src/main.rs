@@ -21,9 +21,7 @@ mod grid;
 mod guard;
 mod highlight;
 mod input;
-#[allow(dead_code)] // Sin conectar: la ventana la abre `Action::Inventory`.
 mod inventory;
-#[allow(dead_code)]
 mod inventory_view;
 mod layout;
 mod links;
@@ -46,7 +44,6 @@ mod render;
 mod resources;
 mod restore;
 mod review;
-#[allow(dead_code)] // La usan las funciones de ahorro de tokens, que aún no están conectadas.
 mod savings;
 mod search;
 mod sessions;
