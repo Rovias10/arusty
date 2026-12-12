@@ -4,7 +4,8 @@
 //!
 //! Sin fichero, con el fichero roto o sin reglas que valgan en este entorno, no escribe nada. Con reglas, falla cerrado:
 //! si no puede leer la orden (entrada de más de `MAX_INPUT`, JSON roto, `Bash` sin `command`) o una expresión falla al
-//! comparar, pregunta con el motivo `UNCHECKED`.
+//! comparar, pregunta con el motivo `UNCHECKED`. También pregunta si comprobar la orden pasa de `MAX_FORMS` formas, de
+//! `MAX_BYTES` o de `TIME_LIMIT`, y si la orden lleva una expansión de llaves sin comillas (`{a,b}`).
 //!
 //! Cada regla se compara con varias formas de la orden (`candidates`): los trozos entre operadores, esos trozos sin
 //! comillas, lo que va dentro de `sh -c`, `eval`, `$( … )` y comillas invertidas, y la orden entera sin comillas.
@@ -21,6 +22,11 @@ pub const UNCHECKED: &str = "Guardia: no se pudo comprobar la orden";
 
 /// Tamaño máximo de la entrada del hook (bytes). Una entrada más larga no se comprueba y se pregunta.
 const MAX_INPUT: u64 = 1 << 20;
+
+/// Límites del trabajo de comprobar una orden: formas, bytes de todas las formas y tiempo. Al pasarlos, se pregunta.
+const MAX_FORMS: usize = 2000;
+const MAX_BYTES: usize = 4 * MAX_INPUT as usize;
+const TIME_LIMIT: std::time::Duration = std::time::Duration::from_millis(20);
 
 /// Niveles de `sh -c`, `eval`, `$( … )` y comillas invertidas que se abren.
 const DEPTH: usize = 3;
@@ -172,12 +178,16 @@ fn words(s: &str) -> Vec<String> {
 }
 
 /// Órdenes que un trozo ejecuta por dentro: lo de `$( … )` y entre comillas invertidas, el guion de `sh -c`,
-/// `bash -c`, `zsh -c` y `fish -c` (también `-lc`, `-ec`…) y lo que sigue a `eval`.
-fn inners(piece: &str) -> Vec<String> {
+/// `bash -c`, `zsh -c` y `fish -c` (también `-lc`, `-ec`…) y lo que sigue a `eval`. `None` si pasan de `MAX_FORMS`
+/// órdenes o de `MAX_BYTES`: cada `$(` copia hasta el final del trozo y `$($($(…` crecería con el cuadrado.
+fn inners(piece: &str) -> Option<Vec<String>> {
     let mut out = Vec::new();
     let b = piece.as_bytes();
-    let mut from = 0;
+    let (mut from, mut bytes) = (0, 0);
     while let Some(k) = piece[from..].find("$(") {
+        if out.len() > MAX_FORMS || bytes > MAX_BYTES {
+            return None;
+        }
         let start = from + k + 2;
         let (mut depth, mut j) = (1, start);
         while j < b.len() {
@@ -189,14 +199,20 @@ fn inners(piece: &str) -> Vec<String> {
             }
             j += 1;
         }
+        bytes += j - start;
         out.push(piece[start..j].to_string());
         from = start;
     }
     out.extend(piece.split('`').skip(1).step_by(2).map(String::from));
     let w = words(piece);
+    let mut eval = false;
     for (k, word) in w.iter().enumerate() {
         match word.rsplit('/').next().unwrap_or(word) {
-            "eval" => out.push(w[k + 1..].join(" ")),
+            // Un solo `eval` por trozo: los siguientes los abre el nivel de abajo.
+            "eval" if !eval => {
+                eval = true;
+                out.push(w[k + 1..].join(" "));
+            }
             "sh" | "bash" | "zsh" | "fish" => {
                 let flag = w[k + 1..].iter().position(|a| a.starts_with('-') && !a.starts_with("--") && a.contains('c'));
                 out.extend(flag.and_then(|f| w.get(k + 2 + f)).cloned());
@@ -204,30 +220,114 @@ fn inners(piece: &str) -> Vec<String> {
             _ => {}
         }
     }
+    (out.len() <= MAX_FORMS && out.iter().map(String::len).sum::<usize>() <= MAX_BYTES).then_some(out)
+}
+
+/// `cmd` sin las continuaciones de línea (`\` seguida de salto de línea) fuera de comillas y entre comillas dobles,
+/// como hace la shell antes de partir la orden.
+fn join_lines(cmd: &str) -> String {
+    let mut out = String::with_capacity(cmd.len());
+    let (mut chars, mut quote) = (cmd.chars(), None::<char>);
+    while let Some(c) = chars.next() {
+        match (quote, c) {
+            (None | Some('"'), '\\') => match chars.next() {
+                Some('\n') => {}
+                Some(n) => {
+                    out.push(c);
+                    out.push(n);
+                }
+                None => out.push(c),
+            },
+            (None, '\'' | '"') => {
+                quote = Some(c);
+                out.push(c);
+            }
+            (Some(q), c) if c == q => {
+                quote = None;
+                out.push(c);
+            }
+            _ => out.push(c),
+        }
+    }
     out
+}
+
+/// `cmd` lleva una expansión de llaves sin comillas con coma (`{a,b}`): la shell la convierte en palabras que las
+/// reglas no ven. Cuenta también `{a,'b c'}` y `{a,{b}}`. No cuentan `${x,,}` ni un grupo `{ a; b; }` (un espacio o un
+/// operador sin comillas cierran la palabra).
+fn braces(cmd: &str) -> bool {
+    // Una entrada por `{` abierta en la palabra: `PARAM` para `${`, `COMMA` si ya lleva una coma sin comillas.
+    const OPEN: u8 = 0;
+    const COMMA: u8 = 1;
+    const PARAM: u8 = 2;
+    let b = cmd.as_bytes();
+    let (mut i, mut quote, mut open) = (0, None::<u8>, Vec::new());
+    while i < b.len() {
+        let c = b[i];
+        match (quote, c) {
+            (None | Some(b'"'), b'\\') => i += 1,
+            (None, b'\'' | b'"') => quote = Some(c),
+            (Some(q), _) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, b'{') => open.push(if i > 0 && b[i - 1] == b'$' { PARAM } else { OPEN }),
+            (None, b',') => {
+                if let Some(top) = open.last_mut().filter(|t| **t == OPEN) {
+                    *top = COMMA;
+                }
+            }
+            (None, b'}') if open.pop() == Some(COMMA) => return true,
+            (None, _) if c.is_ascii_whitespace() || b";|&<>()".contains(&c) => open.clear(),
+            _ => {}
+        }
+        i += 1;
+    }
+    false
 }
 
 /// Todas las formas de `cmd` con las que se compara cada regla: la orden entera sin comillas y, de cada trozo
 /// (`split`), el trozo, el trozo sin comillas y, hasta `DEPTH` niveles, las formas de lo que ejecuta por dentro.
-pub fn candidates(cmd: &str) -> Vec<String> {
-    fn collect(cmd: &str, depth: usize, out: &mut Vec<String>) {
-        out.push(unquote(cmd));
-        for piece in split(cmd) {
-            out.push(piece.to_string());
-            out.push(unquote(piece));
+/// Antes quita las continuaciones de línea (`join_lines`). `None` si hay que preguntar sin comparar: una expansión de
+/// llaves (`braces`) o pasar de `MAX_FORMS`, de `MAX_BYTES` o de `deadline`.
+pub fn candidates(cmd: &str, deadline: std::time::Instant) -> Option<Vec<String>> {
+    struct Work {
+        out: Vec<String>,
+        bytes: usize,
+        deadline: std::time::Instant,
+    }
+    impl Work {
+        fn push(&mut self, form: String) -> Option<()> {
+            self.bytes += form.len();
+            self.out.push(form);
+            (self.out.len() <= MAX_FORMS && self.bytes <= MAX_BYTES && std::time::Instant::now() < self.deadline).then_some(())
+        }
+    }
+    fn collect(cmd: &str, depth: usize, w: &mut Work) -> Option<()> {
+        let cmd = join_lines(cmd);
+        if braces(&cmd) {
+            return None;
+        }
+        w.push(unquote(&cmd))?;
+        for piece in split(&cmd) {
+            let plain = unquote(piece);
+            if plain != piece {
+                w.push(plain)?;
+            }
+            w.push(piece.to_string())?;
             if depth < DEPTH {
-                for inner in inners(piece) {
-                    collect(&inner, depth + 1, out);
+                for inner in inners(piece)? {
+                    collect(&inner, depth + 1, w)?;
                 }
             }
         }
+        Some(())
     }
-    let mut out = Vec::new();
-    collect(cmd, 0, &mut out);
+    let mut w = Work { out: Vec::new(), bytes: 0, deadline };
+    collect(cmd, 0, &mut w)?;
+    let mut out = w.out;
     out.retain(|c| !c.trim().is_empty());
     out.sort_unstable();
     out.dedup();
-    out
+    Some(out)
 }
 
 #[derive(Deserialize)]
@@ -266,10 +366,18 @@ pub fn rules(text: &str, env: Option<&str>) -> Option<Vec<Rule>> {
 /// Motivo de la primera regla que casa con alguna forma de `command` (`candidates`): «Guardia: <nombre>». Si ninguna
 /// casa pero alguna expresión falló al comparar, `UNCHECKED`. `None` si nada casa.
 pub fn check(rules: &[Rule], command: &str) -> Option<String> {
-    let forms = candidates(command);
+    check_until(rules, command, std::time::Instant::now() + TIME_LIMIT)
+}
+
+/// `check` con un límite de tiempo: pasado `deadline`, `UNCHECKED`.
+fn check_until(rules: &[Rule], command: &str, deadline: std::time::Instant) -> Option<String> {
+    let Some(forms) = candidates(command, deadline) else { return Some(UNCHECKED.to_string()) };
     let mut failed = false;
     for r in rules {
         for f in &forms {
+            if std::time::Instant::now() >= deadline {
+                return Some(UNCHECKED.to_string());
+            }
             match r.re.is_match(f) {
                 Ok(true) => return Some(format!("Guardia: {}", r.name)),
                 Ok(false) => {}
@@ -451,6 +559,52 @@ orden = '^terraform (apply|destroy)'
         let re = fancy_regex::RegexBuilder::new(r"(?=a)(a+)+\1b").backtrack_limit(10).build().unwrap();
         let failing = [Rule { name: "lenta".into(), re }];
         assert_eq!(check(&failing, &"a".repeat(30)).as_deref(), Some(UNCHECKED));
+    }
+
+    #[test]
+    fn limite_de_trabajo() {
+        let r = "[[regla]]\nnombre = \"tf\"\norden = '^terraform apply'\n";
+        let list = rules(r, None).unwrap();
+        let far = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        // Más de `MAX_FORMS` formas.
+        assert!(candidates(&"true;".repeat(MAX_FORMS + 1), far).is_none());
+        assert_eq!(ask(r, &"true;".repeat(MAX_FORMS + 1), None).as_deref(), Some(UNCHECKED));
+        assert!(candidates(&"true;".repeat(100), far).is_some());
+        // Más de `MAX_BYTES`: cada nivel de `bash -c` copia el guion entero.
+        let big = format!("bash -c \"bash -c 'echo {}'\"", "x".repeat(MAX_INPUT as usize));
+        assert!(candidates(&big, far).is_none());
+        // Pasado el tiempo.
+        assert_eq!(check_until(&list, "ls", std::time::Instant::now()).as_deref(), Some(UNCHECKED));
+        // Un solo `eval` por trozo.
+        assert_eq!(inners("eval eval eval terraform apply").unwrap(), ["eval eval terraform apply"]);
+        assert_eq!(ask(r, "eval eval terraform apply", None).as_deref(), Some("Guardia: tf"));
+        // `$($($(…`: cada `$(` copia hasta el final; se corta antes de crecer con el cuadrado.
+        let nested = "echo $(".repeat(MAX_INPUT as usize / 7);
+        let start = std::time::Instant::now();
+        assert!(inners(&nested).is_none());
+        assert_eq!(ask(r, &nested, None).as_deref(), Some(UNCHECKED));
+        assert!(start.elapsed() < std::time::Duration::from_secs(1), "{:?}", start.elapsed());
+    }
+
+    #[test]
+    fn continuacion_de_linea() {
+        let r = "[[regla]]\nnombre = \"tf\"\norden = '^terraform apply'\n";
+        assert_eq!(join_lines("terra\\\nform \\\napply"), "terraform apply");
+        assert_eq!(join_lines("echo \"a\\\nb\" 'c\\\nd'"), "echo \"ab\" 'c\\\nd'", "entre comillas simples se queda");
+        assert_eq!(ask(r, "terra\\\nform apply", None).as_deref(), Some("Guardia: tf"));
+        assert_eq!(ask(r, "ls && terraform \\\napply -auto-approve", None).as_deref(), Some("Guardia: tf"));
+        assert_eq!(ask(r, "sh -c \"terraform \\\napply\"", None).as_deref(), Some("Guardia: tf"));
+    }
+
+    #[test]
+    fn expansion_de_llaves_pregunta() {
+        let r = "[[regla]]\nnombre = \"tf\"\norden = '^terraform apply'\n";
+        for cmd in ["terraform {apply,plan}", "echo {a,b}", "ls; sh -c 'terra{form,} apply'", "terraform {apply,'x y'}", "terraform {apply,{y}}", "echo \"$(terraform {apply,x})\""] {
+            assert_eq!(ask(r, cmd, None).as_deref(), Some(UNCHECKED), "{cmd}");
+        }
+        for cmd in ["echo '{a,b}'", "echo \"{a,b}\"", "echo ${x,,}", "{ ls; pwd; }", "awk '{print $1,$2}' f", "find . -exec rm {} \\;", "echo \\{a,b\\}"] {
+            assert_eq!(ask(r, cmd, None), None, "{cmd}");
+        }
     }
 
     #[test]
