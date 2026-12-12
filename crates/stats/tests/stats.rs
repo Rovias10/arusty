@@ -302,7 +302,8 @@ fn texto_del_coste() {
 #[test]
 fn pricing_sin_fichero_o_roto() {
     let dir = temp_dir("pricing");
-    assert!(Pricing::load(&dir.join("no-existe.toml")).unwrap().is_none());
+    let defaults = Pricing::load(&dir.join("no-existe.toml")).unwrap().unwrap();
+    assert_eq!(defaults.find("claude-opus-5-5").unwrap().write_1h(), 8.0, "sin fichero, los precios por defecto");
 
     let roto = |text: &str| {
         let path = dir.join("roto.toml");
@@ -313,6 +314,26 @@ fn pricing_sin_fichero_o_roto() {
     assert!(roto(precio).contains("cache_escrita"), "falta una clave");
     assert!(roto(&format!("{precio}cache_escrita = 1\nsalda = 2\n")).contains("salda"));
     assert!(roto(&format!("{precio}cache_escrita = -1\n")).contains("no válido"));
+    assert!(roto(&format!("{precio}cache_escrita = 1\ncache_escrita_1h = -1\n")).contains("no válido"));
+    // Sin `cache_escrita_1h`, la de 1 h vale `cache_escrita`: un fichero antiguo da el mismo coste.
+    let p = Pricing::parse(&format!("{precio}cache_escrita = 3\n")).unwrap();
+    assert_eq!(p.find("m").unwrap().write_1h(), 3.0);
+    let p = Pricing::parse(&format!("{precio}cache_escrita = 3\ncache_escrita_1h = 5\n")).unwrap();
+    assert_eq!(p.find("m").unwrap().write_1h(), 5.0);
+}
+
+#[test]
+fn los_precios_por_defecto_son_los_del_ejemplo() {
+    let text = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("pricing.example.toml")).unwrap();
+    let example = Pricing::parse(&text).unwrap();
+    let defaults = Pricing::defaults();
+    assert_eq!(defaults.precio.len(), example.precio.len());
+    for e in &example.precio {
+        let d = defaults.find(&e.modelo).unwrap_or_else(|| panic!("{} sin precio por defecto", e.modelo));
+        assert_eq!((d.entrada, d.salida, d.cache_leida), (e.entrada, e.salida, e.cache_leida), "{}", e.modelo);
+        // El ejemplo pone en `cache_escrita` la escritura de 1 h.
+        assert_eq!(d.write_1h(), e.cache_escrita, "{}", e.modelo);
+    }
 }
 
 #[test]

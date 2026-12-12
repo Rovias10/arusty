@@ -33,7 +33,10 @@ fn stats_json_imprime_el_informe_y_sale() {
     let heat: u64 = json["heatmap"].as_array().unwrap().iter().flat_map(|d| d.as_array().unwrap()).map(|v| v.as_u64().unwrap()).sum();
     assert_eq!(heat, 100, "el mapa de calor suma todos los tokens");
     assert_eq!(json["by_model"][0]["key"], "claude-opus-5-5");
-    assert!(json["cost"].is_null() && json["pricing_error"].is_null(), "sin pricing.toml no hay coste ni error");
+    // Sin pricing.toml, los precios por defecto: 10 × 4 + 20 × 0,2 + 30 × 8 (1 h) + 40 × 20 $ por millón.
+    let usd = json["cost"]["usd"].as_f64().expect("sin pricing.toml hay coste");
+    assert!((usd - 1084e-6).abs() < 1e-12, "{usd}");
+    assert!(json["pricing_error"].is_null());
     assert!(!dir.join("data/oxido").exists(), "el hijo no toca los datos de Óxido");
 
     let other = run(&["7d", "--project", "otro"]);

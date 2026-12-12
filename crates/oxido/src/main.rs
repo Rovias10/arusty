@@ -36,6 +36,8 @@ mod render;
 mod resources;
 mod restore;
 mod review;
+#[allow(dead_code)] // La usan las funciones de ahorro de tokens, que aún no están conectadas.
+mod savings;
 mod search;
 mod sessions;
 mod sidebar;
