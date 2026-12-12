@@ -1,6 +1,7 @@
 //! Subagentes de una sesión de Claude Code o de Codex, para el mapa de agentes.
 //! Solo lee `~/.claude` y `~/.codex`. `watch` los relee en un hilo aparte mientras el mapa está abierto.
 
+use crate::savings;
 use crate::sessions::Roots;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -54,6 +55,21 @@ pub struct Run {
     pub tokens: Tokens,
     pub tools: usize,
     pub status: Status,
+    /// Coste estimado a precio de lista (`savings::turn_cost`); `None` si alguna petición es de un modelo sin precio.
+    pub usd: Option<f64>,
+    /// Peticiones que reescribieron más de la mitad del contexto tras una pausa de más de `COLD_PAUSE`:
+    /// el agente se reanudó con la caché caducada.
+    pub cold: usize,
+}
+
+/// TTL de la caché de los subagentes: una pausa más larga la deja caducada.
+pub const COLD_PAUSE: i64 = 5 * 60 * 1000;
+
+/// Coste total de la sesión y la parte de los subagentes (0 a 1). `None` si no hay precio de algún carril.
+pub fn cost_split(runs: &[Run]) -> Option<(f64, f64)> {
+    let total: f64 = runs.iter().map(|r| r.usd).sum::<Option<f64>>()?;
+    let subs: f64 = runs.iter().skip(1).filter_map(|r| r.usd).sum();
+    Some((total, if total > 0.0 { subs / total } else { 0.0 }))
 }
 
 pub fn status(finished: bool, modified: SystemTime, now: SystemTime) -> Status {
@@ -125,10 +141,16 @@ struct Parsed {
     start: Option<i64>,
     end: Option<i64>,
     model: String,
-    /// `message.id:requestId` → tokens. Una respuesta sale en varias líneas: gana la de mayor `output`.
-    usage: HashMap<String, Tokens>,
+    /// `message.id:requestId` → tokens y coste. Una respuesta sale en varias líneas: gana la de mayor `output`.
+    usage: HashMap<String, (Tokens, f64)>,
     /// Respuestas sin clave de deduplicación.
     loose: Tokens,
+    loose_usd: f64,
+    /// Alguna petición sin precio: el coste del carril es `None`.
+    unpriced: bool,
+    /// `timestamp` de la última respuesta, para medir la pausa antes de la siguiente.
+    last_request: Option<i64>,
+    cold: usize,
     tool_ids: HashSet<String>,
     tool_count: usize,
     task: Option<String>,
@@ -142,20 +164,29 @@ impl Parsed {
         self.end = Some(self.end.map_or(ts, |e| e.max(ts)));
     }
 
-    fn add(&mut self, key: Option<String>, t: Tokens) {
+    fn add(&mut self, key: Option<String>, t: Tokens, usd: Option<f64>) {
+        self.unpriced |= usd.is_none();
+        let usd = usd.unwrap_or(0.0);
         match key {
             Some(k) => {
                 let slot = self.usage.entry(k).or_default();
-                if t.output >= slot.output {
-                    *slot = t;
+                if t.output >= slot.0.output {
+                    *slot = (t, usd);
                 }
             }
-            None => self.loose = sum(&self.loose, &t),
+            None => {
+                self.loose = sum(&self.loose, &t);
+                self.loose_usd += usd;
+            }
         }
     }
 
     fn tokens(&self) -> Tokens {
-        self.usage.values().fold(self.loose.clone(), |acc, t| sum(&acc, t))
+        self.usage.values().fold(self.loose.clone(), |acc, (t, _)| sum(&acc, t))
+    }
+
+    fn usd(&self) -> Option<f64> {
+        (!self.unpriced).then(|| self.loose_usd + self.usage.values().map(|(_, c)| c).sum::<f64>())
     }
 }
 
@@ -308,6 +339,8 @@ fn run_of(id: &str, p: &Parsed, now: SystemTime, finished: bool) -> Run {
         tokens: p.tokens(),
         tools: p.tool_count,
         status: status(finished, modified, now),
+        usd: p.usd(),
+        cold: p.cold,
     }
 }
 
@@ -438,7 +471,8 @@ fn first_text(content: &Value) -> Option<String> {
 
 fn read_claude(path: &Path, p: &mut Parsed) {
     p.offset = read_lines(path, p.offset, |line| {
-        if let Some(ts) = line_ts(line) {
+        let ts = line_ts(line);
+        if let Some(ts) = ts {
             p.stamp(ts);
         }
         // Solo se parsean las respuestas y, hasta encontrar el encargo, las líneas del usuario.
@@ -477,7 +511,22 @@ fn read_claude(path: &Path, p: &mut Parsed) {
         if let Some(m) = msg["model"].as_str() {
             p.model = m.to_string();
         }
-        p.add(msg["id"].as_str().zip(v["requestId"].as_str()).map(|(m, r)| format!("{m}:{r}")), t);
+        let key = msg["id"].as_str().zip(v["requestId"].as_str()).map(|(m, r)| format!("{m}:{r}"));
+        // Una respuesta nueva que reescribe más de la mitad del contexto tras una pausa larga: caché caducada.
+        if key.as_ref().is_none_or(|k| !p.usage.contains_key(k)) {
+            let pause = ts.zip(p.last_request).map_or(0, |(now, before)| now - before);
+            if pause > COLD_PAUSE && t.cache_write * 2 > t.input + t.cache_read + t.cache_write {
+                p.cold += 1;
+            }
+        }
+        if ts.is_some() {
+            p.last_request = ts;
+        }
+        let w1h = u["cache_creation"]["ephemeral_1h_input_tokens"].as_u64().unwrap_or(0);
+        let w5m = u["cache_creation"]["ephemeral_5m_input_tokens"].as_u64().unwrap_or(t.cache_write.saturating_sub(w1h));
+        let usage = savings::Usage { input: t.input, output: t.output, cache_read: t.cache_read, cache_write_5m: w5m, cache_write_1h: w1h };
+        let usd = savings::turn_cost(&p.model, &usage);
+        p.add(key, t, usd);
         true
     });
 }
@@ -488,7 +537,9 @@ fn read_codex(path: &Path, p: &mut Parsed) {
     if let Ok(data) = stats::parse_codex_file(path) {
         for r in stats::dedup(data.records) {
             p.model.clone_from(&r.model);
-            p.add(None, Tokens { input: r.input, cache_read: r.cache_read, cache_write: r.cache_write, output: r.output });
+            let usage = savings::Usage { input: r.input, output: r.output, cache_read: r.cache_read, cache_write_5m: r.cache_write, cache_write_1h: 0 };
+            let usd = savings::turn_cost(&r.model, &usage);
+            p.add(None, Tokens { input: r.input, cache_read: r.cache_read, cache_write: r.cache_write, output: r.output }, usd);
         }
     }
     read_lines(path, 0, |line| {
@@ -676,6 +727,51 @@ mod tests {
         assert_eq!((runs[2].parent, runs[2].depth, runs[2].status), (Some(1), 2, Status::Idle));
     }
 
+    /// Una respuesta con los tokens dados (`w1h` de los `write` son de 1 h).
+    fn usage_line(ts: &str, msg: &str, model: &str, read: u64, write: u64, w1h: u64) -> String {
+        format!(
+            r#"{{"type":"assistant","timestamp":"{ts}","requestId":"r{msg}","message":{{"id":"{msg}","model":"{model}","content":[],"usage":{{"input_tokens":0,"cache_read_input_tokens":{read},"cache_creation_input_tokens":{write},"cache_creation":{{"ephemeral_5m_input_tokens":{},"ephemeral_1h_input_tokens":{w1h}}},"output_tokens":1}}}}}}"#,
+            write - w1h
+        )
+    }
+
+    #[test]
+    fn coste_y_reanudado_en_frio() {
+        let d = tmp("coste");
+        let dir = d.join("claude/-x");
+        // Principal: 1 M escritos a 1 h en Opus (8 $) y 1 M leídos (0,20 $).
+        write(&dir.join("s1.jsonl"), &[
+            usage_line("2026-12-03T10:00:00Z", "m1", "claude-opus-5-5", 0, 1_000_000, 1_000_000),
+            usage_line("2026-12-03T10:00:10Z", "m2", "claude-opus-5-5", 1_000_000, 0, 0),
+        ]);
+        let sub = dir.join("s1/subagents");
+        // Subagente en Sonnet: arranca (escribe todo, sin pausa previa), lee a los 2 min y, tras 15 min, reescribe todo.
+        write(&sub.join("agent-a.jsonl"), &[
+            usage_line("2026-12-03T10:01:00Z", "a1", "claude-sonnet-5-5", 0, 1_000_000, 0),
+            usage_line("2026-12-03T10:03:00Z", "a2", "claude-sonnet-5-5", 1_000_000, 0, 0),
+            usage_line("2026-12-03T10:18:00Z", "a3", "claude-sonnet-5-5", 0, 1_000_000, 0),
+        ]);
+        fs::write(sub.join("agent-a.meta.json"), r#"{"agentType":"general-purpose","finished":true}"#).unwrap();
+        let runs = Loader::default().load(&roots(&d), "s1", SystemTime::now());
+        // Cada respuesta lleva 1 token de salida: 20 $/M en Opus y 10 $/M en Sonnet.
+        let close = |a: Option<f64>, b: f64| a.is_some_and(|a| (a - b).abs() < 1e-9);
+        assert!(close(runs[0].usd, 8.2 + 2.0 * 20e-6), "{:?}", runs[0].usd);
+        assert_eq!(runs[0].cold, 0);
+        assert!(close(runs[1].usd, 2.5 + 0.1 + 2.5 + 3.0 * 10e-6), "{:?}", runs[1].usd);
+        assert_eq!(runs[1].cold, 1, "solo la reescritura tras 15 min; el arranque no cuenta");
+        let (total, share) = cost_split(&runs).unwrap();
+        assert!((total - 13.30007).abs() < 1e-9 && (share - 5.10003 / 13.30007).abs() < 1e-9, "{total} {share}");
+    }
+
+    #[test]
+    fn sin_precio_no_hay_coste() {
+        let d = tmp("sin-precio");
+        write(&d.join("claude/-x/s1.jsonl"), &[usage_line("2026-12-03T10:00:00Z", "m1", "modelo-raro", 0, 10, 0)]);
+        let runs = Loader::default().load(&roots(&d), "s1", SystemTime::now());
+        assert_eq!(runs[0].usd, None);
+        assert_eq!(cost_split(&runs), None);
+    }
+
     #[test]
     fn sesion_desconocida() {
         let d = tmp("vacia");
@@ -696,6 +792,8 @@ mod tests {
             tokens: Tokens::default(),
             tools: 0,
             status: Status::Done,
+            usd: None,
+            cold: 0,
         }
     }
 

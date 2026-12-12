@@ -27,6 +27,10 @@ struct Summary {
     /// Tipos de agente con su número, en orden de aparición.
     kinds: Vec<(String, usize)>,
     working: bool,
+    /// Coste de la sesión y parte de los subagentes (`agents::cost_split`).
+    cost: Option<(f64, f64)>,
+    /// Subagentes reanudados con la caché caducada.
+    cold: usize,
 }
 
 pub struct AgentMap {
@@ -127,6 +131,12 @@ impl AgentMap {
             stat(ui, &tokens(s.tokens), "tokens", fg, weak);
             stat(ui, &duration_text(s.span_ms), "duración", fg, weak);
             stat(ui, &s.max_concurrent.to_string(), "a la vez como máximo", fg, weak);
+            if let Some((usd, share)) = s.cost {
+                stat(ui, &format!("≈ {}", stats::usd(usd)), &format!("subagentes: {:.0} % de la sesión", share * 100.0), fg, weak);
+            }
+            if s.cold > 0 {
+                stat(ui, &s.cold.to_string(), "reanudados en frío", rgb(theme.ansi[3]), weak);
+            }
         });
         ui.add_space(S3);
         ui.horizontal_wrapped(|ui| {
@@ -284,16 +294,29 @@ fn summarize(runs: &[Run]) -> Summary {
         max_concurrent: agents::max_concurrent(subs),
         kinds,
         working: runs.iter().any(|r| r.status == Status::Working),
+        cost: agents::cost_split(runs),
+        cold: subs.iter().filter(|r| r.cold > 0).count(),
     }
 }
 
-fn lane_text(r: &Run, title: &str) -> String {
-    match (r.parent, r.description.is_empty()) {
+/// Rótulo del carril: quién es, y detrás modelo, coste y la marca de frío (la columna `$` de cada carril).
+pub fn lane_text(r: &Run, title: &str) -> String {
+    let mut text = match (r.parent, r.description.is_empty()) {
         (None, _) if title.is_empty() => "Sesión principal".into(),
         (None, _) => format!("Sesión principal · {title}"),
         (_, true) => r.kind.clone(),
         (_, false) => format!("{} · {}", r.kind, r.description),
+    };
+    if !r.model.is_empty() {
+        text += &format!(" · {}", crate::chat_state::model_label(&r.model));
     }
+    if let Some(usd) = r.usd {
+        text += &format!(" · ≈ {}", stats::usd(usd));
+    }
+    if r.cold > 0 {
+        text += " · reanudado en frío";
+    }
+    text
 }
 
 /// Etiqueta dentro de la barra si cabe; si no, a su derecha, o a su izquierda cerca del borde.
@@ -379,6 +402,12 @@ fn card(ui: &mut egui::Ui, r: &Run, color: Color32, theme: &Theme, pal: &Palette
         }
         row("Duración", format!("{} · {}–{}", duration_text(r.end - r.start), local(r.start), local(r.end)));
         row("Herramientas", r.tools.to_string());
+        if let Some(usd) = r.usd {
+            row("Coste", format!("≈ {} a precio de lista", stats::usd(usd)));
+        }
+        if r.cold > 0 {
+            row("Reanudado en frío", format!("{} {} con la caché caducada", r.cold, if r.cold == 1 { "vez" } else { "veces" }));
+        }
         let t = &r.tokens;
         row("Tokens", tokens(t.total()));
         row("  entrada", tokens(t.input));
@@ -436,6 +465,29 @@ mod tests {
         let (step, m) = ticks(0, 120_000, 400.0, 90.0, 0);
         assert_eq!(step, 30_000);
         assert_eq!(m, [0, 30_000, 60_000, 90_000, 120_000]);
+    }
+
+    #[test]
+    fn rotulo_con_modelo_coste_y_frio() {
+        let mut r = Run {
+            id: "a".into(),
+            parent: Some(0),
+            depth: 1,
+            kind: "general-purpose".into(),
+            description: "Buscar".into(),
+            task: String::new(),
+            model: "claude-sonnet-5-5".into(),
+            start: 0,
+            end: 0,
+            tokens: Default::default(),
+            tools: 0,
+            status: Status::Done,
+            usd: Some(1.234),
+            cold: 1,
+        };
+        assert_eq!(lane_text(&r, ""), "general-purpose · Buscar · Sonnet 5.5 · ≈ 1.23 $ · reanudado en frío");
+        (r.usd, r.cold, r.model) = (None, 0, String::new());
+        assert_eq!(lane_text(&r, ""), "general-purpose · Buscar");
     }
 
     #[test]
