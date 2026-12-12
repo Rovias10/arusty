@@ -189,6 +189,8 @@ pub enum ChatAction {
     Linked(String),
     /// Clic en el botón de «Copiar rápido» (`ChatPane::copy_button`).
     QuickCopy,
+    /// El turno se paró por un error de la API: se aplica como el hook `StopFailure`.
+    Failed(String),
     /// Un agente ACP empezó (`true`) o acabó (`false`) un turno. Claude lo cuenta con sus hooks; con ACP lo cuenta el
     /// chat, para que la barra y la pestaña digan «corriendo» y «tu turno».
     Turn(bool),
@@ -835,6 +837,7 @@ impl ChatPane {
             Effect::SetMode(m) => self.set_mode(&m),
             Effect::Usage(limits) => out.push(ChatAction::Usage(limits)),
             Effect::OpenModal(kind) => self.open_modal(kind, out),
+            Effect::Failed(detail) => out.push(ChatAction::Failed(detail)),
         }
     }
 

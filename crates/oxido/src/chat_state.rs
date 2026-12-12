@@ -35,6 +35,8 @@ pub enum Effect {
     Usage(Vec<crate::usage::Limit>),
     /// `/usage`, `/config` o `/mcp`: abrir la ventana de esa orden.
     OpenModal(&'static str),
+    /// El turno se paró por un error de la API (`Event::Failed`): estado y notificación, como el hook `StopFailure`.
+    Failed(String),
 }
 
 /// El `input` de `AskUserQuestion` con `answers` (pregunta → etiqueta elegida o texto libre) añadido: así se contesta
@@ -270,6 +272,7 @@ impl ChatState {
                 self.pending.clear();
                 self.clear_draft(&mut out);
             }
+            Event::Failed(detail) => out.push(Effect::Failed(detail)),
             Event::Control { .. } | Event::Unsupported(_) => {}
         }
         out

@@ -109,6 +109,9 @@ pub enum Event {
     Control { id: String, error: Option<String> },
     /// Fin del turno (`result`). `error` es falso si acabó bien; `reason` es `terminal_reason`.
     TurnEnd { error: bool, reason: String, cost_usd: f64 },
+    /// El turno se paró por un error de la API (`error` de un mensaje `assistant`): lleva el tipo y el texto del error,
+    /// como el detalle del hook `StopFailure` («rate_limit: API Error: Rate limit reached»).
+    Failed(String),
     /// Petición de Claude que Óxido no atiende. `Chat` la contesta con error y no la reenvía.
     Unsupported(String),
     /// El proceso cerró su salida. `stderr` lleva el final de lo que escribió.
@@ -119,6 +122,8 @@ pub enum Event {
 /// van en el mapa de agentes, no en la conversación principal.
 pub struct Protocol {
     reader: Reader,
+    /// Error de la API del último mensaje `assistant` (`Event::Failed`); el hilo lector lo envía tras su `Items`.
+    pub failure: Option<String>,
 }
 
 impl Default for Protocol {
@@ -130,7 +135,7 @@ impl Default for Protocol {
 impl Protocol {
     /// Sigue con `reader`, el que ya leyó el historial (`load_history`).
     pub fn new(reader: Reader) -> Protocol {
-        Protocol { reader }
+        Protocol { reader, failure: None }
     }
 
     pub fn feed(&mut self, line: &str) -> Option<Event> {
@@ -168,7 +173,13 @@ impl Protocol {
                 self.reader = Reader::new(stats::Agent::Claude);
                 Some(Event::Reset)
             }
-            "user" | "assistant" if top => Some(self.reader.feed_value(&v)).filter(|u| !u.is_empty()).map(Event::Items),
+            "user" | "assistant" if top => {
+                if let Some(kind) = v["error"].as_str().filter(|_| v["type"] == "assistant") {
+                    let text = v["message"]["content"][0]["text"].as_str().filter(|t| !t.is_empty());
+                    self.failure = Some(text.map_or_else(|| kind.to_string(), |t| format!("{kind}: {t}")));
+                }
+                Some(self.reader.feed_value(&v)).filter(|u| !u.is_empty()).map(Event::Items)
+            }
             "stream_event" if top => {
                 let d = &v["event"]["delta"];
                 (v["event"]["type"] == "content_block_delta" && d["type"] == "text_delta")
@@ -315,6 +326,12 @@ impl Chat {
                         wake();
                     }
                     None => {}
+                }
+                if let Some(f) = protocol.failure.take() {
+                    if tx.send(Event::Failed(f)).is_err() {
+                        return;
+                    }
+                    wake();
                 }
                 line.clear();
             }
@@ -511,6 +528,16 @@ mod tests {
         assert!(a.windows(2).any(|w| w == ["--session-id", "abc"]));
         assert!(a.windows(2).any(|w| w == ["--permission-mode", "auto"]));
         assert!(!args(Some("abc")).iter().any(|x| x == "--permission-mode"));
+    }
+
+    #[test]
+    fn un_error_de_la_api_para_el_turno() {
+        let mut p = Protocol::default();
+        let line = r#"{"type":"assistant","message":{"id":"m1","role":"assistant","model":"<synthetic>","content":[{"type":"text","text":"API Error: Rate limit reached"}]},"parent_tool_use_id":null,"session_id":"s1","error":"rate_limit"}"#;
+        p.feed(line);
+        assert_eq!(p.failure.take().as_deref(), Some("rate_limit: API Error: Rate limit reached"));
+        p.feed(TEXT);
+        assert_eq!(p.failure, None, "un mensaje normal no es un error");
     }
 
     #[test]

@@ -31,6 +31,9 @@ pub enum Kind {
     Compact,
     /// Un subagente empieza o termina. `detail` es su `agent_type`. No cambia el estado de la sesión.
     Subagent,
+    /// El turno acabó por un error de la API (`StopFailure`). `detail` es el tipo de error y, tras `: `, su texto
+    /// (`failure_kind`).
+    Failure,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -91,6 +94,7 @@ pub fn parse_hook(agent: Agent, stdin: &str, pid: Option<u32>, now_ms: u64) -> O
             _ => return None,
         },
         "Stop" => (Kind::Stop, None),
+        "StopFailure" => (Kind::Failure, Some(failure_detail(&v))),
         "SessionEnd" => (Kind::End, None),
         "PreCompact" => (Kind::Compact, v["trigger"].as_str().map(String::from)),
         "SubagentStart" | "SubagentStop" => (Kind::Subagent, v["agent_type"].as_str().map(String::from)),
@@ -100,6 +104,28 @@ pub fn parse_hook(agent: Agent, stdin: &str, pid: Option<u32>, now_ms: u64) -> O
     let transcript = v["transcript_path"].as_str().map(String::from);
     let agent_id = v["agent_id"].as_str().filter(|id| !id.is_empty()).map(String::from);
     Some(HookEvent { agent, session, kind, detail, cwd, pid, at: now_ms, transcript, agent_id })
+}
+
+/// Detalle de un `StopFailure`: `error` («rate_limit», «authentication_failed»…) y, si llega, `: ` y el texto del
+/// error (`error_details` o, si no, `last_assistant_message`).
+fn failure_detail(v: &Value) -> String {
+    let kind = v["error"].as_str().filter(|e| !e.is_empty()).unwrap_or("unknown");
+    match v["error_details"].as_str().or(v["last_assistant_message"].as_str()).filter(|d| !d.is_empty()) {
+        Some(d) => format!("{kind}: {d}"),
+        None => kind.to_string(),
+    }
+}
+
+/// Tipo de error de un detalle de `Kind::Failure`: «rate_limit: 429 Too Many Requests» → «rate_limit».
+pub fn failure_kind(detail: &str) -> &str {
+    detail.split_once(": ").map_or(detail, |(kind, _)| kind)
+}
+
+/// Línea de `login.log`: hora local, cuenta (número de `cswap` y nombre, o «global»), sesión, carpeta y el detalle
+/// del error, separados por tabuladores.
+pub fn login_line(at: &str, account: Option<(u32, &str)>, session: &str, cwd: &str, detail: &str) -> String {
+    let account = account.map_or_else(|| "cuenta global".to_string(), |(n, name)| format!("cuenta {n} ({name})"));
+    format!("{at}\t{account}\t{session}\t{cwd}\t{detail}\n")
 }
 
 /// Los eventos de subagentes no se guardan como último estado de la sesión: el estado es del agente principal.
@@ -284,6 +310,8 @@ pub enum WaitReason {
     Permission(String),
     /// Terminó su turno, o acaba de arrancar, y espera un mensaje.
     YourTurn,
+    /// El turno acabó por un error de la API: límite de uso, `/login`… Lleva el detalle de `Kind::Failure`.
+    Failed(String),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -318,6 +346,7 @@ pub fn label(s: &Status) -> String {
         Status::Running { action: Some(a) } => format!("corriendo:{a}"),
         Status::Waiting(WaitReason::Permission(d)) => format!("permiso:{d}"),
         Status::Waiting(WaitReason::YourTurn) => "tu-turno".into(),
+        Status::Waiting(WaitReason::Failed(d)) => format!("fallo:{}", failure_kind(d)),
         Status::Closed => "cerrada".into(),
         Status::NoData => "sin-datos".into(),
     }
@@ -511,6 +540,7 @@ impl LiveStates {
             Kind::Prompt | Kind::ToolDone => Status::Running { action: None },
             Kind::Tool => Status::Running { action: e.detail.clone() },
             Kind::Permission => Status::Waiting(WaitReason::Permission(e.detail.clone().unwrap_or_default())),
+            Kind::Failure => Status::Waiting(WaitReason::Failed(e.detail.clone().unwrap_or_default())),
             Kind::Compact => {
                 // Cada `PreCompact` fija la marca de su compactación: una automática borra la de una manual cancelada.
                 if e.detail.as_deref() == Some("manual") {
@@ -763,15 +793,20 @@ pub fn read_tail(path: &Path) -> Option<String> {
 /// panel no está a la vista (`in_view`: la ventana tiene el foco y el panel es el del foco). Arrancar o pulsar `Esc`
 /// también dejan «tu turno», pero no son algo nuevo que ver.
 pub fn marks_unseen(kind: Kind, before: &Status, after: &Status, has_pane: bool, in_view: bool) -> bool {
-    let news = matches!((kind, after), (Kind::Stop, Status::Waiting(WaitReason::YourTurn)) | (Kind::Permission, Status::Waiting(WaitReason::Permission(_))));
+    let news = matches!(
+        (kind, after),
+        (Kind::Stop, Status::Waiting(WaitReason::YourTurn))
+            | (Kind::Permission, Status::Waiting(WaitReason::Permission(_)))
+            | (Kind::Failure, Status::Waiting(WaitReason::Failed(_)))
+    );
     news && has_pane && !in_view && before != after
 }
 
-/// Notificar al pasar a «Esperando»: solo sesiones con panel en Óxido; un permiso siempre, el fin de turno
+/// Notificar al pasar a «Esperando»: solo sesiones con panel en Óxido; un permiso o un fallo siempre, el fin de turno
 /// solo con la ventana sin foco; como mucho una notificación por sesión cada 30 s.
 pub fn should_notify(reason: &WaitReason, has_pane: bool, window_focused: bool, last: Option<Instant>, now: Instant) -> bool {
     let recent = last.is_some_and(|t| now.duration_since(t) < Duration::from_secs(30));
-    has_pane && !recent && (matches!(reason, WaitReason::Permission(_)) || !window_focused)
+    has_pane && !recent && (matches!(reason, WaitReason::Permission(_) | WaitReason::Failed(_)) || !window_focused)
 }
 
 /// Salida de `notify-send -A ir=Ir --activation-token-fd=2`: `None` si no se pulsó «Ir»; si se pulsó,
@@ -910,6 +945,44 @@ mod tests {
         assert_eq!(kind("SessionEnd", r#","reason":"exit""#), Some((Kind::End, None)));
         let e = ev(Agent::Claude, &base("Stop", "")).unwrap();
         assert_eq!((e.session.as_str(), e.cwd.as_str(), e.pid, e.at, e.agent), ("s1", "/r", Some(42), 1_000, Agent::Claude));
+    }
+
+    #[test]
+    fn traduce_stop_failure() {
+        let base = |extra: &str| format!(r#"{{"session_id":"s1","cwd":"/r","hook_event_name":"StopFailure"{extra}}}"#);
+        let detail = |extra: &str| ev(Agent::Claude, &base(extra)).map(|e| (e.kind, e.detail.unwrap_or_default()));
+        assert_eq!(
+            detail(r#","error":"rate_limit","error_details":"429 Too Many Requests","last_assistant_message":"API Error: Rate limit reached""#),
+            Some((Kind::Failure, "rate_limit: 429 Too Many Requests".into()))
+        );
+        assert_eq!(detail(r#","error":"authentication_failed","last_assistant_message":"API Error: 401""#), Some((Kind::Failure, "authentication_failed: API Error: 401".into())));
+        assert_eq!(detail(""), Some((Kind::Failure, "unknown".into())), "sin `error`: desconocido");
+        assert_eq!(failure_kind("rate_limit: 429 Too Many Requests"), "rate_limit");
+        assert_eq!(failure_kind("billing_error"), "billing_error");
+    }
+
+    #[test]
+    fn un_fallo_espera_al_usuario_y_avisa_siempre() {
+        let mut l = LiveStates::default();
+        l.apply(&ev_at("s1", Kind::Prompt, 7, None));
+        l.apply(&ev_at("s1", Kind::Failure, 7, Some("rate_limit: 429")));
+        let failed = Status::Waiting(WaitReason::Failed("rate_limit: 429".into()));
+        assert_eq!(estado(&l, "s1"), failed);
+        assert_eq!(label(&failed), "fallo:rate_limit");
+        assert!(marks_unseen(Kind::Failure, &Status::Running { action: None }, &failed, true, false));
+        let t = Instant::now();
+        assert!(should_notify(&WaitReason::Failed("rate_limit".into()), true, true, None, t), "con la ventana activa también");
+        l.apply(&ev_at("s1", Kind::Start, 7, None));
+        assert_eq!(estado(&l, "s1"), Status::Waiting(WaitReason::YourTurn), "reabierta con otra cuenta: el fallo se va");
+    }
+
+    #[test]
+    fn linea_de_login_log() {
+        assert_eq!(
+            login_line("2026-12-12 15:40:03", Some((2, "personal")), "s1", "/r", "authentication_failed: API Error: 401"),
+            "2026-12-12 15:40:03\tcuenta 2 (personal)\ts1\t/r\tauthentication_failed: API Error: 401\n"
+        );
+        assert!(login_line("t", None, "s1", "/r", "authentication_failed").contains("\tcuenta global\t"));
     }
 
     #[test]

@@ -339,6 +339,10 @@ pub struct App {
     chat_skin: crate::skins::Skin,
     /// Panel que espera la confirmación de `Ctrl+Shift+J` (Claude trabaja: cambiar corta el turno).
     confirm_switch: Option<PaneId>,
+    /// «Seguir con la cuenta»: la sesión y la cuenta pedidas, mientras se pregunta si enviar «continúa».
+    confirm_continue: Option<(Session, u32)>,
+    /// Paneles que, al relanzarse con otra cuenta (`finish_switch`), envían «continúa».
+    continue_after: HashSet<PaneId>,
     /// Paneles entre chat y consola: a qué pasan cuando salga el proceso anterior (`UserEvent::Switch`).
     switching: HashMap<PaneId, Switch>,
 }
@@ -357,6 +361,8 @@ type SaveMsg = (String, Vec<(PaneId, u32)>);
 
 /// Margen interior de cada panel, en puntos: el texto no toca los bordes.
 const PANE_PAD: f32 = S2;
+/// Lo que «Seguir con la cuenta» envía a la sesión reabierta, si el usuario lo confirma.
+const CONTINUE: &str = "continúa";
 /// Radio del anillo que marca una pestaña con una sesión «sin ver» alrededor de su punto (de radio `S2 / 2`).
 const UNSEEN_RING: f32 = S2 / 2.0 + S1 / 2.0;
 /// Ancho de la paleta de órdenes.
@@ -504,6 +510,8 @@ pub fn run(mut config: Config, first_command: Vec<String>, db: PathBuf) -> Resul
         resources: HashMap::new(),
         res_tx: None,
         confirm_switch: None,
+        confirm_continue: None,
+        continue_after: HashSet::new(),
         switching: HashMap::new(),
     };
     if let Some((x, y)) = std::env::var("OXIDO_DEBUG_LINK").ok().as_deref().and_then(|v| v.split_once(','))
@@ -1706,8 +1714,15 @@ impl App {
             self.confirm_switch = Some(id);
             return self.redraw();
         }
+        self.switch_pane(id, agent, false);
+    }
+
+    /// Cierra el agente del panel `id`, espera a que salga y lanza en el mismo panel el chat o la consola de su sesión
+    /// (`finish_switch`): el otro modo o, con `same`, el mismo (relanzar con otra cuenta).
+    fn switch_pane(&mut self, id: PaneId, agent: Agent, same: bool) {
         let Some(pane) = self.panes.get_mut(&id) else { return };
         let (to, done) = match std::mem::replace(&mut pane.body, crate::pane::Body::Switching) {
+            crate::pane::Body::Chat(chat) if same => (Switch::Chat(agent), chat.close()),
             crate::pane::Body::Chat(chat) => (Switch::Console { exists: chat.session_exists(), agent }, chat.close()),
             // Soltar el terminal cierra el PTY: su proceso recibe SIGHUP. Se espera a que desaparezca su PID.
             crate::pane::Body::Term(term) => {
@@ -1721,7 +1736,7 @@ impl App {
                     }
                     let _ = tx.send(());
                 });
-                (Switch::Chat(agent), Some(rx))
+                (if same { Switch::Console { exists: true, agent } } else { Switch::Chat(agent) }, Some(rx))
             }
             crate::pane::Body::Switching => return,
             // Un módulo no tiene sesión: no llega aquí, pero si llega, se queda como estaba.
@@ -1748,21 +1763,29 @@ impl App {
         let (Some(session), account) = (pane.session_id.clone(), pane.account_number) else { return };
         let cwd = pane.session_cwd.clone().unwrap_or_else(|| pane.cwd.clone());
         self.sizes.remove(&id);
+        let send = self.continue_after.remove(&id);
         match to {
             Switch::Chat(agent) => {
                 let mut chat = self.chat_pane(id, &cwd, &session, account, agent);
                 // Codex trae la conversación al arrancar: el chat arranca ya, no al escribir.
-                let actions = chat.load();
+                let mut actions = chat.load();
+                if send {
+                    actions.extend(chat.send_text(CONTINUE));
+                }
                 if let Some(pane) = self.panes.get_mut(&id) {
                     (pane.body, pane.child_pid, pane.label) = (crate::pane::Body::Chat(Box::new(chat)), 0, "chat".into());
                 }
                 self.chat_actions(id, actions);
             }
             Switch::Console { exists, agent } => {
-                let argv = match agent {
+                let mut argv = match agent {
                     Agent::Claude => crate::chat_view::console_argv(account, &session, exists),
                     Agent::Codex => vec!["codex".into(), "resume".into(), session.clone()],
                 };
+                // `claude --resume <id> continúa` reanuda la sesión y envía ese primer mensaje.
+                if send && agent == Agent::Claude {
+                    argv.push(CONTINUE.into());
+                }
                 let proxy = Mutex::new(self.proxy.clone());
                 let notify = move |e: PaneEvent| {
                     let _ = proxy.lock().map(|p| p.send_event(UserEvent::Pane(e)));
@@ -1821,6 +1844,21 @@ impl App {
                     self.on_hook(e);
                 }
                 ChatAction::Turn(_) => {}
+                ChatAction::Failed(detail) if !session.is_empty() => {
+                    let e = crate::live::HookEvent {
+                        agent,
+                        session,
+                        kind: crate::live::Kind::Failure,
+                        detail: Some(detail),
+                        cwd: pane.cwd.to_string_lossy().into_owned(),
+                        pid: Some(pane.child_pid).filter(|p| *p != 0),
+                        at: crate::live::now_ms(),
+                        transcript: None,
+                        agent_id: None,
+                    };
+                    self.on_hook(e);
+                }
+                ChatAction::Failed(_) => {}
                 ChatAction::Linked(s) => pane.session_id = Some(s),
                 ChatAction::QuickCopy => self.toggle_quick_copy(Some(id)),
                 ChatAction::Answered => {
@@ -1891,6 +1929,7 @@ impl App {
             SidebarAction::Open(s) => self.open_session(&s, false, self.default_account()),
             SidebarAction::OpenSplit(s) => self.open_session(&s, true, self.default_account()),
             SidebarAction::OpenAs(s, account) => self.open_session(&s, false, Some(account)),
+            SidebarAction::Continue(s, account) => self.confirm_continue = Some((s, account)),
             SidebarAction::New { cwd, agent: Agent::Claude, account } => {
                 self.open_chat(&cwd, None, account, false, Agent::Claude);
             }
@@ -2227,7 +2266,10 @@ impl App {
             let fill = color(chrome.side_bg);
             let margin = egui::Margin::symmetric(0, S1 as i8);
             let t = Instant::now();
+            // La cuenta de cada panel, para la fila de una sesión parada por el límite o por `/login`.
+            let accounts = self.panes.values().filter_map(|p| Some((p.session_id.clone()?, p.account_number?))).collect();
             if let Some(sb) = self.sidebar.as_mut() {
+                sb.set_pane_accounts(accounts);
                 egui::Panel::left("sesiones")
                     .resizable(true)
                     .default_size(*SIDEBAR_START_W)
@@ -2298,6 +2340,61 @@ impl App {
         self.palette_bar(ui.ctx());
         self.quick_copy_bar(ui.ctx());
         self.confirm_switch_modal(ui.ctx());
+        self.confirm_continue_modal(ui.ctx());
+    }
+
+    /// «Seguir con la cuenta»: reabre la sesión `s` con la cuenta `account` y, con `send`, le envía «continúa». Con
+    /// panel, relanza su agente en ese panel y en el mismo modo; sin panel, la abre como «Abrir con la cuenta».
+    fn continue_with(&mut self, s: &Session, account: u32, send: bool) {
+        let pane = self.panes.iter().find(|(_, p)| p.session_id.as_deref() == Some(s.id.as_str())).map(|(id, _)| *id);
+        if let Some(id) = pane {
+            self.tag_account(Some(id), Some(account));
+            if send {
+                self.continue_after.insert(id);
+            }
+            self.focus_session(&s.id);
+            let agent = self.panes.get(&id).and_then(Pane::chat).map_or(Agent::Claude, ChatPane::agent);
+            return self.switch_pane(id, agent, true);
+        }
+        self.open_session(s, false, Some(account));
+        let opened = self.panes.iter().find(|(_, p)| p.session_id.as_deref() == Some(s.id.as_str())).map(|(id, _)| *id);
+        if send && let Some(id) = opened {
+            let actions = self.panes.get_mut(&id).and_then(Pane::chat_mut).map(|c| c.send_text(CONTINUE)).unwrap_or_default();
+            self.chat_actions(id, actions);
+        }
+    }
+
+    /// Pregunta si enviar «continúa» al seguir una sesión con otra cuenta. Enter o `Esc` no envían nada: `Esc` cancela.
+    fn confirm_continue_modal(&mut self, ctx: &egui::Context) {
+        let Some((s, account)) = self.confirm_continue.clone() else { return };
+        let name = self.sidebar.as_ref().and_then(|sb| sb.account_short(account)).unwrap_or_default();
+        let title = self.sidebar.as_ref().and_then(|sb| sb.title_of(&s.id)).unwrap_or(&s.title).to_string();
+        let mut answer = None;
+        let modal = egui::Modal::new(egui::Id::unique("seguir-con-cuenta")).show(ctx, |ui| {
+            ui.label(format!("Reabrir «{title}» con la cuenta {account} ({name})."));
+            ui.label(format!("¿Envío «{CONTINUE}» para que siga donde lo dejó?"));
+            ui.add_space(S2);
+            ui.horizontal(|ui| {
+                if ui.button(format!("Abrir y enviar «{CONTINUE}»")).clicked() {
+                    answer = Some(Some(true));
+                }
+                if ui.button("Solo abrir").clicked() {
+                    answer = Some(Some(false));
+                }
+                if ui.button("Cancelar").clicked() {
+                    answer = Some(None);
+                }
+            });
+        });
+        if modal.should_close() && answer.is_none() {
+            answer = Some(None);
+        }
+        if let Some(send) = answer {
+            self.confirm_continue = None;
+            if let Some(send) = send {
+                self.continue_with(&s, account, send);
+            }
+        }
     }
 
     /// Pregunta antes de cambiar entre chat y consola un panel cuyo Claude trabaja.
@@ -2872,6 +2969,13 @@ impl App {
         // Acabó su turno o pidió algo sin que su panel estuviera a la vista: queda «sin ver» hasta que el panel reciba el foco.
         let after = self.live.status(&e.session, now, now);
         let has_pane = self.panes.values().any(|p| p.session_id.as_deref() == Some(e.session.as_str()));
+        // Cada `/login` pedido se apunta, con hora y cuenta, en `login.log` (junto a la base de datos).
+        if e.kind == crate::live::Kind::Failure
+            && before != after
+            && crate::live::failure_kind(e.detail.as_deref().unwrap_or_default()) == "authentication_failed"
+        {
+            self.log_login(&e);
+        }
         if crate::live::marks_unseen(e.kind, &before, &after, has_pane, self.in_view(&e.session)) {
             self.live.mark_unseen(&e.session);
         }
@@ -2898,8 +3002,29 @@ impl App {
         let body = match &reason {
             WaitReason::Permission(d) => format!("Pide permiso: {}", crate::live::permission_label(d)),
             WaitReason::YourTurn => "Ha terminado su turno".to_string(),
+            WaitReason::Failed(d) => {
+                let text = self.sidebar.as_ref().map_or_else(|| crate::sidebar::failure_line(crate::live::failure_kind(d), None, None), |sb| sb.failure_text(session, d, now));
+                format!("Se ha parado: {text}")
+            }
         };
         self.notify(session, body);
+    }
+
+    /// Añade a `login.log` la línea de un `authentication_failed` (`live::login_line`), en un hilo.
+    fn log_login(&self, e: &crate::live::HookEvent) {
+        let number = self.panes.values().find(|p| p.session_id.as_deref() == Some(e.session.as_str())).and_then(|p| p.account_number);
+        let name = number.and_then(|n| self.sidebar.as_ref()?.account_short(n)).unwrap_or_default();
+        let at = chrono::DateTime::<chrono::Local>::from(SystemTime::UNIX_EPOCH + Duration::from_millis(e.at)).format("%F %T").to_string();
+        let line = crate::live::login_line(&at, number.map(|n| (n, name.as_str())), &e.session, &e.cwd, e.detail.as_deref().unwrap_or_default());
+        let path = self.db.with_file_name("login.log");
+        std::thread::spawn(move || {
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            let written = std::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(&path).and_then(|mut f| f.write_all(line.as_bytes()));
+            if let Err(err) = written {
+                eprintln!("aviso: no se pudo apuntar el /login en {}: {err}", path.display());
+            }
+        });
     }
 
     /// El panel de `session` está a la vista: la ventana tiene el foco y ese panel es el del foco.
@@ -3442,6 +3567,17 @@ impl ApplicationHandler<UserEvent> for App {
             return;
         }
         if self.confirm_switch.is_some() && matches!(event, WindowEvent::Ime(_)) {
+            return;
+        }
+        // Con «Seguir con la cuenta» abierta, ninguna tecla llega a un panel; `Esc` cancela y no envía nada.
+        if self.confirm_continue.is_some() && matches!(event, WindowEvent::KeyboardInput { .. } | WindowEvent::Ime(_)) {
+            if let WindowEvent::KeyboardInput { event: key, .. } = &event
+                && key.state == ElementState::Pressed
+                && input::confirm_key(&key.logical_key) == Some(false)
+            {
+                self.confirm_continue = None;
+                self.redraw();
+            }
             return;
         }
         let Some(g) = self.gfx.as_mut() else { return };

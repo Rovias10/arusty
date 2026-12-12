@@ -20,7 +20,7 @@ OXIDO = os.path.join(HOME, ".local/bin/oxido")
 TARGETS = {
     "claude": (
         os.path.join(HOME, ".claude/settings.json"),
-        ["SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "PostToolUseFailure", "PermissionRequest", "Notification", "Stop", "SessionEnd", "PreCompact", "SubagentStart", "SubagentStop"],
+        ["SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "PostToolUseFailure", "PermissionRequest", "Notification", "Stop", "StopFailure", "SessionEnd", "PreCompact", "SubagentStart", "SubagentStop"],
     ),
     "codex": (
         os.path.join(HOME, ".codex/hooks.json"),

@@ -76,6 +76,8 @@ pub enum SidebarAction {
     OpenSplit(Session),
     /// Reanudar la sesión con una cuenta concreta de `cswap`.
     OpenAs(Session, u32),
+    /// Seguir con otra cuenta de `cswap` una sesión parada por el límite o por `/login` (pregunta antes).
+    Continue(Session, u32),
     /// Sesión nueva de un agente en `cwd`. `account`: cuenta de `cswap`; `None`, la global.
     New { cwd: PathBuf, agent: Agent, account: Option<u32> },
     /// Chat nuevo con Codex en `cwd` (menú «Nueva»).
@@ -107,6 +109,8 @@ pub struct Sidebar {
     aliases: HashMap<String, String>,
     /// `session_id → «1,2 GB · 35 %»`: consumo del panel de cada sesión abierta, ya formateado.
     resources: HashMap<String, String>,
+    /// `session_id → número de cuenta de cswap` de los paneles abiertos con una cuenta (`Pane.account_number`).
+    pane_accounts: HashMap<String, u32>,
     /// Sesión que se está renombrando y el texto del campo.
     renaming: Option<(String, String)>,
     /// El campo de renombrar pide el foco en su primer frame.
@@ -257,6 +261,7 @@ impl Sidebar {
             archived,
             aliases,
             resources: HashMap::new(),
+            pane_accounts: HashMap::new(),
             renaming: None,
             rename_focus: false,
             shown,
@@ -374,6 +379,34 @@ impl Sidebar {
         let Some(n) = number else { return false };
         self.live_usage.insert(n, limits);
         true
+    }
+
+    /// Cuenta de cswap de cada sesión con panel. Solo la usan las filas de una sesión parada por un error.
+    pub fn set_pane_accounts(&mut self, by_session: HashMap<String, u32>) {
+        if self.pane_accounts != by_session {
+            self.pane_accounts = by_session;
+        }
+    }
+
+    /// Cuenta de cswap con que corre `session`: la de su panel o, si no la tiene, la global. `None` sin cswap.
+    fn session_account(&self, session: &str) -> Option<u32> {
+        self.pane_accounts.get(session).copied().or_else(|| self.usage.accounts.as_ref()?.iter().find(|a| a.active).map(|a| a.number))
+    }
+
+    /// Límites de la cuenta `account` (con lo que trajo un chat, como en `account_ui`); sin cswap, los de `~/.claude.json`.
+    fn account_limits(&self, account: Option<u32>) -> Vec<crate::usage::Limit> {
+        match account.and_then(|n| self.usage.accounts.as_ref()?.iter().find(|a| a.number == n)) {
+            Some(a) => self.live_usage.get(&a.number).map_or_else(|| a.limits.clone(), |l| merge_limits(&a.limits, l)),
+            None => self.usage.claude.as_ref().map(|u| u.limits.clone()).unwrap_or_default(),
+        }
+    }
+
+    /// Texto de una sesión parada por un error de la API: «límite hasta 15:40 (cuenta 2)», «pide /login · cuenta 2».
+    pub fn failure_text(&self, session: &str, detail: &str, now: SystemTime) -> String {
+        let kind = crate::live::failure_kind(detail);
+        let account = self.session_account(session);
+        let reset = (kind == "rate_limit").then(|| limit_reset_at(&self.account_limits(account), now)).flatten().map(|t| when_short(now, t));
+        failure_line(kind, account, reset.as_deref())
     }
 
     pub fn set_resources(&mut self, by_session: HashMap<String, String>) -> bool {
@@ -1164,7 +1197,10 @@ impl Sidebar {
             ui.add(egui::Label::new(title).truncate().selectable(false));
         });
         // Segunda línea: el estado en su color y, si la caché sigue viva, «caché N min»; después RAM y CPU del panel.
-        let (text, tone) = second_line(&status, self.stuck.get(&s.id).map(String::as_str));
+        let (text, tone) = match &status {
+            Status::Waiting(WaitReason::Failed(d)) => (self.failure_text(&s.id, d, now), Tone::Wait),
+            _ => second_line(&status, self.stuck.get(&s.id).map(String::as_str)),
+        };
         let cache = cache_line(s.cache.as_ref().and_then(|c| c.remaining(now)));
         let usage = self.resources.get(&s.id);
         if let Some(hit) = hit {
@@ -1235,6 +1271,19 @@ impl Sidebar {
             }
         };
         response.on_hover_ui(tooltip).context_menu(|ui| {
+            // Parada por el límite o por `/login`: seguir la misma sesión con otra cuenta de cswap.
+            let accounts = self.usage.accounts.clone().unwrap_or_default();
+            if matches!(status, Status::Waiting(WaitReason::Failed(_))) && s.agent == Agent::Claude && accounts.len() > 1 {
+                let current = self.session_account(&s.id);
+                ui.menu_button("Seguir con la cuenta", |ui| {
+                    for a in accounts.iter().filter(|a| Some(a.number) != current) {
+                        if ui.button(format!("{} · {}", a.name(), a.plan.as_deref().unwrap_or(""))).clicked() {
+                            action = Some(SidebarAction::Continue(s.clone(), a.number));
+                            ui.close();
+                        }
+                    }
+                });
+            }
             if ui.button("Renombrar…").clicked() {
                 let text = self.aliases.get(&s.id).cloned().unwrap_or_else(|| s.title.clone());
                 self.renaming = Some((s.id.clone(), text));
@@ -1698,6 +1747,11 @@ pub fn retro_tag(status: &Status) -> &'static str {
     match status {
         Status::Waiting(WaitReason::YourTurn) => "[TÚ ]",
         Status::Waiting(WaitReason::Permission(_)) => "[PRM]",
+        Status::Waiting(WaitReason::Failed(d)) => match crate::live::failure_kind(d) {
+            "rate_limit" => "[LIM]",
+            "authentication_failed" => "[LOG]",
+            _ => "[ERR]",
+        },
         Status::Running { .. } => "[RUN]",
         Status::Closed => "[OFF]",
         Status::NoData => "[ ? ]",
@@ -2057,6 +2111,31 @@ pub enum Tone {
     Weak,
 }
 
+/// Un límite está agotado desde este porcentaje.
+const LIMIT_FULL: f32 = 99.0;
+
+/// Cuándo se puede volver a usar una cuenta que llegó al límite: el reinicio más tardío de sus límites agotados
+/// (`LIMIT_FULL`) que aún no ha pasado. `None` si ningún límite está agotado (el dato puede ser viejo).
+pub fn limit_reset_at(limits: &[crate::usage::Limit], now: SystemTime) -> Option<SystemTime> {
+    limits.iter().filter(|l| l.percent >= LIMIT_FULL).filter_map(|l| l.resets_at).filter(|t| *t > now).max()
+}
+
+/// Segunda línea de una sesión parada por un error de la API (`kind` es `live::failure_kind`). `account`: cuenta de
+/// cswap; `reset`: hora a la que se reinicia el límite, ya formateada.
+pub fn failure_line(kind: &str, account: Option<u32>, reset: Option<&str>) -> String {
+    let of = |n: u32| format!(" (cuenta {n})");
+    let account_of = |text: &str| format!("{text}{}", account.map_or_else(String::new, of));
+    match kind {
+        "rate_limit" => account_of(&format!("límite{}", reset.map_or_else(String::new, |r| format!(" hasta {r}")))),
+        "authentication_failed" => format!("pide /login{}", account.map_or_else(String::new, |n| format!(" · cuenta {n}"))),
+        "billing_error" => account_of("error de facturación"),
+        "account_on_hold" => account_of("cuenta en espera"),
+        "oauth_org_not_allowed" => account_of("organización no permitida"),
+        "server_error" => "error del servidor".into(),
+        other => format!("error: {other}"),
+    }
+}
+
 /// Texto de la segunda línea de una fila: la herramienta colgada, si hay una, o el estado en vivo; y su color.
 pub fn second_line(status: &Status, stuck: Option<&str>) -> (String, Tone) {
     match stuck {
@@ -2071,6 +2150,7 @@ pub fn status_line(status: &Status) -> (String, Tone) {
         Status::Running { action } => (action.clone().unwrap_or_else(|| "corriendo".into()), Tone::Agent),
         Status::Waiting(WaitReason::Permission(d)) => (format!("esperando permiso: {}", crate::live::permission_label(d)), Tone::Wait),
         Status::Waiting(WaitReason::YourTurn) => ("tu turno".into(), Tone::Wait),
+        Status::Waiting(WaitReason::Failed(d)) => (failure_line(crate::live::failure_kind(d), None, None), Tone::Wait),
         Status::Closed => ("cerrada".into(), Tone::Weak),
         Status::NoData => (String::new(), Tone::Weak),
     }
@@ -2357,6 +2437,32 @@ mod tests {
         assert_eq!(status_line(&Status::Waiting(WaitReason::YourTurn)), ("tu turno".into(), Tone::Wait));
         assert_eq!(status_line(&Status::Closed), ("cerrada".into(), Tone::Weak));
         assert_eq!(status_line(&Status::NoData), (String::new(), Tone::Weak));
+    }
+
+    #[test]
+    fn linea_de_una_sesion_parada_por_un_error() {
+        assert_eq!(failure_line("rate_limit", Some(2), Some("15:40")), "límite hasta 15:40 (cuenta 2)");
+        assert_eq!(failure_line("rate_limit", None, None), "límite");
+        assert_eq!(failure_line("authentication_failed", Some(3), None), "pide /login · cuenta 3");
+        assert_eq!(failure_line("authentication_failed", None, None), "pide /login");
+        assert_eq!(failure_line("billing_error", Some(1), None), "error de facturación (cuenta 1)");
+        assert_eq!(failure_line("max_output_tokens", Some(1), None), "error: max_output_tokens", "un error que no es de la cuenta no la nombra");
+        assert_eq!(status_line(&Status::Waiting(WaitReason::Failed("rate_limit: 429".into()))), ("límite".into(), Tone::Wait));
+        assert_eq!(retro_tag(&Status::Waiting(WaitReason::Failed("rate_limit: 429".into()))), "[LIM]");
+        assert_eq!(retro_tag(&Status::Waiting(WaitReason::Failed("authentication_failed".into()))), "[LOG]");
+        assert_eq!(retro_tag(&Status::Waiting(WaitReason::Failed("server_error".into()))), "[ERR]");
+    }
+
+    #[test]
+    fn reinicio_del_limite_agotado() {
+        use crate::usage::Limit;
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        let at = |s: u64| Some(now + Duration::from_secs(s));
+        let limit = |percent: f32, resets_at| Limit { label: "x".into(), percent, resets_at };
+        assert_eq!(limit_reset_at(&[limit(100.0, at(600)), limit(40.0, at(9_000))], now), at(600), "solo los agotados");
+        assert_eq!(limit_reset_at(&[limit(100.0, at(600)), limit(99.5, at(3_600))], now), at(3_600), "el más tardío");
+        assert_eq!(limit_reset_at(&[limit(100.0, Some(now - Duration::from_secs(5)))], now), None, "ya se reinició");
+        assert_eq!(limit_reset_at(&[limit(80.0, at(600))], now), None, "ninguno agotado");
     }
 
     #[test]

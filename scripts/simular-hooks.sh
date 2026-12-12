@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Simula los hooks de Claude Code y Codex contra una instancia aislada de Óxido y comprueba el estado
 # en vivo de cada fila de la tabla de estados. Uso: scripts/simular-hooks.sh [caso…]
-# Casos: permiso-oxido permiso-fuera esc subagentes permiso-subagente stop-fondo clear compactar codex (sin argumentos: todos).
+# Casos: permiso-oxido permiso-fuera esc subagentes permiso-subagente stop-fondo clear compactar codex limite (sin argumentos: todos).
 # Imprime OK o FALLO por caso y sale con 1 si alguno falla. Solo mata el PID de la instancia que lanza.
 set -u
 cd "$(dirname "$0")/.."
@@ -10,6 +10,8 @@ OXIDO=$ROOT/target/release/oxido
 BASE=/tmp/claude-1000/oxido-prueba
 RT=/tmp/claude-1000/rt
 LOG=$BASE/oxido.log
+# probar.sh pone XDG_DATA_HOME=$BASE/data: ahí deja Óxido su base de datos y `login.log`.
+LOGIN=$BASE/data/oxido/login.log
 # probar.sh usa wayland-0 por defecto; en esta máquina el socket es wayland-1.
 export WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-/run/user/$(id -u)/wayland-1}
 mkdir -p "$BASE/cache"
@@ -172,8 +174,24 @@ caso_codex() {
   hook codex "$(ev Stop)" && espera "$S" tu-turno 1000
 }
 
+# StopFailure: el límite y el `/login` paran la sesión; cada `/login` deja una línea en login.log.
+caso_limite() {
+  local antes
+  hook claude "$(ev UserPromptSubmit)" || return 1
+  hook claude "$(ev StopFailure '"error":"rate_limit","error_details":"429 Too Many Requests","last_assistant_message":"API Error: Rate limit reached"')" && espera "$S" fallo:rate_limit 1000 || return 1
+  antes=$(cat "$LOGIN" 2>/dev/null | wc -l)
+  hook claude "$(ev SessionStart '"source":"resume"')" && espera "$S" tu-turno 1000 || return 1
+  hook claude "$(ev UserPromptSubmit)" || return 1
+  hook claude "$(ev StopFailure '"error":"authentication_failed","last_assistant_message":"API Error: 401"')" && espera "$S" fallo:authentication_failed 1000 || return 1
+  sleep 0.3
+  if [ "$(cat "$LOGIN" 2>/dev/null | wc -l)" -ne $((antes + 1)) ] || ! grep -q "$S" "$LOGIN"; then
+    echo "  $LOGIN no tiene la línea del /login de $S"
+    return 1
+  fi
+}
+
 CASOS=("$@")
-[ ${#CASOS[@]} -eq 0 ] && CASOS=(permiso-oxido permiso-fuera esc subagentes permiso-subagente stop-fondo clear compactar codex)
+[ ${#CASOS[@]} -eq 0 ] && CASOS=(permiso-oxido permiso-fuera esc subagentes permiso-subagente stop-fondo clear compactar codex limite)
 fallos=0
 for c in "${CASOS[@]}"; do
   S=sim-$c-$$
