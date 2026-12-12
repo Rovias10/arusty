@@ -222,7 +222,7 @@ fn usage(dir: &Path) -> (HashMap<String, i64>, Vec<u64>) {
         .into_iter()
         .filter_map(|p| Some((std::fs::metadata(&p).ok()?.modified().ok()?, p)))
         .collect();
-    paths.sort_by(|a, b| b.0.cmp(&a.0));
+    paths.sort_by_key(|p| std::cmp::Reverse(p.0));
     let mut used: HashMap<String, i64> = HashMap::new();
     let mut firsts = vec![];
     for (_, path) in paths.into_iter().take(RECENT) {

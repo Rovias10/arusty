@@ -523,9 +523,7 @@ fn read_claude(path: &Path, p: &mut Parsed) {
             p.last_request = ts;
         }
         let w1h = u["cache_creation"]["ephemeral_1h_input_tokens"].as_u64().unwrap_or(0);
-        let w5m = u["cache_creation"]["ephemeral_5m_input_tokens"].as_u64().unwrap_or(t.cache_write.saturating_sub(w1h));
-        let usage = savings::Usage { input: t.input, output: t.output, cache_read: t.cache_read, cache_write_5m: w5m, cache_write_1h: w1h };
-        let usd = savings::turn_cost(&p.model, &usage);
+        let usd = request_cost(&p.model, &t, w1h);
         p.add(key, t, usd);
         true
     });
@@ -537,9 +535,9 @@ fn read_codex(path: &Path, p: &mut Parsed) {
     if let Ok(data) = stats::parse_codex_file(path) {
         for r in stats::dedup(data.records) {
             p.model.clone_from(&r.model);
-            let usage = savings::Usage { input: r.input, output: r.output, cache_read: r.cache_read, cache_write_5m: r.cache_write, cache_write_1h: 0 };
-            let usd = savings::turn_cost(&r.model, &usage);
-            p.add(None, Tokens { input: r.input, cache_read: r.cache_read, cache_write: r.cache_write, output: r.output }, usd);
+            let t = Tokens { input: r.input, cache_read: r.cache_read, cache_write: r.cache_write, output: r.output };
+            let usd = request_cost(&r.model, &t, 0);
+            p.add(None, t, usd);
         }
     }
     read_lines(path, 0, |line| {
@@ -557,6 +555,14 @@ fn read_codex(path: &Path, p: &mut Parsed) {
         }
         true
     });
+}
+
+/// Coste de una petición con `w1h` de sus `cache_write` escritos a 1 h y el resto a 5 min. `None` sin precio.
+fn request_cost(model: &str, t: &Tokens, w1h: u64) -> Option<f64> {
+    let price = savings::price(model)?;
+    let w1h = w1h.min(t.cache_write);
+    let totals = stats::Totals { input: t.input, cache_read: t.cache_read, cache_write: t.cache_write - w1h, output: t.output, ..Default::default() };
+    Some(savings::turn_cost(&totals, Duration::from_secs(300), price) + savings::rewrite_cost(w1h, Duration::from_secs(3600), price))
 }
 
 /// `session_meta` de la primera línea del rollout.

@@ -143,7 +143,7 @@ impl InventoryView {
             crate::links::open(crate::links::Target::File { path, line: None, col: None }, self.editor.clone());
         }
         ui.add_space(S1);
-        let note = "Los CLAUDE.md de subcarpetas solo entran al leer ficheros de ellas. MCP y plugins: sin estimar.";
+        let note = "Los CLAUDE.md de subcarpetas solo entran al leer ficheros de ellas. MCP y plugins: sin estimar, y solo los de la cuenta por defecto (~/.claude.json); cada cuenta de cswap tiene los suyos.";
         ui.label(RichText::new(caption(look, note)).size(SMALL).color(weak));
         open
     }

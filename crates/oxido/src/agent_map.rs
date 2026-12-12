@@ -132,7 +132,7 @@ impl AgentMap {
             stat(ui, &duration_text(s.span_ms), "duración", fg, weak);
             stat(ui, &s.max_concurrent.to_string(), "a la vez como máximo", fg, weak);
             if let Some((usd, share)) = s.cost {
-                stat(ui, &format!("≈ {}", stats::usd(usd)), &format!("subagentes: {:.0} % de la sesión", share * 100.0), fg, weak);
+                stat(ui, &crate::savings::approx(usd), &format!("subagentes: {:.0} % de la sesión", share * 100.0), fg, weak);
             }
             if s.cold > 0 {
                 stat(ui, &s.cold.to_string(), "reanudados en frío", rgb(theme.ansi[3]), weak);
@@ -311,7 +311,7 @@ pub fn lane_text(r: &Run, title: &str) -> String {
         text += &format!(" · {}", crate::chat_state::model_label(&r.model));
     }
     if let Some(usd) = r.usd {
-        text += &format!(" · ≈ {}", stats::usd(usd));
+        text += &format!(" · {}", crate::savings::approx(usd));
     }
     if r.cold > 0 {
         text += " · reanudado en frío";
@@ -403,7 +403,7 @@ fn card(ui: &mut egui::Ui, r: &Run, color: Color32, theme: &Theme, pal: &Palette
         row("Duración", format!("{} · {}–{}", duration_text(r.end - r.start), local(r.start), local(r.end)));
         row("Herramientas", r.tools.to_string());
         if let Some(usd) = r.usd {
-            row("Coste", format!("≈ {} a precio de lista", stats::usd(usd)));
+            row("Coste", format!("{} a precio de lista", crate::savings::approx(usd)));
         }
         if r.cold > 0 {
             row("Reanudado en frío", format!("{} {} con la caché caducada", r.cold, if r.cold == 1 { "vez" } else { "veces" }));
@@ -485,7 +485,7 @@ mod tests {
             usd: Some(1.234),
             cold: 1,
         };
-        assert_eq!(lane_text(&r, ""), "general-purpose · Buscar · Sonnet 5.5 · ≈ 1.23 $ · reanudado en frío");
+        assert_eq!(lane_text(&r, ""), "general-purpose · Buscar · Sonnet 5.5 · ≈1,23 $ · reanudado en frío");
         (r.usd, r.cold, r.model) = (None, 0, String::new());
         assert_eq!(lane_text(&r, ""), "general-purpose · Buscar");
     }
