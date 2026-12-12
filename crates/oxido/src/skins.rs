@@ -176,7 +176,7 @@ pub struct Look {
     /// Fondo del panel de chat y texto normal.
     pub bg: Rgb,
     pub fg: Rgb,
-    /// Texto secundario (horas, notas, «Copiar»).
+    /// Texto secundario (horas y notas).
     pub weak: Rgb,
     /// Color de Claude: su marca, su nombre, el borde de su respuesta.
     pub accent: Rgb,

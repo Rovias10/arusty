@@ -2209,7 +2209,7 @@ impl ChatPane {
                     if let Some(blocks) = q.previews.get(k).and_then(|v| v.get(n)).and_then(Option::as_ref) {
                         Frame::NONE.fill(pal.bar_bg).corner_radius(RADIUS).inner_margin(S2 as i8).show(ui, |ui| {
                             for (b, block) in blocks.iter().enumerate() {
-                                crate::viewer::block_ui(ui, (k << 20) | (n << 10) | b, block, None, SMALL, theme, true, false);
+                                crate::viewer::block_ui(ui, (k << 20) | (n << 10) | b, block, None, SMALL, theme, true, None);
                             }
                         });
                     }

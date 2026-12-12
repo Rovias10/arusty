@@ -592,7 +592,7 @@ mod tests {
         s.on_event(user_items(&["mira\n\n![imagen](/tmp/x.png)", "![imagen](/tmp/y.png)"]));
         assert_eq!(s.history_prev(""), Some("mira".to_string()));
         assert_eq!(s.history_prev("mira"), None, "el mensaje solo con imagen no se guarda");
-        assert_eq!(plain("mira\n\n![imagen](/tmp/x.png)"), "mira\n\n[imagen]", "«Copiar» y la línea fija");
+        assert_eq!(plain("mira\n\n![imagen](/tmp/x.png)"), "mira\n\n[imagen]", "la línea fija");
     }
 
     #[test]

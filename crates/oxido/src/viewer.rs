@@ -18,6 +18,7 @@ use crate::conversation_view::{ConvAction, ConversationView};
 use crate::highlight::{self, Highlighter, Tok};
 use crate::links::Target;
 use crate::markdown::{self, Block, Span};
+use crate::skins::Skin;
 use crate::themes::{Palette, mix, scale::{RADIUS, S1, S2, S3}};
 
 /// Tramos coloreados de una línea.
@@ -1086,7 +1087,8 @@ fn estimate_height(block: &Block, size: f32, width: f32) -> f32 {
     let h = match block {
         Block::Heading(..) => row * 2.0,
         Block::Para(s) | Block::Quote(s) | Block::Item { spans: s, .. } => row * wrapped(chars(s)),
-        Block::Code { text, .. } => row * text.lines().count() as f32 + S2 * 2.0,
+        // Una fila más: la del botón de copiar.
+        Block::Code { text, .. } => row * (text.lines().count() + 1) as f32 + S2 * 2.0,
         Block::Table { rows, .. } => row * (rows.len() + 1) as f32,
         Block::Rule => row,
     };
@@ -1096,21 +1098,42 @@ fn estimate_height(block: &Block, size: f32, width: f32) -> f32 {
 /// Segundos que «Copiar» dice «Copiado» tras el clic.
 const COPIED_SECS: f64 = 1.5;
 
-/// Texto del botón de copiar: «Copiado» durante `COPIED_SECS` desde el clic (`clicked_at`, segundos de egui).
-fn copy_label(clicked_at: Option<f64>, now: f64) -> &'static str {
-    if clicked_at.is_some_and(|t| now - t < COPIED_SECS) { "Copiado" } else { "Copiar" }
+/// Texto del botón de copiar con la skin del chat (`None`: el visor), como en los bocetos: «Copiar», `[copiar]`
+/// («Terminal»), `[COPIAR]` («Retro») o `COPIAR` («Píxel»); dice «Copiado» durante `COPIED_SECS` desde el clic
+/// (`clicked_at`, segundos de egui).
+fn copy_label(clicked_at: Option<f64>, now: f64, skin: Option<Skin>) -> &'static str {
+    let copied = clicked_at.is_some_and(|t| now - t < COPIED_SECS);
+    match (skin, copied) {
+        (Some(Skin::Terminal), false) => "[copiar]",
+        (Some(Skin::Terminal), true) => "[copiado]",
+        (Some(Skin::Retro), false) => "[COPIAR]",
+        (Some(Skin::Retro), true) => "[COPIADO]",
+        (Some(Skin::Pixel), false) => "COPIAR",
+        (Some(Skin::Pixel), true) => "COPIADO",
+        (_, false) => "Copiar",
+        (_, true) => "Copiado",
+    }
 }
 
-/// «Copiar» como texto con clic, sin marco: no cambia de tamaño al pasar el ratón (un botón sí, y la fila temblaba).
-/// Tras el clic copia `text` y dice «Copiado» un rato. `id` tiene que ser estable para ese mensaje o bloque.
-pub(crate) fn copy_button(ui: &mut egui::Ui, id: egui::Id, text: &str, size: f32, color: Color32) -> egui::Response {
+/// Botón de copiar de un bloque de código: texto con clic, sin marco (no cambia de tamaño al pasar el ratón; un botón
+/// sí, y la fila temblaba), monoespaciado con una skin del chat y, en «Píxel», en su letra sobre una caja. Tras el
+/// clic copia `text` y dice «Copiado» un rato. `id` tiene que ser estable para ese bloque.
+fn copy_button(ui: &mut egui::Ui, id: egui::Id, text: &str, size: f32, color: Color32, skin: Option<Skin>) -> egui::Response {
     let now = ui.input(|i| i.time);
     let at = ui.ctx().data(|d| d.get_temp::<f64>(id));
-    let label = copy_label(at, now);
-    let r = ui
-        .add(Label::new(RichText::new(label).size(size).color(color)).sense(egui::Sense::click()).selectable(false))
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text("Copiar al portapapeles");
+    let label = copy_label(at, now, skin);
+    let r = if skin == Some(Skin::Pixel) {
+        let px = crate::skins::PIXEL_PX;
+        let pad = Vec2::splat(S1);
+        let (rect, r) = ui.allocate_exact_size(vec2(crate::pixel_font::width(label, px), crate::pixel_font::height(px)) + pad * 2.0, Sense::click());
+        ui.painter().rect_filled(rect, 0.0, crate::conversation_view::pix::COPY_BG);
+        crate::pixel_font::paint(ui.painter(), rect.min + pad, label, px, Color32::WHITE);
+        r
+    } else {
+        let t = RichText::new(label).size(size).color(color);
+        ui.add(Label::new(if skin.is_some() { t.monospace() } else { t }).sense(Sense::click()).selectable(false))
+    };
+    let r = r.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Copiar al portapapeles");
     if r.clicked() {
         ui.ctx().copy_text(text.to_string());
         ui.ctx().data_mut(|d| d.insert_temp(id, now));
@@ -1125,9 +1148,10 @@ pub(crate) fn copy_button(ui: &mut egui::Ui, id: egui::Id, text: &str, size: f32
 /// Un bloque de Markdown. `code` son las líneas preparadas de un `Block::Code`; sin ellas se pintan las del
 /// propio bloque, sin resaltar. Con `wrap`, un bloque de código parte las líneas largas al ancho de la vista
 /// (la conversación no tiene desplazamiento horizontal). Devuelve el enlace pulsado.
-/// `outline`: los bloques de código van con un borde fino y sin fondo (la skin «Clásico» del chat).
+/// `skin`: la del chat (`None` en el visor). En «Clásico» y «Retro» los bloques de código van con un borde fino y sin
+/// fondo; el botón de copiar lleva el texto y la letra de la skin (`copy_label`).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn block_ui(ui: &mut egui::Ui, i: usize, block: &Block, code: Option<&(Vec<String>, Vec<Toks>)>, size: f32, theme: &Theme, wrap: bool, outline: bool) -> Option<String> {
+pub(crate) fn block_ui(ui: &mut egui::Ui, i: usize, block: &Block, code: Option<&(Vec<String>, Vec<Toks>)>, size: f32, theme: &Theme, wrap: bool, skin: Option<Skin>) -> Option<String> {
     let mono = FontId::monospace(size);
     let (bg, fg) = (theme.background, theme.foreground);
     match block {
@@ -1165,9 +1189,13 @@ pub(crate) fn block_ui(ui: &mut egui::Ui, i: usize, block: &Block, code: Option<
         }
         Block::Code { text, .. } => {
             let base = egui::Frame::NONE.inner_margin(S2 as i8);
-            let base = if outline { base.stroke(Stroke::new(1.0, rgb(mix(bg, fg, 0.25)))) } else { base.fill(rgb(mix(bg, fg, 0.06))).corner_radius(RADIUS) };
-            let frame = base.show(ui, |ui| {
+            let base = if matches!(skin, Some(Skin::Clasico | Skin::Retro)) { base.stroke(Stroke::new(1.0, rgb(mix(bg, fg, 0.25)))) } else { base.fill(rgb(mix(bg, fg, 0.06))).corner_radius(RADIUS) };
+            let id = ui.scope_id().with(("copiar-bloque", i));
+            let weak = ui.visuals().weak_text_color();
+            base.show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
+                // El botón de copiar va en su propia fila, arriba a la derecha: el código nunca queda debajo.
+                ui.with_layout(Layout::right_to_left(egui::Align::Min), |ui| copy_button(ui, id, text, size * 0.85, weak, skin));
                 let mut job = LayoutJob::default();
                 let plain;
                 let (lines, toks) = match code {
@@ -1190,17 +1218,6 @@ pub(crate) fn block_ui(ui: &mut egui::Ui, i: usize, block: &Block, code: Option<
                     ui.label(job);
                 }
             });
-            // «Copiar» en la esquina de arriba a la derecha, solo con el ratón encima del bloque: así no tapa código.
-            let id = ui.scope_id().with(("copiar-bloque", i));
-            // Tras copiar, «Copiado» se ve aunque el ratón se vaya, solo mientras dura el aviso.
-            let now = ui.input(|i| i.time);
-            let recent = ui.ctx().data(|d| d.get_temp::<f64>(id)).is_some_and(|t| now - t < COPIED_SECS);
-            if ui.rect_contains_pointer(frame.response.rect) || recent {
-                let corner = egui::Rect::from_min_size(frame.response.rect.right_top() + vec2(-(size * 5.0), S1), vec2(size * 5.0 - S2, size * 1.4));
-                let weak = ui.visuals().weak_text_color();
-                // `place` y no `put`: `put` mueve el cursor y lo que va debajo del bloque se montaría encima.
-                ui.place(corner, |ui: &mut egui::Ui| copy_button(ui, id, text, size * 0.85, weak));
-            }
             None
         }
         Block::Table { header, rows } => {
@@ -1251,7 +1268,7 @@ fn markdown_ui(ui: &mut egui::Ui, blocks: &[Block], code: &[(Vec<String>, Vec<To
                 continue;
             }
             let top = ui.cursor().min.y;
-            let clicked = block_ui(ui, i, block, code.get(i), size, theme, false, false);
+            let clicked = block_ui(ui, i, block, code.get(i), size, theme, false, None);
             if let Some(url) = clicked {
                 link = link_action(&url, doc);
             }
@@ -1305,9 +1322,42 @@ mod tests {
 
     #[test]
     fn copiar_avisa_un_rato() {
-        assert_eq!(copy_label(None, 10.0), "Copiar");
-        assert_eq!(copy_label(Some(10.0), 10.5), "Copiado");
-        assert_eq!(copy_label(Some(10.0), 10.0 + COPIED_SECS), "Copiar");
+        assert_eq!(copy_label(None, 10.0, None), "Copiar");
+        assert_eq!(copy_label(Some(10.0), 10.5, None), "Copiado");
+        assert_eq!(copy_label(Some(10.0), 10.0 + COPIED_SECS, None), "Copiar");
+        assert_eq!(copy_label(None, 10.0, Some(Skin::Retro)), "[COPIAR]");
+        assert_eq!(copy_label(Some(10.0), 10.5, Some(Skin::Pixel)), "COPIADO");
+    }
+
+    /// El botón de copiar de un bloque de código va en su fila, encima del código, en el visor y en las cuatro skins:
+    /// una línea que ocupa todo el ancho (y una de varias líneas) no pasa por debajo de él.
+    #[test]
+    fn copiar_de_un_bloque_no_tapa_el_codigo() {
+        let theme = Theme::default();
+        let long = "npm run dev -- --port 5173 --host 0.0.0.0 --open --strictPort --clearScreen false --logLevel info";
+        for text in [long.to_string(), "fn main() {\n    let total = 3;\n}".to_string()] {
+            let block = Block::Code { lang: "sh".into(), text: text.clone() };
+            for skin in [None, Some(Skin::Clasico), Some(Skin::Terminal), Some(Skin::Retro), Some(Skin::Pixel)] {
+                let ctx = egui::Context::default();
+                let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(300.0, 300.0))), ..Default::default() };
+                let mut out = ctx.run_ui(input, |ui| {
+                    block_ui(ui, 0, &block, None, 14.0, &theme, true, skin);
+                });
+                out.textures_delta.clear();
+                let (mut copy, mut code) = (None, None);
+                for s in &out.shapes {
+                    match &s.shape {
+                        egui::Shape::Text(t) if t.galley.text().to_lowercase().contains("copiar") => copy = Some(s.shape.visual_bounding_rect()),
+                        egui::Shape::Text(t) if t.galley.text() == text => code = Some(s.shape.visual_bounding_rect()),
+                        egui::Shape::Rect(r) if r.fill == crate::conversation_view::pix::COPY_BG => copy = Some(r.rect),
+                        _ => {}
+                    }
+                }
+                let (copy, code) = (copy.expect("pinta el botón de copiar"), code.expect("pinta el código"));
+                assert!(code.height() > 14.0 * 1.5, "{skin:?}: el código ocupa varias líneas (la larga, partida): {code:?}");
+                assert!(copy.max.y <= code.min.y, "{skin:?}: el botón ({copy:?}) queda encima del código ({code:?})");
+            }
+        }
     }
 
     fn tmp(name: &str) -> PathBuf {

@@ -869,7 +869,8 @@ fn markdown_body(ui: &mut egui::Ui, ctx: &Ctx, i: usize, text: &str, row: &mut R
             ui.add_space(S1);
         }
         // La separación entre bloques va dentro de `block_ui`; el identificador de las tablas no se repite entre filas.
-        if let Some(url) = block_ui(ui, i << 16 | b & 0xffff, block, None, TEXT, ctx.theme, true, ctx.classic() || ctx.retro()) {
+        let skin = ctx.look.filter(|_| ctx.bubbles).map(|l| l.skin);
+        if let Some(url) = block_ui(ui, i << 16 | b & 0xffff, block, None, TEXT, ctx.theme, true, skin) {
             link = Some(url);
         }
         ui.add_space(if code { S2 } else { S1 });
@@ -972,13 +973,6 @@ fn image_paths(blocks: &[Block]) -> Vec<std::path::PathBuf> {
     out
 }
 
-/// «Copiar» de la cabecera del mensaje `i` (`viewer::copy_button`).
-fn copy_button(ui: &mut egui::Ui, pal: &Palette, i: usize, text: &str) {
-    // Una imagen de un mensaje se copia como `[imagen]`, no como la ruta de la caché.
-    let text = if text.contains("![imagen](") { std::borrow::Cow::Owned(crate::chat_state::plain(text)) } else { text.into() };
-    crate::viewer::copy_button(ui, ui.scope_id().with(("copiar-mensaje", i)), &text, SMALL, pal.weak);
-}
-
 /// Un comando `!` del chat en la lista: delante de qué ítem va, el comando, si Claude lo verá y su salida en marcha.
 pub struct RunRow {
     pub before: usize,
@@ -1054,14 +1048,14 @@ fn paint_pending(ui: &mut egui::Ui, ctx: &Ctx, text: &str) {
         return;
     }
     if ctx.retro() {
-        retro_head(ui, ctx, "TÚ", 0, true, "enviando…", None);
+        retro_head(ui, ctx, "TÚ", 0, true, "enviando…");
         let theme = ctx.user_theme();
         ui.add(Label::new(RichText::new(text).size(TEXT).color(rgb(theme.foreground))).wrap());
         ui.add_space(S2);
         return;
     }
     if ctx.classic() {
-        classic_head(ui, ctx, "TÚ", ctx.theme.ansi[3], 0, "enviando…", None);
+        classic_head(ui, ctx, "TÚ", ctx.theme.ansi[3], 0, "enviando…");
         let theme = ctx.user_theme();
         ui.add(Label::new(RichText::new(text).size(TEXT).color(rgb(theme.foreground))).wrap());
         ui.add_space(S2);
@@ -1112,13 +1106,13 @@ fn paint_draft(ui: &mut egui::Ui, ctx: &Ctx, text: &str) {
         return;
     }
     if ctx.retro() {
-        retro_head(ui, ctx, &format!("{}›", agent_tag(ctx.agent)), 0, false, "", None);
+        retro_head(ui, ctx, &format!("{}›", agent_tag(ctx.agent)), 0, false, "");
         ui.add(Label::new(RichText::new(text).size(TEXT).color(rgb(ctx.theme.foreground))).wrap());
         ui.add_space(S2);
         return;
     }
     if ctx.classic() {
-        classic_head(ui, ctx, agent_tag(ctx.agent), ctx.look.map_or(ctx.theme.ansi[1], |l| l.accent), 0, &crate::chat_state::model_label(ctx.character.0), None);
+        classic_head(ui, ctx, agent_tag(ctx.agent), ctx.look.map_or(ctx.theme.ansi[1], |l| l.accent), 0, &crate::chat_state::model_label(ctx.character.0));
         ui.add(Label::new(RichText::new(text).size(TEXT).color(rgb(ctx.theme.foreground))).wrap());
         ui.add_space(S2);
         return;
@@ -1135,8 +1129,7 @@ fn paint_draft(ui: &mut egui::Ui, ctx: &Ctx, text: &str) {
 /// Ancho mínimo de una burbuja.
 const BUBBLE_MIN_W: f32 = S2 * 15.0;
 
-/// Ancho de una burbuja para `text`: el de su línea más larga en una sola fila más los márgenes, como mucho `max` (y
-/// lo justo para la cabecera con la hora y «Copiar»).
+/// Ancho de una burbuja para `text`: el de su línea más larga en una sola fila más los márgenes, como mucho `max`.
 fn bubble_width(ui: &egui::Ui, text: &str, max: f32) -> f32 {
     let font = egui::TextStyle::Body.resolve(ui.style());
     let font = FontId::new(TEXT, font.family);
@@ -1171,9 +1164,6 @@ pub(crate) fn pixel_corners(ui: &egui::Ui, rect: egui::Rect, bg: egui::Color32, 
     }
 }
 
-/// «Píxel»: lo que ocupa «Copiar» junto a la cabecera «TÚ 12:41» de una burbuja del usuario.
-const PIXEL_COPY_W: f32 = 70.0;
-
 /// Colores de la skin «Píxel» que no salen del `Look` (los de los bocetos).
 pub(crate) mod pix {
     use egui::Color32;
@@ -1190,6 +1180,8 @@ pub(crate) mod pix {
     /// Sombra de las cajas de la barra y fondo del botón «Nueva sesión».
     pub const SHADOW: Color32 = Color32::from_rgb(0x0e, 0x0d, 0x18);
     pub const BUTTON: Color32 = Color32::from_rgb(0x5a, 0x45, 0xc4);
+    /// Fondo del botón «COPIAR» de los bloques de código.
+    pub const COPY_BG: Color32 = Color32::from_rgb(0x4a, 0x45, 0x70);
 }
 
 /// Cabecera de una burbuja de «Píxel»: el muñeco (animado si `pose` no es `Idle`), el nombre en letra de píxeles y la
@@ -1211,8 +1203,8 @@ fn pixel_header(ui: &mut egui::Ui, ctx: &Ctx, name: &str, pose: crate::mascot::P
 }
 
 /// Cabecera de un mensaje de «Clásico»: el nombre en vídeo inverso sobre `fill`, la hora, `extra` (el modelo, o
-/// «enviando…») y «Copiar» si hay texto que copiar.
-fn classic_head(ui: &mut egui::Ui, ctx: &Ctx, who: &str, fill: crate::config::Rgb, at_ms: u64, extra: &str, copy: Option<(usize, &str)>) {
+/// «enviando…»).
+fn classic_head(ui: &mut egui::Ui, ctx: &Ctx, who: &str, fill: crate::config::Rgb, at_ms: u64, extra: &str) {
     ui.add_space(S1);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = S2;
@@ -1223,31 +1215,22 @@ fn classic_head(ui: &mut egui::Ui, ctx: &Ctx, who: &str, fill: crate::config::Rg
         if !line.is_empty() {
             ui.add(Label::new(RichText::new(line).monospace().size(SMALL).color(ctx.pal.weak)).selectable(false));
         }
-        if let Some((i, text)) = copy {
-            copy_button(ui, ctx.pal, i, text);
-        }
     });
     ui.add_space(S1);
 }
 
 /// Cabecera de un mensaje de «Retro CRT»: `TÚ hh:mm` sobre ámbar (`user`) o `CLAUDE› hh:mm` atenuado, `extra`
-/// («enviando…») y «Copiar» si hay texto que copiar.
-fn retro_head(ui: &mut egui::Ui, ctx: &Ctx, who: &str, at_ms: u64, user: bool, extra: &str, copy: Option<(usize, &str)>) {
+/// («enviando…»).
+fn retro_head(ui: &mut egui::Ui, ctx: &Ctx, who: &str, at_ms: u64, user: bool, extra: &str) {
     let Some(l) = ctx.look else { return };
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = S2;
-        let at = clock(at_ms);
-        let label = [who, at.as_str(), extra].iter().filter(|t| !t.is_empty()).copied().collect::<Vec<_>>().join(" ");
-        let text = if user {
-            RichText::new(format!(" {label} ")).color(crate::skins::retro::ON_AMBER).background_color(rgb(l.accent))
-        } else {
-            RichText::new(label).color(rgb(l.weak))
-        };
-        ui.add(Label::new(text.monospace().size(SMALL)).selectable(false));
-        if let Some((i, text)) = copy {
-            copy_button(ui, ctx.pal, i, text);
-        }
-    });
+    let at = clock(at_ms);
+    let label = [who, at.as_str(), extra].iter().filter(|t| !t.is_empty()).copied().collect::<Vec<_>>().join(" ");
+    let text = if user {
+        RichText::new(format!(" {label} ")).color(crate::skins::retro::ON_AMBER).background_color(rgb(l.accent))
+    } else {
+        RichText::new(label).color(rgb(l.weak))
+    };
+    ui.add(Label::new(text.monospace().size(SMALL)).selectable(false));
 }
 
 /// `── fin del turno · 18 s ──────` a todo el ancho («Clásico» y «Retro CRT», esta en mayúsculas). Se dibuja con
@@ -1280,7 +1263,7 @@ fn paint_row(ui: &mut egui::Ui, ctx: &Ctx, i: usize, item: &Item, head: bool, ro
             let theme = ctx.user_theme();
             let r = Frame::NONE.inner_margin(egui::Margin { left: S3 as i8, ..Default::default() }).show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
-                retro_head(ui, ctx, "TÚ", *at_ms, true, "", Some((i, text)));
+                retro_head(ui, ctx, "TÚ", *at_ms, true, "");
                 markdown_body(ui, &Ctx { theme: &theme, ..*ctx }, i, text, row)
             });
             let accent = ctx.look.map_or(pal.claude, |l| rgb(l.accent));
@@ -1288,7 +1271,7 @@ fn paint_row(ui: &mut egui::Ui, ctx: &Ctx, i: usize, item: &Item, head: bool, ro
             r.inner
         }
         Item::User { text, at_ms } if ctx.classic() => {
-            classic_head(ui, ctx, "TÚ", ctx.theme.ansi[3], *at_ms, "", Some((i, text)));
+            classic_head(ui, ctx, "TÚ", ctx.theme.ansi[3], *at_ms, "");
             let theme = ctx.user_theme();
             markdown_body(ui, &Ctx { theme: &theme, ..*ctx }, i, text, row)
         }
@@ -1297,12 +1280,12 @@ fn paint_row(ui: &mut egui::Ui, ctx: &Ctx, i: usize, item: &Item, head: bool, ro
                 return markdown_body(ui, ctx, i, text, row);
             }
             if ctx.retro() {
-                retro_head(ui, ctx, &format!("{}›", agent_tag(ctx.agent)), *at_ms, false, "", Some((i, text)));
+                retro_head(ui, ctx, &format!("{}›", agent_tag(ctx.agent)), *at_ms, false, "");
                 return markdown_body(ui, ctx, i, text, row);
             }
             let name = agent_tag(ctx.agent);
             let fill = ctx.look.map_or(ctx.theme.ansi[1], |l| l.accent);
-            classic_head(ui, ctx, name, fill, *at_ms, &crate::chat_state::model_label(ctx.character.0), Some((i, text)));
+            classic_head(ui, ctx, name, fill, *at_ms, &crate::chat_state::model_label(ctx.character.0));
             markdown_body(ui, ctx, i, text, row)
         }
         Item::User { text, at_ms } if ctx.bubbles && !ctx.user_style().3 => {
@@ -1314,13 +1297,10 @@ fn paint_row(ui: &mut egui::Ui, ctx: &Ctx, i: usize, item: &Item, head: bool, ro
                     ui.add(Label::new(RichText::new(prefix).size(TEXT).color(pal.weak)).selectable(false));
                     ui.vertical(|ui| {
                         let r = markdown_body(ui, ctx, i, text, row);
-                        ui.horizontal(|ui| {
-                            let at = clock(*at_ms);
-                            if !at.is_empty() {
-                                ui.add(Label::new(RichText::new(at).size(SMALL).color(pal.weak)).selectable(false));
-                            }
-                            copy_button(ui, pal, i, text);
-                        });
+                        let at = clock(*at_ms);
+                        if !at.is_empty() {
+                            ui.add(Label::new(RichText::new(at).size(SMALL).color(pal.weak)).selectable(false));
+                        }
                         r
                     })
                     .inner
@@ -1334,9 +1314,9 @@ fn paint_row(ui: &mut egui::Ui, ctx: &Ctx, i: usize, item: &Item, head: bool, ro
             let (fill, _, radius, _, _) = ctx.user_style();
             let pixel = ctx.look.filter(|l| l.skin == crate::skins::Skin::Pixel);
             let mut max = bubble_width(ui, text, ui.available_width() * 0.8);
-            // «Píxel»: la cabecera «TÚ 12:41» en letra de píxeles y «Copiar» también tienen que caber.
+            // «Píxel»: la cabecera «TÚ 12:41» en letra de píxeles también tiene que caber.
             if pixel.is_some() {
-                let header = crate::pixel_font::width("TÚ 00:00", crate::skins::PIXEL_PX) + PIXEL_COPY_W + S3 * 2.0;
+                let header = crate::pixel_font::width("TÚ 00:00", crate::skins::PIXEL_PX) + S3 * 2.0;
                 max = max.max(header.min(ui.available_width() * 0.8));
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
@@ -1362,7 +1342,6 @@ fn paint_row(ui: &mut egui::Ui, ctx: &Ctx, i: usize, item: &Item, head: bool, ro
                                 }
                                 None => {}
                             }
-                            copy_button(ui, pal, i, text);
                         });
                         markdown_body(ui, ctx, i, text, row)
                     })
@@ -1402,7 +1381,6 @@ fn paint_row(ui: &mut egui::Ui, ctx: &Ctx, i: usize, item: &Item, head: bool, ro
                     let r = pixel_frame(pix::CLAUDE_BG, rgb(l.accent)).show(ui, |ui| {
                         ui.vertical(|ui| {
                             pixel_header(ui, ctx, agent_tag(ctx.agent), pose, *at_ms);
-                            ui.horizontal(|ui| copy_button(ui, pal, i, text));
                             markdown_body(ui, ctx, i, text, row)
                         })
                         .inner
@@ -1424,9 +1402,6 @@ fn paint_row(ui: &mut egui::Ui, ctx: &Ctx, i: usize, item: &Item, head: bool, ro
                     let at = clock(*at_ms);
                     if !at.is_empty() {
                         ui.add(Label::new(RichText::new(format!("· {at}")).size(SMALL).color(pal.weak)).selectable(false));
-                    }
-                    if ctx.bubbles {
-                        copy_button(ui, pal, i, text);
                     }
                 });
                 markdown_body(ui, ctx, i, text, row)
@@ -2043,7 +2018,8 @@ mod tests {
         let ctx = egui::Context::default();
         let mut v = ConversationView::detached("s".into(), String::new());
         v.bubbles = true;
-        let long = "línea\n".repeat(30);
+        // Párrafos y no líneas sueltas: en Markdown, las líneas seguidas se juntan en una y la respuesta no sería larga.
+        let long = "línea\n\n".repeat(30);
         let items: Vec<Item> = (0..6).map(|k| if k % 2 == 0 { Item::User { text: format!("pregunta {k}"), at_ms: 0 } } else { Item::Reply { text: long.clone(), at_ms: 0 } }).collect();
         v.push(Update { appended: items, ..Default::default() });
         // Unos frames para medir las filas y quedar pegada al final.
