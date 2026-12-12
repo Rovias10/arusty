@@ -259,6 +259,10 @@ pub mod retro {
     /// Tarjeta de permiso: la orden y el motivo.
     pub const CMD: Color32 = Color32::from_rgb(0xff, 0xe0, 0xb0);
     pub const WHY: Color32 = Color32::from_rgb(0xc9, 0x8a, 0x3a);
+    /// Marco del monitor alrededor del chat.
+    pub const BEZEL: Color32 = Color32::from_rgb(0x1c, 0x2b, 0x20);
+    /// Líneas de barrido: verde casi transparente.
+    pub const SCAN: Color32 = Color32::from_rgba_unmultiplied_const(0x8d, 0xff, 0xb0, 10);
 }
 
 /// Opacidad de las rayas atenuadas de la barra lateral (separadores sobre `weak`).
@@ -269,6 +273,10 @@ pub const HOVER_DIM: f32 = 0.35;
 /// Grosor del borde de las cajas de «Píxel» y desplazamiento de su sombra.
 pub const PIXEL_BORDER: f32 = 3.0;
 pub const PIXEL_SHADOW: f32 = 3.0;
+/// Borde fino de las cajas pequeñas de «Píxel»: pastillas del chat y herramientas de la conversación.
+pub const PIXEL_LINE: f32 = 2.0;
+/// Muñeco de la cabecera de una respuesta y de la línea del turno en curso de «Píxel» (ancho y alto).
+pub const PIXEL_SPRITE: egui::Vec2 = egui::vec2(44.0, 34.0);
 /// Bloque de las barras de vida de «Píxel» (ancho y alto) y hueco entre bloques.
 pub const PIXEL_BLOCK: egui::Vec2 = egui::vec2(9.0, 7.0);
 pub const PIXEL_BLOCK_GAP: f32 = 2.0;
@@ -319,10 +327,9 @@ pub fn paint_dots(ctx: &egui::Context, p: &egui::Painter, rect: egui::Rect) {
 /// Líneas de barrido de «Retro CRT»: una cada `SCAN_STEP` px, verde casi transparente. Estáticas: no piden redibujar.
 pub fn paint_scanlines(p: &egui::Painter, r: egui::Rect) {
     const SCAN_STEP: f32 = 3.0;
-    let line = egui::Color32::from_rgba_unmultiplied(0x8d, 0xff, 0xb0, 10);
     let mut y = r.top();
     while y < r.bottom() {
-        p.hline(r.x_range(), y, egui::Stroke::new(crate::themes::scale::LINE, line));
+        p.hline(r.x_range(), y, egui::Stroke::new(crate::themes::scale::LINE, retro::SCAN));
         y += SCAN_STEP;
     }
 }

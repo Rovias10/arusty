@@ -7,7 +7,7 @@ use crate::live::{LiveStates, Status, WaitReason};
 use crate::store::Store;
 use crate::conversation_view::pix;
 use crate::skins::{Chrome, Skin, PIXEL_BLOCK, PIXEL_BLOCK_GAP, PIXEL_BORDER, PIXEL_PX, PIXEL_SHADOW};
-use crate::themes::scale::{LINE, RADIUS, S1, S2, S3, SMALL, TEXT};
+use crate::themes::scale::{DOT, LINE, RADIUS, S1, S2, S3, SMALL, TEXT};
 use crate::themes::Palette;
 use crate::usage::PlanUsage;
 use crate::viewer::rgb;
@@ -33,6 +33,18 @@ const CLASSIC_FOOTER_H: f32 = 76.0;
 const KEYS_H: f32 = 18.0;
 /// Alto del pie de «Terminal»: una línea con los tres lanzadores y los proyectos.
 const TERMINAL_FOOTER_H: f32 = 36.0;
+/// Alto de la primera línea de una fila de sesión (título y hora).
+const FIRST_LINE_H: f32 = S3 + S2;
+/// Ancho máximo del tooltip de una sesión.
+const TOOLTIP_W: f32 = 420.0;
+/// Ancho del campo «Otra carpeta…» del menú «Nueva».
+const FOLDER_W: f32 = 170.0;
+/// Ancho máximo de la ventana «¿Abrir esta sesión?».
+const CONFIRM_W: f32 = 380.0;
+/// Alto de la barra de un límite en «Cuenta y uso» desplegada.
+const BAR_H: f32 = S1 + LINE;
+/// Media anchura de la flecha de plegado (`arrow_in`).
+const ARROW: f32 = S1;
 
 /// Una fila de la lista plana: la cabecera de «Abiertas» (sesiones), la cabecera de un proyecto (nombre,
 /// sesiones activas, abierto), la cabecera de las archivadas (sesiones, abierta) o una sesión.
@@ -1014,13 +1026,13 @@ impl Sidebar {
                 ui.painter().rect_filled(rect, 0.0, rgb(c.focus_bg).gamma_multiply(crate::skins::HOVER_DIM));
             }
         }
-        // Primera línea: 20 px desde arriba; la segunda, el resto. Las dos con margen de `S1 / 2`.
+        // Primera línea: `FIRST_LINE_H` (20 px) desde arriba; la segunda, el resto. Las dos con margen de `S1 / 2`.
         let (left, right, inner) = if pixel {
             (body.min.x + PIXEL_BORDER + S2, body.max.x - PIXEL_BORDER - S2, body.shrink2(egui::vec2(0.0, PIXEL_BORDER + S1)))
         } else {
             (rect.min.x + S2 * 3.0, rect.max.x - S1 / 2.0, rect.shrink2(egui::vec2(0.0, S1 / 2.0)))
         };
-        let mut first = egui::Rect::from_min_max(egui::pos2(left, inner.min.y), egui::pos2(right, inner.min.y + 20.0));
+        let mut first = egui::Rect::from_min_max(egui::pos2(left, inner.min.y), egui::pos2(right, inner.min.y + FIRST_LINE_H));
         let mut second = egui::Rect::from_min_max(egui::pos2(first.min.x, first.max.y), egui::pos2(first.max.x, inner.max.y));
         // Punto de estado (las fuentes de egui no traen ✻ ni ◎): corriendo, relleno del color del agente que late;
         // esperando, ámbar; cerrada, círculo hueco; sin datos, relleno del color del agente como antes.
@@ -1057,17 +1069,17 @@ impl Sidebar {
             match &status {
                 Status::Running { .. } => {
                     let pulse = crate::themes::pulse(ui.input(|i| i.time));
-                    ui.painter().circle_filled(dot, 4.5, running.gamma_multiply(pulse));
+                    ui.painter().circle_filled(dot, DOT, running.gamma_multiply(pulse));
                     ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
                 }
                 Status::Waiting(_) => {
-                    ui.painter().circle_filled(dot, 4.5, waiting);
+                    ui.painter().circle_filled(dot, DOT, waiting);
                 }
                 Status::Closed => {
-                    ui.painter().circle_stroke(dot, 4.0, egui::Stroke::new(1.2, closed));
+                    ui.painter().circle_stroke(dot, DOT - LINE / 2.0, egui::Stroke::new(LINE * 1.2, closed));
                 }
                 Status::NoData => {
-                    ui.painter().circle_filled(dot, 4.5, no_data);
+                    ui.painter().circle_filled(dot, DOT, no_data);
                 }
             }
         }
@@ -1156,7 +1168,7 @@ impl Sidebar {
         }
         // El tooltip solo se construye al pasar el ratón.
         let tooltip = |ui: &mut egui::Ui| {
-            ui.set_max_width(420.0);
+            ui.set_max_width(TOOLTIP_W);
             let cache_line = s.cache.as_ref().map_or_else(String::new, |c| match c.remaining(now) {
                 Some(left) => format!(
                     "\nCaché de prompts: quedan {} min. Si reanudas antes, Claude no vuelve a procesar los ~{} tokens del contexto.",
@@ -1243,7 +1255,7 @@ impl Sidebar {
                 }
             }
             ui.horizontal(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut self.folder).hint_text("Otra carpeta…").desired_width(170.0));
+                ui.add(egui::TextEdit::singleline(&mut self.folder).hint_text("Otra carpeta…").desired_width(FOLDER_W));
                 let dir = expand_home(&self.folder);
                 if ui.add_enabled(dir.is_dir(), egui::Button::new("Abrir")).clicked() {
                     action = Some(new(dir));
@@ -1348,7 +1360,7 @@ impl Sidebar {
             let p = ui.painter().with_clip_rect(cell);
             let key = p.layout_no_wrap(key_label(act), font.clone(), rgb(c.fg));
             let word_x = cell.min.x + S1 + key.size().x + S1;
-            p.rect_filled(egui::Rect::from_x_y_ranges(word_x..=cell.max.x - 1.0, cell.y_range()), 0.0, rgb(c.band_bg));
+            p.rect_filled(egui::Rect::from_x_y_ranges(word_x..=cell.max.x - LINE, cell.y_range()), 0.0, rgb(c.band_bg));
             p.text(egui::pos2(word_x + S1, cell.center().y), egui::Align2::LEFT_CENTER, word, font.clone(), rgb(c.band_fg));
             p.galley(egui::pos2(cell.min.x + S1, cell.center().y - key.size().y / 2.0), key, rgb(c.fg));
             if act == Action::NewChat {
@@ -1379,7 +1391,7 @@ impl Sidebar {
         let mut action = None;
         let mut close = false;
         egui::Modal::new(egui::Id::unique("confirmar-sesion")).show(ui.ctx(), |ui| {
-            ui.set_max_width(380.0);
+            ui.set_max_width(CONFIRM_W);
             ui.heading("¿Abrir esta sesión?");
             ui.label(format!(
                 "«{}» tuvo actividad hace {}. Puede seguir abierta en VS Code u otra terminal, \
@@ -1708,9 +1720,9 @@ const RETRO_CELLS: usize = 8;
 /// Flecha de plegado centrada en `c`, con el pincel y el color que se le den: hacia abajo si `open`, hacia la derecha si no.
 fn arrow_in(p: &egui::Painter, c: egui::Pos2, open: bool, color: egui::Color32) {
     let points = if open {
-        vec![c + egui::vec2(-4.0, -2.0), c + egui::vec2(4.0, -2.0), c + egui::vec2(0.0, 3.0)]
+        vec![c + egui::vec2(-ARROW, -ARROW / 2.0), c + egui::vec2(ARROW, -ARROW / 2.0), c + egui::vec2(0.0, ARROW * 0.75)]
     } else {
-        vec![c + egui::vec2(-2.0, -4.0), c + egui::vec2(3.0, 0.0), c + egui::vec2(-2.0, 4.0)]
+        vec![c + egui::vec2(-ARROW / 2.0, -ARROW), c + egui::vec2(ARROW * 0.75, 0.0), c + egui::vec2(-ARROW / 2.0, ARROW)]
     };
     p.add(egui::Shape::convex_polygon(points, color, egui::Stroke::NONE));
 }
@@ -1792,7 +1804,7 @@ fn limit_ui(ui: &mut egui::Ui, l: &crate::usage::Limit, now: SystemTime, pal: &P
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.label(limit_percent(l, now)));
         })
         .response;
-    let (rect, bar) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 5.0), egui::Sense::hover());
+    let (rect, bar) = ui.allocate_exact_size(egui::vec2(ui.available_width(), BAR_H), egui::Sense::hover());
     paint_bar(ui.painter(), rect, l, now, pal, ui.visuals().widgets.inactive.bg_fill);
     let reset = limit_reset(l, now);
     if !reset.is_empty() {

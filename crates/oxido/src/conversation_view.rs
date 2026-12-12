@@ -12,7 +12,7 @@ use egui::{Align2, CursorIcon, FontId, Frame, Label, RichText, ScrollArea, Sense
 use crate::config::Theme;
 use crate::conversation::{self, Feed, Item, ToolKind, Update};
 use crate::markdown::{self, Block};
-use crate::themes::{Palette, mix, scale::{LINE, RADIUS, S1, S2, S3, SMALL, TEXT}};
+use crate::themes::{Palette, mix, scale::{ACCENT, ICON, LINE, RADIUS, S1, S2, S3, SMALL, TEXT}};
 use crate::viewer::{block_ui, rgb};
 
 pub enum ConvAction {
@@ -1128,9 +1128,12 @@ fn paint_draft(ui: &mut egui::Ui, ctx: &Ctx, text: &str) {
         ui.set_min_width(ui.available_width());
         ui.add(Label::new(RichText::new(text).size(TEXT).color(rgb(ctx.theme.foreground))).wrap());
     });
-    ui.painter().vline(r.response.rect.left() + S1 / 2.0, r.response.rect.y_range(), Stroke::new(2.0, color));
+    ui.painter().vline(r.response.rect.left() + S1 / 2.0, r.response.rect.y_range(), Stroke::new(ACCENT, color));
     ui.add_space(S2);
 }
+
+/// Ancho mínimo de una burbuja.
+const BUBBLE_MIN_W: f32 = S2 * 15.0;
 
 /// Ancho de una burbuja para `text`: el de su línea más larga en una sola fila más los márgenes, como mucho `max` (y
 /// lo justo para la cabecera con la hora y «Copiar»).
@@ -1142,7 +1145,7 @@ fn bubble_width(ui: &egui::Ui, text: &str, max: f32) -> f32 {
         .take(50)
         .map(|l| ui.fonts_mut(|f| f.layout_no_wrap(l.to_string(), font.clone(), egui::Color32::WHITE).size().x))
         .fold(0.0, f32::max);
-    (widest + S2 * 2.0 + S3).clamp(120.0, max.max(120.0))
+    (widest + S2 * 2.0 + S3).clamp(BUBBLE_MIN_W, max.max(BUBBLE_MIN_W))
 }
 
 /// Caja de la skin «Píxel»: fondo, borde de 3 px y sin redondeo (las esquinas escalonadas las pinta `pixel_corners`).
@@ -1153,8 +1156,8 @@ pub(crate) fn pixel_frame(fill: egui::Color32, border: egui::Color32) -> Frame {
 /// Esquinas escalonadas de dos pasos de 3 px, como el boceto: en cada esquina de `rect` se tapa con el fondo un
 /// escalón de 6×3 y 3×6 px y se pone un cuadrado del borde en el ángulo de dentro.
 pub(crate) fn pixel_corners(ui: &egui::Ui, rect: egui::Rect, bg: egui::Color32, border: egui::Color32) {
-    let p = 3.0;
-    let r = rect.expand(1.5);
+    let p = crate::skins::PIXEL_BORDER;
+    let r = rect.expand(p / 2.0);
     let sq = |x: f32, y: f32, w: f32, h: f32, c| ui.painter().rect_filled(egui::Rect::from_min_size(egui::pos2(x, y), vec2(w, h)), 0.0, c);
     for (x, y, dx, dy) in [(r.left(), r.top(), 1.0, 1.0), (r.right(), r.top(), -1.0, 1.0), (r.left(), r.bottom(), 1.0, -1.0), (r.right(), r.bottom(), -1.0, -1.0)] {
         // Esquina de arriba a la izquierda vista desde (x, y) hacia dentro (dx, dy).
@@ -1167,6 +1170,9 @@ pub(crate) fn pixel_corners(ui: &egui::Ui, rect: egui::Rect, bg: egui::Color32, 
         sq(a, b, w, h, border);
     }
 }
+
+/// «Píxel»: lo que ocupa «Copiar» junto a la cabecera «TÚ 12:41» de una burbuja del usuario.
+const PIXEL_COPY_W: f32 = 70.0;
 
 /// Colores de la skin «Píxel» que no salen del `Look` (los de los bocetos).
 pub(crate) mod pix {
@@ -1192,7 +1198,7 @@ fn pixel_header(ui: &mut egui::Ui, ctx: &Ctx, name: &str, pose: crate::mascot::P
     let accent = ctx.look.map_or(ctx.pal.claude, |l| rgb(l.accent));
     let s = crate::skins::PIXEL_PX;
     // El muñeco del modelo y el esfuerzo del chat; solo se mueve el del turno en curso (con `pose` distinta de Idle).
-    let (sprite, high) = (44.0, 34.0);
+    let (sprite, high) = (crate::skins::PIXEL_SPRITE.x, crate::skins::PIXEL_SPRITE.y);
     let (rect, _) = ui.allocate_exact_size(vec2(sprite + S2 + crate::pixel_font::width(name, s) + crate::pixel_font::width("00:00", s) + S2 * 2.0, high), Sense::hover());
     let t = if pose == crate::mascot::Pose::Idle { 0.0 } else { ctx.time };
     crate::mascot::paint_character(ui.painter(), egui::Rect::from_min_size(rect.min, vec2(sprite, high)), ctx.character.0, ctx.character.1, pose, t);
@@ -1278,7 +1284,7 @@ fn paint_row(ui: &mut egui::Ui, ctx: &Ctx, i: usize, item: &Item, head: bool, ro
                 markdown_body(ui, &Ctx { theme: &theme, ..*ctx }, i, text, row)
             });
             let accent = ctx.look.map_or(pal.claude, |l| rgb(l.accent));
-            ui.painter().vline(r.response.rect.left() + S1 / 2.0, r.response.rect.y_range(), Stroke::new(2.0, accent));
+            ui.painter().vline(r.response.rect.left() + S1 / 2.0, r.response.rect.y_range(), Stroke::new(ACCENT, accent));
             r.inner
         }
         Item::User { text, at_ms } if ctx.classic() => {
@@ -1330,7 +1336,7 @@ fn paint_row(ui: &mut egui::Ui, ctx: &Ctx, i: usize, item: &Item, head: bool, ro
             let mut max = bubble_width(ui, text, ui.available_width() * 0.8);
             // «Píxel»: la cabecera «TÚ 12:41» en letra de píxeles y «Copiar» también tienen que caber.
             if pixel.is_some() {
-                let header = crate::pixel_font::width("TÚ 00:00", 2.0) + 70.0 + S3 * 2.0;
+                let header = crate::pixel_font::width("TÚ 00:00", crate::skins::PIXEL_PX) + PIXEL_COPY_W + S3 * 2.0;
                 max = max.max(header.min(ui.available_width() * 0.8));
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
@@ -1426,7 +1432,7 @@ fn paint_row(ui: &mut egui::Ui, ctx: &Ctx, i: usize, item: &Item, head: bool, ro
                 markdown_body(ui, ctx, i, text, row)
             });
             let rect = r.response.rect;
-            ui.painter().vline(rect.left() + S1 / 2.0, rect.y_range(), Stroke::new(2.0, color));
+            ui.painter().vline(rect.left() + S1 / 2.0, rect.y_range(), Stroke::new(ACCENT, color));
             r.inner
         }
         // En el chat, el texto de Claude entre herramientas también lleva formato, como en el plugin.
@@ -1568,7 +1574,7 @@ fn tool_box(ui: &mut egui::Ui, ctx: &Ctx, row: impl FnOnce(&mut egui::Ui) -> Cli
     };
     ui.horizontal(|ui| {
         ui.add_space(S3 * 2.0);
-        let frame = Frame::NONE.fill(pix::TOOL_BG).stroke(Stroke::new(2.0, pix::TOOL_BORDER)).inner_margin(egui::Margin::symmetric(S2 as i8, S1 as i8));
+        let frame = Frame::NONE.fill(pix::TOOL_BG).stroke(Stroke::new(crate::skins::PIXEL_LINE, pix::TOOL_BORDER)).inner_margin(egui::Margin::symmetric(S2 as i8, S1 as i8));
         let r = frame.show(ui, row);
         pixel_corners(ui, r.response.rect, rgb(l.bg), pix::TOOL_BORDER);
         r.inner
@@ -1627,7 +1633,7 @@ fn line_row(ui: &mut egui::Ui, ctx: &Ctx, weak: bool, name: &str, summary: &str,
         right -= S1;
     }
     if let Some((m, color)) = mark {
-        let stroke = Stroke::new(1.5, color);
+        let stroke = Stroke::new(ICON, color);
         let w = SMALL * 0.8;
         right -= w;
         let c = egui::pos2(right + w / 2.0, mid);
@@ -1635,7 +1641,7 @@ fn line_row(ui: &mut egui::Ui, ctx: &Ctx, weak: bool, name: &str, summary: &str,
         match m {
             Mark::Pending => {
                 for dx in [-h, 0.0, h] {
-                    p.circle_filled(c + vec2(dx, h * 0.6), 1.0, color);
+                    p.circle_filled(c + vec2(dx, h * 0.6), LINE, color);
                 }
             }
             Mark::Ok => {

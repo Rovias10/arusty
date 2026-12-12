@@ -13,7 +13,7 @@ use crate::conversation_view::{ConvAction, ConversationView, RunRow};
 use crate::layout::PaneId;
 use crate::resources;
 use crate::themes::Palette;
-use crate::themes::scale::{LINE, RADIUS, S1, S2, S3, SMALL, TEXT};
+use crate::themes::scale::{ICON, LINE, RADIUS, S1, S2, S3, SMALL, TEXT};
 use crate::skins::{Look, Skin};
 use crate::module_view::{button, button_with, title_ui};
 use crate::viewer::rgb;
@@ -403,6 +403,22 @@ const SUN_COL: f32 = SUN_R * 2.0 + S3;
 const SUN_H: f32 = SUN_R * 2.0 + S1 + SMALL * 1.5;
 /// Ancho mínimo que el sol deja al cuadro de escribir de «Retro CRT» (unas 25 letras): en un panel más estrecho no se pinta.
 const SUN_MIN_INPUT: f32 = TEXT * 15.0;
+/// «Retro CRT»: marco del monitor alrededor del chat (grosor, separación del borde del panel y radio de sus esquinas).
+const BEZEL: f32 = 4.0;
+const BEZEL_INSET: f32 = BEZEL / 2.0;
+const BEZEL_RADIUS: f32 = 14.0;
+
+/// Ancho máximo de la ventana de `/config`, `/mcp` y `/usage` (después se queda en el 90 %).
+const MODAL_MAX_W: f32 = S2 * 80.0;
+/// Ancho del campo de texto de un ajuste sin opciones en la ventana de `/config`.
+const CONFIG_FIELD_W: f32 = S2 * 20.0;
+/// Ancho máximo del menú `@`/`/` sobre el cuadro de escribir.
+const POPUP_MAX_W: f32 = S2 * 60.0;
+
+/// Fila de un menú de «Píxel» (`pixel_item`): ancho del muñeco, ancho mínimo y alto.
+const PIXEL_ITEM_SPRITE: f32 = 52.0;
+const PIXEL_ITEM_MIN_W: f32 = 170.0;
+const PIXEL_ITEM_H: f32 = 44.0;
 
 /// Porcentaje del contexto del modelo que ocupan `tokens`.
 fn context_pct(tokens: u64) -> u64 {
@@ -438,9 +454,9 @@ fn pixel_popup<R>(r: &egui::Response, add: impl FnOnce(&mut egui::Ui) -> R) -> O
 fn pixel_item(ui: &mut egui::Ui, text: &str, selected: bool, character: (&str, &str), fg: egui::Color32) -> egui::Response {
     use crate::conversation_view::pix;
     let s = crate::skins::PIXEL_PX;
-    let sprite = 52.0;
-    let w = (sprite + crate::pixel_font::width(text, s) + S2 * 2.0).max(170.0);
-    let (rect, resp) = ui.allocate_exact_size(vec2(w, 44.0), egui::Sense::click());
+    let sprite = PIXEL_ITEM_SPRITE;
+    let w = (sprite + crate::pixel_font::width(text, s) + S2 * 2.0).max(PIXEL_ITEM_MIN_W);
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, PIXEL_ITEM_H), egui::Sense::click());
     if resp.hovered() {
         ui.painter().rect_filled(rect, 0.0, pix::PIN_BG);
     }
@@ -448,13 +464,13 @@ fn pixel_item(ui: &mut egui::Ui, text: &str, selected: bool, character: (&str, &
     let at = egui::Rect::from_min_size(rect.min + vec2(S1, S1), vec2(sprite - S2, rect.height() - S2));
     crate::mascot::paint_character(ui.painter(), at, character.0, character.1, pose, ui.input(|i| i.time));
     let color = if selected { pix::USER_BORDER } else { fg };
-    crate::pixel_font::paint(ui.painter(), egui::pos2(rect.left() + S2 + sprite, rect.center().y - 4.0 * s), text, s, color);
+    crate::pixel_font::paint(ui.painter(), egui::pos2(rect.left() + S2 + sprite, rect.center().y - crate::pixel_font::height(s) / 2.0), text, s, color);
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// Pastillas de «Píxel»: ancho del muñeco, grosor del borde y cuánto se aclaran bajo el ratón.
+/// Pastillas de «Píxel»: ancho del muñeco y cuánto se aclaran bajo el ratón. Su borde es `skins::PIXEL_LINE`.
 const PILL_SPRITE: f32 = 30.0;
-const PILL_BORDER: f32 = 2.0;
+const PILL_BORDER: f32 = crate::skins::PIXEL_LINE;
 const PILL_HOVER: f32 = 1.3;
 
 /// Pastilla de «Píxel» con el muñeco de `(modelo, esfuerzo)` (quieto) delante del texto.
@@ -537,9 +553,9 @@ fn send_button(ui: &mut egui::Ui, pal: &Palette, stop: bool, enabled: bool) -> e
     ui.painter().rect_stroke(rect, RADIUS, Stroke::new(LINE, color), egui::StrokeKind::Inside);
     let c = rect.center();
     if stop {
-        ui.painter().rect_filled(egui::Rect::from_center_size(c, Vec2::splat(8.0)), 1.0, color);
+        ui.painter().rect_filled(egui::Rect::from_center_size(c, Vec2::splat(S2)), RADIUS / 4.0, color);
     } else {
-        let s = 5.0;
+        let s = S1 + LINE;
         let tip = vec![egui::pos2(c.x - s * 0.6, c.y - s), egui::pos2(c.x + s, c.y), egui::pos2(c.x - s * 0.6, c.y + s)];
         ui.painter().add(egui::Shape::convex_polygon(tip, color, Stroke::NONE));
     }
@@ -1002,7 +1018,7 @@ impl ChatPane {
         // En «Retro» y «Píxel», sin el marco de egui: lo pone `card`.
         let modal = if skinned { modal.frame(Frame::NONE) } else { modal };
         let mut body = |ui: &mut egui::Ui| {
-            ui.set_width(ui.ctx().content_rect().width().min(640.0) * 0.9);
+            ui.set_width(ui.ctx().content_rect().width().min(MODAL_MAX_W) * 0.9);
             if skinned {
                 title_ui(ui, look, title, rgb(look.accent));
             } else {
@@ -1019,7 +1035,7 @@ impl ChatPane {
                             ui.label(RichText::new(key).monospace().size(SMALL));
                             let choice = m.choice.entry(key.clone()).or_default();
                             if values.is_empty() {
-                                ui.add(TextEdit::singleline(choice).desired_width(160.0));
+                                ui.add(TextEdit::singleline(choice).desired_width(CONFIG_FIELD_W));
                             } else {
                                 let now = match &m.current {
                                     Some(Ok(values)) => values.get(key).map_or("por defecto", String::as_str),
@@ -1204,7 +1220,7 @@ impl ChatPane {
             .pivot(egui::Align2::LEFT_BOTTOM)
             .show(ui.ctx(), |ui| {
                 Frame::popup(ui.style()).show(ui, |ui| {
-                    ui.set_min_width(input_rect.width().min(480.0));
+                    ui.set_min_width(input_rect.width().min(POPUP_MAX_W));
                     if loading {
                         ui.label(RichText::new("Buscando ficheros…").size(SMALL).color(pal.weak));
                     } else if p.items.is_empty() {
@@ -1413,7 +1429,7 @@ impl ChatPane {
             // Líneas de barrido cada 3 px, debajo de todo lo demás, y el marco del monitor.
             let r = ui.max_rect();
             crate::skins::paint_scanlines(ui.painter(), r);
-            ui.painter().rect_stroke(r.shrink(2.0), 14.0, Stroke::new(4.0, egui::Color32::from_rgb(0x1c, 0x2b, 0x20)), egui::StrokeKind::Inside);
+            ui.painter().rect_stroke(r.shrink(BEZEL_INSET), BEZEL_RADIUS, Stroke::new(BEZEL, crate::skins::retro::BEZEL), egui::StrokeKind::Inside);
         }
         if matches!(look.skin, crate::skins::Skin::Retro | crate::skins::Skin::Pixel) {
             // Fondo fijo y oscuro: el cursor y el texto de ayuda no salen del tema, que si es claro no se verían.
@@ -1623,12 +1639,14 @@ impl ChatPane {
             let secs = now.saturating_duration_since(since).as_secs();
             let verb = working_verb(secs);
             if self.skin == crate::skins::Skin::Pixel {
-                let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), egui::Sense::hover());
+                let sprite = crate::skins::PIXEL_SPRITE;
+                let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), sprite.y), egui::Sense::hover());
                 let t = ui.input(|i| i.time);
-                let at = egui::Rect::from_min_size(rect.min, vec2(44.0, rect.height()));
+                let at = egui::Rect::from_min_size(rect.min, vec2(sprite.x, rect.height()));
                 crate::mascot::paint_character(ui.painter(), at, &self.state.model, &self.effort, crate::mascot::Pose::Thinking, t);
                 let text = format!("{}… {secs} S", verb.to_uppercase());
-                crate::pixel_font::paint(ui.painter(), rect.min + vec2(44.0 + S2, rect.height() / 2.0 - 8.0), &text, 2.0, pal.claude);
+                let s = crate::skins::PIXEL_PX;
+                crate::pixel_font::paint(ui.painter(), rect.min + vec2(sprite.x + S2, rect.height() / 2.0 - crate::pixel_font::height(s) / 2.0), &text, s, pal.claude);
             } else {
                 // «Clásico» y «Retro CRT»: ámbar, como la línea de estado del boceto (en mayúsculas en «Retro CRT»).
                 let color = match self.view.look.filter(|l| l.skin == crate::skins::Skin::Retro) {
@@ -2327,10 +2345,10 @@ fn card_title(ui: &mut egui::Ui, look: &Look, text: &str, color: egui::Color32) 
 
 /// Botón pequeño con una ✕ dibujada con líneas (las fuentes de egui no la tienen).
 fn close_button(ui: &mut egui::Ui, pal: &Palette) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(SMALL + 2.0), egui::Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(SMALL + LINE * 2.0), egui::Sense::click());
     let color = if resp.hovered() { pal.alert } else { pal.weak };
-    let r = rect.shrink(4.0);
-    let stroke = Stroke::new(1.5, color);
+    let r = rect.shrink(S1);
+    let stroke = Stroke::new(ICON, color);
     ui.painter().line_segment([r.left_top(), r.right_bottom()], stroke);
     ui.painter().line_segment([r.right_top(), r.left_bottom()], stroke);
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)

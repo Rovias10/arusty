@@ -216,6 +216,12 @@ pub mod scale {
     pub const SMALL: f32 = 11.0;
     /// Grosor de las rayas finas: bordes, separadores y subrayados.
     pub const LINE: f32 = 1.0;
+    /// Grosor de la barra de acento a la izquierda de un mensaje o de una nota.
+    pub const ACCENT: f32 = 2.0;
+    /// Grosor de los iconos dibujados con líneas (✕, ✓).
+    pub const ICON: f32 = 1.5;
+    /// Radio del punto de estado de una sesión en la barra lateral.
+    pub const DOT: f32 = 4.5;
     /// Título y cifras grandes del mapa de agentes (`agent_map.rs`). No se usa en otro sitio.
     pub const FIGURE: f32 = 20.0;
 }

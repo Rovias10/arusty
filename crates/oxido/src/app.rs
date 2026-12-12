@@ -687,12 +687,12 @@ impl App {
                 let Some(t) = themes::by_name(name) else { continue };
                 ui.horizontal(|ui| {
                     let swatch = [t.background, t.ansi[1], t.ansi[2], t.ansi[3], t.ansi[4], t.ansi[5], t.ansi[6], t.foreground];
-                    let (r, _) = ui.allocate_exact_size(Vec2::new(8.0 * 11.0, 12.0), egui::Sense::hover());
+                    let (r, _) = ui.allocate_exact_size(Vec2::new(swatch.len() as f32 * (SWATCH + LINE), S3), egui::Sense::hover());
                     for (i, c) in swatch.into_iter().enumerate() {
-                        let sq = Rect::from_min_size(Pos2::new(r.min.x + i as f32 * 11.0, r.min.y), Vec2::splat(10.0));
+                        let sq = Rect::from_min_size(Pos2::new(r.min.x + i as f32 * (SWATCH + LINE), r.min.y), Vec2::splat(SWATCH));
                         ui.painter().rect_filled(sq, RADIUS / 2.0, color(c));
                     }
-                    ui.painter().rect_stroke(r.expand(1.0), RADIUS / 2.0, ui.visuals().widgets.noninteractive.bg_stroke, StrokeKind::Outside);
+                    ui.painter().rect_stroke(r.expand(LINE), RADIUS / 2.0, ui.visuals().widgets.noninteractive.bg_stroke, StrokeKind::Outside);
                     if ui.selectable_label(self.config.theme_name == name, name).clicked() {
                         theme = Some(name);
                     }
@@ -710,7 +710,7 @@ impl App {
             ui.separator();
             ui.label(egui::RichText::new("Fuente").strong());
             ui.menu_button(cut(&self.config.font_family, 30), |ui| {
-                egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                egui::ScrollArea::vertical().max_height(FONT_LIST_H).show(ui, |ui| {
                     for f in std::iter::once("monospace").chain(self.font_families.iter().map(String::as_str)) {
                         if ui.selectable_label(self.config.font_family == f, f).clicked() {
                             family = Some(f.to_string());
@@ -2199,7 +2199,7 @@ impl App {
                 egui::Panel::left("sesiones")
                     .resizable(true)
                     .default_size(*SIDEBAR_START_W)
-                    .size_range(220.0..=560.0)
+                    .size_range(SIDEBAR_MIN_W..=SIDEBAR_MAX_W)
                     .frame(egui::Frame::NONE.fill(fill).inner_margin(margin))
                     .show(ui, |ui| action = sb.ui(ui, &open, focused.as_deref(), &self.live, &self.palette, &chrome));
             }
@@ -2219,7 +2219,7 @@ impl App {
                 egui::Panel::right("visor")
                     .resizable(true)
                     .default_size(0.45 * width)
-                    .min_size(240.0)
+                    .min_size(VIEWER_MIN_W)
                     .frame(egui::Frame::NONE.fill(fill).inner_margin(egui::Margin::symmetric(S2 as i8, S1 as i8)))
                     .show(ui, |ui| action = v.ui(ui, &self.config.theme, &self.palette, self.font_pt));
             }
@@ -2234,7 +2234,7 @@ impl App {
             crate::skins::Skin::Retro | crate::skins::Skin::Pixel => color(chrome.side_bg),
         };
         egui::Panel::top("pestanas")
-            .exact_size(30.0)
+            .exact_size(TAB_BAR_H)
             .frame(egui::Frame::NONE.fill(tabs_fill).inner_margin(egui::Margin::symmetric(S2 as i8, S1 as i8)))
             .show(ui, |ui| self.tab_bar(ui, &chrome));
         egui::CentralPanel::default().frame(egui::Frame::NONE.fill(bg)).show(ui, |ui| {
@@ -2490,7 +2490,7 @@ impl App {
             self.update_link_hover(*id, rect, &snap);
             if let Some((_, row, link)) = self.link_hover.as_ref().filter(|h| h.0 == *id) {
                 let x = |col: u16| rect.min.x + col as f32 * cw;
-                let y = rect.min.y + (*row as f32 + 1.0) * ch - 1.0;
+                let y = rect.min.y + (*row as f32 + 1.0) * ch - LINE;
                 painter.hline(x(link.first)..=x(link.last + 1), y, Stroke::new(LINE, color(self.config.theme.cursor)));
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
@@ -2550,7 +2550,7 @@ impl App {
         for (row, cells) in snap.lines.iter().enumerate() {
             for c in cells.iter().filter(|c| c.underline) {
                 let r = cell_rect(row as u16, c.col, if c.wide { 2 } else { 1 });
-                painter.hline(r.x_range(), r.max.y - 1.0, Stroke::new(LINE, color(c.fg)));
+                painter.hline(r.x_range(), r.max.y - LINE, Stroke::new(LINE, color(c.fg)));
             }
         }
     }
@@ -2599,7 +2599,7 @@ impl App {
                                 egui::TextEdit::singleline(&mut search.query)
                                     .id(id)
                                     .hint_text("Buscar en el historial")
-                                    .desired_width(220.0),
+                                    .desired_width(SEARCH_W),
                             );
                             if search.want_focus {
                                 edit.request_focus();
@@ -2644,8 +2644,8 @@ impl App {
         let c = color(self.config.theme.cursor);
         let _ = match shape {
             _ if !focused => painter.rect_stroke(r, 0.0, Stroke::new(LINE, c), StrokeKind::Inside),
-            CursorShape::Beam => painter.rect_filled(Rect::from_min_size(r.min, Vec2::new(2.0, ch)), 0.0, c),
-            CursorShape::Underline => painter.rect_filled(Rect::from_min_max(Pos2::new(r.min.x, r.max.y - 2.0), r.max), 0.0, c),
+            CursorShape::Beam => painter.rect_filled(Rect::from_min_size(r.min, Vec2::new(LINE * 2.0, ch)), 0.0, c),
+            CursorShape::Underline => painter.rect_filled(Rect::from_min_max(Pos2::new(r.min.x, r.max.y - LINE * 2.0), r.max), 0.0, c),
             CursorShape::HollowBlock => painter.rect_stroke(r, 0.0, Stroke::new(LINE, c), StrokeKind::Inside),
             _ => painter.rect_filled(r, 0.0, c.gamma_multiply(0.55)),
         };
@@ -3531,6 +3531,21 @@ impl ApplicationHandler<UserEvent> for App {
     }
 }
 
+/// Lado de cada color de la muestra de un tema en el menú «Apariencia» (con `LINE` de hueco entre colores).
+const SWATCH: f32 = 10.0;
+/// Alto máximo de la lista de fuentes del menú «Apariencia».
+const FONT_LIST_H: f32 = S2 * 40.0;
+/// Ancho de la barra lateral: al arrancar y límites al arrastrar su borde.
+const SIDEBAR_W: f32 = 270.0;
+const SIDEBAR_MIN_W: f32 = 220.0;
+const SIDEBAR_MAX_W: f32 = 560.0;
+/// Ancho mínimo del visor.
+const VIEWER_MIN_W: f32 = S2 * 30.0;
+/// Alto de la barra de pestañas.
+const TAB_BAR_H: f32 = 30.0;
+/// Ancho del campo de la búsqueda en el historial.
+const SEARCH_W: f32 = 220.0;
+
 /// Ancho de la lista de «Copiar rápido».
 const QUICK_COPY_W: f32 = S2 * 40.0;
 /// Ancho de la lista en «Píxel».
@@ -3538,7 +3553,7 @@ const QUICK_COPY_PIXEL_W: f32 = S2 * 46.0;
 
 /// Ancho inicial de la barra lateral, en puntos. Depuración: `OXIDO_BARRA=<puntos>` lo fija. Se lee una vez.
 static SIDEBAR_START_W: std::sync::LazyLock<f32> =
-    std::sync::LazyLock::new(|| std::env::var("OXIDO_BARRA").ok().and_then(|v| v.parse().ok()).unwrap_or(270.0));
+    std::sync::LazyLock::new(|| std::env::var("OXIDO_BARRA").ok().and_then(|v| v.parse().ok()).unwrap_or(SIDEBAR_W));
 /// Tiempo que el botón de «Copiar rápido» dice «Copiado» tras copiar.
 const COPIED_FOR: Duration = Duration::from_millis(1500);
 
