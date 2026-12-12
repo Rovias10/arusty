@@ -321,7 +321,8 @@ impl ConversationView {
 
     /// Aplica un `Update` (del hilo lector o del chat).
     pub fn push(&mut self, update: Update) {
-        self.loaded = true;
+        // Un `!` lanzado antes de llegar el historial va detrás de él, no delante del primer mensaje.
+        let first = !std::mem::replace(&mut self.loaded, true);
         if let Some(a) = update.agent {
             self.agent = Some(a);
             self.found = true;
@@ -337,6 +338,9 @@ impl ConversationView {
             }
         }
         self.rows.extend(self.items[before..].iter().map(|i| new_row(i, self.width)));
+        if first {
+            self.runs.iter_mut().for_each(|r| r.before = self.items.len());
+        }
         self.groups = conversation::explored(&self.items);
         self.dirty = true;
         if !self.at_end {
@@ -1578,6 +1582,19 @@ fn line_row(ui: &mut egui::Ui, ctx: &Ctx, weak: bool, name: &str, summary: &str,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Un `!` lanzado mientras se lee el historial sale detrás del historial, no arriba del todo.
+    #[test]
+    fn un_bang_antes_del_historial_va_detras() {
+        let mut view = ConversationView::detached("s".into(), "t".into());
+        let state = Default::default();
+        view.runs.push(RunRow { before: view.item_count(), cmd: "ls".into(), shared: false, state, open: true });
+        let items = vec![Item::Reply { text: "uno".into(), at_ms: 0 }, Item::Reply { text: "dos".into(), at_ms: 0 }];
+        view.push(Update { appended: items, agent: Some(stats::Agent::Claude), ..Default::default() });
+        assert_eq!(view.runs[0].before, 2);
+        view.push(Update { appended: vec![Item::Reply { text: "tres".into(), at_ms: 0 }], ..Default::default() });
+        assert_eq!(view.runs[0].before, 2, "lo que llega después va detrás del comando");
+    }
 
     /// Un pensamiento sin texto (Claude Code no guarda el texto) no ocupa sitio: no tendría nada que abrir.
     #[test]
