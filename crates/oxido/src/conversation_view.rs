@@ -562,7 +562,7 @@ impl ConversationView {
             .show(ui.ctx(), |ui| {
                 // «Píxel»: barra morada con borde, como el boceto. «Retro CRT»: raya ámbar debajo.
                 let frame = if pixel {
-                    Frame::NONE.fill(pix::PIN_BG).stroke(Stroke::new(3.0, pix::USER_BORDER)).inner_margin(egui::Margin::symmetric(S2 as i8, S1 as i8))
+                    Frame::NONE.fill(pix::PIN_BG).stroke(Stroke::new(crate::skins::PIXEL_BORDER, pix::USER_BORDER)).inner_margin(egui::Margin::symmetric(S2 as i8, S1 as i8))
                 } else if retro.is_some() {
                     Frame::NONE.fill(crate::skins::retro::PIN_BG).inner_margin(egui::Margin::symmetric(S2 as i8, S1 as i8))
                 } else {
@@ -1106,7 +1106,7 @@ fn bubble_width(ui: &egui::Ui, text: &str, max: f32) -> f32 {
 
 /// Caja de la skin «Píxel»: fondo, borde de 3 px y sin redondeo (las esquinas escalonadas las pinta `pixel_corners`).
 pub(crate) fn pixel_frame(fill: egui::Color32, border: egui::Color32) -> Frame {
-    Frame::NONE.fill(fill).stroke(Stroke::new(3.0, border)).inner_margin(egui::Margin::symmetric(S3 as i8, S2 as i8))
+    Frame::NONE.fill(fill).stroke(Stroke::new(crate::skins::PIXEL_BORDER, border)).inner_margin(egui::Margin::symmetric(S3 as i8, S2 as i8))
 }
 
 /// Esquinas escalonadas de dos pasos de 3 px, como el boceto: en cada esquina de `rect` se tapa con el fondo un

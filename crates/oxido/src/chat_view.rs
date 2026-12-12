@@ -153,13 +153,14 @@ pub struct ChatInfo<'a> {
 /// pinza o, durante `COPIED_FOR` tras copiar, una ✓. Va sobre un hueco del tamaño de un carácter.
 fn paint_copy_icon(p: &egui::Painter, center: egui::Pos2, copied: bool, color: egui::Color32) {
     let h = SMALL;
-    let stroke = Stroke::new(1.5, color);
+    // Grosor y esquinas en proporción a la letra, como el resto del dibujo.
+    let stroke = Stroke::new(0.14 * h, color);
     if copied {
         p.line(vec![center + vec2(-0.35 * h, 0.0), center + vec2(-0.1 * h, 0.3 * h), center + vec2(0.4 * h, -0.35 * h)], stroke);
     } else {
         let board = egui::Rect::from_center_size(center + vec2(0.0, 0.05 * h), vec2(0.7 * h, 0.9 * h));
-        p.rect_stroke(board, 1.0, stroke, egui::StrokeKind::Inside);
-        p.rect_filled(egui::Rect::from_center_size(board.center_top(), vec2(0.35 * h, 0.2 * h)), 1.0, color);
+        p.rect_stroke(board, 0.09 * h, stroke, egui::StrokeKind::Inside);
+        p.rect_filled(egui::Rect::from_center_size(board.center_top(), vec2(0.35 * h, 0.2 * h)), 0.09 * h, color);
     }
 }
 
@@ -279,8 +280,8 @@ const SUN_R: f32 = SUN_BASE * SUN_SCALE;
 const SUN_COL: f32 = SUN_R * 2.0 + S3;
 /// Alto del sol con su rótulo y el espacio entre ambos: el cuadro de escribir de «Retro CRT» no baja de aquí.
 const SUN_H: f32 = SUN_R * 2.0 + S1 + SMALL * 1.5;
-/// Ancho mínimo que el sol deja al cuadro de escribir de «Retro CRT»: en un panel más estrecho no se pinta.
-const SUN_MIN_INPUT: f32 = 200.0;
+/// Ancho mínimo que el sol deja al cuadro de escribir de «Retro CRT» (unas 25 letras): en un panel más estrecho no se pinta.
+const SUN_MIN_INPUT: f32 = TEXT * 15.0;
 
 /// Porcentaje del contexto del modelo que ocupan `tokens`.
 fn context_pct(tokens: u64) -> u64 {
@@ -307,7 +308,7 @@ fn keys_grid(ui: &mut egui::Ui, pal: &Palette) {
 /// Menú de «Píxel»: fondo morado oscuro y borde de 3 px, como las cajas del boceto.
 fn pixel_popup<R>(r: &egui::Response, add: impl FnOnce(&mut egui::Ui) -> R) -> Option<R> {
     use crate::conversation_view::pix;
-    let frame = Frame::NONE.fill(pix::CLAUDE_BG).stroke(Stroke::new(3.0, pix::USER_BORDER)).inner_margin(S2 as i8);
+    let frame = Frame::NONE.fill(pix::CLAUDE_BG).stroke(Stroke::new(crate::skins::PIXEL_BORDER, pix::USER_BORDER)).inner_margin(S2 as i8);
     egui::Popup::menu(r).frame(frame).show(add).map(|i| i.inner)
 }
 
@@ -1442,7 +1443,7 @@ impl ChatPane {
             Frame::NONE.stroke(Stroke::new(LINE, if has_focus { blue } else { blue.gamma_multiply(0.6) })).inner_margin(S2 as i8)
         } else if pixel {
             use crate::conversation_view::pix;
-            Frame::NONE.fill(pix::TOOL_BG).stroke(Stroke::new(3.0, if has_focus { pix::USER_BORDER } else { pix::INPUT_BORDER })).inner_margin(egui::Margin::symmetric(S3 as i8, S2 as i8))
+            Frame::NONE.fill(pix::TOOL_BG).stroke(Stroke::new(crate::skins::PIXEL_BORDER, if has_focus { pix::USER_BORDER } else { pix::INPUT_BORDER })).inner_margin(egui::Margin::symmetric(S3 as i8, S2 as i8))
         } else {
             Frame::NONE.fill(pal.bar_bg).stroke(Stroke::new(LINE, if has_focus { pal.claude } else { pal.border })).corner_radius(RADIUS).inner_margin(S2 as i8)
         };
@@ -2043,7 +2044,7 @@ pub(crate) fn card<R>(ui: &mut egui::Ui, (theme, pal, look): (&Theme, &Palette, 
     } else {
         // `border: 3px double` del boceto: dos rayas de 1 px con 1 px entre ellas.
         let line = |r| egui::Shape::rect_stroke(r, 0.0, Stroke::new(LINE, border), egui::StrokeKind::Inside);
-        egui::Shape::Vec(vec![egui::Shape::rect_filled(rect, 0.0, rgb(look.bg)), line(rect), line(rect.shrink(2.0))])
+        egui::Shape::Vec(vec![egui::Shape::rect_filled(rect, 0.0, rgb(look.bg)), line(rect), line(rect.shrink(LINE * 2.0))])
     };
     ui.painter().set(bg, shape);
     r.inner
