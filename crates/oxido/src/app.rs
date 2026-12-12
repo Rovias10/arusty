@@ -89,6 +89,118 @@ fn load_quick_copy(items: Arc<Mutex<Option<crate::quick_copy::Loaded>>>, proxy: 
     });
 }
 
+/// Lo pulsado en la lista de «Copiar rápido» en un frame: el valor elegido, «Editar copiar.toml» y el formulario.
+#[derive(Default)]
+struct QuickCopyClicks {
+    chosen: Option<String>,
+    edit: bool,
+    save: bool,
+    cancel: bool,
+}
+
+/// La lista de «Copiar rápido» y, con `form`, el formulario de «+ Nuevo», con la skin de `look`: en «Clásico» y
+/// «Terminal», un marco fino y recto con letra monoespaciada (en «Clásico» la fila bajo el ratón va en vídeo inverso,
+/// por `skins::visuals`); en «Retro» y «Píxel», la tarjeta del chat (`chat_view::card`). Nunca enseña los valores.
+fn quick_copy_ui(
+    ui: &mut egui::Ui,
+    (theme, pal, look): (&crate::config::Theme, &themes::Palette, &crate::skins::Look),
+    items: &Option<crate::quick_copy::Loaded>,
+    error: Option<&str>,
+    form: &mut Option<(String, String)>,
+) -> QuickCopyClicks {
+    use crate::module_view::{button, caption};
+    use crate::skins::Skin;
+    let mut out = QuickCopyClicks::default();
+    let (name_id, value_id) = (egui::Id::unique("copiar-nombre"), egui::Id::unique("copiar-valor"));
+    let pixel = look.skin == Skin::Pixel;
+    // En «Píxel» los rótulos van en mayúsculas, como el resto de su letra de píxeles; en «Retro» los pone `caption`.
+    let label = |t: &str| if pixel { t.to_uppercase() } else { t.to_string() };
+    let red = crate::viewer::rgb(look.error);
+    let mut body = |ui: &mut egui::Ui| {
+        // Ancho fijo: las filas ocupan `available_width`, y sin tope la lista crecía hasta el borde.
+        ui.set_width(QUICK_COPY_W);
+        match items {
+            None => {
+                ui.weak(caption(look, "Leyendo…"));
+            }
+            Some(Err(e)) => {
+                ui.colored_label(red, e);
+            }
+            Some(Ok(list)) if list.is_empty() => {
+                ui.weak(caption(look, "Aún no hay nada en copiar.toml"));
+            }
+            Some(Ok(list)) => {
+                for item in list {
+                    let row = if pixel {
+                        pixel_row(ui, &item.nombre, crate::viewer::rgb(look.fg))
+                    } else {
+                        ui.add(egui::Button::selectable(false, caption(look, &item.nombre)).min_size(egui::vec2(ui.available_width(), TEXT + 2.0 * S1)))
+                    };
+                    if row.clicked() {
+                        out.chosen = Some(item.valor.clone());
+                    }
+                }
+            }
+        }
+        if let Some(e) = error {
+            ui.colored_label(red, e);
+        }
+        ui.separator();
+        let Some((name, value)) = form else {
+            ui.horizontal_wrapped(|ui| {
+                out.edit = button(ui, look, &label("Editar copiar.toml"), true).clicked();
+                if button(ui, look, &label("+ Nuevo"), true).clicked() {
+                    *form = Some(Default::default());
+                    ui.memory_mut(|m| m.request_focus(name_id));
+                }
+            });
+            return;
+        };
+        let enter = |ui: &egui::Ui, r: &egui::Response| r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        let w = ui.available_width();
+        let r = ui.add(egui::TextEdit::singleline(name).id(name_id).hint_text(caption(look, "Nombre")).desired_width(w));
+        if enter(ui, &r) {
+            ui.memory_mut(|m| m.request_focus(value_id));
+        }
+        let exists = matches!(items, Some(Ok(list)) if list.iter().any(|i| i.nombre == name.trim()));
+        if exists {
+            ui.colored_label(red, caption(look, "Ya existe"));
+        }
+        let r = ui.add(egui::TextEdit::singleline(value).id(value_id).password(true).hint_text(caption(look, "Valor")).desired_width(w));
+        let ready = !name.trim().is_empty() && !value.is_empty() && !exists;
+        let enter = enter(ui, &r);
+        ui.horizontal(|ui| {
+            out.save = button(ui, look, &label("Guardar"), ready).clicked() || (enter && ready);
+            out.cancel = button(ui, look, &label("Cancelar"), true).clicked();
+        });
+    };
+    match look.skin {
+        Skin::Retro => crate::chat_view::card(ui, (theme, pal, look), crate::viewer::rgb(look.accent), body),
+        Skin::Pixel => crate::chat_view::card(ui, (theme, pal, look), pix::USER_BORDER, body),
+        Skin::Clasico | Skin::Terminal => {
+            let border = if look.skin == Skin::Clasico { crate::viewer::rgb(crate::skins::blue(theme)) } else { pal.border };
+            egui::Frame::NONE.fill(crate::viewer::rgb(look.bg)).stroke(Stroke::new(LINE, border)).inner_margin(egui::Margin::same(S1 as i8)).show(ui, |ui| {
+                ui.style_mut().override_text_style = Some(egui::TextStyle::Monospace);
+                body(ui)
+            });
+        }
+    }
+    out
+}
+
+/// Fila de «Píxel» de la lista de «Copiar rápido»: el nombre en letra de píxeles y, bajo el ratón, el fondo de la fila
+/// elegida de sus menús.
+fn pixel_row(ui: &mut egui::Ui, text: &str, fg: Color32) -> egui::Response {
+    use crate::skins::PIXEL_PX;
+    let h = crate::pixel_font::height(PIXEL_PX) + S2;
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), h), egui::Sense::click());
+    if resp.hovered() {
+        ui.painter().rect_filled(rect, 0.0, pix::PIN_BG);
+    }
+    crate::pixel_font::paint(&ui.painter().with_clip_rect(rect), rect.min + egui::vec2(S1, S1), text, PIXEL_PX, fg);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 struct Gfx {
     /// Portapapeles de Wayland con selección primaria; `None` fuera de Wayland. Va antes que `window`
     /// para soltarse antes: usa la conexión de Wayland de la ventana.
@@ -862,73 +974,17 @@ impl App {
             && ctx.pointer_interact_pos().is_some_and(|p| !button.contains(p) && !ctx.memory(|m| m.area_rect(area_id)).is_some_and(|r| r.contains(p)));
         let items = qc.items.lock().ok().and_then(|g| g.clone());
         let error = qc.error.lock().ok().and_then(|g| g.clone());
-        let pal = &self.palette;
-        let red = color(self.config.theme.ansi[1]);
-        let (mut chosen, mut edit, mut save, mut cancel) = (None, false, false, false);
-        let (name_id, value_id) = (egui::Id::unique("copiar-nombre"), egui::Id::unique("copiar-valor"));
+        let look = crate::skins::look(self.chat_skin, &self.config.theme, &self.palette);
+        let skin = (&self.config.theme, &self.palette, &look);
         // `constrain`: la lista no sale de la ventana aunque el botón esté en un borde.
-        egui::Area::new(area_id).order(egui::Order::Foreground).fixed_pos(pos).pivot(pivot).constrain(true).show(ctx, |ui| {
-            egui::Frame::NONE
-                .fill(pal.bar_bg)
-                .stroke(Stroke::new(LINE, pal.border))
-                .corner_radius(RADIUS)
-                .inner_margin(egui::Margin::same(S1 as i8))
-                .show(ui, |ui| {
-                    // Ancho fijo: las filas ocupan `available_width`, y sin tope la lista crecía hasta el borde.
-                    ui.set_width(QUICK_COPY_W);
-                    match &items {
-                        None => {
-                            ui.weak("Leyendo…");
-                        }
-                        Some(Err(e)) => {
-                            ui.colored_label(red, e);
-                        }
-                        Some(Ok(list)) if list.is_empty() => {
-                            ui.weak("Aún no hay nada en copiar.toml");
-                        }
-                        Some(Ok(list)) => {
-                            for item in list {
-                                let row = ui.add(egui::Button::selectable(false, &item.nombre).min_size(egui::vec2(ui.available_width(), TEXT + 2.0 * S1)));
-                                if row.clicked() {
-                                    chosen = Some(item.valor.clone());
-                                }
-                            }
-                        }
-                    }
-                    if let Some(e) = &error {
-                        ui.colored_label(red, e);
-                    }
-                    ui.separator();
-                    let small = |t: &str| egui::Button::new(egui::RichText::new(t).size(SMALL)).frame(false);
-                    let Some((name, value)) = &mut qc.form else {
-                        ui.horizontal(|ui| {
-                            edit = ui.add(small("Editar copiar.toml")).clicked();
-                            if ui.add(small("+ Nuevo")).clicked() {
-                                qc.form = Some(Default::default());
-                                ui.memory_mut(|m| m.request_focus(name_id));
-                            }
-                        });
-                        return;
-                    };
-                    let enter = |ui: &egui::Ui, r: &egui::Response| r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    let w = ui.available_width();
-                    let r = ui.add(egui::TextEdit::singleline(name).id(name_id).hint_text("Nombre").desired_width(w));
-                    if enter(ui, &r) {
-                        ui.memory_mut(|m| m.request_focus(value_id));
-                    }
-                    let exists = matches!(&items, Some(Ok(list)) if list.iter().any(|i| i.nombre == name.trim()));
-                    if exists {
-                        ui.colored_label(red, "Ya existe");
-                    }
-                    let r = ui.add(egui::TextEdit::singleline(value).id(value_id).password(true).hint_text("Valor").desired_width(w));
-                    let ready = !name.trim().is_empty() && !value.is_empty() && !exists;
-                    let enter = enter(ui, &r);
-                    ui.horizontal(|ui| {
-                        save = ui.add_enabled(ready, egui::Button::new(egui::RichText::new("Guardar").size(SMALL))).clicked() || (enter && ready);
-                        cancel = ui.add(egui::Button::new(egui::RichText::new("Cancelar").size(SMALL))).clicked();
-                    });
-                });
-        });
+        let clicks = egui::Area::new(area_id)
+            .order(egui::Order::Foreground)
+            .fixed_pos(pos)
+            .pivot(pivot)
+            .constrain(true)
+            .show(ctx, |ui| quick_copy_ui(ui, skin, &items, error.as_deref(), &mut qc.form))
+            .inner;
+        let QuickCopyClicks { chosen, edit, save, cancel } = clicks;
         if save && let Some((name, value)) = qc.form.take() {
             // El valor pasa al hilo y se suelta al escribir: no queda en el formulario ni sale en ningún registro.
             let item = crate::quick_copy::Item { nombre: name.trim().to_string(), valor: value };
@@ -3372,6 +3428,25 @@ mod tests {
         assert_eq!(clamp_zoom(0.5), 0.8);
         assert_eq!(clamp_zoom(3.0), 2.0);
         assert_eq!(clamp_zoom(f32::NAN), 1.0);
+    }
+
+    #[test]
+    fn copiar_rapido_en_las_cuatro_skins() {
+        use crate::quick_copy::Item;
+        let theme = crate::config::Theme::default();
+        let pal = crate::themes::palette(&theme);
+        let items = Some(Ok(vec![Item { nombre: "Token".into(), valor: "secreto".into() }]));
+        for skin in crate::skins::ALL {
+            let look = crate::skins::look(skin, &theme, &pal);
+            for mut form in [None, Some(("Nuevo".to_string(), "otro".to_string()))] {
+                let ctx = egui::Context::default();
+                let mut out = ctx.run_ui(Default::default(), |ui| {
+                    super::quick_copy_ui(ui, (&theme, &pal, &look), &items, Some("fallo"), &mut form);
+                });
+                out.textures_delta.clear();
+                assert!(!format!("{:?}", out.shapes).contains("secreto"), "{skin:?}: la lista no enseña los valores");
+            }
+        }
     }
 
     #[test]

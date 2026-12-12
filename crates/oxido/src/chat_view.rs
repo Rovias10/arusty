@@ -1973,7 +1973,7 @@ fn take_digit(ui: &mut egui::Ui) -> Option<u8> {
 /// Recuadro de las tarjetas y ventanas del chat con `border`: en «Clásico» y «Terminal», un marco fino; en «Retro»,
 /// doble borde sobre el fondo, como el boceto; en «Píxel», una caja de `paint_pixel_box`. En «Retro» y «Píxel», con
 /// los widgets de la skin (`module_view::style`).
-fn card<R>(ui: &mut egui::Ui, (theme, pal, look): (&Theme, &Palette, &Look), border: egui::Color32, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+pub(crate) fn card<R>(ui: &mut egui::Ui, (theme, pal, look): (&Theme, &Palette, &Look), border: egui::Color32, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
     if !matches!(look.skin, Skin::Retro | Skin::Pixel) {
         return Frame::NONE.stroke(Stroke::new(LINE, border)).corner_radius(RADIUS).inner_margin(S2 as i8).show(ui, add).inner;
     }
