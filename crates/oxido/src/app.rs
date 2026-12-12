@@ -65,6 +65,8 @@ pub enum UserEvent {
     Stats,
     /// El hilo de los entornos (`envs::watch`) releyó `entornos.toml` o la caducidad SSO y algo cambió.
     Envs,
+    /// Una tarea en worktree tiene algo nuevo: salida de una orden, una orden acabada o lo que leyó un hilo de git.
+    Tasks,
 }
 
 /// Lo elegido en la paleta: una acción o un módulo (su `.toml`).
@@ -367,6 +369,8 @@ pub struct App {
     envs_tx: Option<std::sync::mpsc::Sender<()>>,
     /// Aviso «se aplica a los paneles nuevos» al cambiar el entorno de una pestaña, y cuándo salió.
     env_notice: Option<(String, Instant)>,
+    /// Tareas en worktree: lista, órdenes en marcha, formulario «Nueva tarea» y tarjeta (`task_view.rs`).
+    tasks: crate::task_view::Tasks,
 }
 
 /// A qué pasa un panel con `Ctrl+Shift+J`.
@@ -461,7 +465,14 @@ pub fn run(mut config: Config, first_command: Vec<String>, db: PathBuf) -> Resul
     let event_loop = EventLoop::<UserEvent>::with_user_event().build().map_err(|e| e.to_string())?;
     let palette = themes::palette(&config.theme);
     let stuck_after = (config.stuck_tool_minutes * 60_000.0) as u64;
+    let tasks = {
+        let proxy = Mutex::new(event_loop.create_proxy());
+        crate::task_view::Tasks::new(&db, move || {
+            let _ = proxy.lock().map(|p| p.send_event(UserEvent::Tasks));
+        })
+    };
     let mut app = App {
+        tasks,
         chat_skin,
         zoom,
         font_pt: config.font_size,
@@ -1061,6 +1072,7 @@ impl App {
                 }
             }
             Action::FollowAgent => self.toggle_follow(),
+            Action::NewTask => self.tasks.open_form(None),
         }
     }
 
@@ -2134,7 +2146,69 @@ impl App {
                 }
             }
             SidebarAction::Hide => self.sidebar_visible = false,
+            SidebarAction::NewTask(group) => self.tasks.open_form(Some(&group)),
+            SidebarAction::Task(key, op) => {
+                self.sync_task_vars();
+                let events = self.tasks.act(&key, op);
+                self.task_events(events);
+            }
         }
+    }
+
+    /// Las órdenes de una tarea llevan el entorno de la pestaña activa, como un panel nuevo de esa pestaña.
+    fn sync_task_vars(&mut self) {
+        self.tasks.vars = self.tab_env(self.active).as_ref().map(crate::envs::Env::process_vars).unwrap_or_default();
+    }
+
+    /// Recoge lo nuevo de las tareas (`UserEvent::Tasks`). Redibuja con la tarjeta o el formulario abiertos, o si
+    /// cambia alguna fila de la barra: una orden que escribe sin parar con todo cerrado no redibuja.
+    fn poll_tasks(&mut self) {
+        let before = self.tasks.rows();
+        // Lo que crean las variables de depuración (`OXIDO_TAREA_CREAR`) también lleva el entorno de la pestaña.
+        self.sync_task_vars();
+        let events = self.tasks.poll();
+        let changed = self.tasks.visible() || !events.is_empty() || (self.sidebar_visible && self.tasks.rows() != before);
+        self.task_events(events);
+        if changed {
+            self.redraw();
+        }
+    }
+
+    /// Lo que piden las tareas: abrir su chat (con el encargo la primera vez) o su diff en el visor.
+    fn task_events(&mut self, events: Vec<crate::task_view::TaskEvent>) {
+        use crate::task_view::TaskEvent;
+        for e in events {
+            match e {
+                TaskEvent::Diff(path) => self.open_viewer(path, None),
+                TaskEvent::Chat { key, cwd, session, account, model, prompt } => {
+                    let open = session.as_deref().and_then(|s| self.panes.iter().find(|(_, p)| p.session_id.as_deref() == Some(s)).map(|(id, _)| *id));
+                    let id = match open {
+                        Some(id) => {
+                            self.focus_session(session.as_deref().unwrap_or_default());
+                            id
+                        }
+                        // Divide la pestaña activa: el chat lleva su entorno, como las órdenes de la tarea.
+                        None => match self.open_chat(&cwd, session.clone(), account, true, Agent::Claude) {
+                            Some(id) => id,
+                            None => continue,
+                        },
+                    };
+                    if let Some(chat) = self.panes.get_mut(&id).and_then(Pane::chat_mut) {
+                        if let Some(m) = &model {
+                            chat.set_model(m);
+                        }
+                        let actions = prompt.map(|p| chat.send_text(&p)).unwrap_or_default();
+                        self.chat_actions(id, actions);
+                    }
+                    if session.is_none()
+                        && let Some(s) = self.panes.get(&id).and_then(|p| p.session_id.clone())
+                    {
+                        self.tasks.set_session(&key, &s);
+                    }
+                }
+            }
+        }
+        self.redraw();
     }
 
     fn open_agent_map(&mut self, session: String) {
@@ -2515,6 +2589,7 @@ impl App {
             // El entorno con que arrancó el panel de cada sesión, para la etiqueta de su fila.
             let envs = self.panes.values().filter_map(|p| Some((p.session_id.clone()?, p.env.as_ref()?.tag()))).collect();
             if let Some(sb) = self.sidebar.as_mut() {
+                sb.set_tasks(self.tasks.rows(), self.tasks.groups());
                 sb.set_pane_accounts(accounts);
                 sb.set_pane_envs(envs);
                 egui::Panel::left("sesiones")
@@ -2588,6 +2663,12 @@ impl App {
         self.palette_bar(ui.ctx());
         self.env_notice_bar(ui.ctx());
         self.quick_copy_bar(ui.ctx());
+        if self.tasks.visible() {
+            self.sync_task_vars();
+            let accounts = self.sidebar.as_ref().map(Sidebar::accounts).unwrap_or_default();
+            let events = self.tasks.ui(ui.ctx(), &self.config.theme, &self.palette, self.chat_skin, &accounts);
+            self.task_events(events);
+        }
         self.confirm_switch_modal(ui.ctx());
         self.confirm_continue_modal(ui.ctx());
     }
@@ -3768,6 +3849,36 @@ impl ApplicationHandler<UserEvent> for App {
                 qc.form = Some(Default::default());
             }
         }
+        // Depuración de las tareas en worktree, en cuanto estén leídos los proyectos: `OXIDO_TAREA_NUEVA=<nombre>[:<encargo>]`
+        // abre «Nueva tarea» rellena; `OXIDO_TAREA_CREAR=<nombre>:<encargo>` la crea en el primer proyecto (como «Crear»);
+        // `OXIDO_TAREA=<proyecto>/<nombre>[:<acción>]` abre su tarjeta y, si se da, ejecuta `comprobar`, `diff`,
+        // `fusionar` o `archivar` (las dos últimas solo abren su confirmación).
+        {
+            use crate::task_view::{Debug, TaskOp};
+            let pair = |v: String| match v.split_once(':') {
+                Some((a, b)) => (a.to_string(), b.to_string()),
+                None => (v, String::new()),
+            };
+            if let Ok(v) = std::env::var("OXIDO_TAREA_NUEVA") {
+                let (name, prompt) = pair(v);
+                self.tasks.debug(Debug::Form(name, prompt));
+            }
+            if let Ok(v) = std::env::var("OXIDO_TAREA_CREAR") {
+                let (name, prompt) = pair(v);
+                self.tasks.debug(Debug::Create(name, prompt));
+            }
+            if let Ok(v) = std::env::var("OXIDO_TAREA") {
+                let (key, op) = pair(v);
+                let op = match op.as_str() {
+                    "comprobar" => Some(TaskOp::Check),
+                    "diff" => Some(TaskOp::Diff),
+                    "fusionar" => Some(TaskOp::Merge),
+                    "archivar" => Some(TaskOp::Archive),
+                    _ => None,
+                };
+                self.tasks.debug(Debug::Card(key, op));
+            }
+        }
         // Depuración: `OXIDO_MARCAS=<órdenes>` las escribe en el panel con foco en cuanto su shell pinta el primer prompt
         // (`\n` es Enter); 2 s más tarde salta al prompt anterior e imprime en stderr los prompts, el `cwd` de OSC 7 y la
         // última salida.
@@ -3809,6 +3920,7 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Hook(e) => return self.on_hook(*e),
             UserEvent::Switch(id) => return self.finish_switch(id),
             UserEvent::QuickCopy | UserEvent::Stats | UserEvent::Envs => return self.redraw(),
+            UserEvent::Tasks => return self.poll_tasks(),
             UserEvent::Module(id) => {
                 // La pestaña lleva el `nombre` del módulo, que se conoce al leer su fichero.
                 if let Some(p) = self.panes.get_mut(&id)
@@ -3977,6 +4089,17 @@ impl ApplicationHandler<UserEvent> for App {
             if qc.form.take().is_none() {
                 self.quick_copy = None;
             }
+            g.egui.memory_mut(|m| m.stop_text_input());
+            g.window.request_redraw();
+            return;
+        }
+        // `Esc` con la tarjeta de una tarea o «Nueva tarea» abiertas: cierra la confirmación, corta la orden en marcha
+        // o cierra la ventana (`Tasks::escape`). No llega al panel.
+        if let WindowEvent::KeyboardInput { event, .. } = &event
+            && event.state == ElementState::Pressed
+            && matches!(event.logical_key, Key::Named(NamedKey::Escape))
+            && self.tasks.escape()
+        {
             g.egui.memory_mut(|m| m.stop_text_input());
             g.window.request_redraw();
             return;

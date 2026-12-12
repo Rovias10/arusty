@@ -1,5 +1,5 @@
 //! Estado local de Óxido en SQLite: sesiones archivadas, alias, caché de títulos, ajustes de apariencia y ficheros
-//! revisados del modo Cambios.
+//! revisados del modo Cambios y tareas en worktree.
 
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::{HashMap, HashSet};
@@ -31,7 +31,10 @@ impl Store {
              CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
              CREATE TABLE IF NOT EXISTS aliases (session_id TEXT PRIMARY KEY, alias TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS reviewed (session_id TEXT NOT NULL, turn INTEGER NOT NULL, path TEXT NOT NULL,
-                                                  PRIMARY KEY (session_id, turn, path));",
+                                                  PRIMARY KEY (session_id, turn, path));
+             CREATE TABLE IF NOT EXISTS tasks (project TEXT NOT NULL, name TEXT NOT NULL, grp TEXT NOT NULL, repo TEXT NOT NULL,
+                                               base TEXT NOT NULL, session TEXT, account INTEGER, created INTEGER NOT NULL,
+                                               merged INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (project, name));",
         )?;
         Ok(Store { db })
     }
@@ -114,6 +117,39 @@ impl Store {
 
     pub fn set_setting(&self, key: &str, value: &str) {
         self.exec("INSERT OR REPLACE INTO settings VALUES (?1, ?2)", params![key, value]);
+    }
+
+    /// Guarda una tarea en worktree (o la reemplaza si ya está).
+    pub fn save_task(&self, t: &crate::tasks::Task) {
+        self.exec(
+            "INSERT OR REPLACE INTO tasks VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![t.project, t.name, t.group, t.repo.to_string_lossy(), t.base, t.session, t.account, t.created, t.merged],
+        );
+    }
+
+    pub fn delete_task(&self, project: &str, name: &str) {
+        self.exec("DELETE FROM tasks WHERE project = ?1 AND name = ?2", params![project, name]);
+    }
+
+    /// Las tareas guardadas, de la más antigua a la más nueva.
+    pub fn tasks(&self) -> Vec<crate::tasks::Task> {
+        let sql = "SELECT project, name, grp, repo, base, session, account, created, merged FROM tasks ORDER BY created, name";
+        let Ok(mut q) = self.db.prepare(sql) else { return vec![] };
+        q.query_map([], |r| {
+            Ok(crate::tasks::Task {
+                project: r.get(0)?,
+                name: r.get(1)?,
+                group: r.get(2)?,
+                repo: std::path::PathBuf::from(r.get::<_, String>(3)?),
+                base: r.get(4)?,
+                session: r.get(5)?,
+                account: r.get(6)?,
+                created: r.get(7)?,
+                merged: r.get(8)?,
+            })
+        })
+        .map(|rows| rows.flatten().collect())
+        .unwrap_or_default()
     }
 
     /// Título guardado para `path`, solo si el fichero sigue teniendo `size` bytes.
@@ -201,6 +237,29 @@ mod tests {
         s.set_setting("theme", "Nord");
         s.set_setting("theme", "One Dark");
         assert_eq!(s.get_setting("theme").as_deref(), Some("One Dark"));
+    }
+
+    #[test]
+    fn tareas_se_guardan_reemplazan_y_borran() {
+        let s = Store::open_in_memory().unwrap();
+        let mut t = crate::tasks::Task {
+            project: "web".into(),
+            group: "web".into(),
+            name: "login".into(),
+            repo: "/r".into(),
+            base: "main".into(),
+            session: None,
+            account: Some(2),
+            created: 5,
+            merged: false,
+        };
+        s.save_task(&t);
+        t.session = Some("s1".into());
+        t.merged = true;
+        s.save_task(&t);
+        assert_eq!(s.tasks(), [t]);
+        s.delete_task("web", "login");
+        assert!(s.tasks().is_empty());
     }
 
     #[test]

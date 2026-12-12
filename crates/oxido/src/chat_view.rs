@@ -306,7 +306,7 @@ fn paint_copy_icon(p: &egui::Painter, center: egui::Pos2, copied: bool, color: e
 const COPY_TIP: &str = "Copiar rápido (Ctrl+Shift+Y)";
 
 /// Modelos del menú de la pastilla del modelo (los alias que acepta `set_model`).
-const MODELS: &[&str] = &["sonnet", "opus", "haiku", "fable", "default"];
+pub(crate) const MODELS: &[&str] = &["sonnet", "opus", "haiku", "fable", "default"];
 
 /// Niveles de `--effort` de Claude Code, de menos a más.
 const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];

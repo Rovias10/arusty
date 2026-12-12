@@ -42,6 +42,8 @@ mod sidebar;
 mod skins;
 mod stats_view;
 mod store;
+mod task_view;
+mod tasks;
 mod usage;
 mod viewer;
 mod themes;

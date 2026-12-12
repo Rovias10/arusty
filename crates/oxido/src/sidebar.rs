@@ -61,6 +61,8 @@ pub enum Item {
     Found(usize),
     /// Índice en `Sidebar::hits`: una sesión con un mensaje que coincide.
     Hit(usize),
+    /// Índice en `Sidebar::tasks`: una tarea en worktree, bajo la cabecera de su proyecto (`with_tasks`).
+    Task(usize),
 }
 
 /// Lo que lee el hilo de uso: Claude (`~/.claude.json`), Codex y las cuentas de `cswap`.
@@ -97,6 +99,10 @@ pub enum SidebarAction {
     Hide,
     /// Ventana «Estadísticas de uso» (enlace al final de «Cuenta y uso» o su menú contextual).
     Stats,
+    /// Formulario «Nueva tarea» con el proyecto de esa cabecera.
+    NewTask(String),
+    /// Una acción sobre la tarea de esa clave (`tasks::Task::key`).
+    Task(String, crate::task_view::TaskOp),
 }
 
 pub struct Sidebar {
@@ -176,6 +182,9 @@ pub struct Sidebar {
     /// Los colores y medidas de la skin en este frame (hasta el primer `ui`, los de «Clásico» con el tema por defecto).
     chrome: Chrome,
     dirty: bool,
+    /// Tareas en worktree (`task_view::Tasks::rows`) y grupos con un proyecto de tareas. Cambiarlas reconstruye la lista.
+    tasks: Vec<crate::task_view::TaskRow>,
+    task_groups: Vec<String>,
 }
 
 impl Sidebar {
@@ -307,6 +316,8 @@ impl Sidebar {
                 crate::skins::chrome(Skin::Clasico, &theme, &crate::themes::palette(&theme))
             },
             dirty: true,
+            tasks: vec![],
+            task_groups: vec![],
         }
     }
 
@@ -314,6 +325,19 @@ impl Sidebar {
     #[cfg(test)]
     fn for_test() -> Sidebar {
         Sidebar::build(None, mpsc::channel().1, mpsc::channel().1, mpsc::channel().0)
+    }
+
+    /// Tareas en worktree y grupos con un proyecto de tareas; si cambian, la lista se reconstruye.
+    pub fn set_tasks(&mut self, rows: Vec<crate::task_view::TaskRow>, groups: Vec<String>) {
+        if self.tasks != rows || self.task_groups != groups {
+            (self.tasks, self.task_groups) = (rows, groups);
+            self.dirty = true;
+        }
+    }
+
+    /// Número y nombre de cada cuenta de `cswap` (formulario «Nueva tarea»).
+    pub fn accounts(&self) -> Vec<(u32, String)> {
+        self.usage.accounts.iter().flatten().map(|a| (a.number, a.name().to_string())).collect()
     }
 
     /// Fija los altos de la skin; si cambian, la lista se reconstruye.
@@ -607,6 +631,7 @@ impl Sidebar {
                 build_items(&self.sessions, &self.archived, &self.query, expanded, &self.shown, &self.aliases, &self.status, self.archived_open, &self.open);
             let found = self.found_items();
             self.items.extend(found);
+            self.items = with_tasks(std::mem::take(&mut self.items), &self.tasks, &self.query);
             self.offsets = offsets(&self.items, self.heights.0, self.heights.1);
             self.dirty = false;
         }
@@ -632,6 +657,7 @@ impl Sidebar {
                     Item::Archived(..) => "archivadas".into(),
                     Item::Found(_) => "encontradas".into(),
                     Item::Hit(k) => format!("encontrada:{}", self.hits.get(*k).map_or("", |h| h.session.as_str())),
+                    Item::Task(k) => format!("tarea:{}", self.tasks.get(*k).map_or("", |t| t.key.as_str())),
                 };
                 ui.scope_builder(egui::UiBuilder::new().max_rect(rect).id_salt(salt), |ui| match &items[i] {
                     Item::Open(n) => {
@@ -657,6 +683,10 @@ impl Sidebar {
                                 }
                                 ui.close();
                             }
+                            if self.task_groups.contains(project) && ui.button("Nueva tarea en worktree…").clicked() {
+                                action = Some(SidebarAction::NewTask(project.clone()));
+                                ui.close();
+                            }
                         });
                     }
                     Item::Archived(n, open) => {
@@ -674,6 +704,12 @@ impl Sidebar {
                     Item::Found(n) => {
                         let label = self.found_label();
                         self.header_ui(ui, &label, *n, true, false);
+                    }
+                    Item::Task(k) => {
+                        let Some(row) = self.tasks.get(*k).cloned() else { return };
+                        if let Some(a) = self.task_row_ui(ui, &row) {
+                            action = Some(a);
+                        }
                     }
                     Item::Hit(k) => {
                         let Some(hit) = self.hits.get(*k).cloned() else { return };
@@ -1350,6 +1386,77 @@ impl Sidebar {
         action
     }
 
+    /// Fila de una tarea en worktree, con la forma de la fila de sesión de cada skin: un cuadrado hueco (en «Retro», su
+    /// etiqueta) del color de su estado, la rama y debajo el estado. Clic: su tarjeta; menú: sus acciones.
+    fn task_row_ui(&mut self, ui: &mut egui::Ui, t: &crate::task_view::TaskRow) -> Option<SidebarAction> {
+        use crate::task_view::TaskOp;
+        let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), self.heights.0), egui::Sense::click());
+        let pointer_in = ui.rect_contains_pointer(rect);
+        let c = self.chrome;
+        let pixel = c.skin == Skin::Pixel;
+        let body = if pixel { pixel_rect(rect) } else { rect };
+        if pixel {
+            let border = if pointer_in { pix::INPUT_BORDER } else { pix::TOOL_BORDER };
+            crate::skins::paint_pixel_box(ui.painter(), body, rgb(c.band_bg), border, true);
+        } else if pointer_in {
+            ui.painter().rect_filled(rect, 0.0, rgb(c.focus_bg).gamma_multiply(crate::skins::HOVER_DIM));
+        }
+        let (left, right, inner) = if pixel {
+            (body.min.x + PIXEL_BORDER + S2, body.max.x - PIXEL_BORDER - S2, body.shrink2(egui::vec2(0.0, PIXEL_BORDER + S1)))
+        } else {
+            (rect.min.x + S2 * 3.0, rect.max.x - S1 / 2.0, rect.shrink2(egui::vec2(0.0, S1 / 2.0)))
+        };
+        let mut first = egui::Rect::from_min_max(egui::pos2(left, inner.min.y), egui::pos2(right, inner.min.y + FIRST_LINE_H));
+        let mut second = egui::Rect::from_min_max(egui::pos2(first.min.x, first.max.y), egui::pos2(first.max.x, inner.max.y));
+        let tone = match t.tone {
+            Tone::Agent => rgb(c.run),
+            Tone::Wait => rgb(c.wait),
+            Tone::Weak => rgb(c.weak),
+        };
+        // Con una orden en marcha, la marca late como el punto de una sesión que corre.
+        let mark = if t.busy {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
+            tone.gamma_multiply(crate::themes::pulse(ui.input(|i| i.time)))
+        } else {
+            tone
+        };
+        if c.skin == Skin::Retro {
+            let pos = egui::pos2(rect.min.x + S2, first.center().y);
+            let tag = ui.painter().text(pos, egui::Align2::LEFT_CENTER, t.tag, egui::FontId::monospace(SMALL), mark);
+            first.min.x = tag.max.x + S1;
+        } else {
+            let center = if pixel { egui::pos2(first.min.x + S2 / 2.0, first.center().y) } else { egui::pos2(rect.min.x + S3, first.center().y) };
+            let square = egui::Rect::from_center_size(center, egui::Vec2::splat(DOT * 2.0));
+            ui.painter().rect_stroke(square, 0.0, egui::Stroke::new(LINE * 2.0, mark), egui::StrokeKind::Inside);
+            if pixel {
+                first.min.x = square.max.x + S1;
+            }
+        }
+        second.min.x = first.min.x;
+        let name = if c.skin == Skin::Retro { t.name.to_uppercase() } else { t.name.clone() };
+        let mut line = ui.new_child(egui::UiBuilder::new().max_rect(first).layout(egui::Layout::left_to_right(egui::Align::Center)));
+        line.add(egui::Label::new(RichText::new(name).color(rgb(c.fg))).truncate().selectable(false));
+        let mut line = ui.new_child(egui::UiBuilder::new().max_rect(second).layout(egui::Layout::left_to_right(egui::Align::Center)));
+        line.add(egui::Label::new(RichText::new(&t.text).small().color(tone)).truncate().selectable(false));
+        let mut action = response.clicked().then(|| SidebarAction::Task(t.key.clone(), TaskOp::Card));
+        response.on_hover_text("Tarea en worktree: clic para su tarjeta, clic derecho para sus acciones").context_menu(|ui| {
+            for (label, op) in [
+                ("Abrir la tarjeta", TaskOp::Card),
+                ("Ir al chat", TaskOp::Chat),
+                ("Ver diff", TaskOp::Diff),
+                ("Comprobar", TaskOp::Check),
+                ("Fusionar…", TaskOp::Merge),
+                ("Archivar…", TaskOp::Archive),
+            ] {
+                if ui.button(label).clicked() {
+                    action = Some(SidebarAction::Task(t.key.clone(), op));
+                    ui.close();
+                }
+            }
+        });
+        action
+    }
+
     fn new_menu_ui(&mut self, ui: &mut egui::Ui) -> Option<SidebarAction> {
         let mut action = None;
         egui::Frame::group(ui.style()).show(ui, |ui| {
@@ -2011,7 +2118,7 @@ pub fn ago(now: SystemTime, t: SystemTime) -> String {
 
 fn item_height(item: &Item, row_h: f32, header_h: f32) -> f32 {
     match item {
-        Item::Row(_) | Item::Hit(_) => row_h,
+        Item::Row(_) | Item::Hit(_) | Item::Task(_) => row_h,
         Item::Open(_) | Item::Header(..) | Item::Archived(..) | Item::Found(_) => header_h,
     }
 }
@@ -2259,6 +2366,41 @@ pub fn build_items(
 }
 
 /// El buscador compara, sin distinguir mayúsculas, con el alias, el título y el proyecto.
+/// Pone las tareas en worktree bajo la cabecera de su grupo, aunque esté plegada. Un grupo sin cabecera (sin sesiones
+/// a la vista) la recibe antes de la primera cabecera. Con búsqueda, solo las tareas cuyo nombre o grupo la contienen.
+pub fn with_tasks(items: Vec<Item>, tasks: &[crate::task_view::TaskRow], query: &str) -> Vec<Item> {
+    let q = query.trim().to_lowercase();
+    let shown: Vec<usize> =
+        (0..tasks.len()).filter(|&i| q.is_empty() || tasks[i].name.to_lowercase().contains(&q) || tasks[i].group.to_lowercase().contains(&q)).collect();
+    if shown.is_empty() {
+        return items;
+    }
+    let of = |group: &str| -> Vec<Item> { shown.iter().copied().filter(|&i| tasks[i].group == group).map(Item::Task).collect() };
+    let headed: HashSet<&str> = items.iter().filter_map(|it| if let Item::Header(p, ..) = it { Some(p.as_str()) } else { None }).collect();
+    let mut orphan_groups: Vec<&str> = vec![];
+    for &i in &shown {
+        let g = tasks[i].group.as_str();
+        if !headed.contains(g) && !orphan_groups.contains(&g) {
+            orphan_groups.push(g);
+        }
+    }
+    let at = items.iter().position(|it| matches!(it, Item::Header(..) | Item::Archived(..) | Item::Found(_))).unwrap_or(items.len());
+    let mut rest = items.into_iter();
+    let mut out: Vec<Item> = rest.by_ref().take(at).collect();
+    for g in &orphan_groups {
+        out.push(Item::Header(g.to_string(), 0, true));
+        out.extend(of(g));
+    }
+    for it in rest {
+        let header = if let Item::Header(p, ..) = &it { Some(p.clone()) } else { None };
+        out.push(it);
+        if let Some(p) = header {
+            out.extend(of(&p));
+        }
+    }
+    out
+}
+
 pub fn matches_query(s: &Session, alias: Option<&str>, query: &str) -> bool {
     let q = query.trim().to_lowercase();
     let has = |t: &str| t.to_lowercase().contains(&q);
@@ -2508,6 +2650,38 @@ mod tests {
         assert_eq!(cache_line(Some(Duration::from_secs(42 * 60))).as_deref(), Some("caché 42 min"));
         assert_eq!(cache_line(Some(Duration::from_secs(59))).as_deref(), Some("caché 1 min"));
         assert_eq!(cache_line(None), None);
+    }
+
+    #[test]
+    fn tareas_bajo_su_proyecto_aunque_este_plegado() {
+        let row = |name: &str, group: &str| crate::task_view::TaskRow {
+            key: format!("p/{name}"),
+            group: group.into(),
+            name: format!("tarea/{name}"),
+            text: String::new(),
+            tone: Tone::Weak,
+            tag: "[TAR]",
+            busy: false,
+        };
+        let tasks = [row("a", "web"), row("b", "api"), row("c", "web")];
+        let items = vec![Item::Open(1), Item::Row(0), Item::Header("web".into(), 0, false), Item::Archived(1, true), Item::Row(1)];
+        assert_eq!(
+            with_tasks(items.clone(), &tasks, ""),
+            [
+                Item::Open(1),
+                Item::Row(0),
+                Item::Header("api".into(), 0, true),
+                Item::Task(1),
+                Item::Header("web".into(), 0, false),
+                Item::Task(0),
+                Item::Task(2),
+                Item::Archived(1, true),
+                Item::Row(1)
+            ]
+        );
+        assert_eq!(with_tasks(vec![], &tasks[1..2], ""), [Item::Header("api".into(), 0, true), Item::Task(0)], "lista vacía");
+        assert_eq!(with_tasks(items.clone(), &tasks, "tarea/c"), [&items[..3], &[Item::Task(2)], &items[3..]].concat(), "búsqueda");
+        assert_eq!(with_tasks(items.clone(), &[], ""), items);
     }
 
     #[test]
