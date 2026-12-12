@@ -147,7 +147,7 @@ const SUBAGENTS_TIP: &str = "Modelo de los subagentes (CLAUDE_CODE_SUBAGENT_MODE
 pub const CONTEXT_WARN: u64 = 200_000;
 
 /// Cuánto cuesta `f` con el precio de `model` (`savings::price`); `None` si el modelo no tiene precio: no se enseña coste.
-fn cost(model: &str, f: impl Fn(&crate::savings::Price) -> f64) -> Option<f64> {
+fn cost(model: &str, f: impl Fn(&stats::Price) -> f64) -> Option<f64> {
     crate::savings::price(model).map(f)
 }
 
