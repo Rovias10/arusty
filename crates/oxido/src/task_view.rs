@@ -699,8 +699,9 @@ impl Tasks {
             } else {
                 b("Comprobar", !busy, TaskOp::Check);
             }
-            b("Fusionar…", !busy, TaskOp::Merge);
-            b("Archivar…", !busy, TaskOp::Archive);
+            // Sin «…»: la letra de «Píxel» no lo tiene. Abren su confirmación.
+            b("Fusionar", !busy, TaskOp::Merge);
+            b("Archivar", !busy, TaskOp::Archive);
         });
         if let Some(n) = &e.notice {
             ui.label(RichText::new(n).color(error));
@@ -717,7 +718,7 @@ impl Tasks {
             confirm_ui(ui, look, &e.task, c, &mut run);
         } else if let Some(job) = &e.job {
             ui.separator();
-            job_ui(ui, look, chrome, job);
+            job_ui(ui, look, chrome, job, &e.task.worktree());
             if job.running() {
                 ui.label(RichText::new(caption(look, "Esc corta la orden en marcha")).color(weak));
             }
@@ -742,7 +743,7 @@ impl Tasks {
         {
             ui.label(RichText::new(format!("Creando {} en {}", e.task.branch(), e.task.worktree().display())).color(fg));
             ui.add_space(S1);
-            job_ui(ui, look, chrome, job);
+            job_ui(ui, look, chrome, job, Path::new(""));
             if job.running() {
                 ui.label(RichText::new(caption(look, "Esc corta la orden en marcha")).color(weak));
             } else if job.done == Some(false) {
@@ -756,7 +757,7 @@ impl Tasks {
         }
         if let Some(job) = &f.failed {
             ui.label(RichText::new("No se pudo crear el worktree:").color(error));
-            job_ui(ui, look, chrome, job);
+            job_ui(ui, look, chrome, job, Path::new(""));
             ui.add_space(S1);
         }
         let projects: Vec<&Project> = loaded.iter().flatten().map(|(p, _)| p).collect();
@@ -818,7 +819,7 @@ impl Tasks {
             ui.label(RichText::new(caption(look, "Al crear se ejecuta:")).color(weak));
             let preview = Task { project: p.stem.clone(), group: String::new(), name: name.to_string(), repo: p.repo.clone(), base: p.base.clone(), session: None, account: None, created: 0, merged: false };
             for s in tasks::create_steps(p, &preview) {
-                ui.label(RichText::new(step_line(&s)).monospace().color(fg));
+                ui.label(RichText::new(step_line(&s, Path::new(""))).monospace().color(fg));
             }
             ui.label(RichText::new(format!("Después se abre un chat en {} con el encargo como primer mensaje.", preview.worktree().display())).color(weak));
         }
@@ -881,7 +882,7 @@ fn confirm_ui(ui: &mut egui::Ui, look: &Look, task: &Task, c: &mut Confirm, run:
         ui.add_space(S1);
         ui.label(RichText::new(caption(look, "Se ejecuta:")).color(weak));
         for s in planned(task, c) {
-            ui.label(RichText::new(step_line(&s)).monospace().color(fg));
+            ui.label(RichText::new(step_line(&s, &task.worktree())).monospace().color(fg));
         }
     }
     ui.add_space(S2);
@@ -913,19 +914,21 @@ fn planned(task: &Task, c: &Confirm) -> Vec<Step> {
     }
 }
 
-/// Una orden como se enseña: las de git llevan su carpeta en `-C`; las demás, «(en <carpeta>)» delante.
-fn step_line(s: &Step) -> String {
+/// Una orden como se enseña: las de git llevan su carpeta en `-C`; las demás, «(en <carpeta>)» delante, salvo si
+/// es `here` (la tarjeta ya enseña el worktree).
+fn step_line(s: &Step, here: &Path) -> String {
     let line = tasks::shell_line(&s.argv);
-    if s.argv.first().is_some_and(|a| a == "git") { line } else { format!("(en {}) {line}", s.dir.display()) }
+    if s.argv.first().is_some_and(|a| a == "git") || s.dir == here { line } else { format!("(en {}) {line}", s.dir.display()) }
 }
 
 /// Las órdenes de un trabajo con su marca y su salida, la de la última abajo.
-fn job_ui(ui: &mut egui::Ui, look: &Look, chrome: &crate::skins::Chrome, job: &Job) {
+/// `here`: la carpeta que ya enseña la ventana (`step_line`).
+fn job_ui(ui: &mut egui::Ui, look: &Look, chrome: &crate::skins::Chrome, job: &Job, here: &Path) {
     let (fg, weak, error) = (rgb(look.fg), rgb(look.weak), rgb(look.error));
     let scroll = egui::ScrollArea::vertical().id_salt("tarea-salida").max_height(OUTPUT_H).stick_to_bottom(true).auto_shrink([false, true]);
     scroll.show(ui, |ui| {
         for (i, s) in job.steps.iter().enumerate() {
-            let line = step_line(s);
+            let line = step_line(s, here);
             match job.runs.get(i) {
                 None => {
                     ui.label(RichText::new(format!("{PENDING} {line}")).monospace().color(weak));
@@ -1144,7 +1147,7 @@ mod tests {
         pump(&mut t, |t| t.entries[0].confirm.as_ref().is_some_and(|c| c.got.is_some()));
         let c = t.entries[0].confirm.as_ref().unwrap();
         assert!(allowed(c), "{:?}", c.got);
-        assert_eq!(planned(&t.entries[0].task, c).iter().map(step_line).collect::<Vec<_>>(), [format!("git -C {} merge --ff-only tarea/login", repo.display())]);
+        assert_eq!(planned(&t.entries[0].task, c).iter().map(|s| step_line(s, Path::new(""))).collect::<Vec<_>>(), [format!("git -C {} merge --ff-only tarea/login", repo.display())]);
         t.run_confirmed(key, true);
         pump(&mut t, |t| t.entries[0].job.as_ref().is_some_and(|j| !j.running()));
         assert!(t.entries[0].task.merged && std::fs::read_to_string(repo.join("a.txt")).unwrap().contains("dos"));
