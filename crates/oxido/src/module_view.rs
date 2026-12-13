@@ -1,6 +1,6 @@
 //! Panel de un módulo personal: un hilo ejecuta su `leer` cada `cada` segundos y deja los bloques en `Shared`.
 
-use crate::modules::{Block, FieldKind, Module, State};
+use crate::modules::{Block, Button, FieldKind, Module, State, StepState};
 use crate::skins::{Look, Skin};
 use crate::viewer::rgb;
 use std::collections::HashMap;
@@ -73,12 +73,29 @@ pub struct Shared {
     pub transitions: Vec<(String, String, crate::modules::State)>,
 }
 
-/// Botón pulsado que espera sus campos o la confirmación.
+/// Un botón del panel: el `[[boton]]` de ese índice del `.toml` o el del paso `step` del bloque `block` de `leer`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ButtonRef {
+    Toml(usize),
+    Step { block: usize, step: usize },
+}
+
+/// Botón pulsado que espera sus campos o la confirmación. Los valores de los secretos solo viven aquí hasta lanzar o
+/// cancelar.
 enum Form {
-    /// Campos del botón de ese índice, con sus valores.
-    Fields(usize, HashMap<String, String>),
-    /// Confirmación: etiqueta, argv y carpeta que se ejecutan tal cual, aunque el `.toml` cambie.
-    Confirm(String, Vec<String>, PathBuf),
+    /// Campos del botón, con sus valores.
+    Fields(ButtonRef, HashMap<String, String>),
+    /// Confirmación: etiqueta, argv, carpeta y secretos (`env`) que se ejecutan tal cual, aunque el `.toml` o los pasos
+    /// cambien. Con `text`, «Ejecutar» espera a que `typed` coincida con él.
+    Confirm { label: String, argv: Vec<String>, dir: PathBuf, env: Vec<(String, String)>, text: Option<String>, typed: String },
+}
+
+/// `(variable, valor)` de los secretos de un botón (`modules::secret_env`).
+type Secrets = Vec<(String, String)>;
+
+/// Lo escrito en la confirmación deja ejecutar: sin texto que escribir, siempre; con él, si coincide exactamente.
+fn typed_ok(text: &Option<String>, typed: &str) -> bool {
+    text.as_deref().is_none_or(|t| t == typed)
 }
 
 pub struct ModulePane {
@@ -149,33 +166,104 @@ impl ModulePane {
         self.now.store(true, Ordering::Relaxed);
     }
 
-    /// Lanza el botón `button` con esos valores de campo, sin confirmar.
-    pub fn start(&mut self, button: usize, values: &HashMap<String, String>) -> Result<(), String> {
-        let (label, argv, dir) = self.prepare(button, values)?;
-        self.launch(&label, argv, &dir)
-    }
-
-    /// Etiqueta, argv final y carpeta del botón `button` con esos valores.
-    fn prepare(&self, button: usize, values: &HashMap<String, String>) -> Result<(String, Vec<String>, PathBuf), String> {
+    /// El botón `r`. Uno de paso solo si la última lectura fue buena (`error` vacío) y su paso lo enseña.
+    fn button_at(&self, r: ButtonRef) -> Option<Button> {
         let s = self.shared();
-        let m = s.module.as_ref().map_err(|e| e.clone())?;
-        let b = m.buttons.get(button).ok_or("el botón ya no existe")?;
-        Ok((b.label.clone(), crate::modules::argv(b, values)?, m.dir.clone()))
+        match r {
+            ButtonRef::Toml(i) => s.module.as_ref().ok()?.buttons.get(i).cloned(),
+            ButtonRef::Step { block, step } => match s.blocks.get(block)? {
+                Block::Steps { steps: Ok(steps), .. } if s.error.is_none() => steps.get(step).filter(|st| st.shows_button())?.button.clone(),
+                _ => None,
+            },
+        }
     }
 
-    /// Ejecuta `argv` tal cual en `dir` si el módulo no tiene otro botón en marcha.
-    fn launch(&mut self, label: &str, argv: Vec<String>, dir: &Path) -> Result<(), String> {
+    /// Un clic en el botón `r`: con campos, los abre (cada uno con su `defecto`; una lista sin un `defecto` válido, con
+    /// su primera opción); sin campos, `press`.
+    fn open(&mut self, r: ButtonRef) {
+        self.form = None;
+        let Some(b) = self.button_at(r) else { return };
+        if b.fields.is_empty() {
+            if let Err(e) = self.press(r, HashMap::new()) {
+                self.output = Some(Err(e));
+            }
+            return;
+        }
+        let values = b
+            .fields
+            .iter()
+            .map(|f| {
+                let v = match &f.kind {
+                    FieldKind::List(opts) if !opts.contains(&f.default) => opts[0].clone(),
+                    _ => f.default.clone(),
+                };
+                (f.id.clone(), v)
+            })
+            .collect();
+        self.form = Some(Form::Fields(r, values));
+    }
+
+    /// El botón `r` con esos valores: con `confirm`, abre la confirmación; si no, lo lanza.
+    fn press(&mut self, r: ButtonRef, values: HashMap<String, String>) -> Result<(), String> {
+        let b = self.button_at(r).ok_or("el botón ya no existe")?;
+        let (argv, dir, env) = self.prepare(&b, &values)?;
+        if !b.confirm {
+            return self.launch(&b.label, argv, &dir, env);
+        }
+        self.form = Some(Form::Confirm { label: b.label, argv, dir, env, text: b.confirm_text, typed: String::new() });
+        Ok(())
+    }
+
+    /// Lanza el botón `r` con esos valores de campo, sin confirmar.
+    #[cfg(test)]
+    pub fn start(&mut self, r: ButtonRef, values: &HashMap<String, String>) -> Result<(), String> {
+        let b = self.button_at(r).ok_or("el botón ya no existe")?;
+        let (argv, dir, env) = self.prepare(&b, values)?;
+        self.launch(&b.label, argv, &dir, env)
+    }
+
+    /// Argv final, carpeta del módulo y secretos (`modules::secret_env`) del botón `b` con esos valores.
+    fn prepare(&self, b: &Button, values: &HashMap<String, String>) -> Result<(Vec<String>, PathBuf, Secrets), String> {
+        let dir = self.shared().module.as_ref().map_err(|e| e.clone())?.dir.clone();
+        Ok((crate::modules::argv(b, values)?, dir, crate::modules::secret_env(b, values)?))
+    }
+
+    /// Hay una confirmación abierta y lo escrito deja ejecutar (`typed_ok`).
+    fn can_run(&self) -> bool {
+        matches!(&self.form, Some(Form::Confirm { text, typed, .. }) if typed_ok(text, typed))
+    }
+
+    /// Respuesta a la confirmación: `true` la lanza si `can_run` (si no, la deja abierta); `false` la cierra.
+    fn answer(&mut self, yes: bool) {
+        if yes && !self.can_run() {
+            return;
+        }
+        if let Some(Form::Confirm { label, argv, dir, env, .. }) = self.form.take()
+            && yes
+            && let Err(e) = self.launch(&label, argv, &dir, env)
+        {
+            self.output = Some(Err(e));
+        }
+    }
+
+    /// Ejecuta `argv` tal cual en `dir`, con el entorno del panel más `env` (los secretos), si el módulo no tiene otro
+    /// botón en marcha.
+    fn launch(&mut self, label: &str, argv: Vec<String>, dir: &Path, env: Vec<(String, String)>) -> Result<(), String> {
         if !crate::modules::claim(&self.path, label) {
             return Err(format!("«{}» ya está en marcha", crate::modules::running(&self.path).unwrap_or_default()));
         }
         let wake = self.wake.clone();
-        match crate::bang::spawn_argv_env(&argv, dir, &self.vars, move || wake()) {
+        let vars: Vec<(String, String)> = self.vars.iter().chain(&env).cloned().collect();
+        match crate::bang::spawn_argv_env(&argv, dir, &vars, move || wake()) {
             Ok(run) => {
                 (self.held, self.output) = (true, Some(Ok((argv, run))));
                 Ok(())
             }
             Err(e) => {
                 crate::modules::release(&self.path);
+                // El error sale en pantalla: si citara un secreto, se oculta.
+                let e = e.to_string();
+                let e = if env.iter().any(|(_, v)| e.contains(v.as_str())) { "el error citaba un secreto y se oculta".to_string() } else { e };
                 Err(format!("no se pudo lanzar `{}`: {e}", argv[0]))
             }
         }
@@ -266,6 +354,9 @@ impl ModulePane {
         if let Some(e) = &s.error {
             ui.label(RichText::new(e).color(rgb(look.error)));
         }
+        // Un botón de paso solo se pulsa sin otro botón en marcha y con la última lectura buena.
+        let enabled = crate::modules::running(&self.path).is_none() && s.error.is_none();
+        let mut pressed = None;
         let tone = |c: crate::config::Rgb| if broken || s.error.is_some() { rgb(c).gamma_multiply(0.5) } else { rgb(c) };
         let state = |st: State, normal: crate::config::Rgb| match st {
             State::Normal => tone(normal),
@@ -282,13 +373,21 @@ impl ModulePane {
                     for i in row {
                         ui.allocate_ui(egui::vec2(w, 0.0), |ui| {
                             ui.set_width(w);
-                            ui.vertical(|ui| block_ui(ui, &s.blocks[i], i, look, &tone, &state));
+                            if let Some(r) = ui.vertical(|ui| block_ui(ui, &s.blocks[i], i, look, enabled, &tone, &state)).inner {
+                                pressed = Some(r);
+                            }
                         });
                     }
                 });
                 ui.add_space(S2);
             }
         });
+        drop(s);
+        // Los campos o la confirmación salen en el frame siguiente, en `buttons_ui`.
+        if let Some(r) = pressed {
+            self.open(r);
+            ui.ctx().request_repaint();
+        }
     }
 
     /// Campos del botón pulsado, fila de botones, salida del último y ventana de confirmación. `max_out`: alto
@@ -302,30 +401,43 @@ impl ModulePane {
             Ok(m) => m.buttons.clone(),
             Err(_) => vec![],
         };
-        // Sin botones (`.toml` roto) aún se pinta la salida del último.
-        if buttons.is_empty() && self.output.is_none() {
+        // Sin botones (`.toml` roto) aún se pinta la salida del último; sin botones del `.toml`, los campos o la
+        // confirmación de un botón de paso.
+        if buttons.is_empty() && self.output.is_none() && self.form.is_none() {
             return;
         }
         let busy = crate::modules::running(&self.path);
         enum Next {
-            Open(usize),
-            Go(usize, HashMap<String, String>),
+            Open(ButtonRef),
+            Go(ButtonRef, HashMap<String, String>),
             Close,
         }
         let mut next = None;
         ui.separator();
         // Campos del botón pulsado, sobre la fila de botones.
-        if let Some(Form::Fields(i, values)) = &mut self.form
-            && let Some(b) = buttons.get(*i)
-        {
+        let fields_of = match &self.form {
+            Some(Form::Fields(r, _)) => self.button_at(*r),
+            _ => None,
+        };
+        // Si su botón ya no está (otra lectura, o una que falló), el formulario se cierra: no guarda secretos oculto.
+        if fields_of.is_none() && matches!(self.form, Some(Form::Fields(..))) {
+            self.form = None;
+        }
+        if let (Some(b), Some(Form::Fields(r, values))) = (&fields_of, &mut self.form) {
             egui::Grid::new("campos").num_columns(2).spacing(egui::vec2(S2, S1)).show(ui, |ui| {
                 for f in &b.fields {
                     ui.label(RichText::new(caption(look, &f.label)).color(rgb(look.weak)));
                     let v = values.entry(f.id.clone()).or_default();
                     match &f.kind {
-                        // Tarea 4: este campo se enmascara.
-                        FieldKind::Text | FieldKind::Secret { .. } => {
+                        FieldKind::Text => {
                             ui.text_edit_singleline(v);
+                        }
+                        FieldKind::Secret { .. } => {
+                            let mut out = egui::TextEdit::singleline(v).password(true).show(ui);
+                            // egui guarda el texto en el historial de deshacer del campo: se vacía en cada frame para
+                            // que el secreto no se quede en su memoria al cerrar el formulario.
+                            out.state.clear_undoer();
+                            out.state.store(ui.ctx(), out.response.id);
                         }
                         FieldKind::List(opts) => {
                             egui::ComboBox::from_id_salt(("campo", &f.id)).selected_text(v.as_str()).show_ui(ui, |ui| {
@@ -338,10 +450,10 @@ impl ModulePane {
                     ui.end_row();
                 }
             });
-            let built = crate::modules::argv(b, values);
+            let built = crate::modules::argv(b, values).and_then(|_| crate::modules::secret_env(b, values).map(|_| ()));
             ui.horizontal(|ui| {
                 if button(ui, look, "Ejecutar", built.is_ok() && busy.is_none()).clicked() {
-                    next = Some(Next::Go(*i, values.clone()));
+                    next = Some(Next::Go(*r, values.clone()));
                 }
                 if button(ui, look, "Cancelar", true).clicked() {
                     next = Some(Next::Close);
@@ -357,7 +469,7 @@ impl ModulePane {
             ui.horizontal_wrapped(|ui| {
                 for (i, b) in buttons.iter().enumerate() {
                     if button(ui, look, &b.label, busy.is_none()).clicked() {
-                        next = Some(if b.fields.is_empty() { Next::Go(i, HashMap::new()) } else { Next::Open(i) });
+                        next = Some(Next::Open(ButtonRef::Toml(i)));
                     }
                 }
                 if let Some(label) = &busy
@@ -368,37 +480,18 @@ impl ModulePane {
             });
         }
         match next {
-            Some(Next::Open(i)) => {
-                // Cada campo empieza con su `defecto`; una lista sin un `defecto` válido, con su primera opción.
-                let values = buttons[i]
-                    .fields
-                    .iter()
-                    .map(|f| {
-                        let v = match &f.kind {
-                            FieldKind::List(opts) if !opts.contains(&f.default) => opts[0].clone(),
-                            _ => f.default.clone(),
-                        };
-                        (f.id.clone(), v)
-                    })
-                    .collect();
-                self.form = Some(Form::Fields(i, values));
-            }
-            Some(Next::Go(i, values)) => {
+            Some(Next::Open(r)) => self.open(r),
+            Some(Next::Go(r, values)) => {
                 self.form = None;
-                let result = if buttons[i].confirm {
-                    self.prepare(i, &values).map(|(label, argv, dir)| self.form = Some(Form::Confirm(label, argv, dir)))
-                } else {
-                    self.start(i, &values)
-                };
-                if let Err(e) = result {
+                if let Err(e) = self.press(r, values) {
                     self.output = Some(Err(e));
                 }
             }
             Some(Next::Close) => self.form = None,
             None => {}
         }
-        // Confirmación con el argv final, un elemento por línea.
-        if let Some(Form::Confirm(label, argv, _)) = &self.form {
+        // Confirmación con el argv final, un elemento por línea, y una línea `NOMBRE=••••` por secreto.
+        if let Some(Form::Confirm { label, argv, env, text, typed, .. }) = &mut self.form {
             let mut answer = None;
             let (fill, stroke) = match look.skin {
                 Skin::Pixel => (crate::conversation_view::pix::CLAUDE_BG, egui::Stroke::new(crate::skins::PIXEL_BORDER, crate::conversation_view::pix::USER_BORDER)),
@@ -413,12 +506,21 @@ impl ModulePane {
                     ui.label(RichText::new(caption(look, label)).color(rgb(if look.skin == Skin::Retro { look.accent } else { look.fg })).strong());
                 }
                 ui.add_space(S1);
-                for a in argv {
+                for a in argv.iter() {
                     ui.label(RichText::new(a).monospace().color(rgb(look.fg)));
+                }
+                for (name, _) in env.iter() {
+                    ui.label(RichText::new(format!("{name}=••••")).monospace().color(rgb(look.weak)));
+                }
+                if let Some(t) = text.as_deref() {
+                    ui.add_space(S2);
+                    // Sin `caption` en `t`: en «Retro» saldría en mayúsculas y no sería lo que hay que escribir.
+                    ui.label(RichText::new(format!("{} `{t}` {}", caption(look, "Escribe"), caption(look, "para confirmar"))).color(rgb(look.fg)));
+                    ui.text_edit_singleline(typed);
                 }
                 ui.add_space(S2);
                 ui.horizontal(|ui| {
-                    if button(ui, look, "Ejecutar", true).clicked() {
+                    if button(ui, look, "Ejecutar", typed_ok(text, typed)).clicked() {
                         answer = Some(true);
                     }
                     if button(ui, look, "Cancelar", true).clicked() {
@@ -429,12 +531,8 @@ impl ModulePane {
             if modal.should_close() && answer.is_none() {
                 answer = Some(false);
             }
-            if let Some(yes) = answer
-                && let Some(Form::Confirm(label, argv, dir)) = self.form.take()
-                && yes
-                && let Err(e) = self.launch(&label, argv, &dir)
-            {
-                self.output = Some(Err(e));
+            if let Some(yes) = answer {
+                self.answer(yes);
             }
         }
         // Salida del último botón: argv, marca y stdout y stderr.
@@ -471,20 +569,23 @@ impl ModulePane {
     }
 }
 
-/// Un bloque en el ancho de `ui`. `tone` atenúa un color si hay error y `state` da el color de un estado.
+/// Un bloque en el ancho de `ui`; `id` es su índice. `tone` atenúa un color si hay error y `state` da el color de un
+/// estado. `enabled`: los botones de paso se pueden pulsar. Devuelve el botón de paso pulsado.
 fn block_ui(
     ui: &mut egui::Ui,
     block: &Block,
     id: usize,
     look: &crate::skins::Look,
+    enabled: bool,
     tone: &dyn Fn(crate::config::Rgb) -> egui::Color32,
     state: &dyn Fn(State, crate::config::Rgb) -> egui::Color32,
-) {
+) -> Option<ButtonRef> {
     use crate::themes::scale::{S1, S2, TEXT};
     use egui::RichText;
     // Títulos en el atenuado; en «Retro», en ámbar.
     let title_color = tone(if look.skin == Skin::Retro { look.accent } else { look.weak });
     let title = |ui: &mut egui::Ui, t: &str| title_ui(ui, look, t, title_color);
+    let mut pressed = None;
     match block {
         Block::Figure { title: t, value, state: st } => {
             title(ui, t);
@@ -524,13 +625,34 @@ fn block_ui(
                 }
             });
         }
-        // El pintado real de los pasos es de la tarea 4.
+        // Cada paso: marca de su estado, título, detalle atenuado y, si lo enseña, su botón.
         Block::Steps { title: t, steps } => {
             title(ui, t);
             match steps {
                 Ok(steps) => {
-                    for s in steps {
-                        ui.label(RichText::new(format!("{}{}", if s.shows_button() { "▶ " } else { "" }, s.title)).color(tone(look.fg)));
+                    for (k, st) in steps.iter().enumerate() {
+                        let (mark, color) = match st.state {
+                            StepState::Done => ("[OK]", state(State::Ok, look.fg)),
+                            StepState::Current => ("[>>]", tone(look.accent)),
+                            StepState::Pending => ("[  ]", tone(look.weak)),
+                            StepState::Blocked => ("[--]", tone(look.weak)),
+                            StepState::Manual => ("[!!]", state(State::Warn, look.fg)),
+                            StepState::Error => ("[XX]", state(State::Error, look.fg)),
+                        };
+                        ui.horizontal_top(|ui| {
+                            ui.label(RichText::new(mark).monospace().color(color));
+                            ui.vertical(|ui| {
+                                ui.label(RichText::new(&st.title).color(tone(look.fg)));
+                                if !st.detail.is_empty() {
+                                    ui.label(RichText::new(&st.detail).color(tone(look.weak)));
+                                }
+                                if let Some(b) = st.button.as_ref().filter(|_| st.shows_button())
+                                    && button(ui, look, &b.label, enabled).clicked()
+                                {
+                                    pressed = Some(ButtonRef::Step { block: id, step: k });
+                                }
+                            });
+                        });
                     }
                 }
                 Err(e) => {
@@ -542,6 +664,7 @@ fn block_ui(
             ui.label(RichText::new(format!("bloque desconocido: {kind}")).color(tone(look.weak)));
         }
     }
+    pressed
 }
 
 /// Un rótulo fijo con la skin: en mayúsculas en «Retro».
@@ -819,7 +942,7 @@ mod tests {
         espera(|| pane.shared().blocks.first().is_some_and(|b| format!("{b:?}").contains("prod")), Duration::from_secs(4));
         let mut boton = ModulePane::with_env(con_boton(&carpeta("entorno-boton"), r#"["sh", "-c", "printf $OXIDO_ENTORNO"]"#), vec![("OXIDO_ENTORNO".into(), "prod".into())], || {});
         espera(|| boton.shared().module.is_ok(), Duration::from_secs(4));
-        boton.start(0, &HashMap::new()).unwrap();
+        boton.start(ButtonRef::Toml(0), &HashMap::new()).unwrap();
         espera(|| salida_de(&boton) == "prod", Duration::from_secs(4));
     }
 
@@ -865,13 +988,153 @@ mod tests {
         assert!(text.contains('3'), "faltan los bloques en:\n{text}");
     }
 
+    fn confirmacion(text: Option<&str>, typed: &str, env: &[(&str, &str)]) -> Form {
+        Form::Confirm {
+            label: "b".into(),
+            argv: vec!["true".into()],
+            dir: PathBuf::from("/"),
+            env: env.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            text: text.map(str::to_string),
+            typed: typed.into(),
+        }
+    }
+
     #[test]
     fn esc_cierra_la_confirmacion() {
         let mut pane = ModulePane::idle(PathBuf::from("/x/m.toml"));
         assert!(!pane.escape());
-        pane.form = Some(Form::Confirm("b".into(), vec!["true".into()], PathBuf::from("/")));
+        pane.form = Some(confirmacion(None, "", &[]));
         assert!(pane.escape());
         assert!(pane.form.is_none());
+    }
+
+    const PASOS: &str = r#"{"bloques":[{"tipo":"pasos","titulo":"Entrega","pasos":[{"titulo":"Construir","detalle":"hecho ayer","estado":"hecho"},{"titulo":"Arrancar","estado":"actual","boton":{"etiqueta":"Ir","comando":["true"],"confirmar":false}}]}]}"#;
+
+    #[test]
+    fn boton_de_paso_abre_confirmacion() {
+        let dir = carpeta("paso");
+        let pane_path = modulo(&dir, &format!("echo '{PASOS}'"));
+        let mut pane = ModulePane::new(pane_path, || {});
+        espera(|| !pane.shared().blocks.is_empty() && pane.shared().module.is_ok(), Duration::from_secs(3));
+        pane.press(ButtonRef::Step { block: 0, step: 1 }, HashMap::new()).unwrap();
+        assert!(matches!(&pane.form, Some(Form::Confirm { argv, .. }) if argv == &["true"]));
+        assert!(pane.button_at(ButtonRef::Step { block: 0, step: 0 }).is_none(), "un paso hecho no tiene botón");
+    }
+
+    #[test]
+    fn pasos_viejos_no_tienen_botones() {
+        let shared = |error: Option<&str>| Shared {
+            module: parse("leer = [\"true\"]", "modulo", Path::new("/")),
+            blocks: crate::modules::parse_output(PASOS, Path::new("/")).unwrap(),
+            error: error.map(str::to_string),
+            read_at: Some(Instant::now()),
+            reading: false,
+            transitions: vec![],
+        };
+        let paso = ButtonRef::Step { block: 0, step: 1 };
+        assert!(ModulePane::with_shared(PathBuf::from("/x/m.toml"), shared(None)).button_at(paso).is_some());
+        let mut viejo = ModulePane::with_shared(PathBuf::from("/x/m.toml"), shared(Some("salió con código 1")));
+        assert!(viejo.button_at(paso).is_none());
+        assert!(viejo.press(paso, HashMap::new()).is_err());
+    }
+
+    /// Módulo con un botón `comando` = `argv` (TOML) y un campo secreto `x` que va en `CLAVE_X`.
+    fn con_secreto(dir: &Path, argv: &str, confirmar: bool) -> PathBuf {
+        let path = dir.join("modulo.toml");
+        let campo = "[[boton.campo]]\nid = \"x\"\netiqueta = \"Clave\"\ntipo = \"secreto\"\nenv = \"CLAVE_X\"\n";
+        std::fs::write(&path, format!("carpeta = \"{}\"\n[[boton]]\netiqueta = \"B\"\nconfirmar = {confirmar}\ncomando = {argv}\n{campo}", dir.display())).unwrap();
+        path
+    }
+
+    #[test]
+    fn secreto_llega_por_env_y_no_sale() {
+        let dir = carpeta("secreto");
+        let fichero = dir.join("valor");
+        let argv = format!(r#"["sh", "-c", "printf %s \"$CLAVE_X\" > {}"]"#, fichero.display());
+        let mut pane = ModulePane::new(con_secreto(&dir, &argv, false), || {});
+        espera(|| pane.shared().module.is_ok(), Duration::from_secs(3));
+        pane.start(ButtonRef::Toml(0), &HashMap::from([("x".to_string(), "a b$\"c".to_string())])).unwrap();
+        espera(|| acabado(&mut pane), Duration::from_secs(3));
+        assert_eq!(std::fs::read_to_string(&fichero).unwrap(), "a b$\"c");
+        let Some(Ok((argv, _))) = &pane.output else { panic!("sin salida") };
+        assert!(argv.iter().all(|a| !a.contains("a b")), "{argv:?}");
+    }
+
+    #[test]
+    fn el_error_al_lanzar_no_lleva_el_secreto() {
+        let path = con_secreto(&carpeta("secreto-nul"), r#"["true"]"#, false);
+        let mut pane = ModulePane::new(path.clone(), || {});
+        espera(|| pane.shared().module.is_ok(), Duration::from_secs(3));
+        // `Command` no admite un byte NUL en una variable de entorno: falla al lanzar.
+        let e = pane.start(ButtonRef::Toml(0), &HashMap::from([("x".to_string(), "s3cr3t\0x".to_string())])).unwrap_err();
+        assert!(!e.contains("s3cr3t"), "{e}");
+        assert!(running(&path).is_none());
+    }
+
+    #[test]
+    fn confirmacion_escrita() {
+        let mut pane = ModulePane::idle(PathBuf::from("/x/m.toml"));
+        assert!(!pane.can_run(), "sin confirmación abierta");
+        pane.form = Some(confirmacion(Some("verde"), "verd", &[]));
+        assert!(!pane.can_run());
+        pane.form = Some(confirmacion(Some("verde"), "verde", &[]));
+        assert!(pane.can_run());
+        pane.form = Some(confirmacion(None, "", &[]));
+        assert!(pane.can_run());
+    }
+
+    #[test]
+    fn los_secretos_se_borran() {
+        let path = con_secreto(&carpeta("borra"), r#"["true"]"#, true);
+        let mut pane = ModulePane::new(path, || {});
+        espera(|| pane.shared().module.is_ok(), Duration::from_secs(3));
+        let valores = HashMap::from([("x".to_string(), "clave".to_string())]);
+        pane.press(ButtonRef::Toml(0), valores.clone()).unwrap();
+        assert!(matches!(&pane.form, Some(Form::Confirm { env, .. }) if env == &[("CLAVE_X".to_string(), "clave".to_string())]));
+        pane.answer(true);
+        assert!(pane.form.is_none(), "tras lanzar");
+        assert!(matches!(&pane.output, Some(Ok(_))));
+        pane.form = Some(Form::Fields(ButtonRef::Toml(0), valores));
+        assert!(pane.escape());
+        assert!(pane.form.is_none(), "tras cancelar");
+    }
+
+    #[test]
+    fn el_formulario_de_un_paso_viejo_se_cierra() {
+        let shared = Shared {
+            module: parse("leer = [\"true\"]", "modulo", Path::new("/")),
+            blocks: crate::modules::parse_output(PASOS, Path::new("/")).unwrap(),
+            error: Some("salió con código 1".into()),
+            read_at: Some(Instant::now()),
+            reading: false,
+            transitions: vec![],
+        };
+        let mut pane = ModulePane::with_shared(PathBuf::from("/x/m.toml"), shared);
+        pane.form = Some(Form::Fields(ButtonRef::Step { block: 0, step: 1 }, HashMap::from([("x".to_string(), "clave".to_string())])));
+        pinta(&mut pane, crate::skins::Skin::Clasico);
+        assert!(pane.form.is_none());
+    }
+
+    #[test]
+    fn la_confirmacion_enmascara_el_secreto() {
+        let mut pane = ModulePane::idle(PathBuf::from("/x/m.toml"));
+        pane.form = Some(confirmacion(Some("verde"), "", &[("CLAVE_X", "clave")]));
+        let text = pinta(&mut pane, crate::skins::Skin::Clasico);
+        for want in ["CLAVE_X=••••", "Escribe `verde` para confirmar"] {
+            assert!(text.contains(want), "falta «{want}» en:\n{text}");
+        }
+        assert!(!text.contains("clave"), "{text}");
+    }
+
+    #[test]
+    fn el_campo_secreto_se_enmascara() {
+        let toml = "[[boton]]\netiqueta = \"B\"\ncomando = [\"true\"]\n[[boton.campo]]\nid = \"x\"\netiqueta = \"Clave\"\ntipo = \"secreto\"\nenv = \"CLAVE_X\"\n";
+        let shared = Shared { module: parse(toml, "m", Path::new("/")), blocks: vec![], error: None, read_at: None, reading: false, transitions: vec![] };
+        let mut pane = ModulePane::with_shared(PathBuf::from("/x/m.toml"), shared);
+        pane.form = Some(Form::Fields(ButtonRef::Toml(0), HashMap::from([("x".to_string(), "clave".to_string())])));
+        let text = pinta(&mut pane, crate::skins::Skin::Clasico);
+        assert!(text.contains("Clave"), "{text}");
+        assert!(!text.contains("clave"), "{text}");
     }
 
     fn textos(shape: &egui::Shape, out: &mut String) {
@@ -892,7 +1155,12 @@ mod tests {
           {"tipo": "barra", "titulo": "Disco", "valor": 0.62, "texto": "62 %", "estado": "aviso"},
           {"tipo": "barra", "titulo": "Reparto", "partes": [{"nombre": "A", "valor": 0.9}, {"nombre": "B", "valor": 0.1}]},
           {"tipo": "tabla", "columnas": ["Nombre", "Estado"], "filas": [["web", "arriba"], ["cola", "parado"]]},
-          {"tipo": "grafico"}
+          {"tipo": "grafico"},
+          {"tipo": "pasos", "titulo": "Entrega", "pasos": [
+            {"titulo": "Construir", "detalle": "hecho ayer", "estado": "hecho"},
+            {"titulo": "Arrancar", "estado": "actual", "boton": {"etiqueta": "Ir", "comando": ["true"]}},
+            {"titulo": "Cortar", "estado": "error"}
+          ]}
         ]}"#;
         for skin in crate::skins::ALL {
             let shared = Shared {
@@ -911,13 +1179,13 @@ mod tests {
                 crate::skins::Skin::Pixel => "",
                 _ => "En marcha",
             };
-            for want in [title, "62 %", "web", "bloque desconocido: grafico", "código 1"] {
+            for want in [title, "62 %", "web", "bloque desconocido: grafico", "código 1", "[OK]", "Construir", "hecho ayer", "[>>]", "[XX]"] {
                 assert!(text.contains(want), "{skin:?}: falta «{want}» en:\n{text}");
             }
         }
     }
 
-    /// Los textos del panel tras dos frames de 400 × 300.
+    /// Los textos del panel tras dos frames de 400 × 600.
     fn pinta(pane: &mut ModulePane, skin: crate::skins::Skin) -> String {
         let theme = crate::config::Theme::default();
         let pal = crate::themes::palette(&theme);
@@ -926,7 +1194,7 @@ mod tests {
         let mut text = String::new();
         for _ in 0..2 {
             let input = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 300.0))),
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 600.0))),
                 ..Default::default()
             };
             let mut out = ctx.run_ui(input, |ui| pane.ui(ui, &look, &chrome, true));
@@ -941,7 +1209,7 @@ mod tests {
     fn pinta_la_salida_del_boton() {
         let mut pane = ModulePane::new(con_boton(&carpeta("pinta"), r#"["sh", "-c", "echo hecho; exit 2"]"#), || {});
         espera(|| pane.shared().module.is_ok(), Duration::from_secs(3));
-        pane.start(0, &HashMap::new()).unwrap();
+        pane.start(ButtonRef::Toml(0), &HashMap::new()).unwrap();
         espera(|| acabado(&mut pane), Duration::from_secs(3));
         let text = pinta(&mut pane, crate::skins::Skin::Clasico);
         for want in ["B\n", "$ sh -c echo hecho; exit 2", "[FAIL] 2", "hecho"] {
@@ -990,7 +1258,7 @@ mod tests {
         let lecturas = || std::fs::read_to_string(&cuenta).map_or(0, |t| t.lines().count());
         let mut pane = ModulePane::new(path, || {});
         espera(|| lecturas() >= 1 && pane.shared().module.is_ok(), Duration::from_secs(3));
-        pane.start(0, &HashMap::new()).unwrap();
+        pane.start(ButtonRef::Toml(0), &HashMap::new()).unwrap();
         espera(|| salida_de(&pane).contains("hecho") && acabado(&mut pane), Duration::from_secs(3));
         espera(|| lecturas() >= 2, Duration::from_secs(3));
     }
@@ -999,7 +1267,7 @@ mod tests {
     fn esc_corta_el_boton() {
         let mut pane = ModulePane::new(con_boton(&carpeta("esc"), r#"["sleep", "30"]"#), || {});
         espera(|| pane.shared().module.is_ok(), Duration::from_secs(3));
-        pane.start(0, &HashMap::new()).unwrap();
+        pane.start(ButtonRef::Toml(0), &HashMap::new()).unwrap();
         assert!(pane.escape());
         espera(|| codigo(&pane) == Some(-1), Duration::from_secs(3));
         pane.poll();
@@ -1011,8 +1279,8 @@ mod tests {
         let path = con_boton(&carpeta("dos"), r#"["sleep", "30"]"#);
         let (mut primero, mut segundo) = (ModulePane::new(path.clone(), || {}), ModulePane::new(path, || {}));
         espera(|| primero.shared().module.is_ok() && segundo.shared().module.is_ok(), Duration::from_secs(3));
-        primero.start(0, &HashMap::new()).unwrap();
-        assert!(segundo.start(0, &HashMap::new()).is_err());
+        primero.start(ButtonRef::Toml(0), &HashMap::new()).unwrap();
+        assert!(segundo.start(ButtonRef::Toml(0), &HashMap::new()).is_err());
         // Soltar `primero` mata su `sleep`.
     }
 
@@ -1022,7 +1290,7 @@ mod tests {
         let path = con_boton(&dir, r#"["sh", "-c", "echo $$ > pid; sleep 30"]"#);
         let mut pane = ModulePane::new(path.clone(), || {});
         espera(|| pane.shared().module.is_ok(), Duration::from_secs(3));
-        pane.start(0, &HashMap::new()).unwrap();
+        pane.start(ButtonRef::Toml(0), &HashMap::new()).unwrap();
         let fichero = dir.join("pid");
         espera(|| std::fs::read_to_string(&fichero).is_ok_and(|t| t.ends_with('\n')), Duration::from_secs(3));
         let pid = std::fs::read_to_string(&fichero).unwrap().trim().to_string();

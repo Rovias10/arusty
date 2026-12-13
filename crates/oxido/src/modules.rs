@@ -113,6 +113,8 @@ pub(crate) fn field_of(raw: RawField) -> Result<Field, String> {
     }
     let kind = match raw.tipo.as_str() {
         "texto" => FieldKind::Text,
+        // Un `defecto` de un secreto estaría escrito en claro en el `.toml` o en la salida de `leer`.
+        "secreto" if raw.defecto.is_some() => return Err(format!("el campo `{}` es un secreto y no admite `defecto`", raw.id)),
         "secreto" => match raw.env {
             Some(e) if is_env_name(&e) => FieldKind::Secret { env: e },
             Some(e) => return Err(format!("el `env` `{e}` del campo `{}` no cumple [A-Z_][A-Z0-9_]*", raw.id)),
@@ -415,6 +417,7 @@ fn step_json(s: &Step) -> serde_json::Value {
                     FieldKind::Secret { env } => {
                         c["tipo"] = json!("secreto");
                         c["env"] = json!(env);
+                        c.as_object_mut().map(|o| o.remove("defecto"));
                     }
                     FieldKind::Text => {}
                 }
@@ -529,7 +532,6 @@ pub fn argv(button: &Button, values: &HashMap<String, String>) -> Result<Vec<Str
 }
 
 /// `(variable, valor)` de cada campo secreto de un botón. Un secreto vacío es un error: no se ejecuta.
-#[allow(dead_code)] // ponytail: lo llama module_view.rs en la tarea 4; quitar este allow entonces
 pub fn secret_env(button: &Button, values: &HashMap<String, String>) -> Result<Vec<(String, String)>, String> {
     let mut out = Vec::new();
     for f in &button.fields {
@@ -1041,6 +1043,17 @@ defecto = "100"
         };
         let json = serde_json::json!({ "bloques": [block_json(&b)] });
         assert_eq!(parse_output(&json.to_string(), Path::new("/casa")).unwrap(), vec![b]);
+    }
+
+    #[test]
+    fn un_secreto_no_lleva_defecto() {
+        let campo = "[[boton.campo]]\nid = \"m\"\netiqueta = \"M\"\ntipo = \"secreto\"\nenv = \"CLAVE_PASS\"\ndefecto = \"x\"\n";
+        let e = con_boton(campo, r#"["x"]"#).unwrap_err();
+        assert!(e.contains("defecto"), "{e}");
+        let paso = Step { title: "a".into(), detail: String::new(), state: StepState::Current, button: Some(Button { confirm: true, ..boton_secreto() }) };
+        let json = step_json(&paso);
+        assert_eq!(json["boton"]["campo"][1]["env"], "CLAVE_DE_PRUEBA", "{json}");
+        assert_eq!(json["boton"]["campo"][1].get("defecto"), None, "{json}");
     }
 
     #[test]
