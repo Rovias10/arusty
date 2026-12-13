@@ -21,14 +21,16 @@ impl App {
         crate::recipes::filter(list, q).into_iter().map(|(n, p)| (format!("Receta: {n}"), String::new(), PaletteChoice::Recipe(p.clone()))).collect()
     }
 
-    /// Abre la receta de `path` dividiendo en vertical el panel con foco, como un módulo.
+    /// Abre la receta de `path` en una pestaña nueva, como un módulo. Si ya está abierta en un panel, le da el foco.
     pub(super) fn open_recipe(&mut self, path: &Path) {
+        if self.focus_pane_where(|p| p.recipe().is_some_and(|r| r.path() == path)) {
+            return;
+        }
         let cwd = self.focused_cwd();
         let env = self.tab_env(self.active);
         let id = self.new_recipe_pane(path, &cwd, env);
-        if let Some(tab) = self.tabs.get_mut(self.active) {
-            tab.split(Dir::Vertical, id);
-        }
+        self.tabs.push(Tab::new(id));
+        self.active = self.tabs.len() - 1;
         self.redraw();
     }
 

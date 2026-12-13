@@ -1648,10 +1648,16 @@ impl App {
 
     /// Da el foco al panel que ejecuta la sesión `id`. Devuelve `false` si no hay ninguno.
     pub fn focus_session(&mut self, id: &str) -> bool {
+        self.focus_pane_where(|p| p.session_id.as_deref() == Some(id))
+    }
+
+    /// Da el foco al primer panel que cumple `f`, en la pestaña que sea. Devuelve `false` si no hay ninguno.
+    fn focus_pane_where(&mut self, f: impl Fn(&Pane) -> bool) -> bool {
         for (ti, tab) in self.tabs.iter_mut().enumerate() {
-            if let Some(pid) = tab.panes().into_iter().find(|p| self.panes.get(p).and_then(|p| p.session_id.as_deref()) == Some(id)) {
+            if let Some(pid) = tab.panes().into_iter().find(|p| self.panes.get(p).is_some_and(&f)) {
                 tab.focus = pid;
                 self.active = ti;
+                self.redraw();
                 return true;
             }
         }
@@ -2917,7 +2923,7 @@ impl App {
         v.modules = Some(list);
     }
 
-    /// Un clic en la lista de módulos: abre el módulo o la receta dividiendo el panel con foco, o su carpeta.
+    /// Un clic en la lista de módulos: abre el módulo o la receta en una pestaña nueva (o les da el foco si ya están abiertos), o su carpeta.
     fn on_module_pick(&mut self, pick: crate::module_list::Pick) {
         use crate::module_list::Pick;
         match pick {
@@ -2934,14 +2940,17 @@ impl App {
         }
     }
 
-    /// Abre el módulo de `path` dividiendo en vertical el panel con foco, como `split`.
+    /// Abre el módulo de `path` en una pestaña nueva. Si ya está abierto en un panel, le da el foco: cada clic en la
+    /// lista no abre otra pestaña.
     fn open_module(&mut self, path: &Path) {
+        if self.focus_pane_where(|p| p.module().is_some_and(|m| m.path() == path)) {
+            return;
+        }
         let cwd = self.focused_cwd();
         let env = self.tab_env(self.active);
         let id = self.new_module_pane(path, &cwd, env);
-        if let Some(tab) = self.tabs.get_mut(self.active) {
-            tab.split(Dir::Vertical, id);
-        }
+        self.tabs.push(Tab::new(id));
+        self.active = self.tabs.len() - 1;
         self.redraw();
     }
 
@@ -4345,11 +4354,11 @@ impl ApplicationHandler<UserEvent> for App {
                 .unwrap_or_default();
             self.chat_actions(id, actions);
         }
-        // Depuración: `OXIDO_MODULO=<ruta a un .toml>` abre ese módulo dividiendo la primera pestaña.
+        // Depuración: `OXIDO_MODULO=<ruta a un .toml>` abre ese módulo en una pestaña nueva.
         if let Ok(path) = std::env::var("OXIDO_MODULO") {
             self.open_module(&cwd.join(path));
         }
-        // Depuración: `OXIDO_RECETA=<ruta a un .md>` abre esa receta dividiendo la primera pestaña.
+        // Depuración: `OXIDO_RECETA=<ruta a un .md>` abre esa receta en una pestaña nueva.
         if let Ok(path) = std::env::var("OXIDO_RECETA") {
             self.open_recipe(&cwd.join(path));
         }
