@@ -3098,6 +3098,7 @@ impl App {
         self.link_hover = None;
         self.pane_rects = rects.iter().map(|(id, r)| (*id, Rect::from_min_size(Pos2::new(r.x, r.y), Vec2::new(r.w, r.h)))).collect();
         let mut chat_actions = vec![];
+        let mut closed = vec![];
         for (id, r) in &rects {
             let outer = Rect::from_min_size(Pos2::new(r.x, r.y), Vec2::new(r.w, r.h));
             let rect = outer.shrink(PANE_PAD);
@@ -3125,12 +3126,18 @@ impl App {
             if let Some(m) = self.panes.get_mut(id).and_then(Pane::module_mut) {
                 let look = crate::skins::look(self.chat_skin, &self.config.theme, &self.palette);
                 ui.scope_builder(egui::UiBuilder::new().id_salt(("modulo", *id)).max_rect(outer), |ui| m.ui(ui, &look, chrome, *id == focus));
+                if std::mem::take(&mut m.close) {
+                    closed.push(*id);
+                }
                 self.pane_frame(ui, outer, area, *id != focus && rects.len() > 1);
                 continue;
             }
             if let Some(r) = self.panes.get_mut(id).and_then(Pane::recipe_mut) {
                 let look = crate::skins::look(self.chat_skin, &self.config.theme, &self.palette);
                 ui.scope_builder(egui::UiBuilder::new().id_salt(("receta", *id)).max_rect(outer), |ui| r.ui(ui, &self.config.theme, &look, chrome, *id == focus));
+                if std::mem::take(&mut r.close) {
+                    closed.push(*id);
+                }
                 self.pane_frame(ui, outer, area, *id != focus && rects.len() > 1);
                 continue;
             }
@@ -3178,6 +3185,11 @@ impl App {
         }
         for (id, actions) in chat_actions {
             self.chat_actions(id, actions);
+        }
+        // La «×» de un módulo o una receta: como `Ctrl+Shift+W` sobre ese panel.
+        for id in closed {
+            self.panes.remove(&id);
+            self.forget_pane(id);
         }
     }
 

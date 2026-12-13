@@ -52,6 +52,8 @@ struct Confirm {
 }
 
 pub struct RecipePane {
+    /// Se pulsó la «×» de la cabecera: `App` cierra el panel tras pintarlo.
+    pub close: bool,
     path: PathBuf,
     shared: Arc<Mutex<Shared>>,
     stop: Arc<AtomicBool>,
@@ -98,6 +100,7 @@ impl RecipePane {
             frozen: None,
             outputs: HashMap::new(),
             held: None,
+            close: false,
             error: None,
             form: None,
             auto: VecDeque::new(),
@@ -259,14 +262,13 @@ impl RecipePane {
         let s = shared.lock().unwrap_or_else(|e| e.into_inner());
         ui.horizontal(|ui| {
             let color = rgb(if look.skin == Skin::Retro { look.accent } else { look.fg });
-            if let Some(tag) = &self.tag {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                self.close |= crate::module_view::close_button(ui, look);
+                if let Some(tag) = &self.tag {
                     ui.label(crate::skins::env_job(chrome, std::slice::from_ref(tag), false, SMALL));
-                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| title_ui(ui, look, &name, color));
-                });
-            } else {
-                title_ui(ui, look, &name, color);
-            }
+                }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| title_ui(ui, look, &name, color));
+            });
         });
         let recipe = match &s.recipe {
             Ok(r) => r,

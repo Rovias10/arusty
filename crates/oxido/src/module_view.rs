@@ -100,6 +100,8 @@ fn typed_ok(text: &Option<String>, typed: &str) -> bool {
 }
 
 pub struct ModulePane {
+    /// Se pulsó la «×» de la cabecera: `App` cierra el panel tras pintarlo.
+    pub close: bool,
     path: PathBuf,
     shared: Arc<Mutex<Shared>>,
     stop: Arc<AtomicBool>,
@@ -144,6 +146,7 @@ impl ModulePane {
             wake: Arc::new(|| {}),
             output: None,
             held: false,
+            close: false,
             form: None,
             vars: vec![],
         }
@@ -318,6 +321,7 @@ impl ModulePane {
         ui.painter().rect_stroke(rect.shrink(S1 / 2.0), look.radius, egui::Stroke::new(width, rgb(border)), egui::StrokeKind::Inside);
         style(ui, look, chrome);
         let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink(S2)));
+        let mut close = false;
         ui.horizontal(|ui| {
             let color = if look.skin == Skin::Retro { look.accent } else { look.fg };
             let age = match s.read_at {
@@ -327,8 +331,8 @@ impl ModulePane {
             };
             let age = RichText::new(caption(look, &age)).color(rgb(look.weak));
             let age_w = egui::WidgetText::from(age.clone()).into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Body).size().x;
-            // El nombre se recorta para dejar sitio a «hace N s».
-            let title_w = (ui.available_width() - age_w - S2).max(0.0);
+            // El nombre se recorta para dejar sitio a «hace N s» y a la «×».
+            let title_w = (ui.available_width() - age_w - CLOSE_W - 2.0 * S2).max(0.0);
             ui.allocate_ui(egui::vec2(title_w, 0.0), |ui| {
                 if look.skin == Skin::Pixel {
                     title_ui(ui, look, &name, rgb(color));
@@ -336,7 +340,10 @@ impl ModulePane {
                     ui.add(egui::Label::new(RichText::new(caption(look, &name)).color(rgb(color)).strong()).truncate());
                 }
             });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.label(age));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                close = close_button(ui, look);
+                ui.label(age);
+            });
         });
         if s.read_at.is_some() {
             ui.ctx().request_repaint_after(Duration::from_secs(1));
@@ -383,6 +390,7 @@ impl ModulePane {
             }
         });
         drop(s);
+        self.close |= close;
         // Los campos o la confirmación salen en el frame siguiente, en `buttons_ui`.
         if let Some(r) = pressed {
             self.open(r);
@@ -568,6 +576,15 @@ impl ModulePane {
             }
         }
     }
+}
+
+/// Ancho que se reserva a la «×» de la cabecera.
+pub(crate) const CLOSE_W: f32 = 16.0;
+
+/// La «×» que cierra el panel de un módulo o de una receta (como `Ctrl+Shift+W`). `true` al pulsarla.
+pub(crate) fn close_button(ui: &mut egui::Ui, look: &Look) -> bool {
+    let x = egui::RichText::new("×").color(rgb(look.weak));
+    ui.add(egui::Button::new(x).frame(false)).on_hover_text("Cerrar el panel (Ctrl+Shift+W)").clicked()
 }
 
 /// Un bloque en el ancho de `ui`; `id` es su índice. `tone` atenúa un color si hay error y `state` da el color de un
