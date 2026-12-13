@@ -83,8 +83,9 @@ pub enum ButtonRef {
 /// Botón pulsado que espera sus campos o la confirmación. Los valores de los secretos solo viven aquí hasta lanzar o
 /// cancelar.
 enum Form {
-    /// Campos del botón, con sus valores.
-    Fields(ButtonRef, HashMap<String, String>),
+    /// Campos del botón: dónde está, el botón tal como se abrió y los valores. Si en ese sitio aparece otro botón (una
+    /// lectura nueva), el formulario se cierra y sus valores se tiran.
+    Fields(ButtonRef, Button, HashMap<String, String>),
     /// Confirmación: etiqueta, argv, carpeta y secretos (`env`) que se ejecutan tal cual, aunque el `.toml` o los pasos
     /// cambien. Con `text`, «Ejecutar» espera a que `typed` coincida con él.
     Confirm { label: String, argv: Vec<String>, dir: PathBuf, env: Vec<(String, String)>, text: Option<String>, typed: String },
@@ -184,7 +185,7 @@ impl ModulePane {
         self.form = None;
         let Some(b) = self.button_at(r) else { return };
         if b.fields.is_empty() {
-            if let Err(e) = self.press(r, HashMap::new()) {
+            if let Err(e) = self.press(b, HashMap::new()) {
                 self.output = Some(Err(e));
             }
             return;
@@ -200,12 +201,11 @@ impl ModulePane {
                 (f.id.clone(), v)
             })
             .collect();
-        self.form = Some(Form::Fields(r, values));
+        self.form = Some(Form::Fields(r, b, values));
     }
 
-    /// El botón `r` con esos valores: con `confirm`, abre la confirmación; si no, lo lanza.
-    fn press(&mut self, r: ButtonRef, values: HashMap<String, String>) -> Result<(), String> {
-        let b = self.button_at(r).ok_or("el botón ya no existe")?;
+    /// El botón `b` con esos valores: con `confirm`, abre la confirmación; si no, lo lanza.
+    fn press(&mut self, b: Button, values: HashMap<String, String>) -> Result<(), String> {
         let (argv, dir, env) = self.prepare(&b, &values)?;
         if !b.confirm {
             return self.launch(&b.label, argv, &dir, env);
@@ -409,21 +409,22 @@ impl ModulePane {
         let busy = crate::modules::running(&self.path);
         enum Next {
             Open(ButtonRef),
-            Go(ButtonRef, HashMap<String, String>),
+            Go(Button, HashMap<String, String>),
             Close,
         }
         let mut next = None;
         ui.separator();
         // Campos del botón pulsado, sobre la fila de botones.
         let fields_of = match &self.form {
-            Some(Form::Fields(r, _)) => self.button_at(*r),
+            Some(Form::Fields(r, abierto, _)) => self.button_at(*r).filter(|b| b == abierto),
             _ => None,
         };
-        // Si su botón ya no está (otra lectura, o una que falló), el formulario se cierra: no guarda secretos oculto.
+        // Si su botón ya no está o es otro (otra lectura, o una que falló), el formulario se cierra: no guarda
+        // secretos oculto ni lanza un botón distinto del que se abrió.
         if fields_of.is_none() && matches!(self.form, Some(Form::Fields(..))) {
             self.form = None;
         }
-        if let (Some(b), Some(Form::Fields(r, values))) = (&fields_of, &mut self.form) {
+        if let (Some(b), Some(Form::Fields(_, _, values))) = (&fields_of, &mut self.form) {
             egui::Grid::new("campos").num_columns(2).spacing(egui::vec2(S2, S1)).show(ui, |ui| {
                 for f in &b.fields {
                     ui.label(RichText::new(caption(look, &f.label)).color(rgb(look.weak)));
@@ -453,7 +454,7 @@ impl ModulePane {
             let built = crate::modules::argv(b, values).and_then(|_| crate::modules::secret_env(b, values).map(|_| ()));
             ui.horizontal(|ui| {
                 if button(ui, look, "Ejecutar", built.is_ok() && busy.is_none()).clicked() {
-                    next = Some(Next::Go(*r, values.clone()));
+                    next = Some(Next::Go(b.clone(), values.clone()));
                 }
                 if button(ui, look, "Cancelar", true).clicked() {
                     next = Some(Next::Close);
@@ -481,9 +482,9 @@ impl ModulePane {
         }
         match next {
             Some(Next::Open(r)) => self.open(r),
-            Some(Next::Go(r, values)) => {
+            Some(Next::Go(b, values)) => {
                 self.form = None;
-                if let Err(e) = self.press(r, values) {
+                if let Err(e) = self.press(b, values) {
                     self.output = Some(Err(e));
                 }
             }
@@ -1016,7 +1017,8 @@ mod tests {
         let pane_path = modulo(&dir, &format!("echo '{PASOS}'"));
         let mut pane = ModulePane::new(pane_path, || {});
         espera(|| !pane.shared().blocks.is_empty() && pane.shared().module.is_ok(), Duration::from_secs(3));
-        pane.press(ButtonRef::Step { block: 0, step: 1 }, HashMap::new()).unwrap();
+        let b = pane.button_at(ButtonRef::Step { block: 0, step: 1 }).unwrap();
+        pane.press(b, HashMap::new()).unwrap();
         assert!(matches!(&pane.form, Some(Form::Confirm { argv, .. }) if argv == &["true"]));
         assert!(pane.button_at(ButtonRef::Step { block: 0, step: 0 }).is_none(), "un paso hecho no tiene botón");
     }
@@ -1033,9 +1035,8 @@ mod tests {
         };
         let paso = ButtonRef::Step { block: 0, step: 1 };
         assert!(ModulePane::with_shared(PathBuf::from("/x/m.toml"), shared(None)).button_at(paso).is_some());
-        let mut viejo = ModulePane::with_shared(PathBuf::from("/x/m.toml"), shared(Some("salió con código 1")));
+        let viejo = ModulePane::with_shared(PathBuf::from("/x/m.toml"), shared(Some("salió con código 1")));
         assert!(viejo.button_at(paso).is_none());
-        assert!(viejo.press(paso, HashMap::new()).is_err());
     }
 
     /// Módulo con un botón `comando` = `argv` (TOML) y un campo secreto `x` que va en `CLAVE_X`.
@@ -1089,12 +1090,12 @@ mod tests {
         let mut pane = ModulePane::new(path, || {});
         espera(|| pane.shared().module.is_ok(), Duration::from_secs(3));
         let valores = HashMap::from([("x".to_string(), "clave".to_string())]);
-        pane.press(ButtonRef::Toml(0), valores.clone()).unwrap();
+        pane.press(pane.button_at(ButtonRef::Toml(0)).unwrap(), valores.clone()).unwrap();
         assert!(matches!(&pane.form, Some(Form::Confirm { env, .. }) if env == &[("CLAVE_X".to_string(), "clave".to_string())]));
         pane.answer(true);
         assert!(pane.form.is_none(), "tras lanzar");
         assert!(matches!(&pane.output, Some(Ok(_))));
-        pane.form = Some(Form::Fields(ButtonRef::Toml(0), valores));
+        pane.form = Some(Form::Fields(ButtonRef::Toml(0), pane.button_at(ButtonRef::Toml(0)).unwrap(), valores));
         assert!(pane.escape());
         assert!(pane.form.is_none(), "tras cancelar");
     }
@@ -1110,9 +1111,42 @@ mod tests {
             transitions: vec![],
         };
         let mut pane = ModulePane::with_shared(PathBuf::from("/x/m.toml"), shared);
-        pane.form = Some(Form::Fields(ButtonRef::Step { block: 0, step: 1 }, HashMap::from([("x".to_string(), "clave".to_string())])));
+        let r = ButtonRef::Step { block: 0, step: 1 };
+        pane.form = Some(Form::Fields(r, boton_de_pasos(), HashMap::from([("x".to_string(), "clave".to_string())])));
         pinta(&mut pane, crate::skins::Skin::Clasico);
         assert!(pane.form.is_none());
+    }
+
+    /// El botón del paso «Arrancar» de `PASOS`.
+    fn boton_de_pasos() -> Button {
+        match crate::modules::parse_output(PASOS, Path::new("/")).unwrap().remove(0) {
+            Block::Steps { steps: Ok(mut steps), .. } => steps.remove(1).button.unwrap(),
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn el_formulario_se_cierra_si_otro_boton_ocupa_su_sitio() {
+        let shared = Shared {
+            module: parse("leer = [\"true\"]", "modulo", Path::new("/")),
+            blocks: crate::modules::parse_output(PASOS, Path::new("/")).unwrap(),
+            error: None,
+            read_at: Some(Instant::now()),
+            reading: false,
+            transitions: vec![],
+        };
+        let mut pane = ModulePane::with_shared(PathBuf::from("/x/m.toml"), shared);
+        let r = ButtonRef::Step { block: 0, step: 1 };
+        let ahora = pane.button_at(r).unwrap();
+        // El formulario se abrió con el botón de antes; una lectura nueva puso otro en el mismo paso.
+        let antes = Button { command: vec!["otro".into()], ..ahora.clone() };
+        pane.form = Some(Form::Fields(r, antes, HashMap::from([("x".to_string(), "clave".to_string())])));
+        pinta(&mut pane, crate::skins::Skin::Clasico);
+        assert!(pane.form.is_none(), "el formulario de un botón que cambió se cierra sin sus valores");
+        // Con el mismo botón sigue abierto.
+        pane.form = Some(Form::Fields(r, ahora, HashMap::new()));
+        pinta(&mut pane, crate::skins::Skin::Clasico);
+        assert!(matches!(pane.form, Some(Form::Fields(..))));
     }
 
     #[test]
@@ -1131,7 +1165,7 @@ mod tests {
         let toml = "[[boton]]\netiqueta = \"B\"\ncomando = [\"true\"]\n[[boton.campo]]\nid = \"x\"\netiqueta = \"Clave\"\ntipo = \"secreto\"\nenv = \"CLAVE_X\"\n";
         let shared = Shared { module: parse(toml, "m", Path::new("/")), blocks: vec![], error: None, read_at: None, reading: false, transitions: vec![] };
         let mut pane = ModulePane::with_shared(PathBuf::from("/x/m.toml"), shared);
-        pane.form = Some(Form::Fields(ButtonRef::Toml(0), HashMap::from([("x".to_string(), "clave".to_string())])));
+        pane.form = Some(Form::Fields(ButtonRef::Toml(0), pane.button_at(ButtonRef::Toml(0)).unwrap(), HashMap::from([("x".to_string(), "clave".to_string())])));
         let text = pinta(&mut pane, crate::skins::Skin::Clasico);
         assert!(text.contains("Clave"), "{text}");
         assert!(!text.contains("clave"), "{text}");
