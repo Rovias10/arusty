@@ -323,7 +323,8 @@ impl ModulePane {
                     ui.label(RichText::new(caption(look, &f.label)).color(rgb(look.weak)));
                     let v = values.entry(f.id.clone()).or_default();
                     match &f.kind {
-                        FieldKind::Text => {
+                        // Tarea 4: este campo se enmascara.
+                        FieldKind::Text | FieldKind::Secret { .. } => {
                             ui.text_edit_singleline(v);
                         }
                         FieldKind::List(opts) => {

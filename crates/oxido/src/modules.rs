@@ -49,6 +49,8 @@ pub struct Field {
 pub enum FieldKind {
     Text,
     List(Vec<String>),
+    /// Valor que no se enseña y no entra en el argv: viaja en la variable de entorno `env` (`secret_env`).
+    Secret { env: String },
 }
 
 // Formas del fichero. `deny_unknown_fields`: una errata (`confirmr`) no apaga la confirmación sin avisar.
@@ -84,6 +86,7 @@ pub(crate) struct RawField {
     tipo: String,
     opciones: Option<Vec<String>>,
     defecto: Option<String>,
+    env: Option<String>,
 }
 
 /// `~/` al principio se cambia por la carpeta personal; nada más se expande.
@@ -105,26 +108,43 @@ pub(crate) fn field_of(raw: RawField) -> Result<Field, String> {
     if raw.id.is_empty() || !raw.id.bytes().all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_')) {
         return Err(format!("el id de campo `{}` solo admite [a-z0-9_]", raw.id));
     }
+    if raw.env.is_some() && raw.tipo != "secreto" {
+        return Err(format!("el campo `{}` lleva `env` y solo los campos `secreto` lo admiten", raw.id));
+    }
     let kind = match raw.tipo.as_str() {
         "texto" => FieldKind::Text,
+        "secreto" => match raw.env {
+            Some(e) if is_env_name(&e) => FieldKind::Secret { env: e },
+            Some(e) => return Err(format!("el `env` `{e}` del campo `{}` no cumple [A-Z_][A-Z0-9_]*", raw.id)),
+            None => return Err(format!("el campo `{}` es un secreto y necesita `env`", raw.id)),
+        },
         "lista" => match raw.opciones {
             Some(o) if !o.is_empty() => FieldKind::List(o),
             _ => return Err(format!("el campo `{}` es una lista y necesita `opciones`", raw.id)),
         },
-        t => return Err(format!("el campo `{}` tiene un tipo desconocido: `{t}` (texto o lista)", raw.id)),
+        t => return Err(format!("el campo `{}` tiene un tipo desconocido: `{t}` (texto, lista o secreto)", raw.id)),
     };
     Ok(Field { id: raw.id, label: raw.etiqueta, kind, default: raw.defecto.unwrap_or_default() })
 }
 
+fn is_env_name(s: &str) -> bool {
+    s.bytes().next().is_some_and(|b| b.is_ascii_uppercase() || b == b'_')
+        && s.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+}
+
 /// Un botón desde su forma cruda: la comparten los `[[boton]]` del `.toml` y los de los pasos de `leer`.
 fn button_of(raw: RawButton, home: &Path) -> Result<Button, String> {
-    Ok(Button {
-        command: argv_of(raw.comando, &format!("el `comando` de «{}»", raw.etiqueta), home)?,
-        label: raw.etiqueta,
-        confirm: raw.confirmar,
-        fields: raw.campo.into_iter().map(field_of).collect::<Result<_, _>>()?,
-        confirm_text: raw.confirmar_texto,
-    })
+    if raw.confirmar_texto.as_deref() == Some("") {
+        return Err(format!("el `confirmar_texto` de «{}» no puede estar vacío", raw.etiqueta));
+    }
+    let fields: Vec<Field> = raw.campo.into_iter().map(field_of).collect::<Result<_, _>>()?;
+    let command = argv_of(raw.comando, &format!("el `comando` de «{}»", raw.etiqueta), home)?;
+    for f in fields.iter().filter(|f| matches!(f.kind, FieldKind::Secret { .. })) {
+        if command.iter().any(|el| el.contains(&format!("{{{}}}", f.id))) {
+            return Err(format!("el secreto `{}` solo va por env: quita `{{{}}}` del `comando` de «{}»", f.id, f.id, raw.etiqueta));
+        }
+    }
+    Ok(Button { command, confirm: raw.confirmar || raw.confirmar_texto.is_some(), fields, label: raw.etiqueta, confirm_text: raw.confirmar_texto })
 }
 
 /// Lee el `.toml` de un módulo. `stem` (nombre del fichero sin extensión) es el nombre si falta `nombre`.
@@ -387,9 +407,16 @@ fn step_json(s: &Step) -> serde_json::Value {
             .iter()
             .map(|f| {
                 let mut c = json!({"id": f.id, "etiqueta": f.label, "tipo": "texto", "defecto": f.default});
-                if let FieldKind::List(o) = &f.kind {
-                    c["tipo"] = json!("lista");
-                    c["opciones"] = json!(o);
+                match &f.kind {
+                    FieldKind::List(o) => {
+                        c["tipo"] = json!("lista");
+                        c["opciones"] = json!(o);
+                    }
+                    FieldKind::Secret { env } => {
+                        c["tipo"] = json!("secreto");
+                        c["env"] = json!(env);
+                    }
+                    FieldKind::Text => {}
                 }
                 c
             })
@@ -416,7 +443,7 @@ fn states(blocks: &[Block]) -> Vec<(String, State)> {
                 Some((if title.is_empty() { format!("bloque {}", i + 1) } else { title.clone() }, *state))
             }
             Block::Steps { title, steps } => {
-                let failed = steps.as_ref().is_ok_and(|s| s.iter().any(|s| s.state == StepState::Error));
+                let failed = steps.as_ref().map_or(true, |s| s.iter().any(|s| s.state == StepState::Error));
                 Some((if title.is_empty() { format!("bloque {}", i + 1) } else { title.clone() }, if failed { State::Error } else { State::Normal }))
             }
             Block::Unknown(_) => None,
@@ -486,7 +513,8 @@ pub fn layout(blocks: &[Block], per_row: usize) -> Vec<Vec<usize>> {
 }
 
 /// Argv final de un botón: cambia `{id}` por el valor del campo `id` (solo de campos declarados; otras llaves quedan
-/// igual). Cada valor entra entero en su elemento, sin shell. Un valor no se vuelve a sustituir.
+/// igual). Cada valor entra entero en su elemento, sin shell. Un valor no se vuelve a sustituir. Los campos secretos
+/// no se validan aquí ni entran en el argv: `secret_env` los valida y los lleva por variable de entorno.
 pub fn argv(button: &Button, values: &HashMap<String, String>) -> Result<Vec<String>, String> {
     for f in &button.fields {
         let v = values.get(&f.id).ok_or_else(|| format!("falta el valor de «{}»", f.label))?;
@@ -500,6 +528,22 @@ pub fn argv(button: &Button, values: &HashMap<String, String>) -> Result<Vec<Str
     Ok(button.command.iter().map(|el| substitute(el, &button.fields, values)).collect())
 }
 
+/// `(variable, valor)` de cada campo secreto de un botón. Un secreto vacío es un error: no se ejecuta.
+#[allow(dead_code)] // ponytail: lo llama module_view.rs en la tarea 4; quitar este allow entonces
+pub fn secret_env(button: &Button, values: &HashMap<String, String>) -> Result<Vec<(String, String)>, String> {
+    let mut out = Vec::new();
+    for f in &button.fields {
+        if let FieldKind::Secret { env } = &f.kind {
+            let v = values.get(&f.id).ok_or_else(|| format!("falta el valor de «{}»", f.label))?;
+            if v.is_empty() {
+                return Err(format!("«{}» está vacío", f.label));
+            }
+            out.push((env.clone(), v.clone()));
+        }
+    }
+    Ok(out)
+}
+
 fn substitute(el: &str, fields: &[Field], values: &HashMap<String, String>) -> String {
     let mut out = String::new();
     let mut rest = el;
@@ -508,7 +552,7 @@ fn substitute(el: &str, fields: &[Field], values: &HashMap<String, String>) -> S
         let tail = &rest[i..];
         let hit = tail.find('}').and_then(|end| {
             let id = &tail[1..end];
-            fields.iter().any(|f| f.id == id).then(|| (values[id].as_str(), end + 1))
+            fields.iter().any(|f| f.id == id && !matches!(f.kind, FieldKind::Secret { .. })).then(|| (values[id].as_str(), end + 1))
         });
         match hit {
             Some((v, used)) => {
@@ -922,5 +966,86 @@ defecto = "100"
         let sin = pasos(r#"[{"titulo":"a","estado":"hecho"}]"#);
         assert_eq!(states(&[con]), vec![("Entrega".to_string(), State::Error)]);
         assert_eq!(states(&[sin]), vec![("Entrega".to_string(), State::Normal)]);
+    }
+
+    fn secreto(id: &str, env: &str) -> Field {
+        Field { id: id.into(), label: "Contraseña".into(), kind: FieldKind::Secret { env: env.into() }, default: String::new() }
+    }
+
+    fn boton_secreto() -> Button {
+        Button {
+            label: "Entrar".into(),
+            command: vec!["x".into(), "{u}".into()],
+            confirm: false,
+            fields: vec![texto("u"), secreto("clave", "CLAVE_DE_PRUEBA")],
+            confirm_text: None,
+        }
+    }
+
+    #[test]
+    fn secreto_va_por_env() {
+        let b = boton_secreto();
+        let valores = HashMap::from([("u".to_string(), "ana".to_string()), ("clave".to_string(), "a b$\"c".to_string())]);
+        assert_eq!(secret_env(&b, &valores).unwrap(), vec![("CLAVE_DE_PRUEBA".to_string(), "a b$\"c".to_string())]);
+        assert_eq!(argv(&b, &valores).unwrap(), ["x", "ana"]);
+        assert!(argv(&b, &valores).unwrap().iter().all(|a| !a.contains("a b")));
+    }
+
+    #[test]
+    fn secreto_vacio_no_deja_ejecutar() {
+        let b = boton_secreto();
+        let valores = HashMap::from([("u".to_string(), "ana".to_string()), ("clave".to_string(), String::new())]);
+        let e = secret_env(&b, &valores).unwrap_err();
+        assert!(e.contains("Contraseña"), "{e}");
+    }
+
+    fn con_boton(campos: &str, comando: &str) -> Result<Module, String> {
+        let t = format!("[[boton]]\netiqueta = \"B\"\ncomando = {comando}\n{campos}");
+        parse(&t, "m", Path::new("/casa"))
+    }
+
+    #[test]
+    fn secreto_en_el_comando_es_error() {
+        let campo = "[[boton.campo]]\nid = \"clave\"\netiqueta = \"M\"\ntipo = \"secreto\"\nenv = \"CLAVE_DE_PRUEBA\"\n";
+        let e = con_boton(campo, r#"["x", "{clave}"]"#).unwrap_err();
+        assert!(e.contains("solo va por env"), "{e}");
+        assert!(con_boton(campo, r#"["x"]"#).is_ok());
+    }
+
+    #[test]
+    fn env_mal_formado_es_error() {
+        let c = |tipo: &str, env: &str| format!("[[boton.campo]]\nid = \"m\"\netiqueta = \"M\"\ntipo = \"{tipo}\"\nenv = \"{env}\"\n");
+        assert!(con_boton(&c("secreto", "km-pass"), r#"["x"]"#).is_err());
+        assert!(con_boton(&c("secreto", ""), r#"["x"]"#).is_err());
+        assert!(con_boton(&c("secreto", "1KM"), r#"["x"]"#).is_err());
+        assert!(con_boton(&c("texto", "CLAVE_PASS"), r#"["x"]"#).is_err());
+        assert!(con_boton("[[boton.campo]]\nid = \"m\"\netiqueta = \"M\"\ntipo = \"secreto\"\n", r#"["x"]"#).is_err(), "falta env");
+        assert!(con_boton(&c("secreto", "_CLAVE_1"), r#"["x"]"#).is_ok());
+    }
+
+    #[test]
+    fn confirmar_texto_se_lee() {
+        let m = parse("[[boton]]\netiqueta = \"B\"\ncomando = [\"x\"]\nconfirmar_texto = \"verde\"\n", "m", Path::new("/casa")).unwrap();
+        assert_eq!(m.buttons[0].confirm_text.as_deref(), Some("verde"));
+        assert!(m.buttons[0].confirm);
+        let vacio = "[[boton]]\netiqueta = \"B\"\ncomando = [\"x\"]\nconfirmar_texto = \"\"\n";
+        assert!(parse(vacio, "m", Path::new("/casa")).is_err());
+    }
+
+    #[test]
+    fn secreto_ida_y_vuelta() {
+        let boton = Button { confirm: true, ..boton_secreto() };
+        let b = Block::Steps {
+            title: "D".into(),
+            steps: Ok(vec![Step { title: "a".into(), detail: String::new(), state: StepState::Current, button: Some(Button { command: vec!["x".into()], ..boton }) }]),
+        };
+        let json = serde_json::json!({ "bloques": [block_json(&b)] });
+        assert_eq!(parse_output(&json.to_string(), Path::new("/casa")).unwrap(), vec![b]);
+    }
+
+    #[test]
+    fn pasos_rotos_dan_estado_error() {
+        let roto = pasos(r#"[{"titulo":"a","estado":"raro"}]"#);
+        assert_eq!(states(&[roto]), vec![("Entrega".to_string(), State::Error)]);
     }
 }

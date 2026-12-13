@@ -103,6 +103,9 @@ pub fn parse(text: &str, stem: &str, home: &Path) -> Result<Recipe, String> {
     let mut fields = Vec::new();
     for f in raw.campo {
         let f = crate::modules::field_of(f)?;
+        if matches!(f.kind, FieldKind::Secret { .. }) {
+            return Err(format!("el campo `{}` es un secreto: solo los botones de módulo los admiten", f.id));
+        }
         if reserved(&f.id) {
             return Err(format!("el id de campo `{}` choca con una variable de la shell: usa otro", f.id));
         }

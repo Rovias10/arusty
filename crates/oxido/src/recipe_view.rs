@@ -346,7 +346,7 @@ impl RecipePane {
                         (_, Some(fixed)) => {
                             ui.label(RichText::new(fixed).monospace().color(rgb(look.weak)));
                         }
-                        (FieldKind::Text, None) => {
+                        (FieldKind::Text | FieldKind::Secret { .. }, None) => {
                             ui.text_edit_singleline(v);
                         }
                         (FieldKind::List(opts), None) => {
