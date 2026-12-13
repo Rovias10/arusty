@@ -2940,6 +2940,15 @@ impl App {
         }
     }
 
+    /// Añade una pestaña con el panel `id`, le copia el entorno de la pestaña activa (el mismo que lleva el panel)
+    /// y la activa.
+    pub(super) fn push_tab_like_active(&mut self, id: PaneId) {
+        let mut tab = Tab::new(id);
+        tab.env = self.tabs.get(self.active).and_then(|t| t.env.clone());
+        self.tabs.push(tab);
+        self.active = self.tabs.len() - 1;
+    }
+
     /// Abre el módulo de `path` en una pestaña nueva. Si ya está abierto en un panel, le da el foco: cada clic en la
     /// lista no abre otra pestaña.
     fn open_module(&mut self, path: &Path) {
@@ -2949,8 +2958,7 @@ impl App {
         let cwd = self.focused_cwd();
         let env = self.tab_env(self.active);
         let id = self.new_module_pane(path, &cwd, env);
-        self.tabs.push(Tab::new(id));
-        self.active = self.tabs.len() - 1;
+        self.push_tab_like_active(id);
         self.redraw();
     }
 

@@ -29,8 +29,7 @@ impl App {
         let cwd = self.focused_cwd();
         let env = self.tab_env(self.active);
         let id = self.new_recipe_pane(path, &cwd, env);
-        self.tabs.push(Tab::new(id));
-        self.active = self.tabs.len() - 1;
+        self.push_tab_like_active(id);
         self.redraw();
     }
 
