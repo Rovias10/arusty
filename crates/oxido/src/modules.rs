@@ -33,6 +33,8 @@ pub struct Button {
     pub command: Vec<String>,
     pub confirm: bool,
     pub fields: Vec<Field>,
+    /// Texto que hay que escribir para confirmar (`confirmar_texto`); `None` si basta un clic.
+    pub confirm_text: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -71,6 +73,7 @@ struct RawButton {
     confirmar: bool,
     #[serde(default)]
     campo: Vec<RawField>,
+    confirmar_texto: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -113,6 +116,17 @@ pub(crate) fn field_of(raw: RawField) -> Result<Field, String> {
     Ok(Field { id: raw.id, label: raw.etiqueta, kind, default: raw.defecto.unwrap_or_default() })
 }
 
+/// Un botón desde su forma cruda: la comparten los `[[boton]]` del `.toml` y los de los pasos de `leer`.
+fn button_of(raw: RawButton, home: &Path) -> Result<Button, String> {
+    Ok(Button {
+        command: argv_of(raw.comando, &format!("el `comando` de «{}»", raw.etiqueta), home)?,
+        label: raw.etiqueta,
+        confirm: raw.confirmar,
+        fields: raw.campo.into_iter().map(field_of).collect::<Result<_, _>>()?,
+        confirm_text: raw.confirmar_texto,
+    })
+}
+
 /// Lee el `.toml` de un módulo. `stem` (nombre del fichero sin extensión) es el nombre si falta `nombre`.
 pub fn parse(text: &str, stem: &str, home: &Path) -> Result<Module, String> {
     let raw: RawModule = toml::from_str(text).map_err(|e| e.to_string())?;
@@ -124,12 +138,7 @@ pub fn parse(text: &str, stem: &str, home: &Path) -> Result<Module, String> {
     let read = raw.leer.map(|v| argv_of(v, "`leer`", home)).transpose()?;
     let mut buttons = Vec::new();
     for b in raw.boton {
-        buttons.push(Button {
-            command: argv_of(b.comando, &format!("el `comando` de «{}»", b.etiqueta), home)?,
-            label: b.etiqueta,
-            confirm: b.confirmar,
-            fields: b.campo.into_iter().map(field_of).collect::<Result<_, _>>()?,
-        });
+        buttons.push(button_of(b, home)?);
     }
     if read.is_none() && buttons.is_empty() {
         return Err("falta `leer` o algún `[[boton]]`".into());
@@ -197,7 +206,65 @@ pub enum Block {
     Bar { title: String, value: f32, text: Option<String>, state: State },
     Parts { title: String, parts: Vec<(String, f32)>, state: State },
     Table { title: String, columns: Vec<String>, rows: Vec<Vec<String>>, state: State },
+    /// Pasos de un proceso. Un paso mal formado deja el bloque entero en `Err` (el motivo, sin botones).
+    Steps { title: String, steps: Result<Vec<Step>, String> },
     Unknown(String),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Step {
+    pub title: String,
+    pub detail: String,
+    pub state: StepState,
+    pub button: Option<Button>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum StepState {
+    Done,
+    Current,
+    Pending,
+    Blocked,
+    Manual,
+    Error,
+}
+
+const STEP_STATES: [(&str, StepState); 6] = [
+    ("hecho", StepState::Done),
+    ("actual", StepState::Current),
+    ("pendiente", StepState::Pending),
+    ("bloqueado", StepState::Blocked),
+    ("manual", StepState::Manual),
+    ("error", StepState::Error),
+];
+
+impl Step {
+    /// El botón solo se ofrece en el paso actual o en uno manual.
+    pub fn shows_button(&self) -> bool {
+        matches!(self.state, StepState::Current | StepState::Manual) && self.button.is_some()
+    }
+}
+
+fn step(v: &serde_json::Value, home: &Path) -> Result<Step, String> {
+    let text = |k: &str| v.get(k).map(cell).unwrap_or_default();
+    let title = text("titulo");
+    let est = v.get("estado").and_then(|s| s.as_str()).unwrap_or_default();
+    let state = STEP_STATES
+        .iter()
+        .find(|(n, _)| *n == est)
+        .map(|(_, s)| *s)
+        .ok_or_else(|| format!("el paso «{title}» tiene un estado desconocido: `{est}`"))?;
+    let button = match v.get("boton") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(b) => {
+            let raw: RawButton =
+                serde_json::from_value(b.clone()).map_err(|e| format!("el botón del paso «{title}»: {e}"))?;
+            let mut b = button_of(raw, home)?;
+            b.confirm = true; // un botón de paso siempre pide confirmación
+            Some(b)
+        }
+    };
+    Ok(Step { title, detail: text("detalle"), state, button })
 }
 
 /// Texto de una celda o cifra: cadena tal cual, número sin decimales sobrantes.
@@ -215,7 +282,7 @@ fn unit(v: Option<&serde_json::Value>) -> f32 {
     v.and_then(|v| v.as_f64()).unwrap_or(0.0).clamp(0.0, 1.0) as f32
 }
 
-fn block(v: &serde_json::Value) -> Block {
+fn block(v: &serde_json::Value, home: &Path) -> Block {
     let text = |k: &str| v.get(k).map(cell).unwrap_or_default();
     let title = text("titulo");
     let state = match v.get("estado").and_then(|s| s.as_str()) {
@@ -253,15 +320,23 @@ fn block(v: &serde_json::Value) -> Block {
                 .unwrap_or_default();
             Block::Table { title, columns, rows, state }
         }
+        "pasos" => {
+            let steps = match v.get("pasos").and_then(|p| p.as_array()) {
+                Some(p) => p.iter().map(|s| step(s, home)).collect(),
+                None => Err("falta la lista `pasos`".to_string()),
+            };
+            Block::Steps { title, steps }
+        }
         otro => Block::Unknown(otro.to_string()),
     }
 }
 
 /// Lee la salida de `leer`: un objeto JSON con la lista `bloques`.
-pub fn parse_output(stdout: &str) -> Result<Vec<Block>, String> {
+/// `home` expande el `~/` del `comando` de los botones de los pasos.
+pub fn parse_output(stdout: &str, home: &Path) -> Result<Vec<Block>, String> {
     let v: serde_json::Value = serde_json::from_str(stdout).map_err(|e| format!("la salida no es JSON: {e}"))?;
     let list = v.get("bloques").and_then(|b| b.as_array()).ok_or("la salida no trae la lista `bloques`")?;
-    Ok(list.iter().map(block).collect())
+    Ok(list.iter().map(|b| block(b, home)).collect())
 }
 
 /// El JSON de `leer` de un bloque: el inverso de `block`. Lo devuelve la API local (`ctl.rs`, `modulos`).
@@ -293,8 +368,39 @@ pub fn block_json(b: &Block) -> serde_json::Value {
             with_state(json!({"tipo": "barra", "titulo": title, "partes": parts}), state)
         }
         Block::Table { title, columns, rows, state } => with_state(json!({"tipo": "tabla", "titulo": title, "columnas": columns, "filas": rows}), state),
+        Block::Steps { title, steps: Ok(steps) } => {
+            let steps: Vec<_> = steps.iter().map(step_json).collect();
+            json!({"tipo": "pasos", "titulo": title, "pasos": steps})
+        }
+        Block::Steps { title, steps: Err(e) } => json!({"tipo": "pasos", "titulo": title, "error": e}),
         Block::Unknown(t) => json!({"tipo": t}),
     }
+}
+
+fn step_json(s: &Step) -> serde_json::Value {
+    use serde_json::json;
+    let estado = STEP_STATES.iter().find(|(_, st)| *st == s.state).map_or("", |(n, _)| n);
+    let mut v = json!({"titulo": s.title, "detalle": s.detail, "estado": estado});
+    if let Some(b) = &s.button {
+        let campos: Vec<_> = b
+            .fields
+            .iter()
+            .map(|f| {
+                let mut c = json!({"id": f.id, "etiqueta": f.label, "tipo": "texto", "defecto": f.default});
+                if let FieldKind::List(o) = &f.kind {
+                    c["tipo"] = json!("lista");
+                    c["opciones"] = json!(o);
+                }
+                c
+            })
+            .collect();
+        let mut boton = json!({"etiqueta": b.label, "comando": b.command, "confirmar": b.confirm, "campo": campos});
+        if let Some(t) = &b.confirm_text {
+            boton["confirmar_texto"] = json!(t);
+        }
+        v["boton"] = boton;
+    }
+    v
 }
 
 /// Nombre y estado de cada bloque con estado: su `titulo` o, sin él, «bloque N» (su posición, desde 1).
@@ -308,6 +414,10 @@ fn states(blocks: &[Block]) -> Vec<(String, State)> {
             | Block::Parts { title, state, .. }
             | Block::Table { title, state, .. } => {
                 Some((if title.is_empty() { format!("bloque {}", i + 1) } else { title.clone() }, *state))
+            }
+            Block::Steps { title, steps } => {
+                let failed = steps.as_ref().is_ok_and(|s| s.iter().any(|s| s.state == StepState::Error));
+                Some((if title.is_empty() { format!("bloque {}", i + 1) } else { title.clone() }, if failed { State::Error } else { State::Normal }))
             }
             Block::Unknown(_) => None,
         })
@@ -456,7 +566,7 @@ mod tests {
         assert_eq!(block_json(&blocks[2])["valor"], serde_json::json!(0.5));
         assert_eq!(block_json(&Block::Bar { title: String::new(), value: 0.8, text: None, state: State::Normal })["valor"].to_string(), "0.8");
         let json = serde_json::json!({ "bloques": blocks.iter().map(block_json).collect::<Vec<_>>() });
-        assert_eq!(parse_output(&json.to_string()).unwrap(), blocks);
+        assert_eq!(parse_output(&json.to_string(), Path::new("/casa")).unwrap(), blocks);
     }
 
     use super::*;
@@ -621,7 +731,7 @@ defecto = "100"
 
     #[test]
     fn bloques_del_spec() {
-        let b = parse_output(SALIDA_DEL_SPEC).unwrap();
+        let b = parse_output(SALIDA_DEL_SPEC, Path::new("/casa")).unwrap();
         assert_eq!(b[0], Block::Figure { title: "En marcha".into(), value: "3".into(), state: State::Ok });
         assert_eq!(
             b[1],
@@ -651,6 +761,7 @@ defecto = "100"
         let b = parse_output(
             r#"{"bloques":[{"tipo":"cifra","valor":7},{"tipo":"barra","valor":1.5},{"tipo":"grafico"},
             {"tipo":"tabla","columnas":["a","b"],"filas":[["1","2","3"],[4]]}]}"#,
+            Path::new("/casa"),
         )
         .unwrap();
         assert_eq!(b[0], Block::Figure { title: String::new(), value: "7".into(), state: State::Normal });
@@ -662,8 +773,8 @@ defecto = "100"
 
     #[test]
     fn salida_que_no_vale() {
-        assert!(parse_output("hola").is_err());
-        assert!(parse_output("{\"otra\": 1}").is_err());
+        assert!(parse_output("hola", Path::new("/casa")).is_err());
+        assert!(parse_output("{\"otra\": 1}", Path::new("/casa")).is_err());
     }
 
     #[test]
@@ -683,6 +794,7 @@ defecto = "100"
             command: command.iter().map(|s| s.to_string()).collect(),
             confirm: false,
             fields: vec![field],
+            confirm_text: None,
         }
     }
     fn texto(id: &str) -> Field {
@@ -736,5 +848,79 @@ defecto = "100"
         assert!(claim(p, "Parar"));
         release(p);
         assert_eq!(running(p), None);
+    }
+
+    fn pasos(json: &str) -> Block {
+        let salida = format!(r#"{{"bloques":[{{"tipo":"pasos","titulo":"Entrega","pasos":{json}}}]}}"#);
+        parse_output(&salida, Path::new("/casa")).unwrap().remove(0)
+    }
+
+    #[test]
+    fn pasos_se_leen_con_estado_y_boton() {
+        let b = pasos(
+            r#"[{"titulo":"Construir","estado":"hecho"},
+            {"titulo":"Arrancar","detalle":"el verde","estado":"actual",
+             "boton":{"etiqueta":"Arrancar","comando":["~/x.py","arrancar","verde"]}},
+            {"titulo":"Cortar","estado":"bloqueado","boton":{"etiqueta":"Cortar","comando":["c"]}}]"#,
+        );
+        let Block::Steps { title, steps: Ok(steps) } = b else { panic!("{b:?}") };
+        assert_eq!(title, "Entrega");
+        assert_eq!(steps[0].state, StepState::Done);
+        assert_eq!(steps[1].detail, "el verde");
+        assert_eq!(steps[1].button.as_ref().unwrap().command, ["/casa/x.py", "arrancar", "verde"]);
+        assert!(steps[1].shows_button());
+        assert!(!steps[0].shows_button());
+        assert!(!steps[2].shows_button(), "bloqueado no enseña su botón");
+    }
+
+    #[test]
+    fn un_boton_de_paso_siempre_confirma() {
+        let b = pasos(r#"[{"titulo":"a","estado":"actual","boton":{"etiqueta":"A","comando":["a"],"confirmar":false,"confirmar_texto":"verde"}}]"#);
+        let Block::Steps { steps: Ok(steps), .. } = b else { panic!("{b:?}") };
+        let button = steps[0].button.as_ref().unwrap();
+        assert!(button.confirm);
+        assert_eq!(button.confirm_text.as_deref(), Some("verde"));
+    }
+
+    #[test]
+    fn paso_mal_formado_es_error_del_bloque() {
+        for malo in [
+            r#"[{"titulo":"a","estado":"raro"}]"#,
+            r#"[{"titulo":"a","estado":"actual","boton":{"etiqueta":"A","comando":[]}}]"#,
+            r#"[{"titulo":"a","estado":"actual","boton":{"etiqueta":"A","comando":["a"],"confirmr":true}}]"#,
+        ] {
+            assert!(matches!(pasos(malo), Block::Steps { steps: Err(_), .. }), "{malo}");
+        }
+        let salida = r#"{"bloques":[{"tipo":"pasos","pasos":[{"estado":"raro"}]},{"tipo":"cifra","valor":"1"}]}"#;
+        assert_eq!(parse_output(salida, Path::new("/casa")).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn pasos_ida_y_vuelta() {
+        let boton = Button {
+            label: "Arrancar".into(),
+            command: vec!["/casa/x.py".into(), "verde".into()],
+            confirm: true,
+            fields: vec![lista("c", ["web", "db"]), texto("t")],
+            confirm_text: Some("verde".into()),
+        };
+        let b = Block::Steps {
+            title: "Entrega".into(),
+            steps: Ok(vec![
+                Step { title: "a".into(), detail: String::new(), state: StepState::Done, button: None },
+                Step { title: "b".into(), detail: "d".into(), state: StepState::Current, button: Some(boton) },
+                Step { title: "c".into(), detail: String::new(), state: StepState::Manual, button: None },
+            ]),
+        };
+        let json = serde_json::json!({ "bloques": [block_json(&b)] });
+        assert_eq!(parse_output(&json.to_string(), Path::new("/casa")).unwrap(), vec![b]);
+    }
+
+    #[test]
+    fn un_paso_con_error_da_estado_error() {
+        let con = pasos(r#"[{"titulo":"a","estado":"hecho"},{"titulo":"b","estado":"error"}]"#);
+        let sin = pasos(r#"[{"titulo":"a","estado":"hecho"}]"#);
+        assert_eq!(states(&[con]), vec![("Entrega".to_string(), State::Error)]);
+        assert_eq!(states(&[sin]), vec![("Entrega".to_string(), State::Normal)]);
     }
 }

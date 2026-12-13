@@ -47,8 +47,9 @@ fn read_until(module: &Module, timeout: Duration, stop: &AtomicBool, vars: &[(St
         std::thread::sleep(Duration::from_millis(20));
     }
     let s = run.state.lock().map_err(|_| "estado envenenado")?;
+    let home = std::env::var_os("HOME").map_or_else(|| std::path::PathBuf::from("/"), std::path::PathBuf::from);
     match s.code {
-        Some(0) => crate::modules::parse_output(&s.out),
+        Some(0) => crate::modules::parse_output(&s.out, &home),
         code => Err(format!("salió con código {}{}", code.unwrap_or(-1), tail(&s.err))),
     }
 }
@@ -522,6 +523,20 @@ fn block_ui(
                 }
             });
         }
+        // El pintado real de los pasos es de la tarea 4.
+        Block::Steps { title: t, steps } => {
+            title(ui, t);
+            match steps {
+                Ok(steps) => {
+                    for s in steps {
+                        ui.label(RichText::new(format!("{}{}", if s.shows_button() { "▶ " } else { "" }, s.title)).color(tone(look.fg)));
+                    }
+                }
+                Err(e) => {
+                    ui.label(RichText::new(e).color(state(State::Error, look.fg)));
+                }
+            }
+        }
         Block::Unknown(kind) => {
             ui.label(RichText::new(format!("bloque desconocido: {kind}")).color(tone(look.weak)));
         }
@@ -881,7 +896,7 @@ mod tests {
         for skin in crate::skins::ALL {
             let shared = Shared {
                 module: parse("leer = [\"true\"]", "modulo", Path::new("/")),
-                blocks: crate::modules::parse_output(json).unwrap(),
+                blocks: crate::modules::parse_output(json, Path::new("/")).unwrap(),
                 error: Some("salió con código 1".into()),
                 read_at: Some(Instant::now()),
                 reading: false,
