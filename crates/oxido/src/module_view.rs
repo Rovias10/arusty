@@ -281,6 +281,14 @@ impl ModulePane {
         }
     }
 
+    /// stdout y stderr del último botón, para «Copiar la salida» (`Ctrl+Shift+S`). `None` sin salida.
+    pub fn last_output(&self) -> Option<String> {
+        let Some(Ok((_, run))) = &self.output else { return None };
+        let s = run.state.lock().unwrap_or_else(|e| e.into_inner());
+        let text = [s.out.trim_end(), s.err.trim_end()].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n");
+        (!text.is_empty()).then_some(text)
+    }
+
     /// `Esc`: corta el botón en marcha (SIGTERM y, la segunda vez, SIGKILL). `false` si no hay ninguno.
     pub fn escape(&mut self) -> bool {
         // Con una confirmación abierta, `Esc` la cierra y no corta nada.
@@ -355,7 +363,7 @@ impl ModulePane {
             ui.label(RichText::new(e).color(rgb(look.error)));
         }
         drop(s);
-        let max_out = rect.height() / 3.0;
+        let max_out = rect.height() / 2.0;
         egui::Panel::bottom("modulo-botones").frame(egui::Frame::NONE).show(&mut ui, |ui| self.buttons_ui(ui, look, chrome, max_out));
         let s = self.shared();
         if let Some(e) = &s.error {
@@ -1258,12 +1266,14 @@ mod tests {
 
     #[test]
     fn pinta_la_salida_del_boton() {
-        let mut pane = ModulePane::new(con_boton(&carpeta("pinta"), r#"["sh", "-c", "echo hecho; exit 2"]"#), || {});
+        let mut pane = ModulePane::new(con_boton(&carpeta("pinta"), r#"["sh", "-c", "echo hecho; echo mal >&2; exit 2"]"#), || {});
         espera(|| pane.shared().module.is_ok(), Duration::from_secs(3));
+        assert_eq!(pane.last_output(), None);
         pane.start(ButtonRef::Toml(0), &HashMap::new()).unwrap();
         espera(|| acabado(&mut pane), Duration::from_secs(3));
+        assert_eq!(pane.last_output().as_deref(), Some("hecho\nmal"), "Ctrl+Shift+S copia stdout y stderr");
         let text = pinta(&mut pane, crate::skins::Skin::Clasico);
-        for want in ["B\n", "$ sh -c echo hecho; exit 2", "[FAIL] 2", "hecho"] {
+        for want in ["B\n", "$ sh -c echo hecho; echo mal >&2; exit 2", "[FAIL] 2", "hecho"] {
             assert!(text.contains(want), "falta «{want}» en:\n{text}");
         }
     }

@@ -991,10 +991,12 @@ impl App {
             Action::SplitVertical => self.split(Dir::Vertical),
             Action::SplitHorizontal => self.split(Dir::Horizontal),
             Action::Copy => {
-                // Con el foco en el visor o en un campo de texto, copia lo seleccionado en él: egui lo hace al recibir
-                // `Copy` (egui-winit solo lo genera con `Ctrl+C` sin `Shift`).
+                // Con el foco en el visor, en un campo de texto o en un panel de módulo o de receta (sin terminal),
+                // copia lo seleccionado en él: egui lo hace al recibir `Copy` (egui-winit solo lo genera con `Ctrl+C`
+                // sin `Shift`).
+                let egui_pane = self.focused_pane().is_some_and(|p| p.module().is_some() || p.recipe().is_some());
                 if let Some(g) = self.gfx.as_mut()
-                    && (g.egui.memory(|m| m.has_focus(crate::viewer::focus_id())) || g.egui.text_edit_focused())
+                    && (egui_pane || g.egui.memory(|m| m.has_focus(crate::viewer::focus_id())) || g.egui.text_edit_focused())
                 {
                     g.egui_state.egui_input_mut().events.push(egui::Event::Copy);
                 } else {
@@ -1124,7 +1126,11 @@ impl App {
                 }
             }
             Action::CopyOutput => {
-                let text = self.focused_pane().and_then(Pane::term).and_then(|t| crate::marks::last_output(&t.term.lock()));
+                // En un panel de módulo, la salida del último botón; en un terminal, la de la última orden.
+                let text = self.focused_pane().and_then(|p| match p.module() {
+                    Some(m) => m.last_output(),
+                    None => p.term().and_then(|t| crate::marks::last_output(&t.term.lock())),
+                });
                 if let Some(text) = text {
                     self.copy(text, false);
                 }
