@@ -490,10 +490,9 @@ pub fn run(mut config: Config, first_command: Vec<String>, db: PathBuf) -> Resul
         if let Some(family) = s.get_setting("font_family") {
             config.font_family = family;
         }
-        if let Some(size) = s.get_setting("font_size").and_then(|v| v.parse().ok()) {
-            config.font_size = size;
-        }
     }
+    // El tamaño de «Apariencia» es el de arranque, pero no pisa `config.font_size`: Ctrl+0 vuelve a ese.
+    let font_pt = settings.as_ref().and_then(|s| s.get_setting("font_size")?.parse().ok()).unwrap_or(config.font_size);
     let zoom = settings.as_ref().and_then(|s| s.get_setting("ui_zoom")?.parse().ok()).map_or(1.0, clamp_zoom);
     let chat_skin = crate::skins::Skin::from_setting(&settings.as_ref().and_then(|s| s.get_setting("chat_skin")).unwrap_or_default());
     let event_loop = EventLoop::<UserEvent>::with_user_event().build().map_err(|e| e.to_string())?;
@@ -509,7 +508,7 @@ pub fn run(mut config: Config, first_command: Vec<String>, db: PathBuf) -> Resul
         tasks,
         chat_skin,
         zoom,
-        font_pt: config.font_size,
+        font_pt,
         config,
         proxy: event_loop.create_proxy(),
         gfx: None,
@@ -1061,7 +1060,10 @@ impl App {
             }
             Action::FontBigger => self.set_font_pt(self.font_pt + 1.0),
             Action::FontSmaller => self.set_font_pt(self.font_pt - 1.0),
-            Action::FontReset => self.set_font_pt(self.config.font_size),
+            Action::FontReset => {
+                self.set_font_pt(self.config.font_size);
+                self.save_setting("font_size", &self.font_pt.to_string());
+            }
             // Las rellenan las tareas siguientes de la fase 3; mientras tanto consumen la tecla.
             Action::NextWaiting => self.focus_next_waiting(),
             Action::Palette => self.toggle_palette(),
