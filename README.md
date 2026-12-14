@@ -290,3 +290,11 @@ cargo clippy --all-targets
 scripts/probar.sh      # instancia aislada / isolated instance
 scripts/skins.sh       # capturas de las cuatro skins / screenshots of the four skins
 ```
+
+## Licencia / License
+
+Óxido es software libre bajo la [GPL-3.0 o posterior](LICENSE): puedes usarlo, estudiarlo, modificarlo y
+redistribuirlo, y quien distribuya una versión modificada debe publicar su código con la misma licencia.
+
+Óxido is free software under the [GPL-3.0 or later](LICENSE): you can use, study, modify and redistribute it, and
+anyone who distributes a modified version must publish its source under the same license.
