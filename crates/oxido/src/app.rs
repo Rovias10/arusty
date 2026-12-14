@@ -421,6 +421,9 @@ type SaveMsg = (String, Vec<(PaneId, u32)>);
 
 /// Margen interior de cada panel, en puntos: el texto no toca los bordes.
 const PANE_PAD: f32 = S2;
+/// Lo que `notify-send -A` espera a que se pulse «Ir». Después se mata: KDE no cierra la notificación que pasa al
+/// historial, y cada proceso esperando ocupa ~5 MB y un hilo de Óxido.
+const NOTIFY_WAIT: Duration = Duration::from_secs(15 * 60);
 /// Lo que «Seguir con la cuenta» envía a la sesión reabierta, si el usuario lo confirma.
 const CONTINUE: &str = "continúa";
 /// Radio del anillo que marca una pestaña con una sesión «sin ver» alrededor de su punto (de radio `S2 / 2`).
@@ -3662,7 +3665,9 @@ impl App {
                 if token {
                     args.push("--activation-token-fd=2");
                 }
-                std::process::Command::new("notify-send").args(args).arg("--").args([&title, &body]).output()
+                let mut cmd = std::process::Command::new("notify-send");
+                cmd.args(args).arg("--").args([&title, &body]);
+                output_within(cmd, NOTIFY_WAIT)
             };
             let Ok(mut o) = run(true) else { return };
             if crate::live::token_fd_unknown(o.status.success(), &String::from_utf8_lossy(&o.stderr)) {
@@ -5103,8 +5108,36 @@ impl App {
     }
 }
 
+/// `cmd.output()`, pero mata el proceso si no ha salido en `max` (mira cada segundo).
+fn output_within(mut cmd: std::process::Command, max: Duration) -> std::io::Result<std::process::Output> {
+    use std::process::Stdio;
+    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let start = Instant::now();
+    while child.try_wait()?.is_none() && start.elapsed() < max {
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    // Si ya salió, no hace nada.
+    let _ = child.kill();
+    child.wait_with_output()
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn output_within_mata_lo_que_no_sale() {
+        let sh = |c: &str| {
+            let mut cmd = std::process::Command::new("sh");
+            cmd.args(["-c", c]);
+            cmd
+        };
+        let o = super::output_within(sh("echo ir; echo token >&2"), super::Duration::from_secs(10)).unwrap();
+        assert!(o.status.success());
+        assert_eq!((o.stdout.as_slice(), o.stderr.as_slice()), (&b"ir\n"[..], &b"token\n"[..]));
+        let start = super::Instant::now();
+        let o = super::output_within(sh("exec sleep 30"), super::Duration::ZERO).unwrap();
+        assert!(!o.status.success() && start.elapsed() < super::Duration::from_secs(5));
+    }
+
     #[test]
     fn zoom_acotado_y_en_decimas() {
         use super::clamp_zoom;
