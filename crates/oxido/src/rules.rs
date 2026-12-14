@@ -577,7 +577,7 @@ nombre = "Stack caído"
 
 [regla.cuando]
 modulo = "Salud backend"
-bloque = "Stack"
+bloque = "Servicio"
 estado = "error"
 
 [regla.entonces]
@@ -620,7 +620,7 @@ notificar = "«{titulo}» lanza: {detalle}"
             rules[0].then.target,
             Some(Filter { project: Some("backend".into()), title: None, account: Some("revisor".into()) })
         );
-        assert_eq!(rules[2].when, When::Block { module: "Salud backend".into(), block: Some("Stack".into()), state: State::Error });
+        assert_eq!(rules[2].when, When::Block { module: "Salud backend".into(), block: Some("Servicio".into()), state: State::Error });
         assert!(matches!(&rules[1].when, When::Status { state: SessionState::Failed, failure: Some(f), .. } if f == "rate_limit"));
     }
 
@@ -719,7 +719,7 @@ notificar = "«{titulo}» lanza: {detalle}"
         assert!(!matches(&filtered, &tool("Bash git push origin main", Some("Otra"))));
         let block = |m: &str, b: &str, s: State| Fact::Block { module: m.into(), block: b.into(), state: s };
         assert!(matches(&rules[2], &block("Salud backend", "Servicio web", State::Error)));
-        assert!(matches(&rules[2], &block("salud BACKEND prod", "stack azul", State::Error)));
+        assert!(matches(&rules[2], &block("salud BACKEND prod", "servicio api", State::Error)));
         assert!(!matches(&rules[2], &block("Salud backend", "Servicio web", State::Warn)));
         assert!(!matches(&rules[2], &block("Salud backend", "Base de datos", State::Error)));
         let mut any = rules[2].clone();
