@@ -764,6 +764,8 @@ mod tests {
 
     #[test]
     fn pinta_en_las_cuatro_skins() {
+        // La receta de ejemplo corre en `/tmp/claude-1000`, que en una máquina limpia (el CI) no existe.
+        std::fs::create_dir_all("/tmp/claude-1000").unwrap();
         let mut pane = panel("pinta", include_str!("../../../scripts/receta-ejemplo.md"));
         pane.values.insert("entrega".into(), "v9".into());
         pane.click(0).unwrap();
