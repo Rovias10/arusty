@@ -52,7 +52,9 @@ pub fn parse(json: &str) -> Option<Saved> {
 /// Se restaura salvo que lo desactive la configuración, haya `-e` o haya alguna variable `OXIDO_*`
 /// (las de prueba y captura); `OXIDO_DEBUG_LIVE` y `OXIDO_DEBUG_FRAMES` solo registran y no cuentan.
 pub fn enabled(config_restore: bool, first_command: &[String], mut env: impl Iterator<Item = String>) -> bool {
+    // En Windows todavía no: `pane_argv` pregunta con un guion de `sh`.
     config_restore
+        && !cfg!(windows)
         && first_command.is_empty()
         && !env.any(|k| k.starts_with("OXIDO_") && k != "OXIDO_DEBUG_LIVE" && k != "OXIDO_DEBUG_FRAMES")
 }
@@ -94,7 +96,7 @@ pub fn pane_cwd(p: &SavedPane) -> (PathBuf, Option<String>) {
     if p.cwd.is_dir() {
         return (p.cwd.clone(), None);
     }
-    let near = p.cwd.ancestors().find(|a| a.is_dir()).map(PathBuf::from).unwrap_or_else(|| std::env::var_os("HOME").filter(|h| !h.is_empty()).map_or_else(|| "/".into(), PathBuf::from));
+    let near = p.cwd.ancestors().find(|a| a.is_dir()).map(PathBuf::from).unwrap_or_else(|| std::env::home_dir().map(std::path::PathBuf::into_os_string).filter(|h| !h.is_empty()).map_or_else(|| "/".into(), PathBuf::from));
     (near, Some(format!("El directorio ya no existe: {}", p.cwd.display())))
 }
 
@@ -199,6 +201,7 @@ mod tests {
         assert!(parse(r#"{"version":1,"tabs":[],"active":0,"panes":[]}"#).is_none(), "sin pestañas no hay nada que restaurar");
     }
 
+    #[cfg(unix)]
     #[test]
     fn cuando_se_restaura() {
         let env = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>().into_iter();
@@ -223,10 +226,13 @@ mod tests {
 
     #[test]
     fn cwd_que_ya_no_existe() {
-        let p = SavedPane { cwd: "/tmp/no-existe-oxido/a/b".into(), ..pane(1, None) };
+        // `temp_dir` y no `/tmp`: en Windows `/tmp` no existe (en wine sí, porque `/` es la raíz de Linux).
+        let tmp = std::env::temp_dir();
+        let gone = tmp.join("no-existe-oxido").join("a").join("b");
+        let p = SavedPane { cwd: gone.clone(), ..pane(1, None) };
         let (cwd, notice) = pane_cwd(&p);
-        assert_eq!(cwd, std::path::PathBuf::from("/tmp"));
-        assert!(notice.unwrap().contains("/tmp/no-existe-oxido/a/b"));
+        assert_eq!(cwd, tmp);
+        assert!(notice.unwrap().contains(&gone.display().to_string()));
     }
 
     #[test]

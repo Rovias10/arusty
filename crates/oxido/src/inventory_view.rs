@@ -45,7 +45,7 @@ impl InventoryView {
     fn load(&mut self) {
         self.loading = true;
         let (cwd, tx, wake) = (self.cwd.clone(), self.tx.clone(), self.wake.clone());
-        let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+        let home = PathBuf::from(std::env::home_dir().map(std::path::PathBuf::into_os_string).unwrap_or_default());
         let spawned = std::thread::Builder::new().name("oxido-inventario".into()).spawn(move || {
             if tx.send(crate::inventory::scan(&home, &cwd)).is_ok() {
                 wake();

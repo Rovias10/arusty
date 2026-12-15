@@ -164,12 +164,16 @@ fn window_size(cols: u16, rows: u16, cell_px: (f32, f32)) -> WindowSize {
 fn command(argv: &[String], scope: bool) -> (String, String, Vec<String>) {
     let (mut program, mut args) = match argv.split_first() {
         Some((program, args)) => (program.clone(), args.to_vec()),
-        None => (std::env::var("SHELL").unwrap_or_else(|_| "fish".into()), vec![]),
+        None => (crate::plataforma::default_shell(), vec![]),
     };
-    let label = program.rsplit('/').next().unwrap_or("").to_string();
+    // `file_name` entiende `\` en Windows; sin `.exe` para que la pestaña diga `pwsh`.
+    let name = std::path::Path::new(&program).file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let label = name.strip_suffix(".exe").unwrap_or(&name).to_string();
     if scope {
         (program, args) = crate::resources::scoped(&program, &args);
     }
+    #[cfg(windows)]
+    let program = crate::plataforma::quote_program(&program);
     (label, program, args)
 }
 
@@ -206,12 +210,19 @@ impl Pane {
         let shell = tty::Shell::new(program, args);
         let mut env = HashMap::from([("TERM".into(), "xterm-256color".into()), ("COLORTERM".into(), "truecolor".into())]);
         env.extend(vars.iter().cloned());
-        let options = tty::Options { shell: Some(shell), working_directory: Some(cwd.to_path_buf()), drain_on_exit: true, env };
+        let options = tty::Options { shell: Some(shell), working_directory: Some(cwd.to_path_buf()), drain_on_exit: true, env,
+            // Windows: cada argumento con las comillas de la CRT, para que una ruta con espacios siga siendo uno solo.
+            #[cfg(windows)]
+            escape_args: true,
+        };
         let pty = tty::new(&options, window_size(cols, rows, cell_px), id)?;
+        #[cfg(unix)]
         let child_pid = pty.child().id();
+        #[cfg(windows)]
+        let child_pid = pty.child_watcher().pid().map_or(0, std::num::NonZeroU32::get);
         let shell_cwd = crate::marks::ShellCwd::default();
         let notify = listener.notify.clone();
-        let pty = crate::marks::MarkedPty::new(pty, shell_cwd.clone(), move |f| notify(PaneEvent::Finished(id, f)))?;
+        let pty = crate::marks::wrap(pty, shell_cwd.clone(), move |f| notify(PaneEvent::Finished(id, f)))?;
         let event_loop = EventLoop::new(term.clone(), listener.clone(), pty, true, false)?;
         let tx = event_loop.channel();
         let _ = listener.pty.set(tx.clone());
@@ -393,6 +404,29 @@ mod tests {
         panic!("no llegó PaneEvent::Exit");
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn panel_de_windows_ejecuta_y_se_cierra_al_salir() {
+        let (p, rx) = spawn(&["cmd", "/c", "echo hola"]);
+        wait_exit(&rx);
+        assert!(t(&p).visible_text().contains("hola"), "{:?}", t(&p).visible_text());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn panel_de_windows_arranca_con_las_variables_del_entorno() {
+        let (tx, rx) = mpsc::channel();
+        let tx = std::sync::Mutex::new(tx);
+        let argv: Vec<String> = ["cmd", "/c", "echo [%OXIDO_ENTORNO%]"].map(String::from).to_vec();
+        let vars = [("OXIDO_ENTORNO".to_string(), "prod".to_string())];
+        let p = Pane::spawn(7, &std::env::temp_dir(), &argv, (40, 5), (8.0, 16.0), 100, &Theme::default(), false, &vars, move |e| {
+            let _ = tx.lock().unwrap().send(e);
+        })
+        .unwrap();
+        wait_exit(&rx);
+        assert!(t(&p).visible_text().contains("[prod]"), "{:?}", t(&p).visible_text());
+    }
+
     #[test]
     fn etiqueta_sin_envoltorio() {
         let (label, program, args) = command(&["/usr/bin/claude".into(), "--resume".into(), "s1".into()], true);
@@ -403,6 +437,7 @@ mod tests {
         assert_eq!(program, "claude");
     }
 
+    #[cfg(unix)]
     #[test]
     fn panel_ejecuta_y_muestra_salida() {
         let (p, rx) = spawn(&["sh", "-c", "printf hola"]);
@@ -410,6 +445,7 @@ mod tests {
         assert!(t(&p).visible_text().contains("hola"), "{:?}", t(&p).visible_text());
     }
 
+    #[cfg(unix)]
     #[test]
     fn panel_arranca_con_las_variables_del_entorno() {
         let (tx, rx) = mpsc::channel();
@@ -424,12 +460,14 @@ mod tests {
         assert!(t(&p).visible_text().contains("<prod prod-perfil>"), "{:?}", t(&p).visible_text());
     }
 
+    #[cfg(unix)]
     #[test]
     fn panel_avisa_al_terminar() {
         let (_p, rx) = spawn(&["true"]);
         wait_exit(&rx);
     }
 
+    #[cfg(unix)]
     #[test]
     fn panel_recibe_entrada() {
         let (p, rx) = spawn(&["sh", "-c", "read x; printf \"<$x>\""]);
@@ -438,6 +476,7 @@ mod tests {
         assert!(t(&p).visible_text().contains("<abc>"), "{:?}", t(&p).visible_text());
     }
 
+    #[cfg(unix)]
     #[test]
     fn panel_responde_color_de_fondo() {
         // OSC 11 pregunta el color de fondo; la respuesta llega al proceso por el PTY.
@@ -446,6 +485,7 @@ mod tests {
         assert!(t(&p).visible_text().contains("2   8   2   8"), "{:?}", t(&p).visible_text());
     }
 
+    #[cfg(unix)]
     #[test]
     fn panel_abierto_responde_con_el_tema_nuevo() {
         // El tema cambia antes de que el proceso pregunte: la respuesta trae el fondo de Nord (#2e3440).
@@ -491,6 +531,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&config);
     }
 
+    #[cfg(unix)]
     #[test]
     fn panel_resize_no_falla() {
         let (p, _rx) = spawn(&["sleep", "1"]);

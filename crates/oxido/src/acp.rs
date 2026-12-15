@@ -1121,8 +1121,10 @@ mod tests {
 
     // Con el agente falso de verdad (`scripts/acp-falso.py`).
 
+    #[cfg(unix)]
     const FAKE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/acp-falso.py");
 
+    #[cfg(unix)]
     fn fake(args: &[&str], session: Option<&str>) -> AcpChat {
         let argv: Vec<String> = args.iter().map(|s| s.to_string()).collect();
         AcpChat::spawn(FAKE, &argv, &std::env::temp_dir(), session, || {}).unwrap()
@@ -1141,6 +1143,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn turno_con_el_agente_falso() {
         let chat = fake(&["--trozos", "3", "--pausa", "0"], None);
@@ -1167,6 +1170,7 @@ mod tests {
         assert!(!Path::new(&format!("/proc/{pid}")).exists());
     }
 
+    #[cfg(unix)]
     #[test]
     fn cancelar_con_el_agente_falso() {
         let chat = fake(&["--trozos", "1000", "--pausa", "0.01"], None);
@@ -1178,6 +1182,7 @@ mod tests {
         assert_eq!(all_items(&ev).last(), Some(&Item::Interrupted));
     }
 
+    #[cfg(unix)]
     #[test]
     fn cargar_con_el_agente_falso() {
         let chat = fake(&[], Some("vieja"));

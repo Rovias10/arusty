@@ -18,3 +18,26 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test
+      - name: Captura con WARP
+        shell: pwsh
+        env:
+          WGPU_BACKEND: dx12
+          OXIDO_SCREENSHOT: ${{ runner.temp }}\oxido.ppm:8000
+        run: |
+          cargo build --release -p oxido
+          ./target/release/oxido.exe -e pwsh -NoLogo -Command "Write-Output hola; Start-Sleep 30"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: captura-windows
+          path: ${{ runner.temp }}\oxido.ppm

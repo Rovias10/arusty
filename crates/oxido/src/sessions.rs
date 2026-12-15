@@ -64,7 +64,7 @@ impl Roots {
         let of = |agent| roots.iter().filter(|(a, _)| *a == agent).map(|(_, p)| p.clone()).collect::<Vec<_>>();
         let codex = of(Agent::Codex);
         let codex_index = codex.first().and_then(|p| p.parent()).map_or_else(
-            || PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".codex/session_index.jsonl"),
+            || PathBuf::from(std::env::home_dir().map(std::path::PathBuf::into_os_string).unwrap_or_default()).join(".codex/session_index.jsonl"),
             |home| home.join("session_index.jsonl"),
         );
         Roots { claude: of(Agent::Claude), codex, codex_index }
@@ -533,7 +533,8 @@ mod tests {
     #[test]
     fn usa_cache_de_titulo() {
         let d = tmp("cache");
-        let p = d.join("claude/-x/s1.jsonl");
+        // Por componentes: en Windows, `discover` da la ruta con `\` y la caché de títulos compara el texto de la ruta.
+        let p = d.join("claude").join("-x").join("s1.jsonl");
         write(&p, &[&user("original")]);
         let store = Store::open_in_memory().unwrap();
         store.put_title(&p, fs::metadata(&p).unwrap().len(), "cacheado");

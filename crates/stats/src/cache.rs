@@ -8,7 +8,6 @@ use crate::FileData;
 use rusqlite::{Connection, params};
 use std::collections::HashMap;
 use std::ffi::OsString;
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -50,12 +49,12 @@ impl Cache {
         let res = (|| -> rusqlite::Result<()> {
             let tx = self.db.transaction()?;
             for p in gone {
-                tx.execute("DELETE FROM files WHERE path = ?1", [p.as_os_str().as_bytes()])?;
+                tx.execute("DELETE FROM files WHERE path = ?1", [path_bytes(p)])?;
             }
             for (p, (size, mtime), data) in fresh {
                 tx.execute(
                     "INSERT OR REPLACE INTO files VALUES (?1, ?2, ?3, ?4)",
-                    params![p.as_os_str().as_bytes(), size, mtime, data],
+                    params![path_bytes(p), size, mtime, data],
                 )?;
             }
             tx.commit()
@@ -84,7 +83,7 @@ fn open_db(path: &Path) -> rusqlite::Result<Cache> {
     let entries = db
         .prepare("SELECT path, size, mtime, data FROM files")?
         .query_map([], |r| {
-            let path = PathBuf::from(OsString::from_vec(r.get(0)?));
+            let path = path_from_bytes(r.get(0)?);
             Ok((path, ((r.get(1)?, r.get(2)?), r.get(3)?)))
         })?
         .collect::<rusqlite::Result<_>>()?;
@@ -105,4 +104,28 @@ pub(crate) fn encode(d: &FileData) -> Vec<u8> {
 
 pub(crate) fn decode(data: &[u8]) -> Option<FileData> {
     serde_json::from_slice(&zstd::decode_all(data).ok()?).ok()
+}
+
+/// La ruta como BLOB: sus bytes tal cual (en Unix, los mismos que `OsStrExt::as_bytes`).
+fn path_bytes(p: &Path) -> &[u8] {
+    p.as_os_str().as_encoded_bytes()
+}
+
+fn path_from_bytes(b: Vec<u8>) -> PathBuf {
+    // SAFETY: los bytes salen de `path_bytes` en la misma plataforma: la caché solo se lee donde se escribió.
+    PathBuf::from(unsafe { OsString::from_encoded_bytes_unchecked(b) })
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn la_ruta_se_guarda_con_los_bytes_de_siempre() {
+        use std::os::unix::ffi::OsStrExt;
+        let p = Path::new("/home/x/proyecto ñ/s1.jsonl");
+        assert_eq!(path_bytes(p), p.as_os_str().as_bytes());
+        assert_eq!(path_from_bytes(path_bytes(p).to_vec()), p);
+    }
 }

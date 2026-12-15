@@ -1,3 +1,4 @@
+#![cfg(unix)]
 //! API local de extremo a extremo con el binario: `oxido ctl` y `oxido mcp` con un cliente MCP mínimo.
 //! Los tests normales usan un socket de control falso; los `#[ignore]` hablan con la Óxido aislada de
 //! `scripts/probar.sh` (`XDG_RUNTIME_DIR=/tmp/claude-1000/rt`):

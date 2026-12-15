@@ -34,7 +34,7 @@ const EXAMPLE: &str = "# Textos para «Copiar rápido» (Ctrl+Shift+Y). Un clic 
 pub fn path() -> PathBuf {
     std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config"))
+        .unwrap_or_else(|| PathBuf::from(std::env::home_dir().map(std::path::PathBuf::into_os_string).unwrap_or_default()).join(".config"))
         .join("oxido/copiar.toml")
 }
 
@@ -61,11 +61,10 @@ pub fn load(path: &Path) -> Loaded {
 /// Crea el fichero con el ejemplo si no existe, con permisos 0600. Hace E/S.
 pub fn create(path: &Path) -> std::io::Result<()> {
     use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path) {
+    match crate::plataforma::private(std::fs::OpenOptions::new().write(true).create_new(true)).open(path) {
         Ok(mut f) => f.write_all(EXAMPLE.as_bytes()),
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
         Err(e) => Err(e),
@@ -109,7 +108,10 @@ pub fn add(path: &Path, item: &Item) -> Result<(), String> {
 /// Copia `value` al portapapeles normal con la marca `x-kde-passwordManagerHint: secret` (`exclude_from_history` de
 /// `arboard`): Klipper y otros historiales no lo guardan. El proceso sirve el valor hasta que otro copia algo. Hace E/S.
 pub fn copy_secret(value: &str) -> Result<(), arboard::Error> {
+    #[cfg(unix)]
     use arboard::SetExtLinux;
+    #[cfg(windows)]
+    use arboard::SetExtWindows;
     arboard::Clipboard::new()?.set().exclude_from_history().text(value)
 }
 
@@ -145,6 +147,7 @@ mod tests {
         assert_eq!(text, "valor-de-prueba");
     }
 
+    #[cfg(unix)]
     #[test]
     fn crea_el_fichero_solo_para_el_usuario() {
         use std::os::unix::fs::PermissionsExt;
@@ -179,14 +182,17 @@ mod tests {
 
     #[test]
     fn anade_al_fichero() {
+        #[cfg(unix)]
         use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("oxido-copiar-add-{}", std::process::id()));
         let path = dir.join("oxido/copiar.toml");
         let item = |n: &str| Item { nombre: n.into(), valor: "s\"e\\c\nreto".into() };
         add(&path, &item("a")).unwrap();
+        #[cfg(unix)]
         assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600, "nuevo: solo el usuario");
         assert!(std::fs::read_to_string(&path).unwrap().starts_with(EXAMPLE), "nuevo: con el ejemplo");
         add(&path, &item("b")).unwrap();
+        #[cfg(unix)]
         assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600, "no cambian los permisos");
         assert_eq!(add(&path, &item("a")), Err("Ya existe".into()));
         assert_eq!(load(&path).unwrap(), vec![item("a"), item("b")]);

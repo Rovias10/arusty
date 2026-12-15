@@ -276,6 +276,7 @@ mod tests {
 
     /// `serve` con un cliente MCP mínimo (initialize, tools/list y tools/call) contra un socket de control de prueba
     /// (`ctl::listen`) que contesta con un `Snapshot`: el camino entero salvo el proceso.
+    #[cfg(unix)]
     #[test]
     fn serve_contra_un_socket_de_prueba() {
         let dir = std::env::temp_dir().join(format!("oxido-mcp-prueba-{}", std::process::id()));

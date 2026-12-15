@@ -126,7 +126,7 @@ pub struct Dataset {
 
 /// Directorios de transcripts que existen en esta máquina.
 pub fn default_roots() -> Vec<(Agent, PathBuf)> {
-    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+    let home = PathBuf::from(std::env::home_dir().map(std::path::PathBuf::into_os_string).unwrap_or_default());
     let env_dir = |var: &str| std::env::var_os(var).map(PathBuf::from).filter(|p| p.is_dir());
 
     let mut roots = match env_dir("CLAUDE_CONFIG_DIR") {
@@ -151,7 +151,7 @@ pub fn default_cache() -> PathBuf {
     std::env::var_os("XDG_CACHE_HOME")
         .filter(|d| !d.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".cache"))
+        .unwrap_or_else(|| PathBuf::from(std::env::home_dir().map(std::path::PathBuf::into_os_string).unwrap_or_default()).join(".cache"))
         .join("oxido/stats.db")
 }
 

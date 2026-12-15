@@ -1,3 +1,4 @@
+#![cfg(unix)]
 //! `oxido guardia` y `oxido contexto` de extremo a extremo: el binario recibe el JSON del hook por stdin, con un `HOME`
 //! y un `XDG_RUNTIME_DIR` temporales.
 

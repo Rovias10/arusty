@@ -383,7 +383,7 @@ const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 
 /// `effortLevel` de `~/.claude/settings.json`, o `""` si no está.
 fn configured_effort() -> String {
-    let path = std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".claude/settings.json"));
+    let path = std::env::home_dir().map(std::path::PathBuf::into_os_string).map(|h| std::path::PathBuf::from(h).join(".claude/settings.json"));
     let json = path.and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
     serde_json::from_str::<serde_json::Value>(&json).ok().and_then(|v| v["effortLevel"].as_str().map(String::from)).unwrap_or_default()
 }
@@ -741,10 +741,7 @@ impl ChatPane {
     /// borrador del relevo (`chat_state::relay_draft`) para editarlo y enviarlo. No llama al modelo.
     fn relay(&mut self, last_reply: &str, files: &[String], out: &mut Vec<ChatAction>) {
         let draft = chat_state::relay_draft(last_reply, files);
-        let Ok(id) = std::fs::read_to_string("/proc/sys/kernel/random/uuid") else {
-            return self.notice = Some("Sin id para la sesión nueva (/proc/sys/kernel/random/uuid)".into());
-        };
-        let id = id.trim().to_string();
+        let id = crate::sidebar::new_session_id();
         self.engine = None;
         self.state = ChatState::new(id.clone());
         self.view.clear();
@@ -1164,7 +1161,7 @@ impl ChatPane {
             let (tx, rx) = mpsc::channel();
             let wake = self.wake.clone();
             std::thread::spawn(move || {
-                let path = std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".claude/settings.json"));
+                let path = std::env::home_dir().map(std::path::PathBuf::into_os_string).map(|h| std::path::PathBuf::from(h).join(".claude/settings.json"));
                 let _ = tx.send(path.and_then(|p| std::fs::read_to_string(p).ok()).map(|t| chat_state::current_config(&t)).unwrap_or_default());
                 wake();
             });
@@ -1720,7 +1717,7 @@ impl ChatPane {
         use crate::skins::retro;
         let (green, dim) = (rgb(look.fg), rgb(look.weak));
         let folder = self.view.cwd.as_deref().map(|p| {
-            let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+            let home = std::env::home_dir().map(std::path::PathBuf::into_os_string).map(PathBuf::from).unwrap_or_default();
             p.strip_prefix(&home).map_or_else(|_| p.display().to_string(), |rest| format!("~/{}", rest.display()))
         });
         let mode = if self.state.mode.is_empty() { "--" } else { self.state.mode.as_str() };
@@ -2803,6 +2800,7 @@ mod tests {
         assert_eq!(pane.silent_from, Some(2), "lo que oculta empieza tras el historial");
     }
 
+    #[cfg(unix)]
     #[test]
     fn una_orden_colgada_se_corta() {
         let t = std::time::Instant::now();
@@ -3270,6 +3268,7 @@ mod tests {
     }
 
     /// `scripts/acp-falso.py` con un turno corto, en un guion de la carpeta `dir` (`Launch` no lleva argumentos).
+    #[cfg(unix)]
     fn fake_codex(dir: &str) -> (std::path::PathBuf, String) {
         let dir = std::env::temp_dir().join(format!("oxido-chat-{dir}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -3281,6 +3280,7 @@ mod tests {
         (dir, script)
     }
 
+    #[cfg(unix)]
     #[test]
     fn un_chat_nuevo_de_codex_se_enlaza_con_la_sesion_que_da_el_agente() {
         let (dir, script) = fake_codex("codex-nuevo");
@@ -3299,6 +3299,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn codex_carga_la_sesion_y_recorre_sus_modos() {
         let (dir, script) = fake_codex("codex-carga");

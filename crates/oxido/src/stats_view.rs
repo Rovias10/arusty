@@ -218,8 +218,10 @@ impl StatsView {
         let cwd = self.cwd.to_string_lossy().into_owned();
         let spawned = std::thread::Builder::new().name("oxido-estadisticas".into()).spawn(move || {
             let project = stats::resolve_project(&cwd);
-            // `/proc/self/exe` y no `current_exe`: sigue valiendo si el binario se reinstala con Óxido abierto.
-            let mut cmd = std::process::Command::new("/proc/self/exe");
+            // En Linux, `/proc/self/exe` y no `current_exe`: sigue valiendo si el binario se reinstala con Óxido abierto.
+            // Windows no deja sobrescribir un `.exe` abierto, así que ahí basta `current_exe`.
+            let exe = if cfg!(unix) { std::path::PathBuf::from("/proc/self/exe") } else { std::env::current_exe().unwrap_or_default() };
+            let mut cmd = std::process::Command::new(exe);
             cmd.arg(FLAG).arg(period.arg()).stdin(std::process::Stdio::null());
             if only {
                 cmd.arg("--project").arg(&project);

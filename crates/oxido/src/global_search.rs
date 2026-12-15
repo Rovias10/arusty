@@ -38,19 +38,18 @@ pub struct Hit {
 
 /// `$XDG_CACHE_HOME/oxido/busqueda.db`.
 pub fn db_path() -> Option<PathBuf> {
-    crate::live::cache_dir(std::env::var_os("XDG_CACHE_HOME"), std::env::var_os("HOME")).map(|c| c.join("oxido/busqueda.db"))
+    crate::live::cache_dir(std::env::var_os("XDG_CACHE_HOME"), std::env::home_dir().map(std::path::PathBuf::into_os_string)).map(|c| c.join("oxido/busqueda.db"))
 }
 
 /// Abre el índice y lo crea si hace falta. Con otra `VERSION`, lo vacía.
 pub fn open(path: &Path) -> rusqlite::Result<Connection> {
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
     // El índice lleva el texto de las conversaciones (puede haber secretos pegados): solo lo lee el usuario. SQLite
     // crea `-wal` y `-shm` con los permisos de la base de datos.
-    let _ = std::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(path);
-    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    let _ = crate::plataforma::private(std::fs::OpenOptions::new().create(true).append(true)).open(path);
+    let _ = crate::plataforma::make_private(path);
     let conn = Connection::open(path)?;
     conn.pragma_update(None, "journal_mode", "WAL")?;
     let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
@@ -370,8 +369,11 @@ mod tests {
         write_claude(&dir, "s2", &[user("Arregla el rows_in_view", "2026-12-02T10:00:00Z")]);
         let mut conn = open(&dir.join("busqueda.db")).unwrap();
         update(&mut conn, &r, &|_, _| {}).unwrap();
+        #[cfg(unix)]
         use std::os::unix::fs::PermissionsExt;
+        #[cfg(unix)]
         for f in ["busqueda.db", "busqueda.db-wal"] {
+            #[cfg(unix)]
             assert_eq!(std::fs::metadata(dir.join(f)).unwrap().permissions().mode() & 0o777, 0o600, "{f}: solo el usuario");
         }
         let hits = query(&conn, "cache").unwrap();
@@ -391,6 +393,7 @@ mod tests {
         assert_eq!(query(&conn, "otra").unwrap()[0].session, "s1");
         let rows: i64 = conn.query_row("SELECT count(*) FROM msgs", [], |r| r.get(0)).unwrap();
         assert_eq!(rows, 1, "no quedan mensajes viejos");
+        drop(conn); // Windows no borra un fichero abierto
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -436,6 +439,7 @@ mod tests {
         drop(conn);
         let conn = open(&path).unwrap();
         assert!(query(&conn, "hola").unwrap().is_empty());
+        drop(conn); // Windows no borra un fichero abierto
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

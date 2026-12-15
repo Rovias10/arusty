@@ -145,24 +145,27 @@ fn file_target(word: &str, cwd: &Path, home: &Path) -> Option<Target> {
 
 /// URLs que `Ctrl+clic` puede abrir: solo `http`, `https` y `file`, sin caracteres de control ni `-` inicial.
 /// Un programa del panel puede emitir un enlace OSC 8 con cualquier esquema (`steam://`, `smb://`…), y
-/// `xdg-open` se lo pasaría a la aplicación que lo maneje.
+/// `xdg-open` se lo pasaría a la aplicación que lo maneje. En Windows tampoco `file`: `explorer` ejecuta un `.exe`,
+/// un `.bat` o un `.lnk` en vez de abrirlo.
 pub fn allowed_url(uri: &str) -> bool {
     let lower = uri.to_ascii_lowercase();
-    ["http://", "https://", "file://"].iter().any(|p| lower.starts_with(p)) && !uri.chars().any(char::is_control)
+    let schemes: &[&str] = if cfg!(windows) { &["http://", "https://"] } else { &["http://", "https://", "file://"] };
+    // En Windows tampoco `"`: `explorer` recibe la URL entre comillas (`plataforma::explorer_args`).
+    schemes.iter().any(|p| lower.starts_with(p)) && !uri.chars().any(char::is_control) && !(cfg!(windows) && uri.contains('"'))
 }
 
 /// Orden que abre `target`. Vacía si es una URL no permitida (ver `allowed_url`). `editor` es la plantilla de `config.toml` con `{path}`, `{line}` y `{col}`.
-/// Sin plantilla se usa `code -g` si `code` está en el PATH, y si no `xdg-open`.
+/// Sin plantilla se usa `code -g` si `code` está en el PATH, y si no `plataforma::OPENER`.
 pub fn command(target: &Target, editor: Option<&str>, code_available: bool) -> Vec<String> {
     let (path, line, col) = match target {
-        Target::Url(url) if allowed_url(url) => return vec!["xdg-open".into(), url.clone()],
+        Target::Url(url) if allowed_url(url) => return vec![crate::plataforma::OPENER.into(), url.clone()],
         Target::Url(_) => return vec![],
         Target::File { path, line, col } => (path.to_string_lossy(), line.unwrap_or(1), col.unwrap_or(1)),
     };
     let template = match editor {
         Some(t) => t,
         None if code_available => "code -g {path}:{line}:{col}",
-        None => "xdg-open {path}",
+        None => FILE_FALLBACK,
     };
     // Se parte antes de sustituir: una ruta con espacios sigue siendo un solo argumento.
     template
@@ -173,6 +176,7 @@ pub fn command(target: &Target, editor: Option<&str>, code_available: bool) -> V
 
 /// Órdenes que enseñan `path` en el gestor de ficheros: primero `ShowItems` de FileManager1 por D-Bus,
 /// que lo deja seleccionado; si esa falla, `xdg-open` sobre su carpeta.
+#[cfg(unix)]
 pub fn folder_command(path: &Path) -> [Vec<String>; 2] {
     // `ShowItems` espera URIs: todo byte fuera de los no reservados va con `%`. La coma también,
     // porque `dbus-send` separa con ella los elementos de `array:string:`.
@@ -192,6 +196,13 @@ pub fn folder_command(path: &Path) -> [Vec<String>; 2] {
     [first, vec!["xdg-open".into(), folder.to_string_lossy().into_owned()]]
 }
 
+/// En Windows, `explorer /select,` deja el fichero seleccionado. `explorer` sale con código 1 aunque funcione: el
+/// segundo `argv`, vacío, hace que `show_in_folder` no abra nada más.
+#[cfg(windows)]
+pub fn folder_command(path: &Path) -> [Vec<String>; 2] {
+    [vec!["explorer".into(), "/select,".into(), path.to_string_lossy().into_owned()], vec![]]
+}
+
 /// Enseña `path` en el gestor de ficheros (ver `folder_command`), en un hilo aparte.
 /// `path` llega ya resuelto: `find` une las rutas relativas al `cwd` del panel.
 pub fn show_in_folder(path: PathBuf) {
@@ -203,9 +214,13 @@ pub fn show_in_folder(path: PathBuf) {
     });
 }
 
+/// Orden de `command` para un fichero sin plantilla ni `code`. En Windows, `explorer` lo enseña seleccionado en su
+/// carpeta: abrirlo con `explorer` ejecutaría un programa.
+const FILE_FALLBACK: &str = if cfg!(windows) { "explorer /select, {path}" } else { "xdg-open {path}" };
+
 /// Plantilla que abre una carpeta en el gestor de ficheros. Va fija: ni el `editor` de `config.toml`
 /// ni `code -g` deben recibir una carpeta.
-const OPEN_FOLDER: &str = "xdg-open {path}";
+const OPEN_FOLDER: &str = if cfg!(windows) { "explorer {path}" } else { "xdg-open {path}" };
 
 /// Abre la carpeta `path` en el gestor de ficheros, en un hilo aparte.
 pub fn open_folder(path: PathBuf) {
@@ -216,14 +231,23 @@ pub fn open_folder(path: PathBuf) {
 /// no dejar zombis. Devuelve `true` si salió con 0.
 fn run(argv: &[String]) -> bool {
     let Some((prog, args)) = argv.split_first() else { return false };
-    use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
-    let child = Command::new(prog)
-        .args(args)
+    let mut cmd = Command::new(prog);
+    #[cfg(windows)]
+    if prog == "explorer" {
+        use std::os::windows::process::CommandExt;
+        for a in crate::plataforma::explorer_args(args) {
+            cmd.raw_arg(a);
+        }
+    } else {
+        cmd.args(args);
+    }
+    #[cfg(unix)]
+    cmd.args(args);
+    let child = crate::plataforma::new_group(&mut cmd)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .process_group(0)
         .spawn();
     match child {
         Ok(mut c) => c.wait().is_ok_and(|s| s.success()),
@@ -237,15 +261,44 @@ fn run(argv: &[String]) -> bool {
 /// Lanza la orden que abre `target` en un hilo aparte.
 pub fn open(target: Target, editor: Option<String>) {
     std::thread::spawn(move || {
-        let code = std::env::var_os("PATH")
-            .is_some_and(|p| std::env::split_paths(&p).any(|d| d.join("code").is_file()));
-        run(&command(&target, editor.as_deref(), code));
+        // Con la ruta completa: en Windows `code` es `code.cmd`, que `Command` no encuentra por su nombre.
+        let code = crate::plataforma::find_program("code");
+        let mut argv = command(&target, editor.as_deref(), code.is_some());
+        if let (Some(first), Some(code)) = (argv.first_mut(), code)
+            && first == "code"
+        {
+            *first = code.to_string_lossy().into_owned();
+        }
+        run(&argv);
     });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `explorer` ejecuta lo que recibe si es un programa (`.exe`, `.bat`, `.lnk`): un enlace `file://` que imprima un
+    /// programa del panel no puede llegarle.
+    #[cfg(windows)]
+    #[test]
+    fn en_windows_un_file_url_no_va_a_explorer() {
+        assert!(command(&Target::Url("file:///C:/x/malo.bat".into()), None, false).is_empty());
+        assert!(!command(&Target::Url("https://x.dev".into()), None, false).is_empty());
+    }
+
+    /// Sin editor ni `code`, un fichero se enseña seleccionado en su carpeta; nunca se abre con `explorer`.
+    #[cfg(windows)]
+    #[test]
+    fn en_windows_un_fichero_sin_editor_se_ensena_en_su_carpeta() {
+        let f = Target::File { path: "C:\\x\\malo.bat".into(), line: None, col: None };
+        assert_eq!(command(&f, None, false), ["explorer", "/select,", "C:\\x\\malo.bat"]);
+    }
+
+    #[test]
+    fn la_url_va_al_abridor_sin_shell() {
+        let url = "https://x.dev/a?a=1&b=2".to_string();
+        assert_eq!(command(&Target::Url(url.clone()), None, false), vec![crate::plataforma::OPENER.to_string(), url]);
+    }
 
     #[test]
     fn uri_file_dentro_de_un_texto() {
@@ -295,6 +348,7 @@ mod tests {
         Target::File { path: root().join(rel), line, col }
     }
 
+    #[cfg(unix)]
     #[test]
     fn una_carpeta_se_abre_con_xdg_open_aunque_haya_editor() {
         let dir = Target::File { path: "/tmp/mi carpeta".into(), line: None, col: None };
@@ -350,6 +404,7 @@ mod tests {
         assert_eq!(links.iter().map(|l| (l.first, l.last)).collect::<Vec<_>>(), [(4, 13)]);
     }
 
+    #[cfg(unix)]
     #[test]
     fn ordenes_de_apertura() {
         let url = Target::Url("https://a.b".into());
@@ -362,6 +417,7 @@ mod tests {
         assert_eq!(command(&sin_linea, None, true), ["code", "-g", "/x/a.rs:1:1"]);
     }
 
+    #[cfg(unix)]
     #[test]
     fn orden_de_carpeta() {
         let [dbus, xdg] = folder_command(Path::new("/tmp/a b/x.rs"));
@@ -370,6 +426,7 @@ mod tests {
         assert_eq!(xdg, ["xdg-open", "/tmp/a b"]);
     }
 
+    #[cfg(unix)]
     #[test]
     fn solo_se_abren_esquemas_web_y_file() {
         assert!(allowed_url("https://a.b/c") && allowed_url("HTTP://a.b") && allowed_url("file:///tmp/x"));

@@ -301,8 +301,7 @@ fn percent_decode(s: &str) -> PathBuf {
             }
         }
     }
-    use std::os::unix::ffi::OsStringExt;
-    PathBuf::from(std::ffi::OsString::from_vec(out))
+    PathBuf::from(crate::plataforma::os_string_from_bytes(out))
 }
 
 /// Índice del turno cuyo `edits` contiene la edición `tool_use_id`.

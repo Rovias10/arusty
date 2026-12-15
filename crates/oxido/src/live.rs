@@ -6,7 +6,6 @@ use serde_json::Value;
 use stats::Agent;
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Read, Write};
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -213,7 +212,7 @@ pub fn ancestors(pid: u32, proc_root: &Path) -> Vec<u32> {
 fn runtime_dir() -> PathBuf {
     std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".cache"))
+        .unwrap_or_else(|| PathBuf::from(std::env::home_dir().map(std::path::PathBuf::into_os_string).unwrap_or_default()).join(".cache"))
 }
 
 /// Deja solo letras, números, `_` y `-`: un nombre que venga del agente no puede salir de su carpeta.
@@ -232,11 +231,10 @@ pub fn store_event(dir: &Path, e: &HookEvent) -> io::Result<()> {
 
 /// Crea `dir` (0700) y escribe `name` dentro con 0600: primero un fichero temporal y luego `rename`.
 fn write_atomic(dir: &Path, name: &str, data: &[u8]) -> io::Result<PathBuf> {
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+    crate::plataforma::private_dir(std::fs::DirBuilder::new().recursive(true)).create(dir)?;
     let tmp = dir.join(format!(".{name}.{}", std::process::id()));
     let _ = std::fs::remove_file(&tmp);
-    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+    let mut f = crate::plataforma::private(std::fs::OpenOptions::new().write(true).create_new(true)).open(&tmp)?;
     f.write_all(data)?;
     drop(f);
     let dest = dir.join(name);
@@ -248,7 +246,7 @@ fn write_atomic(dir: &Path, name: &str, data: &[u8]) -> io::Result<PathBuf> {
 /// `None` si ni `XDG_CACHE_HOME` ni `HOME` son rutas absolutas: con una relativa, el hook copiaría
 /// dentro del proyecto del agente.
 pub fn before_dir() -> Option<PathBuf> {
-    cache_dir(std::env::var_os("XDG_CACHE_HOME"), std::env::var_os("HOME")).map(|c| c.join("oxido/antes"))
+    cache_dir(std::env::var_os("XDG_CACHE_HOME"), std::env::home_dir().map(std::path::PathBuf::into_os_string)).map(|c| c.join("oxido/antes"))
 }
 
 /// `$XDG_CACHE_HOME` o, si no es absoluta, `$HOME/.cache`.
@@ -307,13 +305,18 @@ pub fn prune_before(dir: &Path, max_age: Duration, now: SystemTime) {
 }
 
 /// Envía `e` a Óxido como una línea JSON. Si nadie escucha o tarda más de 50 ms, lo deja estar.
+#[cfg(unix)]
 pub fn send_event(socket: &Path, e: &HookEvent) {
-    let Ok(mut s) = UnixStream::connect(socket) else { return };
+    let Ok(mut s) = std::os::unix::net::UnixStream::connect(socket) else { return };
     let _ = s.set_write_timeout(Some(Duration::from_millis(50)));
     let mut line = serde_json::to_vec(e).unwrap_or_default();
     line.push(b'\n');
     let _ = s.write_all(&line);
 }
+
+/// Windows: sin canal hasta la fase 2; el hook no envía nada.
+#[cfg(windows)]
+pub fn send_event(_socket: &Path, _e: &HookEvent) {}
 
 /// `oxido hook <claude|codex>`: lo ejecutan los hooks del agente. Siempre sale con 0 y sin escribir nada en
 /// la salida estándar, aunque algo falle: un hook de Óxido nunca puede cambiar lo que hace el agente.
@@ -1123,6 +1126,7 @@ mod tests {
         assert!(!d.parent().unwrap().join("fuera.json").exists());
     }
 
+    #[cfg(unix)]
     #[test]
     fn envio_sin_escucha_no_se_cuelga() {
         let d = tmp("socket");
@@ -1579,6 +1583,7 @@ mod tests {
 
     #[test]
     fn copia_antes_de_editar() {
+        #[cfg(unix)]
         use std::os::unix::fs::PermissionsExt;
         let d = tmp("antes");
         let a = d.join("a.rs");
@@ -1586,6 +1591,7 @@ mod tests {
         let out = d.join("copias");
         save_before(&out, &entrada("Edit", &a, Some("toolu_1")), 7).unwrap().unwrap();
         assert_eq!(std::fs::read_to_string(out.join("s1/toolu_1")).unwrap(), "uno\n");
+        #[cfg(unix)]
         assert_eq!(std::fs::metadata(out.join("s1")).unwrap().permissions().mode() & 0o777, 0o700);
     }
 
@@ -1623,6 +1629,7 @@ mod tests {
         assert_eq!(p, out.join("x/y"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn borra_copias_viejas() {
         let d = tmp("antes-prune");
@@ -1636,6 +1643,7 @@ mod tests {
         assert!(d.join("hoy").exists());
     }
 
+    #[cfg(unix)]
     #[test]
     fn carpeta_de_copias_solo_absoluta() {
         let os = |s: &str| Some(std::ffi::OsString::from(s));

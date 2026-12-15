@@ -255,7 +255,7 @@ impl Tasks {
     fn load_projects(&self) {
         let (out, wake, dir) = (self.projects.clone(), self.wake.clone(), self.dir.clone());
         std::thread::spawn(move || {
-            let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+            let home = PathBuf::from(std::env::home_dir().map(std::path::PathBuf::into_os_string).unwrap_or_default());
             let list = tasks::list(&dir, &home)
                 .into_iter()
                 .map(|r| r.map(|p| {
@@ -1040,6 +1040,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn un_trabajo_encadena_pasos_y_para_en_el_que_falla() {
         let mut ok = Job::new(JobKind::Check, vec![step("echo uno"), step("echo dos")], vec![], &noop());
@@ -1082,12 +1083,14 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn sh(dir: &Path, cmd: &str) {
         let ok = std::process::Command::new("sh").args(["-c", cmd]).current_dir(dir).status().unwrap().success();
         assert!(ok, "{cmd}");
     }
 
     /// Llama a `poll` hasta que `done` se cumple (o pasan 20 s) y devuelve los eventos.
+    #[cfg(unix)]
     fn pump(t: &mut Tasks, done: impl Fn(&Tasks) -> bool) -> Vec<TaskEvent> {
         let (mut events, deadline) = (vec![], Instant::now() + Duration::from_secs(20));
         while !done(t) && Instant::now() < deadline {
@@ -1100,6 +1103,7 @@ mod tests {
 
     /// Lo que hace la interfaz, sin ella: crear con el formulario, comprobar, ver el diff, fusionar y archivar sobre un
     /// repo de prueba en `/tmp/claude-1000/tareas-prueba`, con la base de datos de verdad.
+    #[cfg(unix)]
     #[test]
     fn crear_comprobar_diff_fusionar_y_archivar_con_tasks() {
         const COMMIT: &str = "git -c user.name=p -c user.email=p@p -c core.hooksPath=/dev/null commit -qam";
@@ -1165,6 +1169,7 @@ mod tests {
     }
 
     /// Un nombre de rama que ya existe: `git worktree add` falla, la tarea no se guarda y el formulario enseña la salida.
+    #[cfg(unix)]
     #[test]
     fn crear_con_una_rama_que_ya_existe_no_deja_tarea() {
         const COMMIT: &str = "git -c user.name=p -c user.email=p@p -c core.hooksPath=/dev/null commit -qm";
@@ -1186,6 +1191,7 @@ mod tests {
 
     /// La tarjeta (con una confirmación de «Archivar» con problemas y con la salida de una orden) y el formulario se
     /// pintan en las cuatro skins y enseñan las órdenes exactas.
+    #[cfg(unix)]
     #[test]
     fn tarjeta_y_formulario_en_las_cuatro_skins() {
         let theme = crate::config::Theme::default();
@@ -1233,6 +1239,7 @@ mod tests {
 
     /// Tres tareas de un proyecto con `max_compilando = 2`: dos comprueban y la tercera espera en la cola; al acabar
     /// una, arranca la tercera.
+    #[cfg(unix)]
     #[test]
     fn como_mucho_max_compilando_a_la_vez() {
         let dir = PathBuf::from(format!("/tmp/claude-1000/tareas-prueba/cola-{}", std::process::id()));

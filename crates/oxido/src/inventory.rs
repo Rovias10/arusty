@@ -168,7 +168,7 @@ fn memory_file(kind: Kind, path: &Path, name: &str) -> Option<Item> {
     let dir = path.parent().unwrap_or(Path::new("/"));
     for import in text.lines().filter_map(|l| l.trim().strip_prefix('@')).filter(|l| !l.is_empty() && !l.contains(' ')) {
         let p = match import.strip_prefix("~/") {
-            Some(rest) => PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(rest),
+            Some(rest) => PathBuf::from(std::env::home_dir().map(std::path::PathBuf::into_os_string).unwrap_or_default()).join(rest),
             None => dir.join(import),
         };
         bytes += std::fs::metadata(&p).map_or(0, |m| m.len() as usize);
@@ -322,7 +322,7 @@ mod tests {
         assert!(proj.too_long, "más de 200 líneas");
         assert_eq!(proj.tokens, Some(estimate(15 + 1500 + 64)), "suma el @import");
         assert_eq!(find(Kind::User, "~/.claude/CLAUDE.md").tokens, Some(100));
-        assert_eq!(find(Kind::Sub, "otra/CLAUDE.md").tokens, Some(1));
+        assert_eq!(find(Kind::Sub, &format!("otra{}CLAUDE.md", std::path::MAIN_SEPARATOR)).tokens, Some(1));
         let skill = find(Kind::Skill, "jev");
         assert_eq!(skill.tokens, Some(estimate("\nname: jev\ndescription: juicios".len())), "solo el frontmatter");
         let ms = |t: &str| chrono::DateTime::parse_from_rfc3339(t).unwrap().timestamp_millis();

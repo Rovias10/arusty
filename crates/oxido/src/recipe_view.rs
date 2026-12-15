@@ -591,7 +591,7 @@ fn stem(path: &Path) -> String {
 
 /// El bucle del hilo: cada `CHECK_EVERY` mira la fecha del `.md` y, si cambió, lo relee y lo parte en pasos.
 fn run(path: &Path, shared: &Mutex<Shared>, stop: &AtomicBool, wake: impl Fn()) {
-    let home = std::env::var_os("HOME").map_or_else(|| PathBuf::from("/"), PathBuf::from);
+    let home = std::env::home_dir().map(std::path::PathBuf::into_os_string).map_or_else(|| PathBuf::from("/"), PathBuf::from);
     let mut modified: Option<SystemTime> = None;
     let mut first = true;
     while !stop.load(Ordering::Relaxed) {
@@ -644,6 +644,7 @@ mod tests {
         pane
     }
 
+    #[cfg(unix)]
     fn salida(pane: &RecipePane, i: usize) -> Option<(String, Option<i32>)> {
         let s = pane.shared();
         let key = steps(s.recipe.as_ref().unwrap()).nth(i)?.code.clone();
@@ -651,6 +652,7 @@ mod tests {
         Some((st.out.clone(), st.code))
     }
 
+    #[cfg(unix)]
     fn acaba(pane: &mut RecipePane, i: usize) {
         espera(|| {
             pane.poll();
@@ -658,6 +660,7 @@ mod tests {
         });
     }
 
+    #[cfg(unix)]
     #[test]
     fn los_valores_quedan_fijos_hasta_empezar_de_nuevo() {
         let mut pane = panel("fijos", RECETA);
@@ -675,6 +678,7 @@ mod tests {
         assert_eq!(salida(&pane, 1).unwrap().0, "dos azul");
     }
 
+    #[cfg(unix)]
     #[test]
     fn la_confirmacion_ejecuta_lo_que_enseno() {
         let mut pane = panel("confirma", RECETA);
@@ -698,6 +702,7 @@ mod tests {
         assert!(!pane.escape(), "sin nada en marcha");
     }
 
+    #[cfg(unix)]
     #[test]
     fn un_paso_a_la_vez_entre_paneles() {
         let texto = "```sh\nsleep 30\n```\n";
@@ -751,6 +756,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    #[cfg(unix)]
     fn textos(shape: &egui::Shape, out: &mut String) {
         match shape {
             egui::Shape::Text(t) => {
@@ -762,6 +768,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn pinta_en_las_cuatro_skins() {
         // La receta de ejemplo corre en `/tmp/claude-1000`, que en una máquina limpia (el CI) no existe.
