@@ -61,11 +61,10 @@ pub fn load(path: &Path) -> Loaded {
 /// Crea el fichero con el ejemplo si no existe, con permisos 0600. Hace E/S.
 pub fn create(path: &Path) -> std::io::Result<()> {
     use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path) {
+    match crate::plataforma::private(std::fs::OpenOptions::new().write(true).create_new(true)).open(path) {
         Ok(mut f) => f.write_all(EXAMPLE.as_bytes()),
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
         Err(e) => Err(e),

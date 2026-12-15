@@ -43,14 +43,13 @@ pub fn db_path() -> Option<PathBuf> {
 
 /// Abre el índice y lo crea si hace falta. Con otra `VERSION`, lo vacía.
 pub fn open(path: &Path) -> rusqlite::Result<Connection> {
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
     // El índice lleva el texto de las conversaciones (puede haber secretos pegados): solo lo lee el usuario. SQLite
     // crea `-wal` y `-shm` con los permisos de la base de datos.
-    let _ = std::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(path);
-    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    let _ = crate::plataforma::private(std::fs::OpenOptions::new().create(true).append(true)).open(path);
+    let _ = crate::plataforma::make_private(path);
     let conn = Connection::open(path)?;
     conn.pragma_update(None, "journal_mode", "WAL")?;
     let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;

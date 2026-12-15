@@ -232,11 +232,10 @@ pub fn store_event(dir: &Path, e: &HookEvent) -> io::Result<()> {
 
 /// Crea `dir` (0700) y escribe `name` dentro con 0600: primero un fichero temporal y luego `rename`.
 fn write_atomic(dir: &Path, name: &str, data: &[u8]) -> io::Result<PathBuf> {
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+    crate::plataforma::private_dir(std::fs::DirBuilder::new().recursive(true)).create(dir)?;
     let tmp = dir.join(format!(".{name}.{}", std::process::id()));
     let _ = std::fs::remove_file(&tmp);
-    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+    let mut f = crate::plataforma::private(std::fs::OpenOptions::new().write(true).create_new(true)).open(&tmp)?;
     f.write_all(data)?;
     drop(f);
     let dest = dir.join(name);

@@ -18,10 +18,8 @@ use alacritty_terminal::term::Term;
 use alacritty_terminal::term::cell::Cell;
 use alacritty_terminal::tty::{self, ChildEvent, EventedPty, EventedReadWrite};
 use polling::{Event, PollMode, Poller};
-use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, Read};
-use std::os::unix::ffi::OsStringExt;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -117,7 +115,7 @@ pub fn parse_osc7(uri: &[u8], host: &str) -> Option<PathBuf> {
         return None;
     }
     let out = percent_decode(path);
-    (!out.contains(&0)).then(|| PathBuf::from(OsString::from_vec(out)))
+    (!out.contains(&0)).then(|| PathBuf::from(crate::plataforma::os_string_from_bytes(out)))
 }
 
 fn hostname() -> &'static str {
@@ -579,7 +577,11 @@ mod tests {
         assert_eq!(parse_osc7(b"kitty-shell-cwd://x/tmp", "x"), None);
         assert_eq!(parse_osc7(b"file:///a%00b", "x"), None, "byte nulo");
         assert_eq!(parse_osc7(b"file:///100%", "x"), Some(PathBuf::from("/100%")), "un % suelto se queda");
-        assert_eq!(parse_osc7(b"file:///%FF", "x").map(|p| p.into_os_string().into_vec()), Some(b"/\xff".to_vec()));
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            assert_eq!(parse_osc7(b"file:///%FF", "x").map(|p| p.into_os_string().into_vec()), Some(b"/\xff".to_vec()));
+        }
     }
 
     #[test]

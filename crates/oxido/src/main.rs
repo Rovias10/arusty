@@ -2,6 +2,7 @@ mod agent_map;
 mod acp;
 mod accounts;
 mod activate;
+mod plataforma;
 mod actions;
 mod agents;
 mod app;

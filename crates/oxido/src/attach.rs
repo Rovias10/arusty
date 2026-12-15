@@ -73,8 +73,7 @@ pub fn pasted_paths(text: &str) -> Vec<PathBuf> {
     for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
         let path = match line.strip_prefix("file://") {
             Some(uri) => {
-                use std::os::unix::ffi::OsStringExt;
-                PathBuf::from(std::ffi::OsString::from_vec(percent_decode(uri)))
+PathBuf::from(crate::plataforma::os_string_from_bytes(percent_decode(uri)))
             }
             None if line.starts_with('/') => PathBuf::from(line),
             None => return vec![],

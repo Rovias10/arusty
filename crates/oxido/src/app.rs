@@ -3627,8 +3627,7 @@ impl App {
         let path = self.db.with_file_name("login.log");
         std::thread::spawn(move || {
             use std::io::Write;
-            use std::os::unix::fs::OpenOptionsExt;
-            let written = std::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(&path).and_then(|mut f| f.write_all(line.as_bytes()));
+            let written = crate::plataforma::private(std::fs::OpenOptions::new().create(true).append(true)).open(&path).and_then(|mut f| f.write_all(line.as_bytes()));
             if let Err(err) = written {
                 eprintln!("aviso: no se pudo apuntar el /login en {}: {err}", path.display());
             }
@@ -5099,8 +5098,7 @@ impl App {
         let path = self.db.with_file_name("ctl.log");
         std::thread::spawn(move || {
             use std::io::Write;
-            use std::os::unix::fs::OpenOptionsExt;
-            let written = std::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(&path).and_then(|mut f| f.write_all(line.as_bytes()));
+            let written = crate::plataforma::private(std::fs::OpenOptions::new().create(true).append(true)).open(&path).and_then(|mut f| f.write_all(line.as_bytes()));
             if let Err(err) = written {
                 eprintln!("aviso: no se pudo apuntar en {}: {err}", path.display());
             }

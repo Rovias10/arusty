@@ -331,13 +331,12 @@ pub fn log_path(recipe: &Path) -> PathBuf {
 /// Añade `entry` al registro `log` con permisos 0600 (carpeta 0700). Lo llama un hilo, nunca la interfaz.
 pub fn append_log(log: &Path, entry: &str) -> std::io::Result<()> {
     use std::io::Write;
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
     if let Some(parent) = log.parent() {
-        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(parent)?;
+        crate::plataforma::private_dir(std::fs::DirBuilder::new().recursive(true)).create(parent)?;
     }
-    let mut f = std::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(log)?;
+    let mut f = crate::plataforma::private(std::fs::OpenOptions::new().create(true).append(true)).open(log)?;
     // Un registro creado antes con otros permisos también queda en 0600.
-    f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    crate::plataforma::make_private(log)?;
     f.write_all(entry.as_bytes())
 }
 
