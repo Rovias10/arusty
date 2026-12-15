@@ -226,10 +226,13 @@ mod tests {
 
     #[test]
     fn cwd_que_ya_no_existe() {
-        let p = SavedPane { cwd: "/tmp/no-existe-oxido/a/b".into(), ..pane(1, None) };
+        // `temp_dir` y no `/tmp`: en Windows `/tmp` no existe (en wine sí, porque `/` es la raíz de Linux).
+        let tmp = std::env::temp_dir();
+        let gone = tmp.join("no-existe-oxido").join("a").join("b");
+        let p = SavedPane { cwd: gone.clone(), ..pane(1, None) };
         let (cwd, notice) = pane_cwd(&p);
-        assert_eq!(cwd, std::path::PathBuf::from("/tmp"));
-        assert!(notice.unwrap().contains("/tmp/no-existe-oxido/a/b"));
+        assert_eq!(cwd, tmp);
+        assert!(notice.unwrap().contains(&gone.display().to_string()));
     }
 
     #[test]
