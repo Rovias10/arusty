@@ -51,3 +51,60 @@ pub fn find_program(name: &str) -> Option<std::path::PathBuf> {
 pub fn default_shell() -> String {
     std::env::var("SHELL").unwrap_or_else(|_| "fish".into())
 }
+
+/// Padre de `pid` (`/proc/<pid>/stat`), o `None` si ya no existe.
+pub fn parent(pid: u32) -> Option<u32> {
+    parent_in(pid, Path::new("/proc"))
+}
+
+/// Línea de órdenes de `pid`, un argumento por elemento (`/proc/<pid>/cmdline`); vacía si ya no existe.
+pub fn command_line(pid: u32) -> Vec<String> {
+    command_line_in(pid, Path::new("/proc"))
+}
+
+/// Nombre corto de `pid` (`/proc/<pid>/comm`, como mucho 15 caracteres).
+pub fn process_name(pid: u32) -> Option<String> {
+    process_name_in(pid, Path::new("/proc"))
+}
+
+/// `pid` existe (también si es un zombi que nadie ha esperado).
+pub fn alive(pid: u32) -> bool {
+    Path::new(&format!("/proc/{pid}")).exists()
+}
+
+/// El nombre del proceso va entre paréntesis y puede tener espacios, así que se lee lo que hay después del último `)`.
+fn parent_in(pid: u32, proc_root: &Path) -> Option<u32> {
+    let stat = std::fs::read_to_string(proc_root.join(pid.to_string()).join("stat")).ok()?;
+    stat.rsplit_once(')')?.1.split_whitespace().nth(1)?.parse().ok()
+}
+
+fn command_line_in(pid: u32, proc_root: &Path) -> Vec<String> {
+    let Ok(raw) = std::fs::read(proc_root.join(pid.to_string()).join("cmdline")) else { return vec![] };
+    raw.strip_suffix(b"\0").unwrap_or(&raw).split(|b| *b == 0).map(|a| String::from_utf8_lossy(a).into_owned()).collect()
+}
+
+fn process_name_in(pid: u32, proc_root: &Path) -> Option<String> {
+    Some(std::fs::read_to_string(proc_root.join(pid.to_string()).join("comm")).ok()?.trim().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lee_un_proc_falso() {
+        let root = std::env::temp_dir().join(format!("oxido-proc-falso-{}", std::process::id()));
+        let d = root.join("20");
+        std::fs::create_dir_all(&d).unwrap();
+        // El nombre va entre paréntesis y puede llevar espacios y `)`.
+        std::fs::write(d.join("stat"), "20 (x) y) S 10 1 1 0").unwrap();
+        std::fs::write(d.join("cmdline"), "/bin/claude\0--resume\0x\0").unwrap();
+        std::fs::write(d.join("comm"), "claude\n").unwrap();
+        assert_eq!(parent_in(20, &root), Some(10));
+        assert_eq!(parent_in(21, &root), None);
+        assert_eq!(command_line_in(20, &root), ["/bin/claude", "--resume", "x"]);
+        assert!(command_line_in(21, &root).is_empty());
+        assert_eq!(process_name_in(20, &root).as_deref(), Some("claude"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}

@@ -435,7 +435,7 @@ pub fn run() -> ! {
                 kind: crate::live::Kind::Guard,
                 detail: Some(reason),
                 cwd: v["cwd"].as_str().unwrap_or_default().to_string(),
-                pid: crate::live::agent_pid(std::process::id(), Path::new("/proc")),
+                pid: crate::live::agent_pid(std::process::id()),
                 at: crate::live::now_ms(),
                 transcript: None,
                 agent_id: v["agent_id"].as_str().filter(|id| !id.is_empty()).map(String::from),

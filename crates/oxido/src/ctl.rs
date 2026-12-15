@@ -284,7 +284,7 @@ pub fn answer_read(op: &Op, s: &Snapshot) -> Reply {
 }
 
 /// Quien conecta: su PID, la cadena de antepasados (él primero), el agente del que desciende y el `comm` del
-/// proceso que se enseña como origen (el agente o, sin él, el padre del que conecta). Lo lee el hilo de la conexión (E/S en `/proc`).
+/// proceso que se enseña como origen (el agente o, sin él, el padre del que conecta). Lo lee el hilo de la conexión (E/S en `/proc` o Toolhelp32).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Peer {
     pub pid: u32,
@@ -294,12 +294,12 @@ pub struct Peer {
 }
 
 impl Peer {
-    pub fn read(pid: u32, proc_root: &Path) -> Peer {
-        let chain = crate::live::ancestors(pid, proc_root);
-        let agent = crate::live::agent_pid(pid, proc_root);
+    pub fn read(pid: u32) -> Peer {
+        let chain = crate::live::ancestors(pid);
+        let agent = crate::live::agent_pid(pid);
         // `oxido ctl` lo lanza un script: sin agente, el origen que se enseña es ese script, el padre del que conecta.
         let shown = agent.or(chain.get(1).copied()).unwrap_or(pid);
-        let comm = std::fs::read_to_string(proc_root.join(shown.to_string()).join("comm")).unwrap_or_default().trim().to_string();
+        let comm = crate::plataforma::process_name(shown).unwrap_or_default();
         Peer { pid, agent, chain, comm }
     }
 }
@@ -465,7 +465,7 @@ fn dispatch(req: Request, pid: u32, send: &dyn Fn(CtlCall), reads: &Throttle) ->
     if op.is_read() {
         reads.wait();
     }
-    let peer = Peer::read(pid, Path::new("/proc"));
+    let peer = Peer::read(pid);
     let (tx, rx) = mpsc::channel();
     send(CtlCall { op, peer, reply: tx });
     let write = timeout_for(&req.op) == CONFIRM_TIMEOUT;
