@@ -388,6 +388,9 @@ fn configured_effort() -> String {
     serde_json::from_str::<serde_json::Value>(&json).ok().and_then(|v| v["effortLevel"].as_str().map(String::from)).unwrap_or_default()
 }
 
+/// Lo que dice el chat en Windows a un `!comando`: `bang::spawn` usa fish o `sh`, y faltan los de PowerShell.
+const BANG_NOT_ON_WINDOWS: &str = "en Windows los comandos con «!» aún no están";
+
 /// Atajos del chat, para la ventana «?».
 const CHAT_KEYS: &[(&str, &str)] = &[
     ("Enter", "enviar"),
@@ -398,8 +401,8 @@ const CHAT_KEYS: &[(&str, &str)] = &[
     ("Alt+↑ / Alt+↓", "saltar entre tus mensajes"),
     ("@", "adjuntar un fichero del proyecto"),
     ("/", "órdenes"),
-    ("!orden", "comando de fish (Claude no lo ve)"),
-    ("!-orden", "comando; al acabar, Claude recibe su salida"),
+    ("!orden", if cfg!(windows) { BANG_NOT_ON_WINDOWS } else { "comando de fish (Claude no lo ve)" }),
+    ("!-orden", if cfg!(windows) { BANG_NOT_ON_WINDOWS } else { "comando; al acabar, Claude recibe su salida" }),
     ("Ctrl+V", "pegar una imagen o ficheros copiados"),
     ("1 / 2 / 3", "contestar un permiso"),
     ("Ctrl+Shift+J", "pasar a la consola"),
@@ -1338,14 +1341,19 @@ impl ChatPane {
             bang::Bang::Shared(c) => (c, true),
         };
         let wake = self.wake.clone();
-        match bang::spawn(&cmd, shared, &self.launch.cwd, &self.launch.env, move || wake()) {
+        let started = if cfg!(windows) {
+            Err(BANG_NOT_ON_WINDOWS.to_string())
+        } else {
+            bang::spawn(&cmd, shared, &self.launch.cwd, &self.launch.env, move || wake()).map_err(|e| format!("No se pudo lanzar fish: {e}"))
+        };
+        match started {
             Ok(run) => {
                 let before = self.view.item_count();
                 self.view.runs.push(RunRow { before, cmd: run.cmd.clone(), shared, state: run.state.clone(), open: true });
                 self.runs.push((run, false));
             }
-            Err(e) => {
-                let state = std::sync::Arc::new(std::sync::Mutex::new(bang::RunState { err: format!("No se pudo lanzar fish: {e}"), code: Some(-1), ..Default::default() }));
+            Err(err) => {
+                let state = std::sync::Arc::new(std::sync::Mutex::new(bang::RunState { err, code: Some(-1), ..Default::default() }));
                 self.view.runs.push(RunRow { before: self.view.item_count(), cmd, shared: false, state, open: true });
             }
         }
@@ -3108,6 +3116,18 @@ mod tests {
                 assert!(text.contains(want), "{skin:?}: falta «{want}» en:\n{text}");
             }
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn en_windows_un_bang_dice_que_aun_no_esta() {
+        let (mut pane, _tx) = pane_with_history(vec![]);
+        pane.send_text("!ls");
+        assert!(pane.runs.is_empty(), "no lanza nada");
+        let row = pane.view.runs.last().expect("fila con el aviso");
+        assert_eq!(row.cmd, "ls");
+        assert_eq!(row.state.lock().unwrap().err, BANG_NOT_ON_WINDOWS);
+        assert!(CHAT_KEYS.iter().any(|(k, d)| *k == "!orden" && *d == BANG_NOT_ON_WINDOWS));
     }
 
     #[test]
