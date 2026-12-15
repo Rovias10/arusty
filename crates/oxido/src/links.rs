@@ -152,17 +152,17 @@ pub fn allowed_url(uri: &str) -> bool {
 }
 
 /// Orden que abre `target`. Vacía si es una URL no permitida (ver `allowed_url`). `editor` es la plantilla de `config.toml` con `{path}`, `{line}` y `{col}`.
-/// Sin plantilla se usa `code -g` si `code` está en el PATH, y si no `xdg-open`.
+/// Sin plantilla se usa `code -g` si `code` está en el PATH, y si no `plataforma::OPENER`.
 pub fn command(target: &Target, editor: Option<&str>, code_available: bool) -> Vec<String> {
     let (path, line, col) = match target {
-        Target::Url(url) if allowed_url(url) => return vec!["xdg-open".into(), url.clone()],
+        Target::Url(url) if allowed_url(url) => return vec![crate::plataforma::OPENER.into(), url.clone()],
         Target::Url(_) => return vec![],
         Target::File { path, line, col } => (path.to_string_lossy(), line.unwrap_or(1), col.unwrap_or(1)),
     };
     let template = match editor {
         Some(t) => t,
         None if code_available => "code -g {path}:{line}:{col}",
-        None => "xdg-open {path}",
+        None => OPEN_FOLDER,
     };
     // Se parte antes de sustituir: una ruta con espacios sigue siendo un solo argumento.
     template
@@ -173,6 +173,7 @@ pub fn command(target: &Target, editor: Option<&str>, code_available: bool) -> V
 
 /// Órdenes que enseñan `path` en el gestor de ficheros: primero `ShowItems` de FileManager1 por D-Bus,
 /// que lo deja seleccionado; si esa falla, `xdg-open` sobre su carpeta.
+#[cfg(unix)]
 pub fn folder_command(path: &Path) -> [Vec<String>; 2] {
     // `ShowItems` espera URIs: todo byte fuera de los no reservados va con `%`. La coma también,
     // porque `dbus-send` separa con ella los elementos de `array:string:`.
@@ -192,6 +193,13 @@ pub fn folder_command(path: &Path) -> [Vec<String>; 2] {
     [first, vec!["xdg-open".into(), folder.to_string_lossy().into_owned()]]
 }
 
+/// En Windows, `explorer /select,` deja el fichero seleccionado. `explorer` sale con código 1 aunque funcione: el
+/// segundo `argv`, vacío, hace que `show_in_folder` no abra nada más.
+#[cfg(windows)]
+pub fn folder_command(path: &Path) -> [Vec<String>; 2] {
+    [vec!["explorer".into(), "/select,".into(), path.to_string_lossy().into_owned()], vec![]]
+}
+
 /// Enseña `path` en el gestor de ficheros (ver `folder_command`), en un hilo aparte.
 /// `path` llega ya resuelto: `find` une las rutas relativas al `cwd` del panel.
 pub fn show_in_folder(path: PathBuf) {
@@ -204,8 +212,8 @@ pub fn show_in_folder(path: PathBuf) {
 }
 
 /// Plantilla que abre una carpeta en el gestor de ficheros. Va fija: ni el `editor` de `config.toml`
-/// ni `code -g` deben recibir una carpeta.
-const OPEN_FOLDER: &str = "xdg-open {path}";
+/// ni `code -g` deben recibir una carpeta. También es la orden de `command` sin plantilla ni `code`.
+const OPEN_FOLDER: &str = if cfg!(windows) { "explorer {path}" } else { "xdg-open {path}" };
 
 /// Abre la carpeta `path` en el gestor de ficheros, en un hilo aparte.
 pub fn open_folder(path: PathBuf) {
@@ -216,14 +224,12 @@ pub fn open_folder(path: PathBuf) {
 /// no dejar zombis. Devuelve `true` si salió con 0.
 fn run(argv: &[String]) -> bool {
     let Some((prog, args)) = argv.split_first() else { return false };
-    use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
-    let child = Command::new(prog)
+    let child = crate::plataforma::new_group(&mut Command::new(prog))
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .process_group(0)
         .spawn();
     match child {
         Ok(mut c) => c.wait().is_ok_and(|s| s.success()),
@@ -237,15 +243,27 @@ fn run(argv: &[String]) -> bool {
 /// Lanza la orden que abre `target` en un hilo aparte.
 pub fn open(target: Target, editor: Option<String>) {
     std::thread::spawn(move || {
-        let code = std::env::var_os("PATH")
-            .is_some_and(|p| std::env::split_paths(&p).any(|d| d.join("code").is_file()));
-        run(&command(&target, editor.as_deref(), code));
+        // Con la ruta completa: en Windows `code` es `code.cmd`, que `Command` no encuentra por su nombre.
+        let code = crate::plataforma::find_program("code");
+        let mut argv = command(&target, editor.as_deref(), code.is_some());
+        if let (Some(first), Some(code)) = (argv.first_mut(), code)
+            && first == "code"
+        {
+            *first = code.to_string_lossy().into_owned();
+        }
+        run(&argv);
     });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn la_url_va_al_abridor_sin_shell() {
+        let url = "https://x.dev/a?a=1&b=2".to_string();
+        assert_eq!(command(&Target::Url(url.clone()), None, false), vec![crate::plataforma::OPENER.to_string(), url]);
+    }
 
     #[test]
     fn uri_file_dentro_de_un_texto() {

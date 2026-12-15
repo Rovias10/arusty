@@ -70,18 +70,16 @@ pub fn spawn_argv(argv: &[String], cwd: &Path, wake: impl Fn() + Send + Sync + C
 /// `spawn_argv` con las variables `vars` (el entorno del panel).
 pub fn spawn_argv_env(argv: &[String], cwd: &Path, vars: &[(String, String)], wake: impl Fn() + Send + Sync + Clone + 'static) -> std::io::Result<Run> {
     use std::io::Read;
-    use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
     let (program, args) = argv.split_first().ok_or_else(|| std::io::Error::other("orden vacía"))?;
-    let mut child = Command::new(program)
+    // Su propio grupo: `kill` corta también lo que lance el comando.
+    let mut child = crate::plataforma::new_group(&mut Command::new(program))
         .args(args)
         .current_dir(cwd)
         .envs(vars.iter().cloned())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        // Su propio grupo: `kill` corta también lo que lance el comando.
-        .process_group(0)
         .spawn()?;
     let state = Arc::new(Mutex::new(RunState::default()));
     let reader = |mut pipe: Box<dyn Read + Send>, err: bool| {
@@ -156,7 +154,7 @@ impl Run {
     pub fn kill(&self) {
         if !self.done() {
             let first = !self.term_sent.swap(true, std::sync::atomic::Ordering::Relaxed);
-            signal(self.pid, if first { "-TERM" } else { "-KILL" });
+            crate::plataforma::kill_group(self.pid, !first);
         }
     }
 
@@ -172,20 +170,15 @@ impl Drop for Run {
         if self.done() {
             return;
         }
-        signal(self.pid, "-TERM");
+        crate::plataforma::kill_group(self.pid, false);
         let (pid, state) = (self.pid, self.state.clone());
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_secs(2));
             if state.lock().is_ok_and(|s| s.code.is_none()) {
-                signal(pid, "-KILL");
+                crate::plataforma::kill_group(pid, true);
             }
         });
     }
-}
-
-/// Señal al grupo de procesos `pgid` con el programa `kill`: sin dependencia nueva para un caso raro.
-fn signal(pgid: u32, sig: &str) {
-    let _ = std::process::Command::new("kill").args([sig, "--", &format!("-{pgid}")]).status();
 }
 
 /// Lo que recibe Claude de un `!-comando`: los dos bloques que envía la consola con su `!`.

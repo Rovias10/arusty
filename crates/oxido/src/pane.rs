@@ -164,9 +164,11 @@ fn window_size(cols: u16, rows: u16, cell_px: (f32, f32)) -> WindowSize {
 fn command(argv: &[String], scope: bool) -> (String, String, Vec<String>) {
     let (mut program, mut args) = match argv.split_first() {
         Some((program, args)) => (program.clone(), args.to_vec()),
-        None => (std::env::var("SHELL").unwrap_or_else(|_| "fish".into()), vec![]),
+        None => (crate::plataforma::default_shell(), vec![]),
     };
-    let label = program.rsplit('/').next().unwrap_or("").to_string();
+    // `file_name` entiende `\` en Windows; sin `.exe` para que la pestaña diga `pwsh`.
+    let name = std::path::Path::new(&program).file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let label = name.strip_suffix(".exe").unwrap_or(&name).to_string();
     if scope {
         (program, args) = crate::resources::scoped(&program, &args);
     }
