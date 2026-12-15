@@ -4898,8 +4898,13 @@ impl App {
         let reply = match call.op {
             Op::Sessions { .. } | Op::Status { .. } | Op::Modules { .. } => crate::ctl::answer_read(&call.op, &self.ctl_snapshot()),
             Op::Notify { text, session } => self.ctl_notify(&call.peer, &text, session.as_deref()),
-            // Escrituras: una tarjeta que espera el clic. La respuesta sale de `answer_proposal`.
-            Op::Send { session, text } => match self.ctl_send(&call.peer, &session, &text, call.reply.clone()) {
+            Op::Conversation { session, from } => match self.ctl_conversation(&session, from, call.reply.clone()) {
+                Ok(()) => return,
+                Err(r) => r,
+            },
+            // Escrituras: una tarjeta que espera el clic (salvo con el token del móvil). La respuesta sale de
+            // `answer_proposal`.
+            Op::Send { session, text, phone } => match self.ctl_send(&call.peer, &session, &text, phone, call.reply.clone()) {
                 Ok(()) => return,
                 Err(r) => r,
             },
@@ -4926,17 +4931,35 @@ impl App {
         Ok(())
     }
 
+    /// `conversacion`: resuelve la sesión entre las de la barra lateral y lee su transcript en un hilo, que contesta.
+    fn ctl_conversation(&self, prefix: &str, from: usize, reply: std::sync::mpsc::Sender<crate::ctl::Reply>) -> Result<(), crate::ctl::Reply> {
+        use crate::live::{Status, WaitReason};
+        let ids: Vec<&str> = self.sidebar.as_ref().map(|sb| sb.sessions().iter().map(|s| s.id.as_str()).collect()).unwrap_or_default();
+        let id = crate::ctl::resolve_session(prefix, &ids).map_err(crate::ctl::Reply::bad)?;
+        // Como la vista «Conversación»: el turno se cierra cuando la sesión deja de correr.
+        let now = SystemTime::now();
+        let closed = !matches!(self.live.status(&id, now, now), Status::Running { .. } | Status::Waiting(WaitReason::Permission(_)));
+        std::thread::spawn(move || {
+            let _ = reply.send(crate::ctl::read_conversation(&sessions::Roots::default_for_home(), &id, from, closed));
+        });
+        Ok(())
+    }
+
     /// `enviar`: tarjeta de propuesta en el panel de la sesión, con «Mensaje de <origen>, vía Óxido:» delante. Solo
-    /// llega a sesiones con panel en Óxido.
-    fn ctl_send(&mut self, peer: &crate::ctl::Peer, prefix: &str, text: &str, reply: std::sync::mpsc::Sender<crate::ctl::Reply>) -> Result<(), crate::ctl::Reply> {
+    /// llega a sesiones con panel en Óxido. Con el token del móvil (`phone`), se envía ya (`ctl_phone_send`).
+    fn ctl_send(&mut self, peer: &crate::ctl::Peer, prefix: &str, text: &str, phone: bool, reply: std::sync::mpsc::Sender<crate::ctl::Reply>) -> Result<(), crate::ctl::Reply> {
         use crate::ctl::Reply;
-        let (origin, _) = self.ctl_origin(peer);
         // Sin repetidos: una sesión en dos paneles haría ambiguo su prefijo.
         let open: Vec<&str> = self.panes.values().filter_map(|p| p.session_id.as_deref()).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
         let session = crate::ctl::resolve_session(prefix, &open).map_err(|e| Reply::bad(format!("{e} (enviar solo llega a sesiones abiertas en Óxido)")))?;
-        self.ctl_room(&origin)?;
         let id = layout::pane_order(&self.tabs, self.active).into_iter().find(|id| self.panes.get(id).and_then(|p| p.session_id.as_deref()) == Some(session.as_str()));
         let Some(id) = id else { return Err(Reply::bad("la sesión no tiene panel en Óxido")) };
+        if phone {
+            let _ = reply.send(self.ctl_phone_send(id, &session, text));
+            return Ok(());
+        }
+        let (origin, _) = self.ctl_origin(peer);
+        self.ctl_room(&origin)?;
         let p = crate::proposal::Proposal { reply: Some((reply, Instant::now())), ..crate::proposal::Proposal::new(origin.clone(), Some(id), format!("Mensaje de {origin}, vía Óxido:\n{text}")) };
         self.proposals.push(p);
         if !self.in_view(&session) {
@@ -4946,6 +4969,33 @@ impl App {
         }
         self.redraw();
         Ok(())
+    }
+
+    /// `enviar` con el token del móvil: sin tarjeta, tal cual lo escribió el usuario. En un chat de Claude pone antes el
+    /// modo `auto` (`ChatPane::ensure_auto`); en una consola escribe el texto y Enter sin tocar el modo. Lo apunta en
+    /// `ctl.log` con origen «móvil» y lo avisa con una notificación.
+    fn ctl_phone_send(&mut self, id: PaneId, session: &str, text: &str) -> crate::ctl::Reply {
+        use crate::ctl::Reply;
+        let Some(pane) = self.panes.get_mut(&id) else { return Reply::bad("la sesión no tiene panel en Óxido") };
+        let mode = if let Some(chat) = pane.chat_mut() {
+            let mode = if chat.ensure_auto() { "auto" } else { "sin cambiar (codex)" };
+            let actions = chat.send_external(text);
+            self.chat_actions(id, actions);
+            mode
+        } else if let Some(t) = pane.term() {
+            t.term.lock().scroll_display(Scroll::Bottom);
+            let mut bytes = crate::review::pty_bytes(text, t.mode().contains(TermMode::BRACKETED_PASTE));
+            bytes.push(b'\r');
+            t.write(bytes);
+            "sin cambiar (consola)"
+        } else {
+            return Reply::bad("el panel de la sesión no es un chat ni una consola");
+        };
+        self.ctl_log(crate::ctl::PHONE, "enviar", session, text, "enviado");
+        let to = self.sidebar.as_ref().and_then(|sb| sb.title_of(session)).unwrap_or(session).to_string();
+        self.notify_titled("Óxido · móvil".into(), format!("Desde el móvil: «{to}»"), Some(session));
+        self.redraw();
+        Reply::good(serde_json::json!({ "resultado": "enviado", "modo": mode }))
     }
 
     /// `abrir_chat`: tarjeta sin panel en lo alto de la zona de paneles (`proposal_area`).
