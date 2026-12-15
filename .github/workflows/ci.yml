@@ -41,3 +41,4 @@ jobs:
         with:
           name: captura-windows
           path: ${{ runner.temp }}\oxido.ppm
+          if-no-files-found: error
