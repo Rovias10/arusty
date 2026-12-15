@@ -635,10 +635,22 @@ pub fn run(mut config: Config, first_command: Vec<String>, db: PathBuf) -> Resul
     event_loop.run_app(&mut app).map_err(|e| e.to_string())
 }
 
-/// Shell que imprime `msg` antes de arrancar (`$1` de `sh -c`, nunca dentro del script).
+/// Shell que imprime `msg` antes de arrancar (`$1` de `sh -c`, nunca dentro del script). En Windows, PowerShell con
+/// `msg` como datos (`notice_powershell`).
 fn notice_argv(msg: &str) -> Vec<String> {
-    let script = r#"printf '%s\n\n' "$1"; exec "${SHELL:-fish}""#;
-    ["sh", "-c", script, "Óxido", msg].map(String::from).to_vec()
+    #[cfg(windows)]
+    return notice_powershell(&crate::plataforma::default_shell(), msg);
+    #[cfg(unix)]
+    {
+        let script = r#"printf '%s\n\n' "$1"; exec "${SHELL:-fish}""#;
+        ["sh", "-c", script, "Óxido", msg].map(String::from).to_vec()
+    }
+}
+
+/// `notice_argv` en PowerShell: escribe `msg` y una línea en blanco y se queda en el prompt (`-NoExit`).
+#[cfg(any(windows, test))]
+fn notice_powershell(shell: &str, msg: &str) -> Vec<String> {
+    crate::plataforma::powershell_argv(shell, "Write-Host $argv[0]\nWrite-Host ''", &[msg.to_string()])
 }
 
 /// JSON que guarda el hilo de `saver`: el de `saved` con el directorio actual de cada shell (`/proc/<pid>/cwd`).
@@ -5162,6 +5174,16 @@ fn output_within(mut cmd: std::process::Command, max: Duration) -> std::io::Resu
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn aviso_en_powershell_con_el_texto_como_datos() {
+        let msg = "El directorio ya no existe: C:\\x'; calc";
+        let argv = super::notice_powershell("pwsh", msg);
+        assert_eq!(argv[..4], ["pwsh", "-NoLogo", "-NoExit", "-EncodedCommand"]);
+        let script = crate::plataforma::tests::decode_powershell(&argv[4]);
+        assert!(script.ends_with("\nWrite-Host $argv[0]\nWrite-Host ''") && !script.contains("calc"), "{script}");
+        assert_eq!(crate::plataforma::tests::powershell_args(&script), [msg]);
+    }
+
     #[cfg(unix)]
     #[test]
     fn output_within_mata_lo_que_no_sale() {

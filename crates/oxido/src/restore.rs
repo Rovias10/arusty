@@ -52,15 +52,18 @@ pub fn parse(json: &str) -> Option<Saved> {
 /// Se restaura salvo que lo desactive la configuración, haya `-e` o haya alguna variable `OXIDO_*`
 /// (las de prueba y captura); `OXIDO_DEBUG_LIVE` y `OXIDO_DEBUG_FRAMES` solo registran y no cuentan.
 pub fn enabled(config_restore: bool, first_command: &[String], mut env: impl Iterator<Item = String>) -> bool {
-    // En Windows todavía no: `pane_argv` pregunta con un guion de `sh`.
     config_restore
-        && !cfg!(windows)
         && first_command.is_empty()
         && !env.any(|k| k.starts_with("OXIDO_") && k != "OXIDO_DEBUG_LIVE" && k != "OXIDO_DEBUG_FRAMES")
 }
 
+/// Pregunta antes de reanudar una sesión que puede seguir abierta en otra parte.
+const QUESTION: &str =
+    "Esta sesión tuvo actividad hace menos de 2 minutos y puede seguir abierta en otra parte. Enter: reanudarla · Ctrl+C: abrir una shell";
+
 /// Orden del panel. Sin sesión, vacía (la shell). Con `confirm`, pregunta antes de reanudar: el comando va como
-/// argumentos posicionales de `sh -c` (`"$@"`), nunca dentro del texto del script.
+/// argumentos posicionales de `sh -c` (`"$@"`), nunca dentro del texto del script; en Windows, con PowerShell
+/// (`confirm_powershell`).
 pub fn pane_argv(p: &SavedPane, confirm: bool) -> Vec<String> {
     let Some(id) = &p.session else { return vec![] };
     let argv = match p.agent {
@@ -70,11 +73,22 @@ pub fn pane_argv(p: &SavedPane, confirm: bool) -> Vec<String> {
     if !confirm {
         return argv;
     }
-    const SCRIPT: &str = r#"trap 'exec "${SHELL:-fish}"' INT
-printf '%s\n' 'Esta sesión tuvo actividad hace menos de 2 minutos y puede seguir abierta en otra parte. Enter: reanudarla · Ctrl+C: abrir una shell'
-read -r _
-exec "$@""#;
-    ["sh", "-c", SCRIPT, "oxido"].iter().map(|s| s.to_string()).chain(argv).collect()
+    #[cfg(windows)]
+    return confirm_powershell(&crate::plataforma::default_shell(), argv);
+    #[cfg(unix)]
+    {
+        let script = format!("trap 'exec \"${{SHELL:-fish}}\"' INT\nprintf '%s\\n' '{QUESTION}'\nread -r _\nexec \"$@\"");
+        ["sh", "-c", &script, "oxido"].iter().map(|s| s.to_string()).chain(argv).collect()
+    }
+}
+
+/// La pregunta de `pane_argv` en PowerShell (`shell`). Enter ejecuta `argv` y sale; Ctrl+C corta `Read-Host` y, por
+/// `-NoExit`, deja la shell abierta en su prompt. `argv` va como datos (`plataforma::powershell_argv`). `&` resuelve
+/// `claude` con `PATHEXT`, así que también vale el `claude.cmd` de npm.
+#[cfg(any(windows, test))]
+fn confirm_powershell(shell: &str, argv: Vec<String>) -> Vec<String> {
+    let script = format!("Write-Host '{QUESTION}'\n$null = Read-Host\n$rest = @($argv | Select-Object -Skip 1)\n& $argv[0] @rest\nexit");
+    crate::plataforma::powershell_argv(shell, &script, &argv)
 }
 
 /// El panel guardado vuelve como chat: un chat con sesión o, con Codex, también sin ella (el agente da el id al
@@ -201,7 +215,6 @@ mod tests {
         assert!(parse(r#"{"version":1,"tabs":[],"active":0,"panes":[]}"#).is_none(), "sin pestañas no hay nada que restaurar");
     }
 
-    #[cfg(unix)]
     #[test]
     fn cuando_se_restaura() {
         let env = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>().into_iter();
@@ -220,8 +233,29 @@ mod tests {
         let with_account = SavedPane { account: Some(2), ..pane(1, Some("s1")) };
         assert_eq!(pane_argv(&with_account, false)[..3], ["cswap", "run", "2"]);
         let asked = pane_argv(&pane(1, Some("s1")), true);
-        assert_eq!(&asked[..2], ["sh", "-c"]);
-        assert!(asked.ends_with(&["claude".into(), "--resume".into(), "s1".into()]));
+        if cfg!(windows) {
+            assert_eq!(asked[0], crate::plataforma::default_shell());
+        } else {
+            assert_eq!(&asked[..2], ["sh", "-c"]);
+            let before = r#"trap 'exec "${SHELL:-fish}"' INT
+printf '%s\n' 'Esta sesión tuvo actividad hace menos de 2 minutos y puede seguir abierta en otra parte. Enter: reanudarla · Ctrl+C: abrir una shell'
+read -r _
+exec "$@""#;
+            assert_eq!(asked[2], before, "el guion de Linux no cambia");
+            assert!(asked.ends_with(&["claude".into(), "--resume".into(), "s1".into()]));
+        }
+    }
+
+    #[test]
+    fn pregunta_en_powershell_con_el_comando_como_datos() {
+        assert!(!QUESTION.contains(['\'', '‘', '’']), "va entre comillas simples de sh y de PowerShell");
+        let id = "s1'; calc; '$(calc)";
+        let argv = confirm_powershell("pwsh", accounts::claude_argv(None, &["--resume", id]));
+        assert_eq!(argv[..4], ["pwsh", "-NoLogo", "-NoExit", "-EncodedCommand"]);
+        let script = crate::plataforma::tests::decode_powershell(&argv[4]);
+        assert!(script.contains(QUESTION) && script.contains("Read-Host") && script.contains("exit"), "{script}");
+        assert!(!script.contains("calc") && !script.contains("--resume"), "el comando no va como código: {script}");
+        assert_eq!(crate::plataforma::tests::powershell_args(&script), ["claude", "--resume", id]);
     }
 
     #[test]
