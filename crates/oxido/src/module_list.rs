@@ -122,7 +122,8 @@ fn tilde(path: &Path, home: &Path) -> String {
 
 /// Botón «Módulos» de la cabecera de los modos Fichero, Cambios y Conversación del visor.
 pub fn header_button(ui: &mut egui::Ui) -> bool {
-    ui.button("Módulos").on_hover_text("Módulos y recetas: abrir uno en un panel").clicked()
+    // Escondido en Windows con `Action::Modules`.
+    crate::actions::available(crate::actions::Action::Modules) && ui.button("Módulos").on_hover_text("Módulos y recetas: abrir uno en un panel").clicked()
 }
 
 /// Un grupo de la lista: título, filas, carpeta, comienzo del texto sin filas y lo que pide un clic en una fila.

@@ -973,6 +973,10 @@ impl App {
 
     /// Ejecuta una acción de la tabla `actions::ACTIONS` (atajo o paleta).
     fn run_action(&mut self, a: Action) {
+        // Escondida en este sistema (`actions::available`): ni el atajo ni un botón la lanzan.
+        if !actions::available(a) {
+            return;
+        }
         let area = layout_rect(self.term_area);
         match a {
             Action::NextTab | Action::PrevTab if !self.tabs.is_empty() => {
@@ -2625,15 +2629,17 @@ impl App {
                     }
                 }
                 let r = r.response;
-                // Clic derecho: el entorno de los paneles nuevos de la pestaña (`app_envs.rs`).
-                if r.secondary_clicked() {
-                    self.nudge_envs();
-                }
-                r.context_menu(|ui| {
-                    if let Some(c) = self.tab_env_menu(ui, i, chrome) {
-                        env_choice = Some(c);
+                // Clic derecho: el entorno de los paneles nuevos de la pestaña (`app_envs.rs`). Escondido en Windows.
+                if actions::envs_available() {
+                    if r.secondary_clicked() {
+                        self.nudge_envs();
                     }
-                });
+                    r.context_menu(|ui| {
+                        if let Some(c) = self.tab_env_menu(ui, i, chrome) {
+                            env_choice = Some(c);
+                        }
+                    });
+                }
                 rects.push(r.rect);
                 if r.clicked() {
                     select = Some(i);
@@ -2655,7 +2661,7 @@ impl App {
                             }
                         }
                         self.tags_tooltip(ui, &tags);
-                        ui.label("Clic central: cerrar · clic derecho: entorno");
+                        ui.label(if actions::envs_available() { "Clic central: cerrar · clic derecho: entorno" } else { "Clic central: cerrar" });
                     });
                 }
             }
@@ -2681,7 +2687,7 @@ impl App {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 self.appearance_menu(ui);
                 // Siempre a la vista: abre (o cierra) el modo «Módulos» del visor.
-                modules = ui.add(plain("Módulos")).on_hover_text("Módulos y recetas").clicked();
+                modules = actions::available(Action::Modules) && ui.add(plain("Módulos")).on_hover_text("Módulos y recetas").clicked();
                 // Solo si cabe en lo que dejan las pestañas: si no, se pintaría encima de ellas.
                 if let Some(text) = &summary {
                     let galley = ui.painter().layout_no_wrap(text.clone(), egui::FontId::monospace(TEXT), bar_fg);
@@ -3036,7 +3042,11 @@ impl App {
             };
             let acts = actions::filter(q).into_iter().filter(|e| e.action != Action::Fork || fork).filter(|e| e.action != Action::Compact || compact).map(|e| (label(e), e.chords.first().map(actions::chord_text).unwrap_or_default(), PaletteChoice::Action(e.action)));
             let mods = crate::modules::filter(&modules, q).into_iter().map(|(n, p)| (format!("Módulo: {n}"), String::new(), PaletteChoice::Module(p.clone())));
-            acts.chain(mods).chain(Self::recipe_palette(&recipes, q)).chain(env_entries(q)).collect()
+            // Módulos, recetas y entornos van escondidos en Windows con su acción (`actions`).
+            let (show_modules, show_envs) = (actions::available(Action::Modules), actions::envs_available());
+            let mods = mods.filter(|_| show_modules);
+            let recipes = Self::recipe_palette(&recipes, q).into_iter().filter(|_| show_modules);
+            acts.chain(mods).chain(recipes).chain(env_entries(q).filter(|_| show_envs)).collect()
         };
         let mut entries = list(query);
         if down {
