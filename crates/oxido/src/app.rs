@@ -425,9 +425,6 @@ type SaveMsg = (String, Vec<(PaneId, u32)>);
 
 /// Margen interior de cada panel, en puntos: el texto no toca los bordes.
 const PANE_PAD: f32 = S2;
-/// Lo que `notify-send -A` espera a que se pulse «Ir». Después se mata: KDE no cierra la notificación que pasa al
-/// historial, y cada proceso esperando ocupa ~5 MB y un hilo de Óxido.
-const NOTIFY_WAIT: Duration = Duration::from_secs(15 * 60);
 /// Lo que «Seguir con la cuenta» envía a la sesión reabierta, si el usuario lo confirma.
 const CONTINUE: &str = "continúa";
 /// Radio del anillo que marca una pestaña con una sesión «sin ver» alrededor de su punto (de radio `S2 / 2`).
@@ -3664,39 +3661,14 @@ impl App {
         self.notify_titled(title, body, Some(session));
     }
 
-    /// Notificación de KDE con `title` y `body`. Con `session`, el botón «Ir» lleva a su panel y trae la ventana al
-    /// frente; sin ella, no lleva botón.
+    /// Notificación con `title` y `body` (`plataforma::notify`). Con `session`, el botón «Ir» lleva a su panel y trae
+    /// la ventana al frente; sin ella, no lleva botón.
     fn notify_titled(&self, title: String, body: String, session: Option<&str>) {
-        let Some(session) = session else {
-            std::thread::spawn(move || {
-                let _ = std::process::Command::new("notify-send").args(["-a", "Óxido", "-i", "oxido", "--", &title, &body]).output();
-            });
-            return;
-        };
-        let (proxy, session) = (Mutex::new(self.proxy.clone()), session.to_string());
-        // `notify-send -A` espera a que se pulse o se cierre la notificación: va en su propio hilo.
-        // Con `--activation-token-fd=2` escribe en stderr el token para traer la ventana al frente. libnotify
-        // anterior a 0.8.8 (Pop!_OS 24.04) no conoce esa opción y sale con error: se repite sin ella.
-        std::thread::spawn(move || {
-            let run = |token: bool| {
-                let mut args = vec!["-a", "Óxido", "-i", "oxido", "-A", "ir=Ir"];
-                if token {
-                    args.push("--activation-token-fd=2");
-                }
-                let mut cmd = std::process::Command::new("notify-send");
-                cmd.args(args).arg("--").args([&title, &body]);
-                output_within(cmd, NOTIFY_WAIT)
-            };
-            let Ok(mut o) = run(true) else { return };
-            if crate::live::token_fd_unknown(o.status.success(), &String::from_utf8_lossy(&o.stderr)) {
-                let Ok(again) = run(false) else { return };
-                // Sin la opción no hay token: su stderr no se lee como tal.
-                o = std::process::Output { stderr: Vec::new(), ..again };
-            }
-            if let Some(token) = crate::live::parse_notify(&String::from_utf8_lossy(&o.stdout), &String::from_utf8_lossy(&o.stderr)) {
-                let _ = proxy.lock().map(|p| p.send_event(UserEvent::Focus(session, token)));
-            }
+        let go = session.map(|session| {
+            let (proxy, session) = (Mutex::new(self.proxy.clone()), session.to_string());
+            Box::new(move |token| drop(proxy.lock().map(|p| p.send_event(UserEvent::Focus(session, token))))) as crate::plataforma::OnGo
         });
+        crate::plataforma::notify(title, body, go);
     }
 
     /// Notificación de una orden de la shell que tardó al menos `long_command` segundos, si su panel o la ventana no
@@ -3709,9 +3681,7 @@ impl App {
         // Sin `cmdline_url`, la orden se lee de la rejilla (solo si toca avisar: recorre el historial).
         let cmd = || self.panes.get(&id).and_then(Pane::term).and_then(|t| crate::marks::last_command(&t.term.lock()));
         let Some(text) = crate::marks::long_notice(f, min, cmd) else { return };
-        std::thread::spawn(move || {
-            let _ = std::process::Command::new("notify-send").args(["-a", "Óxido", "-i", "oxido", "--", &text]).output();
-        });
+        crate::plataforma::notify(text, String::new(), None);
     }
 
     /// Cierra las sesiones cuyo proceso murió y pide al hilo que lea los transcripts de las vigiladas.
@@ -3979,7 +3949,7 @@ impl App {
                 Ok(()) => links::open(links::Target::File { path, line, col: None }, editor),
                 Err(e) => {
                     let body = format!("No se pudo crear {}: {e}", path.display());
-                    let _ = std::process::Command::new("notify-send").args(["-a", "Óxido", "-i", "oxido", "--", "Óxido · Reglas", &body]).output();
+                    crate::plataforma::notify("Óxido · Reglas".into(), body, None);
                 }
             }
         });
@@ -5137,37 +5107,8 @@ impl App {
     }
 }
 
-/// `cmd.output()`, pero mata el proceso si no ha salido en `max` (mira cada segundo).
-fn output_within(mut cmd: std::process::Command, max: Duration) -> std::io::Result<std::process::Output> {
-    use std::process::Stdio;
-    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
-    let start = Instant::now();
-    while child.try_wait()?.is_none() && start.elapsed() < max {
-        std::thread::sleep(Duration::from_secs(1));
-    }
-    // Si ya salió, no hace nada.
-    let _ = child.kill();
-    child.wait_with_output()
-}
-
 #[cfg(test)]
 mod tests {
-    #[cfg(unix)]
-    #[test]
-    fn output_within_mata_lo_que_no_sale() {
-        let sh = |c: &str| {
-            let mut cmd = std::process::Command::new("sh");
-            cmd.args(["-c", c]);
-            cmd
-        };
-        let o = super::output_within(sh("echo ir; echo token >&2"), super::Duration::from_secs(10)).unwrap();
-        assert!(o.status.success());
-        assert_eq!((o.stdout.as_slice(), o.stderr.as_slice()), (&b"ir\n"[..], &b"token\n"[..]));
-        let start = super::Instant::now();
-        let o = super::output_within(sh("exec sleep 30"), super::Duration::ZERO).unwrap();
-        assert!(!o.status.success() && start.elapsed() < super::Duration::from_secs(5));
-    }
-
     #[test]
     fn zoom_acotado_y_en_decimas() {
         use super::clamp_zoom;

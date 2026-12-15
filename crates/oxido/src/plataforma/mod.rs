@@ -14,6 +14,9 @@ pub use windows::*;
 use std::ffi::OsStr;
 use std::path::PathBuf;
 
+/// Lo que hace «Ir» en una notificación (`notify`). Recibe el token de xdg-activation si el sistema lo dio.
+pub type OnGo = Box<dyn FnOnce(Option<String>) + Send>;
+
 /// Primer `name` con una de `exts` (`""` es el nombre tal cual) que es un fichero en alguna carpeta de `path` (con el
 /// formato de `PATH`). En Windows no se prueba el nombre sin extensión, como `cmd`: junto a `code.cmd`, VS Code deja un
 /// guion `code` para WSL que `CreateProcess` no puede lanzar.

@@ -48,3 +48,7 @@ wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 [target.'cfg(windows)'.dependencies]
 # Sin pkg-config en Windows: zstd compila su propia copia.
 zstd = "0.13"
+# Toast de las notificaciones con botón «Ir» (`plataforma::notify`).
+tauri-winrt-notification = "0.8"
+# Registro: si `oxido instalar` ya registró el AUMID `Oxido` (`plataforma::notify`).
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Registry"] }
