@@ -1,0 +1,275 @@
+//! Lógica del puente sin E/S: token, enrutado, traducción de cada ruta a una petición de la API local de Óxido
+//! (`crates/oxido/src/ctl.rs`) y validación de `--escuchar`.
+
+use crate::http::{Request, Response};
+use serde_json::{Value, json};
+use std::net::{IpAddr, SocketAddr};
+use std::time::Duration;
+
+/// Versión del protocolo de la API local (`ctl::VERSION`).
+pub const CTL_VERSION: u32 = 1;
+/// Lo que se espera a Óxido en una lectura (`ctl::READ_TIMEOUT` es 5 s).
+pub const READ_WAIT: Duration = Duration::from_secs(6);
+/// Lo que se espera a Óxido en `enviar`: sin un token válido espera el clic del usuario (`ctl::CONFIRM_TIMEOUT`, 120 s).
+pub const SEND_WAIT: Duration = Duration::from_secs(125);
+pub const COOKIE: &str = "oxido_movil";
+pub const NOT_RUNNING: &str = "Óxido no está abierto en el PC: ábrelo y vuelve a intentarlo";
+pub const NO_TOKEN: &str = "falta el token o no es válido: abre la URL que imprime oxido-movil al arrancar";
+
+#[derive(Debug, PartialEq)]
+pub enum Action {
+    /// La página.
+    Page,
+    /// `/?t=<token>` válido: pone la cookie y redirige a `/`.
+    Login,
+    /// Una petición para la API local y lo que se espera su respuesta.
+    Ctl { req: Value, wait: Duration },
+    Fail { status: u16, msg: String },
+}
+
+fn fail(status: u16, msg: impl Into<String>) -> Action {
+    Action::Fail { status, msg: msg.into() }
+}
+
+/// Compara sin salir antes en el primer byte distinto: el tiempo no dice cuántos bytes acierta un intento.
+pub fn same(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    a.len() == b.len() && std::hint::black_box(a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y))) == 0
+}
+
+/// El token llega en `Authorization: Bearer <token>` o en la cookie `oxido_movil`.
+pub fn authorized(req: &Request, token: &str) -> bool {
+    let bearer = req.header("authorization").and_then(|h| h.strip_prefix("Bearer ")).is_some_and(|t| same(t.trim(), token));
+    let cookie = req.header("cookie").is_some_and(|c| {
+        c.split(';').filter_map(|p| p.trim().split_once('=')).any(|(n, v)| n == COOKIE && same(v, token))
+    });
+    bearer || cookie
+}
+
+/// Cabecera `Set-Cookie` de `Login`: solo la ve el servidor (`HttpOnly`) y no viaja desde otras webs (`SameSite`).
+pub fn login_cookie(token: &str) -> String {
+    format!("{COOKIE}={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=31536000")
+}
+
+fn ctl(op: &str, args: Value) -> Action {
+    let wait = if op == "enviar" { SEND_WAIT } else { READ_WAIT };
+    Action::Ctl { req: json!({"v": CTL_VERSION, "op": op, "args": args}), wait }
+}
+
+/// Qué hacer con una petición ya leída.
+pub fn route(req: &Request, token: &str) -> Action {
+    if req.method == "GET"
+        && req.path == "/"
+        && let Some(t) = req.param("t")
+    {
+        return if same(t, token) { Action::Login } else { fail(401, NO_TOKEN) };
+    }
+    if !authorized(req, token) {
+        return fail(401, NO_TOKEN);
+    }
+    match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/") => Action::Page,
+        ("GET", "/api/sesiones") => ctl("sesiones", json!({})),
+        ("GET", "/api/conversacion") => {
+            let Some(sesion) = req.param("sesion").filter(|s| !s.trim().is_empty()) else { return fail(400, "falta `sesion`") };
+            let mut args = json!({ "sesion": sesion });
+            if let Some(d) = req.param("desde") {
+                let Ok(d) = d.parse::<u64>() else { return fail(400, "`desde` tiene que ser un número") };
+                args["desde"] = json!(d);
+            }
+            ctl("conversacion", args)
+        }
+        ("POST", "/api/enviar") => {
+            // Una web ajena solo puede mandar JSON con una petición previa (CORS), que este servidor no contesta.
+            if !req.header("content-type").is_some_and(|c| c.starts_with("application/json")) {
+                return fail(415, "el cuerpo tiene que ser application/json");
+            }
+            let Ok(body) = serde_json::from_slice::<Value>(&req.body) else { return fail(400, "el cuerpo no es JSON válido") };
+            let text = |k: &str| body.get(k).and_then(Value::as_str).filter(|s| !s.trim().is_empty()).map(str::to_string);
+            let (Some(sesion), Some(texto)) = (text("sesion"), text("texto")) else {
+                return fail(400, "faltan `sesion` o `texto`");
+            };
+            ctl("enviar", json!({ "sesion": sesion, "texto": texto, "token": token }))
+        }
+        (_, "/" | "/api/sesiones" | "/api/conversacion" | "/api/enviar") => fail(405, "método no permitido"),
+        _ => fail(404, "no existe"),
+    }
+}
+
+/// Lo que puede salir mal hablando con Óxido.
+#[derive(Debug, PartialEq)]
+pub enum CallError {
+    NotRunning,
+    NoAnswer,
+    Io(String),
+}
+
+/// La respuesta de la API local (`{"ok", "datos" | "error"}`) tal cual al navegador: 200 si `ok`, 400 si Óxido dijo que no.
+pub fn ctl_response(r: Result<Value, CallError>) -> Response {
+    match r {
+        Ok(v) if v.get("ok").and_then(Value::as_bool) == Some(true) => Response::json(200, &v),
+        Ok(v) if v.get("ok").is_some() => Response::json(400, &v),
+        Ok(_) => error_json(502, "Óxido contestó algo que no se entiende"),
+        Err(CallError::NotRunning) => error_json(503, NOT_RUNNING),
+        Err(CallError::NoAnswer) => error_json(504, "Óxido no contestó a tiempo"),
+        Err(CallError::Io(e)) => error_json(502, &format!("error hablando con Óxido: {e}")),
+    }
+}
+
+pub fn error_json(status: u16, msg: &str) -> Response {
+    Response::json(status, &json!({"ok": false, "error": msg}))
+}
+
+/// Direcciones donde escuchar sin `--permitir-cualquier-red`: el propio PC, Tailscale (100.64.0.0/10) y redes privadas.
+pub fn safe_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            v4.is_loopback() || v4.is_private() || (a == 100 && (64..128).contains(&b))
+        }
+        // fc00::/7 incluye las direcciones IPv6 de Tailscale (fd7a:115c:a1e0::/48).
+        IpAddr::V6(v6) => v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00,
+    }
+}
+
+/// Valida `--escuchar`.
+pub fn listen_addr(s: &str, any_network: bool) -> Result<SocketAddr, String> {
+    let addr: SocketAddr = s.parse().map_err(|_| format!("«{s}» no es una dirección ip:puerto (ejemplo: 127.0.0.1:8765)"))?;
+    if any_network || safe_ip(addr.ip()) {
+        Ok(addr)
+    } else {
+        Err(format!(
+            "{} no es el propio PC, ni Tailscale (100.64.0.0/10), ni una red privada: cualquiera que llegue a ella vería la página. \
+             Si es lo que quieres, añade --permitir-cualquier-red",
+            addr.ip()
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const T: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    fn req(method: &str, target: &str, headers: &[(&str, &str)], body: &str) -> Request {
+        let mut raw = format!("{method} {target} HTTP/1.1\r\n");
+        for (n, v) in headers {
+            raw.push_str(&format!("{n}: {v}\r\n"));
+        }
+        raw.push_str(&format!("Content-Length: {}\r\n\r\n{body}", body.len()));
+        crate::http::read_request(&mut raw.as_bytes()).unwrap()
+    }
+
+    fn bearer() -> String {
+        format!("Bearer {T}")
+    }
+
+    #[test]
+    fn compara_tokens_enteros() {
+        assert!(same(T, T));
+        assert!(!same(T, &T[..63]));
+        assert!(!same(T, &format!("{}0", &T[..63])));
+        assert!(!same("", T));
+    }
+
+    #[test]
+    fn acepta_el_token_en_la_cabecera_o_en_la_cookie() {
+        assert!(authorized(&req("GET", "/", &[("Authorization", &bearer())], ""), T));
+        assert!(authorized(&req("GET", "/", &[("Cookie", &format!("otra=1; {COOKIE}={T}"))], ""), T));
+        assert!(!authorized(&req("GET", "/", &[], ""), T));
+        assert!(!authorized(&req("GET", "/", &[("Authorization", "Bearer malo")], ""), T));
+        assert!(!authorized(&req("GET", "/", &[("Authorization", T)], ""), T));
+        assert!(!authorized(&req("GET", "/", &[("Cookie", &format!("x{COOKIE}={T}"))], ""), T));
+        assert!(!authorized(&req("GET", "/", &[("Cookie", &format!("{COOKIE}=malo"))], ""), T));
+    }
+
+    #[test]
+    fn la_cookie_es_httponly_y_samesite_strict() {
+        let c = login_cookie(T);
+        assert!(c.starts_with(&format!("{COOKIE}={T};")));
+        assert!(c.contains("HttpOnly") && c.contains("SameSite=Strict") && c.contains("Path=/"));
+    }
+
+    #[test]
+    fn abrir_la_url_con_el_token_pone_la_cookie() {
+        assert_eq!(route(&req("GET", &format!("/?t={T}"), &[], ""), T), Action::Login);
+        assert_eq!(route(&req("GET", "/?t=malo", &[], ""), T), fail(401, NO_TOKEN));
+    }
+
+    #[test]
+    fn sin_token_todo_es_401() {
+        for (m, p) in [("GET", "/"), ("GET", "/api/sesiones"), ("GET", "/api/conversacion?sesion=a"), ("POST", "/api/enviar"), ("GET", "/nada")] {
+            assert_eq!(route(&req(m, p, &[], ""), T), fail(401, NO_TOKEN), "{m} {p}");
+        }
+    }
+
+    #[test]
+    fn traduce_cada_ruta_a_su_peticion_de_la_api_local() {
+        let auth = [("Authorization", bearer())];
+        let auth: Vec<(&str, &str)> = auth.iter().map(|(n, v)| (*n, v.as_str())).collect();
+        assert_eq!(route(&req("GET", "/", &auth, ""), T), Action::Page);
+        assert_eq!(
+            route(&req("GET", "/api/sesiones", &auth, ""), T),
+            Action::Ctl { req: json!({"v": 1, "op": "sesiones", "args": {}}), wait: READ_WAIT }
+        );
+        assert_eq!(
+            route(&req("GET", "/api/conversacion?sesion=abc-1&desde=12", &auth, ""), T),
+            Action::Ctl { req: json!({"v": 1, "op": "conversacion", "args": {"sesion": "abc-1", "desde": 12}}), wait: READ_WAIT }
+        );
+        assert_eq!(
+            route(&req("GET", "/api/conversacion?sesion=abc-1", &auth, ""), T),
+            Action::Ctl { req: json!({"v": 1, "op": "conversacion", "args": {"sesion": "abc-1"}}), wait: READ_WAIT }
+        );
+        let mut post = auth.clone();
+        post.push(("Content-Type", "application/json"));
+        assert_eq!(
+            route(&req("POST", "/api/enviar", &post, r#"{"sesion":"abc-1","texto":"hola\nmundo"}"#), T),
+            Action::Ctl { req: json!({"v": 1, "op": "enviar", "args": {"sesion": "abc-1", "texto": "hola\nmundo", "token": T}}), wait: SEND_WAIT }
+        );
+    }
+
+    #[test]
+    fn rechaza_peticiones_de_la_api_incompletas() {
+        let b = bearer();
+        let json = [("Authorization", b.as_str()), ("Content-Type", "application/json")];
+        let status = |r: Request| match route(&r, T) {
+            Action::Fail { status, .. } => status,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(status(req("GET", "/api/conversacion", &json[..1], "")), 400);
+        assert_eq!(status(req("GET", "/api/conversacion?sesion=a&desde=-1", &json[..1], "")), 400);
+        assert_eq!(status(req("POST", "/api/enviar", &json[..1], r#"{"sesion":"a","texto":"b"}"#)), 415);
+        assert_eq!(status(req("POST", "/api/enviar", &json, "no es json")), 400);
+        assert_eq!(status(req("POST", "/api/enviar", &json, r#"{"sesion":"a"}"#)), 400);
+        assert_eq!(status(req("POST", "/api/enviar", &json, r#"{"sesion":"a","texto":"  "}"#)), 400);
+        assert_eq!(status(req("POST", "/api/enviar", &json, r#"{"sesion":1,"texto":"b"}"#)), 400);
+        assert_eq!(status(req("GET", "/api/enviar", &json[..1], "")), 405);
+        assert_eq!(status(req("DELETE", "/api/sesiones", &json[..1], "")), 405);
+        assert_eq!(status(req("GET", "/api/otra", &json[..1], "")), 404);
+    }
+
+    #[test]
+    fn pasa_la_respuesta_de_oxido_al_navegador() {
+        assert_eq!(ctl_response(Ok(json!({"ok": true, "datos": []}))).status, 200);
+        assert_eq!(ctl_response(Ok(json!({"ok": false, "error": "no hay ninguna sesión «x»"}))).status, 400);
+        assert_eq!(ctl_response(Ok(json!("raro"))).status, 502);
+        let r = ctl_response(Err(CallError::NotRunning));
+        assert_eq!(r.status, 503);
+        assert!(String::from_utf8(r.body).unwrap().contains("no está abierto"));
+        assert_eq!(ctl_response(Err(CallError::NoAnswer)).status, 504);
+    }
+
+    #[test]
+    fn solo_escucha_en_redes_seguras_salvo_que_se_pida() {
+        for ok in ["127.0.0.1:8765", "[::1]:8765", "100.64.0.1:1", "100.127.255.254:1", "192.168.1.20:80", "10.0.0.2:80", "172.16.0.1:80", "[fd7a:115c:a1e0::1]:80"] {
+            assert!(listen_addr(ok, false).is_ok(), "{ok}");
+        }
+        for no in ["0.0.0.0:8765", "100.128.0.1:1", "100.63.0.1:1", "8.8.8.8:80", "[::]:80", "[2001:db8::1]:80"] {
+            assert!(listen_addr(no, false).unwrap_err().contains("--permitir-cualquier-red"), "{no}");
+            assert!(listen_addr(no, true).is_ok(), "{no}");
+        }
+        assert!(listen_addr("localhost:8765", false).unwrap_err().contains("ip:puerto"));
+        assert!(listen_addr("127.0.0.1", false).is_err());
+    }
+}
