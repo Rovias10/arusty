@@ -5152,6 +5152,7 @@ fn output_within(mut cmd: std::process::Command, max: Duration) -> std::io::Resu
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     #[test]
     fn output_within_mata_lo_que_no_sale() {
         let sh = |c: &str| {

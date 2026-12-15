@@ -201,6 +201,7 @@ mod tests {
         assert!(parse(r#"{"version":1,"tabs":[],"active":0,"panes":[]}"#).is_none(), "sin pestañas no hay nada que restaurar");
     }
 
+    #[cfg(unix)]
     #[test]
     fn cuando_se_restaura() {
         let env = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>().into_iter();

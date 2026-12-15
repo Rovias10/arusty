@@ -2800,6 +2800,7 @@ mod tests {
         assert_eq!(pane.silent_from, Some(2), "lo que oculta empieza tras el historial");
     }
 
+    #[cfg(unix)]
     #[test]
     fn una_orden_colgada_se_corta() {
         let t = std::time::Instant::now();

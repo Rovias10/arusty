@@ -536,6 +536,7 @@ pub fn long_notice(f: &Finished, min: Duration, cmd: impl FnOnce() -> Option<Str
 #[cfg(test)]
 mod tests {
 
+    #[cfg(unix)]
     #[test]
     fn solo_se_cree_el_osc7_con_el_directorio_real_de_la_shell() {
         let (me, here) = (std::process::id(), std::env::current_dir().unwrap());

@@ -1,7 +1,7 @@
 //! Adjuntos del chat: imágenes pegadas (`Ctrl+V`) y ficheros arrastrados. Sin egui salvo `ColorImage`.
 
 use serde_json::{Value, json};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Alto máximo de una miniatura, en píxeles.
 pub const THUMB_H: u32 = 96;
@@ -75,7 +75,7 @@ pub fn pasted_paths(text: &str) -> Vec<PathBuf> {
             Some(uri) => {
 PathBuf::from(crate::plataforma::os_string_from_bytes(percent_decode(uri)))
             }
-            None if line.starts_with('/') => PathBuf::from(line),
+            None if Path::new(line).is_absolute() => PathBuf::from(line),
             None => return vec![],
         };
         if !path.exists() {
@@ -257,6 +257,7 @@ mod tests {
         assert_eq!(project_files(&repo, 3).len(), 3);
     }
 
+    #[cfg(unix)]
     #[test]
     fn la_config_del_repo_no_ejecuta_nada() {
         // Un repo clonado de otro puede traer en .git/config un fsmonitor: git lo ejecutaría con ls-files.

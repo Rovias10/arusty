@@ -533,7 +533,8 @@ mod tests {
     #[test]
     fn usa_cache_de_titulo() {
         let d = tmp("cache");
-        let p = d.join("claude/-x/s1.jsonl");
+        // Por componentes: en Windows, `discover` da la ruta con `\` y la caché de títulos compara el texto de la ruta.
+        let p = d.join("claude").join("-x").join("s1.jsonl");
         write(&p, &[&user("original")]);
         let store = Store::open_in_memory().unwrap();
         store.put_title(&p, fs::metadata(&p).unwrap().len(), "cacheado");

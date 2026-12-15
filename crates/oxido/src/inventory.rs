@@ -322,7 +322,7 @@ mod tests {
         assert!(proj.too_long, "más de 200 líneas");
         assert_eq!(proj.tokens, Some(estimate(15 + 1500 + 64)), "suma el @import");
         assert_eq!(find(Kind::User, "~/.claude/CLAUDE.md").tokens, Some(100));
-        assert_eq!(find(Kind::Sub, "otra/CLAUDE.md").tokens, Some(1));
+        assert_eq!(find(Kind::Sub, &format!("otra{}CLAUDE.md", std::path::MAIN_SEPARATOR)).tokens, Some(1));
         let skill = find(Kind::Skill, "jev");
         assert_eq!(skill.tokens, Some(estimate("\nname: jev\ndescription: juicios".len())), "solo el frontmatter");
         let ms = |t: &str| chrono::DateTime::parse_from_rfc3339(t).unwrap().timestamp_millis();

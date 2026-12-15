@@ -506,6 +506,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn un_valor_no_se_ejecuta() {
         let marca = std::env::temp_dir().join(format!("oxido-no-debe-existir-{}", std::process::id()));

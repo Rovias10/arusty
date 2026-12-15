@@ -628,6 +628,7 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::time::Duration;
 
+    #[cfg(unix)]
     const EJEMPLO: &str = r#"
 nombre = "Contenedores"
 cada = 5
@@ -656,6 +657,7 @@ tipo = "texto"
 defecto = "100"
 "#;
 
+    #[cfg(unix)]
     #[test]
     fn modulo_completo() {
         let m = parse(EJEMPLO, "contenedores", Path::new("/home/u")).unwrap();
@@ -749,6 +751,7 @@ defecto = "100"
         assert_eq!(alerts("M", Alert::Error, &antes, &ahora)[0].0, "M: bloque 2");
     }
 
+    #[cfg(unix)]
     #[test]
     fn solo_se_expande_la_tilde_inicial() {
         let m = parse("leer = [\"~/a\", \"x~/b\", \"$HOME\", \"~\"]", "m", Path::new("/h")).unwrap();
@@ -901,6 +904,7 @@ defecto = "100"
         parse_output(&salida, Path::new("/casa")).unwrap().remove(0)
     }
 
+    #[cfg(unix)]
     #[test]
     fn pasos_se_leen_con_estado_y_boton() {
         let b = pasos(

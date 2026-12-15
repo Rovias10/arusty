@@ -15,7 +15,7 @@ pub const LEER_TIMEOUT: Duration = Duration::from_secs(30);
 const STEP: Duration = Duration::from_millis(100);
 
 /// Ejecuta `leer` en `module.dir` y lee sus bloques. Lo corta si pasa de `timeout`.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub fn read_once(module: &Module, timeout: Duration) -> Result<Vec<Block>, String> {
     read_until(module, timeout, &AtomicBool::new(false), &[])
 }
@@ -218,7 +218,7 @@ impl ModulePane {
     }
 
     /// Lanza el botón `r` con esos valores de campo, sin confirmar.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub fn start(&mut self, r: ButtonRef, values: &HashMap<String, String>) -> Result<(), String> {
         let b = self.button_at(r).ok_or("el botón ya no existe")?;
         let (argv, dir, env) = self.prepare(&b, values)?;
@@ -909,7 +909,9 @@ fn run(path: &Path, shared: &Mutex<Shared>, stop: &AtomicBool, now: &AtomicBool,
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::modules::{parse, running};
+    use crate::modules::parse;
+    #[cfg(unix)]
+    use crate::modules::running;
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};
     use std::time::{Duration, Instant};
@@ -929,8 +931,10 @@ mod tests {
         d
     }
 
+    #[cfg(unix)]
     const UN_BLOQUE: &str = r#"echo '{"bloques":[{"tipo":"cifra","valor":"3"}]}'"#;
 
+    #[cfg(unix)]
     fn modulo(dir: &Path, sh: &str) -> PathBuf {
         let path = dir.join("modulo.toml");
         let sh = sh.replace('\\', "\\\\").replace('"', "\\\"");
@@ -938,6 +942,7 @@ mod tests {
         path
     }
 
+    #[cfg(unix)]
     #[test]
     fn lee_y_pinta_los_bloques() {
         let path = modulo(&carpeta("lee"), UN_BLOQUE);
@@ -947,6 +952,7 @@ mod tests {
         assert!(pane.shared().error.is_none());
     }
 
+    #[cfg(unix)]
     #[test]
     fn leer_que_falla_conserva_los_bloques() {
         let dir = carpeta("falla");
@@ -960,6 +966,7 @@ mod tests {
         assert_eq!(pane.shared().blocks.len(), 1);
     }
 
+    #[cfg(unix)]
     #[test]
     fn leer_y_botones_llevan_el_entorno_del_panel() {
         let dir = carpeta("entorno");
@@ -972,6 +979,7 @@ mod tests {
         espera(|| salida_de(&boton) == "prod", Duration::from_secs(4));
     }
 
+    #[cfg(unix)]
     #[test]
     fn el_hilo_guarda_las_transiciones_con_el_nombre_del_modulo() {
         let dir = carpeta("transiciones");
@@ -989,6 +997,7 @@ mod tests {
         assert_eq!(got, [("Salud".to_string(), "Servicio web".to_string(), crate::modules::State::Error)]);
     }
 
+    #[cfg(unix)]
     #[test]
     fn leer_que_no_acaba_se_corta() {
         let m = parse("leer = [\"sh\", \"-c\", \"yes\"]", "m", Path::new("/")).unwrap();
@@ -997,6 +1006,7 @@ mod tests {
         assert!(err.contains("tardó") && t.elapsed() < Duration::from_secs(3), "{err} {:?}", t.elapsed());
     }
 
+    #[cfg(unix)]
     #[test]
     fn toml_roto_conserva_los_bloques() {
         let path = modulo(&carpeta("roto"), UN_BLOQUE);
@@ -1036,6 +1046,7 @@ mod tests {
 
     const PASOS: &str = r#"{"bloques":[{"tipo":"pasos","titulo":"Entrega","pasos":[{"titulo":"Construir","detalle":"hecho ayer","estado":"hecho"},{"titulo":"Arrancar","estado":"actual","boton":{"etiqueta":"Ir","comando":["true"],"confirmar":false}}]}]}"#;
 
+    #[cfg(unix)]
     #[test]
     fn boton_de_paso_abre_confirmacion() {
         let dir = carpeta("paso");
@@ -1065,6 +1076,7 @@ mod tests {
     }
 
     /// Módulo con un botón `comando` = `argv` (TOML) y un campo secreto `x` que va en `CLAVE_X`.
+    #[cfg(unix)]
     fn con_secreto(dir: &Path, argv: &str, confirmar: bool) -> PathBuf {
         let path = dir.join("modulo.toml");
         let campo = "[[boton.campo]]\nid = \"x\"\netiqueta = \"Clave\"\ntipo = \"secreto\"\nenv = \"CLAVE_X\"\n";
@@ -1072,6 +1084,7 @@ mod tests {
         path
     }
 
+    #[cfg(unix)]
     #[test]
     fn secreto_llega_por_env_y_no_sale() {
         let dir = carpeta("secreto");
@@ -1086,6 +1099,7 @@ mod tests {
         assert!(argv.iter().all(|a| !a.contains("a b")), "{argv:?}");
     }
 
+    #[cfg(unix)]
     #[test]
     fn el_error_al_lanzar_no_lleva_el_secreto() {
         let path = con_secreto(&carpeta("secreto-nul"), r#"["true"]"#, false);
@@ -1109,6 +1123,7 @@ mod tests {
         assert!(pane.can_run());
     }
 
+    #[cfg(unix)]
     #[test]
     fn los_secretos_se_borran() {
         let path = con_secreto(&carpeta("borra"), r#"["true"]"#, true);
@@ -1264,6 +1279,7 @@ mod tests {
         text
     }
 
+    #[cfg(unix)]
     #[test]
     fn pinta_la_salida_del_boton() {
         let mut pane = ModulePane::new(con_boton(&carpeta("pinta"), r#"["sh", "-c", "echo hecho; echo mal >&2; exit 2"]"#), || {});
@@ -1279,12 +1295,14 @@ mod tests {
     }
 
     /// Módulo de un botón con `comando` = `argv` (en TOML) y `carpeta` = `dir`, sin `leer`.
+    #[cfg(unix)]
     fn con_boton(dir: &Path, argv: &str) -> PathBuf {
         let path = dir.join("modulo.toml");
         std::fs::write(&path, format!("carpeta = \"{}\"\n[[boton]]\netiqueta = \"B\"\ncomando = {argv}\n", dir.display())).unwrap();
         path
     }
 
+    #[cfg(unix)]
     fn salida_de(pane: &ModulePane) -> String {
         match &pane.output {
             Some(Ok((_, run))) => run.state.lock().unwrap().out.clone(),
@@ -1292,6 +1310,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn codigo(pane: &ModulePane) -> Option<i32> {
         match &pane.output {
             Some(Ok((_, run))) => run.state.lock().unwrap().code,
@@ -1300,11 +1319,13 @@ mod tests {
     }
 
     /// El botón acabó y el panel soltó la reserva.
+    #[cfg(unix)]
     fn acabado(pane: &mut ModulePane) -> bool {
         pane.poll();
         codigo(pane).is_some() && !pane.held
     }
 
+    #[cfg(unix)]
     #[test]
     fn boton_ejecuta_y_relee() {
         let dir = carpeta("boton");
@@ -1324,6 +1345,7 @@ mod tests {
         espera(|| lecturas() >= 2, Duration::from_secs(3));
     }
 
+    #[cfg(unix)]
     #[test]
     fn esc_corta_el_boton() {
         let mut pane = ModulePane::new(con_boton(&carpeta("esc"), r#"["sleep", "30"]"#), || {});
@@ -1335,6 +1357,7 @@ mod tests {
         assert!(running(pane.path()).is_none());
     }
 
+    #[cfg(unix)]
     #[test]
     fn un_boton_a_la_vez_entre_paneles() {
         let path = con_boton(&carpeta("dos"), r#"["sleep", "30"]"#);
@@ -1345,6 +1368,7 @@ mod tests {
         // Soltar `primero` mata su `sleep`.
     }
 
+    #[cfg(unix)]
     #[test]
     fn cerrar_el_panel_libera_el_boton() {
         let dir = carpeta("cerrar");

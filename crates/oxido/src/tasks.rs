@@ -364,14 +364,17 @@ pub fn write_diff(t: &Task, dir: &Path) -> Result<PathBuf, String> {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     fn home() -> PathBuf {
         PathBuf::from("/home/u")
     }
 
+    #[cfg(unix)]
     fn err(text: &str) -> String {
         parse(text, "p", &home()).unwrap_err()
     }
 
+    #[cfg(unix)]
     fn task(repo: &Path) -> Task {
         Task {
             project: "p".into(),
@@ -386,6 +389,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn project(repo: &Path) -> Project {
         Project {
             stem: "p".into(),
@@ -397,6 +401,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn proyecto_completo_con_valores_por_defecto() {
         let p = parse("repo = \"~/dev/web\"\nbase = \"main\"\ncomprobar = [[\"cargo\", \"test\"]]", "web", &home()).unwrap();
@@ -408,6 +413,7 @@ mod tests {
         assert!(p.check.is_empty());
     }
 
+    #[cfg(unix)]
     #[test]
     fn errores_claros_del_proyecto() {
         assert!(err("base = \"main\"").contains("falta `repo`"));
@@ -428,6 +434,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn ordenes_exactas_de_cada_accion() {
         let (r, t) = (Path::new("/r"), task(Path::new("/r")));
@@ -476,6 +483,7 @@ mod tests {
     }
 
     /// Repo de prueba en `/tmp/claude-1000/tareas-prueba/<nombre>-<pid>`, con un commit en `main`.
+    #[cfg(unix)]
     fn test_repo(name: &str) -> PathBuf {
         let repo = PathBuf::from(format!("/tmp/claude-1000/tareas-prueba/{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&repo);
@@ -486,17 +494,20 @@ mod tests {
         repo
     }
 
+    #[cfg(unix)]
     fn run(dir: &Path, argv: &[&str]) {
         let s = std::process::Command::new(argv[0]).args(&argv[1..]).current_dir(dir).status().unwrap();
         assert!(s.success(), "{argv:?}");
     }
 
+    #[cfg(unix)]
     fn commit(dir: &Path, msg: &str) {
         run(dir, &["git", "add", "-A"]);
         run(dir, &["git", "-c", "user.name=p", "-c", "user.email=p@p", "-c", "core.hooksPath=/dev/null", "commit", "-qm", msg]);
     }
 
     /// Ejecuta los pasos como `task_view::Job`: con `bang::spawn_argv`, en orden, parando en el primero que falla.
+    #[cfg(unix)]
     fn run_steps(steps: &[Step]) -> Result<(), String> {
         for s in steps {
             let r = crate::bang::spawn_argv(&s.argv, &s.dir, || {}).map_err(|e| e.to_string())?;
@@ -512,6 +523,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
     #[test]
     fn crear_comprobar_diff_fusionar_y_archivar_en_un_repo_de_prueba() {
         let repo = test_repo("flujo");
@@ -543,6 +555,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&repo);
     }
 
+    #[cfg(unix)]
     #[test]
     fn fusionar_se_niega_si_la_base_avanzo_o_esta_sucia_y_archivar_a_la_fuerza() {
         let repo = test_repo("forzar");

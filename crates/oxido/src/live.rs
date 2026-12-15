@@ -1629,6 +1629,7 @@ mod tests {
         assert_eq!(p, out.join("x/y"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn borra_copias_viejas() {
         let d = tmp("antes-prune");
@@ -1642,6 +1643,7 @@ mod tests {
         assert!(d.join("hoy").exists());
     }
 
+    #[cfg(unix)]
     #[test]
     fn carpeta_de_copias_solo_absoluta() {
         let os = |s: &str| Some(std::ffi::OsString::from(s));

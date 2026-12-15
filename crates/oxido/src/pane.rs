@@ -402,6 +402,29 @@ mod tests {
         panic!("no llegó PaneEvent::Exit");
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn panel_de_windows_ejecuta_y_se_cierra_al_salir() {
+        let (p, rx) = spawn(&["cmd", "/c", "echo hola"]);
+        wait_exit(&rx);
+        assert!(t(&p).visible_text().contains("hola"), "{:?}", t(&p).visible_text());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn panel_de_windows_arranca_con_las_variables_del_entorno() {
+        let (tx, rx) = mpsc::channel();
+        let tx = std::sync::Mutex::new(tx);
+        let argv: Vec<String> = ["cmd", "/c", "echo [%OXIDO_ENTORNO%]"].map(String::from).to_vec();
+        let vars = [("OXIDO_ENTORNO".to_string(), "prod".to_string())];
+        let p = Pane::spawn(7, &std::env::temp_dir(), &argv, (40, 5), (8.0, 16.0), 100, &Theme::default(), false, &vars, move |e| {
+            let _ = tx.lock().unwrap().send(e);
+        })
+        .unwrap();
+        wait_exit(&rx);
+        assert!(t(&p).visible_text().contains("[prod]"), "{:?}", t(&p).visible_text());
+    }
+
     #[test]
     fn etiqueta_sin_envoltorio() {
         let (label, program, args) = command(&["/usr/bin/claude".into(), "--resume".into(), "s1".into()], true);
@@ -412,6 +435,7 @@ mod tests {
         assert_eq!(program, "claude");
     }
 
+    #[cfg(unix)]
     #[test]
     fn panel_ejecuta_y_muestra_salida() {
         let (p, rx) = spawn(&["sh", "-c", "printf hola"]);
@@ -419,6 +443,7 @@ mod tests {
         assert!(t(&p).visible_text().contains("hola"), "{:?}", t(&p).visible_text());
     }
 
+    #[cfg(unix)]
     #[test]
     fn panel_arranca_con_las_variables_del_entorno() {
         let (tx, rx) = mpsc::channel();
@@ -433,12 +458,14 @@ mod tests {
         assert!(t(&p).visible_text().contains("<prod prod-perfil>"), "{:?}", t(&p).visible_text());
     }
 
+    #[cfg(unix)]
     #[test]
     fn panel_avisa_al_terminar() {
         let (_p, rx) = spawn(&["true"]);
         wait_exit(&rx);
     }
 
+    #[cfg(unix)]
     #[test]
     fn panel_recibe_entrada() {
         let (p, rx) = spawn(&["sh", "-c", "read x; printf \"<$x>\""]);
@@ -447,6 +474,7 @@ mod tests {
         assert!(t(&p).visible_text().contains("<abc>"), "{:?}", t(&p).visible_text());
     }
 
+    #[cfg(unix)]
     #[test]
     fn panel_responde_color_de_fondo() {
         // OSC 11 pregunta el color de fondo; la respuesta llega al proceso por el PTY.
@@ -455,6 +483,7 @@ mod tests {
         assert!(t(&p).visible_text().contains("2   8   2   8"), "{:?}", t(&p).visible_text());
     }
 
+    #[cfg(unix)]
     #[test]
     fn panel_abierto_responde_con_el_tema_nuevo() {
         // El tema cambia antes de que el proceso pregunte: la respuesta trae el fondo de Nord (#2e3440).
@@ -500,6 +529,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&config);
     }
 
+    #[cfg(unix)]
     #[test]
     fn panel_resize_no_falla() {
         let (p, _rx) = spawn(&["sleep", "1"]);

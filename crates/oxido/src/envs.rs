@@ -404,6 +404,7 @@ AWS_PROFILE = "staging"
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn el_proceso_recibe_las_variables() {
         let env = &parse(EJEMPLO).unwrap()[0];

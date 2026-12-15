@@ -192,8 +192,10 @@ pub fn blocks(cmd: &str, out: &str, err: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::time::{Duration, Instant};
 
+    #[cfg(unix)]
     fn wait(run: &Run) {
         let deadline = Instant::now() + Duration::from_secs(10);
         while !run.done() && Instant::now() < deadline {
@@ -219,6 +221,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn ejecuta_y_recoge_la_salida() {
         let run = spawn("printf hola; printf mal >&2", false, Path::new("/tmp"), &[], || {}).unwrap();
@@ -227,6 +230,7 @@ mod tests {
         assert_eq!((s.out.as_str(), s.err.as_str(), s.code), ("hola", "mal", Some(0)));
     }
 
+    #[cfg(unix)]
     #[test]
     fn una_tilde_partida_entre_dos_lecturas_no_sale_rota() {
         // `á` es 0xC3 0xA1: el `sleep` hace que cada byte llegue en una lectura distinta. También en un módulo
@@ -238,6 +242,7 @@ mod tests {
         assert_eq!((s.out.as_str(), s.err.as_str()), ("áñ", "€"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn una_secuencia_que_no_acaba_sale_como_reemplazo() {
         let run = spawn_argv(&["sh", "-c", r"printf 'a\303'"].map(String::from), Path::new("/tmp"), || {}).unwrap();
@@ -245,6 +250,7 @@ mod tests {
         assert_eq!(run.state.lock().unwrap().out, "a\u{FFFD}");
     }
 
+    #[cfg(unix)]
     #[test]
     fn la_salida_se_recorta() {
         let run = spawn("yes x | head -c 200000", false, Path::new("/tmp"), &[], || {}).unwrap();
@@ -255,6 +261,7 @@ mod tests {
         assert_eq!(out.matches(CUT_NOTICE).count(), 1);
     }
 
+    #[cfg(unix)]
     #[test]
     fn soltar_el_comando_lo_mata() {
         let run = spawn("sleep 30", false, Path::new("/tmp"), &[], || {}).unwrap();
@@ -267,6 +274,7 @@ mod tests {
         assert!(!Path::new(&format!("/proc/{pid}")).exists(), "al cerrar el panel el comando no puede seguir vivo");
     }
 
+    #[cfg(unix)]
     #[test]
     fn un_hijo_que_se_separa_no_deja_el_comando_en_marcha() {
         // La shell acaba, pero un hijo en otra sesión hereda stdout y lo deja abierto.
@@ -275,6 +283,7 @@ mod tests {
         assert!(run.done(), "el comando acaba cuando acaba su shell");
     }
 
+    #[cfg(unix)]
     #[test]
     fn el_segundo_esc_usa_sigkill() {
         // La shell misma (y su `sleep`) ignoran SIGTERM.
@@ -294,6 +303,7 @@ mod tests {
         assert!(run.done(), "ignora SIGTERM: el segundo Esc lo mata con SIGKILL");
     }
 
+    #[cfg(unix)]
     #[test]
     fn con_la_salida_llena_no_despierta_a_la_interfaz() {
         let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -307,6 +317,7 @@ mod tests {
         assert!(wakes.load(std::sync::atomic::Ordering::Relaxed) < 30, "{}", wakes.load(std::sync::atomic::Ordering::Relaxed));
     }
 
+    #[cfg(unix)]
     #[test]
     fn esc_corta_el_comando() {
         let run = spawn("sleep 30", false, Path::new("/tmp"), &[], || {}).unwrap();

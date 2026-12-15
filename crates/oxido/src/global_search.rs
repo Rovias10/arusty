@@ -393,6 +393,7 @@ mod tests {
         assert_eq!(query(&conn, "otra").unwrap()[0].session, "s1");
         let rows: i64 = conn.query_row("SELECT count(*) FROM msgs", [], |r| r.get(0)).unwrap();
         assert_eq!(rows, 1, "no quedan mensajes viejos");
+        drop(conn); // Windows no borra un fichero abierto
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -438,6 +439,7 @@ mod tests {
         drop(conn);
         let conn = open(&path).unwrap();
         assert!(query(&conn, "hola").unwrap().is_empty());
+        drop(conn); // Windows no borra un fichero abierto
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

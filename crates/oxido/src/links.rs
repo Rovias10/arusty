@@ -336,6 +336,7 @@ mod tests {
         Target::File { path: root().join(rel), line, col }
     }
 
+    #[cfg(unix)]
     #[test]
     fn una_carpeta_se_abre_con_xdg_open_aunque_haya_editor() {
         let dir = Target::File { path: "/tmp/mi carpeta".into(), line: None, col: None };
@@ -391,6 +392,7 @@ mod tests {
         assert_eq!(links.iter().map(|l| (l.first, l.last)).collect::<Vec<_>>(), [(4, 13)]);
     }
 
+    #[cfg(unix)]
     #[test]
     fn ordenes_de_apertura() {
         let url = Target::Url("https://a.b".into());
@@ -403,6 +405,7 @@ mod tests {
         assert_eq!(command(&sin_linea, None, true), ["code", "-g", "/x/a.rs:1:1"]);
     }
 
+    #[cfg(unix)]
     #[test]
     fn orden_de_carpeta() {
         let [dbus, xdg] = folder_command(Path::new("/tmp/a b/x.rs"));
@@ -411,6 +414,7 @@ mod tests {
         assert_eq!(xdg, ["xdg-open", "/tmp/a b"]);
     }
 
+    #[cfg(unix)]
     #[test]
     fn solo_se_abren_esquemas_web_y_file() {
         assert!(allowed_url("https://a.b/c") && allowed_url("HTTP://a.b") && allowed_url("file:///tmp/x"));

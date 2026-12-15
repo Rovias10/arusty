@@ -17,6 +17,7 @@ fn stats_json_imprime_el_informe_y_sale() {
             .arg("--stats-json")
             .args(args)
             .env("HOME", dir.join("home"))
+            .env("USERPROFILE", dir.join("home")) // el `home_dir` de Windows
             .env("XDG_CACHE_HOME", dir.join("cache"))
             .env("XDG_CONFIG_HOME", dir.join("config"))
             .env("XDG_DATA_HOME", dir.join("data"))
