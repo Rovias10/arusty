@@ -65,6 +65,16 @@ impl TermResources {
             cell_px: (1.0, 1.0),
             coverage: vec![],
         };
+        // Windows: la monoespaciada por defecto de fontdb es Courier New; Cascadia Mono (Windows 11) y Consolas se leen
+        // mejor.
+        #[cfg(windows)]
+        {
+            let db = r.font_system.db_mut();
+            let has = |f: &str| db.faces().any(|i| i.families.iter().any(|(n, _)| n == f));
+            if let Some(f) = ["Cascadia Mono", "Consolas"].into_iter().find(|f| has(f)) {
+                db.set_monospace_family(f);
+            }
+        }
         r.set_font_px(font_px);
         r
     }
