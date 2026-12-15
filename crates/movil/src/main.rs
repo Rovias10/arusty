@@ -85,14 +85,14 @@ mod unix {
         std::env::home_dir().unwrap_or_default()
     }
 
-    /// `$XDG_CONFIG_HOME/oxido` (por defecto `~/.config/oxido`), como el resto de ficheros de Óxido.
+    /// `$XDG_CONFIG_HOME/oxido` (por defecto, o si está vacía, `~/.config/oxido`), como el resto de ficheros de Óxido.
     fn config_dir() -> PathBuf {
-        std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|| home().join(".config")).join("oxido")
+        std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()).map(PathBuf::from).unwrap_or_else(|| home().join(".config")).join("oxido")
     }
 
     /// El socket de la API local (`live::ctl_socket_path`): `$XDG_RUNTIME_DIR` o, sin él, `~/.cache`.
     fn ctl_socket_path() -> PathBuf {
-        std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(|| home().join(".cache")).join("oxido-ctl.sock")
+        std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()).map(PathBuf::from).unwrap_or_else(|| home().join(".cache")).join("oxido-ctl.sock")
     }
 
     fn is_token(s: &str) -> bool {

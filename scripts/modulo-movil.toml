@@ -1,0 +1,22 @@
+# Módulo de ejemplo del puente móvil (oxido-movil): enseña si está en marcha y su URL, y lo arranca o lo para.
+# Cópialo a ~/.config/oxido/modulos/ y ajusta la ruta del script si el repo no está en ~/dev/oxido.
+# oxido-movil tiene que estar en el PATH (cargo build --release -p movil; cp target/release/oxido-movil ~/.local/bin/)
+# o en la variable OXIDO_MOVIL.
+nombre = "Móvil"
+cada = 5
+leer = ["~/dev/oxido/scripts/modulo-movil.sh"]
+
+[[boton]]
+etiqueta = "Arrancar"
+comando = ["~/dev/oxido/scripts/modulo-movil.sh", "arrancar", "{escuchar}"]
+
+[[boton.campo]]
+id = "escuchar"
+etiqueta = "Escuchar en (con Tailscale, su IP 100.x)"
+tipo = "texto"
+defecto = "127.0.0.1:8765"
+
+[[boton]]
+etiqueta = "Parar"
+comando = ["~/dev/oxido/scripts/modulo-movil.sh", "parar"]
+confirmar = true
