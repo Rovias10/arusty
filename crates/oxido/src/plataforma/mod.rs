@@ -14,11 +14,25 @@ pub use windows::*;
 use std::ffi::OsStr;
 use std::path::PathBuf;
 
-/// Primer `name`, o `name` con una de `exts`, que es un fichero en alguna carpeta de `path` (con el formato de `PATH`).
+/// Primer `name` con una de `exts` (`""` es el nombre tal cual) que es un fichero en alguna carpeta de `path` (con el
+/// formato de `PATH`). En Windows no se prueba el nombre sin extensión, como `cmd`: junto a `code.cmd`, VS Code deja un
+/// guion `code` para WSL que `CreateProcess` no puede lanzar.
 pub(crate) fn find_in(name: &str, path: &OsStr, exts: &[&str]) -> Option<PathBuf> {
-    std::env::split_paths(path).find_map(|dir| {
-        std::iter::once("").chain(exts.iter().copied()).map(|e| dir.join(format!("{name}{e}"))).find(|p| p.is_file())
-    })
+    std::env::split_paths(path).find_map(|dir| exts.iter().map(|e| dir.join(format!("{name}{e}"))).find(|p| p.is_file()))
+}
+
+/// `CreateProcessW` lee el programa del principio de la línea de órdenes, y alacritty lo escribe sin comillas: con un
+/// espacio (`C:\Program Files\...`), Windows probaría antes `C:\Program.exe`. Se compila también en Unix para probarla.
+#[cfg(any(windows, test))]
+pub(crate) fn quote_program(p: &str) -> String {
+    if p.contains(' ') && !p.starts_with('"') { format!("\"{p}\"") } else { p.to_string() }
+}
+
+/// `explorer` separa sus objetos por comas: cada argumento que no es una opción (`/select,`) va entre comillas, para
+/// que `https://x.dev/,C:\malo.exe` siga siendo uno solo. Las URLs con `"` no llegan aquí (`links::allowed_url`).
+#[cfg(any(windows, test))]
+pub(crate) fn explorer_args(args: &[String]) -> Vec<String> {
+    args.iter().map(|a| if a.starts_with('/') { a.clone() } else { format!("\"{a}\"") }).collect()
 }
 
 /// Shell por defecto en Windows: PowerShell 7 (`pwsh`) si está instalado; si no, el `powershell.exe` de `System32`, que
@@ -53,9 +67,25 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("oxido-path-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("code.cmd"), "").unwrap();
+        std::fs::write(dir.join("code"), "").unwrap(); // el guion sh que VS Code deja junto a `code.cmd`
         assert_eq!(find_in("code", dir.as_os_str(), &[".exe", ".cmd"]), Some(dir.join("code.cmd")));
+        assert_eq!(find_in("code", dir.as_os_str(), &[""]), Some(dir.join("code")));
         assert_eq!(find_in("nada", dir.as_os_str(), &[".exe", ".cmd"]), None);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn el_programa_con_espacios_va_entre_comillas() {
+        assert_eq!(quote_program("C:\\Program Files\\PowerShell\\7\\pwsh.exe"), "\"C:\\Program Files\\PowerShell\\7\\pwsh.exe\"");
+        assert_eq!(quote_program("cmd"), "cmd");
+        assert_eq!(quote_program("\"C:\\a b\\x.exe\""), "\"C:\\a b\\x.exe\"");
+    }
+
+    #[test]
+    fn explorer_recibe_cada_objeto_entre_comillas() {
+        let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(explorer_args(&a(&["https://x.dev/,C:\\malo.exe"])), a(&["\"https://x.dev/,C:\\malo.exe\""]));
+        assert_eq!(explorer_args(&a(&["/select,", "C:\\a,b.rs"])), a(&["/select,", "\"C:\\a,b.rs\""]));
     }
 
     #[test]

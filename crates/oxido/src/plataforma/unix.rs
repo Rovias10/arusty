@@ -44,7 +44,7 @@ pub const OPENER: &str = "xdg-open";
 
 /// Ruta de `name` en el `PATH`.
 pub fn find_program(name: &str) -> Option<std::path::PathBuf> {
-    super::find_in(name, &std::env::var_os("PATH")?, &[])
+    super::find_in(name, &std::env::var_os("PATH")?, &[""])
 }
 
 /// `$SHELL` o, si no está, `fish`.

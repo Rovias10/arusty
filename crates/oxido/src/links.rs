@@ -150,7 +150,8 @@ fn file_target(word: &str, cwd: &Path, home: &Path) -> Option<Target> {
 pub fn allowed_url(uri: &str) -> bool {
     let lower = uri.to_ascii_lowercase();
     let schemes: &[&str] = if cfg!(windows) { &["http://", "https://"] } else { &["http://", "https://", "file://"] };
-    schemes.iter().any(|p| lower.starts_with(p)) && !uri.chars().any(char::is_control)
+    // En Windows tampoco `"`: `explorer` recibe la URL entre comillas (`plataforma::explorer_args`).
+    schemes.iter().any(|p| lower.starts_with(p)) && !uri.chars().any(char::is_control) && !(cfg!(windows) && uri.contains('"'))
 }
 
 /// Orden que abre `target`. Vacía si es una URL no permitida (ver `allowed_url`). `editor` es la plantilla de `config.toml` con `{path}`, `{line}` y `{col}`.
@@ -231,8 +232,19 @@ pub fn open_folder(path: PathBuf) {
 fn run(argv: &[String]) -> bool {
     let Some((prog, args)) = argv.split_first() else { return false };
     use std::process::{Command, Stdio};
-    let child = crate::plataforma::new_group(&mut Command::new(prog))
-        .args(args)
+    let mut cmd = Command::new(prog);
+    #[cfg(windows)]
+    if prog == "explorer" {
+        use std::os::windows::process::CommandExt;
+        for a in crate::plataforma::explorer_args(args) {
+            cmd.raw_arg(a);
+        }
+    } else {
+        cmd.args(args);
+    }
+    #[cfg(unix)]
+    cmd.args(args);
+    let child = crate::plataforma::new_group(&mut cmd)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

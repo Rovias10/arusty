@@ -172,6 +172,8 @@ fn command(argv: &[String], scope: bool) -> (String, String, Vec<String>) {
     if scope {
         (program, args) = crate::resources::scoped(&program, &args);
     }
+    #[cfg(windows)]
+    let program = crate::plataforma::quote_program(&program);
     (label, program, args)
 }
 
