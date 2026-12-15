@@ -145,10 +145,12 @@ fn file_target(word: &str, cwd: &Path, home: &Path) -> Option<Target> {
 
 /// URLs que `Ctrl+clic` puede abrir: solo `http`, `https` y `file`, sin caracteres de control ni `-` inicial.
 /// Un programa del panel puede emitir un enlace OSC 8 con cualquier esquema (`steam://`, `smb://`…), y
-/// `xdg-open` se lo pasaría a la aplicación que lo maneje.
+/// `xdg-open` se lo pasaría a la aplicación que lo maneje. En Windows tampoco `file`: `explorer` ejecuta un `.exe`,
+/// un `.bat` o un `.lnk` en vez de abrirlo.
 pub fn allowed_url(uri: &str) -> bool {
     let lower = uri.to_ascii_lowercase();
-    ["http://", "https://", "file://"].iter().any(|p| lower.starts_with(p)) && !uri.chars().any(char::is_control)
+    let schemes: &[&str] = if cfg!(windows) { &["http://", "https://"] } else { &["http://", "https://", "file://"] };
+    schemes.iter().any(|p| lower.starts_with(p)) && !uri.chars().any(char::is_control)
 }
 
 /// Orden que abre `target`. Vacía si es una URL no permitida (ver `allowed_url`). `editor` es la plantilla de `config.toml` con `{path}`, `{line}` y `{col}`.
@@ -162,7 +164,7 @@ pub fn command(target: &Target, editor: Option<&str>, code_available: bool) -> V
     let template = match editor {
         Some(t) => t,
         None if code_available => "code -g {path}:{line}:{col}",
-        None => OPEN_FOLDER,
+        None => FILE_FALLBACK,
     };
     // Se parte antes de sustituir: una ruta con espacios sigue siendo un solo argumento.
     template
@@ -211,8 +213,12 @@ pub fn show_in_folder(path: PathBuf) {
     });
 }
 
+/// Orden de `command` para un fichero sin plantilla ni `code`. En Windows, `explorer` lo enseña seleccionado en su
+/// carpeta: abrirlo con `explorer` ejecutaría un programa.
+const FILE_FALLBACK: &str = if cfg!(windows) { "explorer /select, {path}" } else { "xdg-open {path}" };
+
 /// Plantilla que abre una carpeta en el gestor de ficheros. Va fija: ni el `editor` de `config.toml`
-/// ni `code -g` deben recibir una carpeta. También es la orden de `command` sin plantilla ni `code`.
+/// ni `code -g` deben recibir una carpeta.
 const OPEN_FOLDER: &str = if cfg!(windows) { "explorer {path}" } else { "xdg-open {path}" };
 
 /// Abre la carpeta `path` en el gestor de ficheros, en un hilo aparte.
@@ -258,6 +264,23 @@ pub fn open(target: Target, editor: Option<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `explorer` ejecuta lo que recibe si es un programa (`.exe`, `.bat`, `.lnk`): un enlace `file://` que imprima un
+    /// programa del panel no puede llegarle.
+    #[cfg(windows)]
+    #[test]
+    fn en_windows_un_file_url_no_va_a_explorer() {
+        assert!(command(&Target::Url("file:///C:/x/malo.bat".into()), None, false).is_empty());
+        assert!(!command(&Target::Url("https://x.dev".into()), None, false).is_empty());
+    }
+
+    /// Sin editor ni `code`, un fichero se enseña seleccionado en su carpeta; nunca se abre con `explorer`.
+    #[cfg(windows)]
+    #[test]
+    fn en_windows_un_fichero_sin_editor_se_ensena_en_su_carpeta() {
+        let f = Target::File { path: "C:\\x\\malo.bat".into(), line: None, col: None };
+        assert_eq!(command(&f, None, false), ["explorer", "/select,", "C:\\x\\malo.bat"]);
+    }
 
     #[test]
     fn la_url_va_al_abridor_sin_shell() {
