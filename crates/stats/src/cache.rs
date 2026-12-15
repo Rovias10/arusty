@@ -116,7 +116,7 @@ fn path_from_bytes(b: Vec<u8>) -> PathBuf {
     PathBuf::from(unsafe { OsString::from_encoded_bytes_unchecked(b) })
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

@@ -369,8 +369,11 @@ mod tests {
         write_claude(&dir, "s2", &[user("Arregla el rows_in_view", "2026-12-02T10:00:00Z")]);
         let mut conn = open(&dir.join("busqueda.db")).unwrap();
         update(&mut conn, &r, &|_, _| {}).unwrap();
+        #[cfg(unix)]
         use std::os::unix::fs::PermissionsExt;
+        #[cfg(unix)]
         for f in ["busqueda.db", "busqueda.db-wal"] {
+            #[cfg(unix)]
             assert_eq!(std::fs::metadata(dir.join(f)).unwrap().permissions().mode() & 0o777, 0o600, "{f}: solo el usuario");
         }
         let hits = query(&conn, "cache").unwrap();

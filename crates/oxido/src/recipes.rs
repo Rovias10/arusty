@@ -484,6 +484,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn registro_con_permisos_0600() {
         use std::os::unix::fs::PermissionsExt;

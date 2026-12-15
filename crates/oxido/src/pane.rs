@@ -208,12 +208,19 @@ impl Pane {
         let shell = tty::Shell::new(program, args);
         let mut env = HashMap::from([("TERM".into(), "xterm-256color".into()), ("COLORTERM".into(), "truecolor".into())]);
         env.extend(vars.iter().cloned());
-        let options = tty::Options { shell: Some(shell), working_directory: Some(cwd.to_path_buf()), drain_on_exit: true, env };
+        let options = tty::Options { shell: Some(shell), working_directory: Some(cwd.to_path_buf()), drain_on_exit: true, env,
+            // Windows: cada argumento con las comillas de la CRT, para que una ruta con espacios siga siendo uno solo.
+            #[cfg(windows)]
+            escape_args: true,
+        };
         let pty = tty::new(&options, window_size(cols, rows, cell_px), id)?;
+        #[cfg(unix)]
         let child_pid = pty.child().id();
+        #[cfg(windows)]
+        let child_pid = pty.child_watcher().pid().map_or(0, std::num::NonZeroU32::get);
         let shell_cwd = crate::marks::ShellCwd::default();
         let notify = listener.notify.clone();
-        let pty = crate::marks::MarkedPty::new(pty, shell_cwd.clone(), move |f| notify(PaneEvent::Finished(id, f)))?;
+        let pty = crate::marks::wrap(pty, shell_cwd.clone(), move |f| notify(PaneEvent::Finished(id, f)))?;
         let event_loop = EventLoop::new(term.clone(), listener.clone(), pty, true, false)?;
         let tx = event_loop.channel();
         let _ = listener.pty.set(tx.clone());

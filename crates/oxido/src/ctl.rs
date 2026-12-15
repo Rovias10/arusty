@@ -5,10 +5,15 @@
 //! egui: el hilo de cada conexión valida la petición (`parse_op`), resuelve el origen (`Peer`) y la pasa al hilo
 //! principal (`CtlCall`), que contesta las lecturas con `answer_read` sobre un `Snapshot`.
 
+// ponytail: en Windows la API local no tiene canal hasta la fase 3 (named pipe); lo que solo usa el socket queda
+// sin usar allí.
+#![cfg_attr(windows, allow(dead_code, unused_imports))]
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, Read, Write};
+#[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -350,6 +355,7 @@ pub struct CtlCall {
 }
 
 /// PID y UID del proceso al otro lado de `s` (`SO_PEERCRED`).
+#[cfg(unix)]
 pub fn peer_cred(s: &UnixStream) -> std::io::Result<(u32, u32)> {
     use std::os::fd::AsRawFd;
     let mut cred = libc::ucred { pid: 0, uid: 0, gid: 0 };
@@ -364,6 +370,7 @@ pub fn peer_cred(s: &UnixStream) -> std::io::Result<(u32, u32)> {
     Ok((cred.pid as u32, cred.uid))
 }
 
+#[cfg(unix)]
 fn my_uid() -> u32 {
     // SAFETY: `geteuid` no tiene precondiciones.
     unsafe { libc::geteuid() }
@@ -393,6 +400,7 @@ impl Throttle {
 }
 
 /// Crea el socket de control en `path` (0600; borra el que quedara de otra Óxido) y lo atiende en un hilo.
+#[cfg(unix)]
 pub fn listen(path: &Path, send: impl Fn(CtlCall) + Send + Sync + 'static) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     // Solo lo llama la Óxido que creó el socket de hooks: uno que ya exista es de una que se cerró mal.
@@ -404,6 +412,7 @@ pub fn listen(path: &Path, send: impl Fn(CtlCall) + Send + Sync + 'static) -> st
 }
 
 /// Atiende `listener` en el hilo `oxido-ctl`: un hilo corto por conexión, como mucho `MAX_CONNECTIONS` a la vez.
+#[cfg(unix)]
 pub fn serve(listener: UnixListener, send: impl Fn(CtlCall) + Send + Sync + 'static) {
     let send = Arc::new(send);
     let open = Arc::new(AtomicUsize::new(0));
@@ -425,6 +434,7 @@ pub fn serve(listener: UnixListener, send: impl Fn(CtlCall) + Send + Sync + 'sta
     });
 }
 
+#[cfg(unix)]
 fn connection(mut stream: UnixStream, send: &dyn Fn(CtlCall), reads: &Throttle) {
     let Ok((pid, uid)) = peer_cred(&stream) else { return };
     if uid != my_uid() {
@@ -462,6 +472,7 @@ fn dispatch(req: Request, pid: u32, send: &dyn Fn(CtlCall), reads: &Throttle) ->
     rx.recv_timeout(timeout_for(&req.op)).unwrap_or_else(|_| Reply::bad(if write { NO_ANSWER } else { "Óxido no contestó a tiempo" }))
 }
 
+#[cfg(unix)]
 fn read_line<T: for<'de> Deserialize<'de>>(stream: &mut UnixStream) -> Result<T, String> {
     let mut line = String::new();
     std::io::BufReader::new(stream.take(MAX_LINE)).read_line(&mut line).map_err(|e| format!("no se pudo leer: {e}"))?;
@@ -471,6 +482,7 @@ fn read_line<T: for<'de> Deserialize<'de>>(stream: &mut UnixStream) -> Result<T,
     serde_json::from_str(line.trim_end()).map_err(|e| format!("la línea no es JSON válido: {e}"))
 }
 
+#[cfg(unix)]
 fn write_line(stream: &mut UnixStream, v: &impl Serialize) -> std::io::Result<()> {
     let mut text = serde_json::to_string(v).map_err(std::io::Error::other)?;
     text.push('\n');
@@ -497,6 +509,7 @@ impl std::fmt::Display for CallError {
 }
 
 /// Manda `req` a la Óxido que escucha en `socket` y espera su respuesta como mucho `timeout`.
+#[cfg(unix)]
 pub fn call(socket: &Path, req: &Request, timeout: Duration) -> Result<Reply, CallError> {
     use std::io::ErrorKind::*;
     let mut s = UnixStream::connect(socket).map_err(|e| match e.kind() {
@@ -516,6 +529,18 @@ pub fn call(socket: &Path, req: &Request, timeout: Duration) -> Result<Reply, Ca
         return Err(CallError::Io("Óxido cerró la conexión sin contestar".into()));
     }
     serde_json::from_str(line.trim_end()).map_err(|e| CallError::Io(format!("respuesta que no es JSON: {e}")))
+}
+
+/// Windows: sin canal hasta la fase 3.
+#[cfg(windows)]
+pub fn listen(_path: &Path, _send: impl Fn(CtlCall) + Send + Sync + 'static) -> std::io::Result<()> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
+/// Windows: sin canal hasta la fase 3, así que nunca hay una Óxido que conteste.
+#[cfg(windows)]
+pub fn call(_socket: &Path, _req: &Request, _timeout: Duration) -> Result<Reply, CallError> {
+    Err(CallError::NotRunning)
 }
 
 const USAGE: &str = "uso: oxido ctl <orden> [--json]
@@ -800,6 +825,7 @@ mod tests {
         assert!(parse_op(&cli_request(&a("notificar hola --sesion 4f1c2a9e"), &mut stdin).unwrap().0).is_ok());
     }
 
+    #[cfg(unix)]
     #[test]
     fn main_sin_socket_sale_con_3() {
         let dir = std::env::temp_dir().join(format!("oxido-ctl-vacio-{}", std::process::id()));
@@ -815,6 +841,7 @@ mod tests {
 
     /// Servidor real sobre un socket de prueba: `SO_PEERCRED` da nuestro PID y nuestro UID, la lectura vuelve con
     /// los datos del `Snapshot` y una escritura, lo que conteste el hilo principal (aquí, «rechazado»).
+    #[cfg(unix)]
     #[test]
     fn socket_de_prueba_con_peercred() {
         let dir = std::env::temp_dir().join(format!("oxido-ctl-prueba-{}", std::process::id()));

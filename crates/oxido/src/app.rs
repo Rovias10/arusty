@@ -43,6 +43,7 @@ use std::time::{Duration, Instant, SystemTime};
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, NamedKey};
+#[cfg(unix)]
 use winit::platform::wayland::WindowAttributesExtWayland;
 use winit::window::{Window, WindowId};
 
@@ -52,6 +53,8 @@ pub enum UserEvent {
     /// La barra lateral tiene una lista de sesiones nueva.
     Sessions,
     /// Evento de un hook de Claude Code o de Codex, recibido por el socket.
+    // En Windows no llega ninguno hasta la fase 2 (sin canal de hooks).
+    #[cfg_attr(windows, allow(dead_code))]
     Hook(Box<crate::live::HookEvent>),
     /// «Ir» pulsado en la notificación: sesión y token de xdg-activation, si `notify-send` lo dio.
     Focus(String, Option<String>),
@@ -240,6 +243,7 @@ fn pixel_row(ui: &mut egui::Ui, text: &str, fg: Color32) -> egui::Response {
 struct Gfx {
     /// Portapapeles de Wayland con selección primaria; `None` fuera de Wayland. Va antes que `window`
     /// para soltarse antes: usa la conexión de Wayland de la ventana.
+    #[cfg(unix)]
     clipboard: Option<smithay_clipboard::Clipboard>,
     window: Arc<Window>,
     surface: wgpu::Surface<'static>,
@@ -931,17 +935,25 @@ impl App {
 
     fn copy(&self, text: String, primary: bool) {
         let Some(g) = &self.gfx else { return };
-        match &g.clipboard {
-            Some(c) if primary => c.store_primary(text),
-            Some(c) => c.store(text),
-            None if !primary => g.egui.copy_text(text),
-            None => {}
+        #[cfg(unix)]
+        if let Some(c) = &g.clipboard {
+            return if primary { c.store_primary(text) } else { c.store(text) };
+        }
+        if !primary {
+            g.egui.copy_text(text);
         }
     }
 
+    /// Fuera de Wayland (X11, Windows) no hay selección primaria y el portapapeles normal se lee con `arboard`.
     fn clipboard_text(&self, primary: bool) -> Option<String> {
-        let c = self.gfx.as_ref()?.clipboard.as_ref()?;
-        if primary { c.load_primary() } else { c.load() }.ok().filter(|t| !t.is_empty())
+        #[cfg(unix)]
+        if let Some(c) = self.gfx.as_ref()?.clipboard.as_ref() {
+            return if primary { c.load_primary() } else { c.load() }.ok().filter(|t| !t.is_empty());
+        }
+        if primary {
+            return None;
+        }
+        arboard::Clipboard::new().and_then(|mut c| c.get_text()).ok().filter(|t| !t.is_empty())
     }
 
     fn paste_into(&self, id: PaneId, text: &str) {
@@ -3503,8 +3515,15 @@ impl App {
         self.redraw();
     }
 
+    /// Windows: sin canal de hooks hasta la fase 2, así que no hay estado en vivo.
+    #[cfg(windows)]
+    fn listen_hooks(&self) -> bool {
+        false
+    }
+
     /// Escucha el socket de los hooks en un hilo y manda cada evento al bucle principal.
     /// Escucha el socket de los hooks. Devuelve `true` si esta instancia lo creó.
+    #[cfg(unix)]
     fn listen_hooks(&self) -> bool {
         use std::io::BufRead;
         use std::os::unix::net::{UnixListener, UnixStream};
@@ -3799,8 +3818,6 @@ impl App {
     fn init_gfx(&mut self, el: &ActiveEventLoop) -> Result<(), String> {
         let attrs = Window::default_attributes()
             .with_title("Óxido")
-            // Identificador de la ventana en Wayland: KDE lo cruza con `oxido.desktop` para ponerle el icono.
-            .with_name("oxido", "oxido")
             // Depuración: `OXIDO_TAMANO=<ancho>x<alto>` fija el tamaño inicial (capturas en anchos estrechos).
             .with_inner_size(
                 std::env::var("OXIDO_TAMANO")
@@ -3810,9 +3827,13 @@ impl App {
             )
             // Una captura de depuración no debe quitar el foco (ni las teclas) a la ventana del usuario.
             .with_active(self.screenshot.is_none());
+        // Identificador de la ventana en Wayland: KDE lo cruza con `oxido.desktop` para ponerle el icono.
+        #[cfg(unix)]
+        let attrs = attrs.with_name("oxido", "oxido");
         let window = Arc::new(el.create_window(attrs).map_err(|e| e.to_string())?);
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::VULKAN,
+            // En Windows, DX12; `WGPU_BACKEND` elige otro (WARP en el CI, Vulkan en wine).
+            backends: if cfg!(windows) { wgpu::Backends::from_env().unwrap_or(wgpu::Backends::DX12) } else { wgpu::Backends::VULKAN },
             ..wgpu::InstanceDescriptor::new_with_display_handle(Box::new(el.owned_display_handle()))
         });
         let surface = instance.create_surface(window.clone()).map_err(|e| e.to_string())?;
@@ -3872,13 +3893,18 @@ impl App {
         self.font_families = res.monospace_families();
         self.scale = window.scale_factor() as f32;
         renderer.callback_resources.insert(res);
+        #[cfg(unix)]
         use winit::raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
+        #[cfg(unix)]
         let clipboard = match window.display_handle().map(|h| h.as_raw()) {
             // SAFETY: el `wl_display` vive mientras viva la ventana, y `Gfx` suelta `clipboard` antes que `window`.
             Ok(RawDisplayHandle::Wayland(h)) => Some(unsafe { smithay_clipboard::Clipboard::new(h.display.as_ptr()) }),
             _ => None,
         };
-        self.gfx = Some(Gfx { clipboard, window, surface, device, queue, surface_config, egui, egui_state, renderer });
+        self.gfx = Some(Gfx {
+            #[cfg(unix)]
+            clipboard,
+            window, surface, device, queue, surface_config, egui, egui_state, renderer });
         Ok(())
     }
 }
@@ -4533,12 +4559,17 @@ impl ApplicationHandler<UserEvent> for App {
             }
             UserEvent::Focus(session, token) => {
                 if let Some(w) = self.window() {
-                    w.focus_window(); // solo sirve en X11
+                    #[cfg(windows)]
+                    w.set_minimized(false);
+                    w.focus_window(); // en Wayland no hace nada: hace falta `activate` con el token
+                    #[cfg(unix)]
                     if let Some(t) = token
                         && let Err(e) = crate::activate::activate(w, &t)
                     {
                         eprintln!("aviso: no se pudo activar la ventana: {e}");
                     }
+                    #[cfg(windows)]
+                    let _ = token;
                 }
                 self.focus_session(&session);
                 return self.redraw();

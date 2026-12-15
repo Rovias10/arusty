@@ -1,6 +1,7 @@
 mod agent_map;
 mod acp;
 mod accounts;
+#[cfg(unix)]
 mod activate;
 mod plataforma;
 mod actions;

@@ -11,13 +11,21 @@
 //! una orden (`exits`) sale del prompt que la sigue. Al acabar una orden (`133;D` tras `133;C`) el lector avisa con
 //! un `Finished` (orden, código y duración) para el aviso de orden larga.
 
+// ponytail: en Windows el PTY va sin envolver hasta la fase 3 (marcas con un `prompt` propio de pwsh); el lector de
+// marcas queda sin usar allí.
+#![cfg_attr(windows, allow(dead_code, unused_imports))]
+
 use alacritty_terminal::event::{OnResize, WindowSize};
 use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Line, Point};
 use alacritty_terminal::term::Term;
 use alacritty_terminal::term::cell::Cell;
-use alacritty_terminal::tty::{self, ChildEvent, EventedPty, EventedReadWrite};
+use alacritty_terminal::tty;
+#[cfg(unix)]
+use alacritty_terminal::tty::{ChildEvent, EventedPty, EventedReadWrite};
+#[cfg(unix)]
 use polling::{Event, PollMode, Poller};
+#[cfg(unix)]
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::PathBuf;
@@ -237,6 +245,7 @@ impl Scanner {
 }
 
 /// Lector del PTY que pasa los bytes por un `Scanner`.
+#[cfg(unix)]
 pub struct MarkReader {
     file: File,
     scanner: Scanner,
@@ -254,6 +263,7 @@ fn is_shell_cwd(pid: u32, cwd: &std::path::Path) -> bool {
     std::fs::read_link(format!("/proc/{pid}/cwd")).is_ok_and(|real| real == cwd)
 }
 
+#[cfg(unix)]
 impl Read for MarkReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         // Cada marca insertada sale de un OSC de al menos 8 bytes (`ESC ]133;A BEL`) y ocupa como mucho
@@ -285,20 +295,38 @@ impl Read for MarkReader {
 }
 
 /// El PTY de alacritty con `MarkReader` como lector. Lo demás va al PTY original.
+#[cfg(unix)]
 pub struct MarkedPty {
     // Antes que `pty`: el duplicado del descriptor se cierra antes de que `Pty::drop` espere al hijo.
     reader: MarkReader,
     pty: tty::Pty,
 }
 
+/// Envuelve el PTY del panel para leer sus marcas.
+#[cfg(unix)]
+pub fn wrap(pty: tty::Pty, cwd: ShellCwd, done: impl Fn(Finished) + Send + 'static) -> io::Result<MarkedPty> {
+    MarkedPty::new(pty, cwd, done)
+}
+
+/// Windows: el PTY va tal cual, sin marcas, hasta la fase 3.
+#[cfg(windows)]
+pub type MarkedPty = tty::Pty;
+
+#[cfg(windows)]
+pub fn wrap(pty: tty::Pty, _cwd: ShellCwd, _done: impl Fn(Finished) + Send + 'static) -> io::Result<MarkedPty> {
+    Ok(pty)
+}
+
+#[cfg(unix)]
 impl MarkedPty {
-    pub fn new(pty: tty::Pty, cwd: ShellCwd, done: impl Fn(Finished) + Send + 'static) -> io::Result<MarkedPty> {
+    fn new(pty: tty::Pty, cwd: ShellCwd, done: impl Fn(Finished) + Send + 'static) -> io::Result<MarkedPty> {
         let file = pty.file().try_clone()?;
         let shell = pty.child().id();
         Ok(MarkedPty { reader: MarkReader { file, scanner: Scanner::new(), done: Box::new(done), cwd, shell }, pty })
     }
 }
 
+#[cfg(unix)]
 impl EventedReadWrite for MarkedPty {
     type Reader = MarkReader;
     type Writer = File;
@@ -324,12 +352,14 @@ impl EventedReadWrite for MarkedPty {
     }
 }
 
+#[cfg(unix)]
 impl EventedPty for MarkedPty {
     fn next_child_event(&mut self) -> Option<ChildEvent> {
         self.pty.next_child_event()
     }
 }
 
+#[cfg(unix)]
 impl OnResize for MarkedPty {
     fn on_resize(&mut self, size: WindowSize) {
         self.pty.on_resize(size)

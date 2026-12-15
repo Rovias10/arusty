@@ -6,7 +6,6 @@ use serde_json::Value;
 use stats::Agent;
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Read, Write};
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -306,13 +305,18 @@ pub fn prune_before(dir: &Path, max_age: Duration, now: SystemTime) {
 }
 
 /// Envía `e` a Óxido como una línea JSON. Si nadie escucha o tarda más de 50 ms, lo deja estar.
+#[cfg(unix)]
 pub fn send_event(socket: &Path, e: &HookEvent) {
-    let Ok(mut s) = UnixStream::connect(socket) else { return };
+    let Ok(mut s) = std::os::unix::net::UnixStream::connect(socket) else { return };
     let _ = s.set_write_timeout(Some(Duration::from_millis(50)));
     let mut line = serde_json::to_vec(e).unwrap_or_default();
     line.push(b'\n');
     let _ = s.write_all(&line);
 }
+
+/// Windows: sin canal hasta la fase 2; el hook no envía nada.
+#[cfg(windows)]
+pub fn send_event(_socket: &Path, _e: &HookEvent) {}
 
 /// `oxido hook <claude|codex>`: lo ejecutan los hooks del agente. Siempre sale con 0 y sin escribir nada en
 /// la salida estándar, aunque algo falle: un hook de Óxido nunca puede cambiar lo que hace el agente.
@@ -1122,6 +1126,7 @@ mod tests {
         assert!(!d.parent().unwrap().join("fuera.json").exists());
     }
 
+    #[cfg(unix)]
     #[test]
     fn envio_sin_escucha_no_se_cuelga() {
         let d = tmp("socket");
@@ -1578,6 +1583,7 @@ mod tests {
 
     #[test]
     fn copia_antes_de_editar() {
+        #[cfg(unix)]
         use std::os::unix::fs::PermissionsExt;
         let d = tmp("antes");
         let a = d.join("a.rs");
@@ -1585,6 +1591,7 @@ mod tests {
         let out = d.join("copias");
         save_before(&out, &entrada("Edit", &a, Some("toolu_1")), 7).unwrap().unwrap();
         assert_eq!(std::fs::read_to_string(out.join("s1/toolu_1")).unwrap(), "uno\n");
+        #[cfg(unix)]
         assert_eq!(std::fs::metadata(out.join("s1")).unwrap().permissions().mode() & 0o777, 0o700);
     }
 

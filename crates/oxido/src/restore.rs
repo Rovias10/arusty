@@ -52,7 +52,9 @@ pub fn parse(json: &str) -> Option<Saved> {
 /// Se restaura salvo que lo desactive la configuración, haya `-e` o haya alguna variable `OXIDO_*`
 /// (las de prueba y captura); `OXIDO_DEBUG_LIVE` y `OXIDO_DEBUG_FRAMES` solo registran y no cuentan.
 pub fn enabled(config_restore: bool, first_command: &[String], mut env: impl Iterator<Item = String>) -> bool {
+    // En Windows todavía no: `pane_argv` pregunta con un guion de `sh`.
     config_restore
+        && !cfg!(windows)
         && first_command.is_empty()
         && !env.any(|k| k.starts_with("OXIDO_") && k != "OXIDO_DEBUG_LIVE" && k != "OXIDO_DEBUG_FRAMES")
 }

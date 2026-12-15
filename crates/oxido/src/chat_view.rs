@@ -3267,6 +3267,7 @@ mod tests {
     }
 
     /// `scripts/acp-falso.py` con un turno corto, en un guion de la carpeta `dir` (`Launch` no lleva argumentos).
+    #[cfg(unix)]
     fn fake_codex(dir: &str) -> (std::path::PathBuf, String) {
         let dir = std::env::temp_dir().join(format!("oxido-chat-{dir}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -3278,6 +3279,7 @@ mod tests {
         (dir, script)
     }
 
+    #[cfg(unix)]
     #[test]
     fn un_chat_nuevo_de_codex_se_enlaza_con_la_sesion_que_da_el_agente() {
         let (dir, script) = fake_codex("codex-nuevo");
@@ -3296,6 +3298,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn codex_carga_la_sesion_y_recorre_sus_modos() {
         let (dir, script) = fake_codex("codex-carga");
