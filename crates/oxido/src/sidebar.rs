@@ -1677,7 +1677,9 @@ pub(crate) fn fit_keys(needed: &[f32], avail: f32, drop: &[usize]) -> (Vec<usize
 }
 
 /// Los tres lanzadores del pie: su nombre y el agente (`None`: la shell).
-const LAUNCHERS: [(&str, Option<Agent>); 3] = [("Claude", Some(Agent::Claude)), ("Codex", Some(Agent::Codex)), ("fish", None)];
+/// El tercero abre la shell por defecto (`plataforma::default_shell`): fish aquí, PowerShell en Windows.
+const LAUNCHERS: [(&str, Option<Agent>); 3] =
+    [("Claude", Some(Agent::Claude)), ("Codex", Some(Agent::Codex)), (if cfg!(windows) { "PowerShell" } else { "fish" }, None)];
 
 /// Color del lanzador de `agent` en las barras de texto: el acento de Claude, el de Codex o el texto normal.
 fn launcher_color(c: &Chrome, agent: Option<Agent>) -> Rgb {
