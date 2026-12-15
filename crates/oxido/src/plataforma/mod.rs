@@ -42,9 +42,59 @@ pub(crate) fn default_shell_with(pwsh: Option<PathBuf>) -> String {
     pwsh.map_or_else(|| "powershell.exe".into(), |p| p.to_string_lossy().into_owned())
 }
 
+/// Argv que abre PowerShell (`shell`: `pwsh` o `powershell.exe`), ejecuta `script` y deja la shell abierta
+/// (`-NoExit`; el guion sale con `exit` si no hace falta). `script` lee `args` en `$argv`.
+///
+/// PowerShell no tiene una forma segura de pasar argumentos a un guion en línea que sirva en la 5.1 y en la 7:
+/// `-Command` junta todo lo que le sigue en el texto del guion, `-CommandWithArgs` es solo de la 7.4 y
+/// `-EncodedArguments` no está documentado. Así que `args` viajan en base64 dentro de comillas simples: su alfabeto
+/// (`A-Za-z0-9+/=`) no puede cerrar la comilla, y el guion los decodifica como datos. El guion entero va en
+/// `-EncodedCommand` (UTF-16LE en base64): así las comillas del guion no pasan por las reglas de la CRT.
+#[cfg(any(windows, test))]
+pub(crate) fn powershell_argv(shell: &str, script: &str, args: &[String]) -> Vec<String> {
+    use base64::Engine;
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let list = args.iter().map(|a| format!("'{}'", b64.encode(a))).collect::<Vec<_>>().join(",");
+    let full = format!(
+        "$argv = @(@({list}) | ForEach-Object {{ [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($_)) }})\n{script}"
+    );
+    let utf16: Vec<u8> = full.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    [shell, "-NoLogo", "-NoExit", "-EncodedCommand"].into_iter().map(String::from).chain([b64.encode(utf16)]).collect()
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use base64::Engine;
+
+    /// El guion de un `-EncodedCommand`.
+    pub(crate) fn decode_powershell(encoded: &str) -> String {
+        let bytes = base64::engine::general_purpose::STANDARD.decode(encoded).unwrap();
+        String::from_utf16(&bytes.chunks(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<_>>()).unwrap()
+    }
+
+    /// Los argumentos que `powershell_argv` deja en `$argv`, leídos del guion como haría PowerShell.
+    pub(crate) fn powershell_args(script: &str) -> Vec<String> {
+        let list = script.split_once("@(@(").unwrap().1.split_once(')').unwrap().0;
+        list.split(',').filter(|s| !s.is_empty()).map(|s| {
+            let b = s.strip_prefix('\'').unwrap().strip_suffix('\'').unwrap();
+            assert!(b.chars().all(|c| c.is_ascii_alphanumeric() || "+/=".contains(c)), "solo base64 entre comillas: {b}");
+            String::from_utf8(base64::engine::general_purpose::STANDARD.decode(b).unwrap()).unwrap()
+        }).collect()
+    }
+
+    #[test]
+    fn powershell_recibe_los_argumentos_como_datos() {
+        let args = ["a b".to_string(), "x'; calc; '".into(), "$(calc)".into(), "José ‘’".into()];
+        let argv = powershell_argv("powershell.exe", "& $argv[0]", &args);
+        assert_eq!(argv[..4], ["powershell.exe", "-NoLogo", "-NoExit", "-EncodedCommand"]);
+        assert_eq!(argv.len(), 5);
+        let script = decode_powershell(&argv[4]);
+        assert!(script.ends_with("\n& $argv[0]"), "{script}");
+        assert!(!script.contains("calc") && !script.contains("José"), "{script}");
+        assert_eq!(powershell_args(&script), args);
+        assert!(powershell_args(&decode_powershell(&powershell_argv("pwsh", "", &[])[4])).is_empty());
+    }
 
     #[test]
     fn bytes_utf8_a_ruta() {

@@ -145,7 +145,39 @@ pub const ACTIONS: &[Entry] = &[
     e(Action::Modules, "Módulos y recetas", &[]),
 ];
 
-/// La acción de una tecla con sus modificadores. `Alt` la descarta; `Ctrl` y `Shift` tienen que coincidir.
+/// Acciones que en Windows todavía no funcionan: no salen en la paleta ni responden a su atajo (la tecla llega al
+/// programa). Es la única lista; los botones fuera de la tabla preguntan a `available`, `codex_available` o
+/// `envs_available`. Diseño: «Funciones escondidas en Windows».
+/// - `NewCodexChat`: Codex se queda escondido hasta que alguien con cuenta lo pruebe en Windows.
+/// - `PrevPrompt`, `NextPrompt`, `CopyOutput`: necesitan las marcas OSC 133, y `pwsh` aún no las manda.
+/// - `NewTask`: las tareas en worktree lanzan sus comprobaciones con `sh`.
+/// - `EditGuard`: la guardia solo entiende la gramática de Bash; falta decidir qué hacer con PowerShell.
+/// - `Modules`: módulos y recetas ejecutan sus comandos con `sh`.
+///
+/// Se quedan: «Copiar rápido» (`arboard`), las reglas (solo notifican o proponen mensajes) y todo lo de Claude.
+pub fn hidden_on_windows(a: Action) -> bool {
+    use Action::*;
+    matches!(a, NewCodexChat | PrevPrompt | NextPrompt | CopyOutput | NewTask | EditGuard | Modules)
+}
+
+/// La acción funciona en este sistema. En Linux, siempre.
+pub fn available(a: Action) -> bool {
+    !(cfg!(windows) && hidden_on_windows(a))
+}
+
+/// Codex (sesiones en la barra, lanzador «Codex», «Chat con Codex»): escondido en Windows, como `NewCodexChat`.
+pub fn codex_available() -> bool {
+    available(Action::NewCodexChat)
+}
+
+/// Entornos por pestaña y `aws sso login` (clic derecho en la pestaña, entradas de la paleta): escondidos en Windows
+/// hasta la entrega de tareas y entornos.
+pub fn envs_available() -> bool {
+    !cfg!(windows)
+}
+
+/// La acción de una tecla con sus modificadores. `Alt` la descarta; `Ctrl` y `Shift` tienen que coincidir. Una acción
+/// escondida (`available`) no responde.
 pub fn from_key(key: &Key, mods: Mods) -> Option<Action> {
     if mods.alt {
         return None;
@@ -168,6 +200,7 @@ pub fn from_key(key: &Key, mods: Mods) -> Option<Action> {
             })
             .then_some(en.action)
     })
+    .filter(|a| available(*a))
 }
 
 /// La acción de una tecla pulsada con el foco en un campo de texto de Óxido (búsqueda o paleta). `Copiar` y `Pegar`
@@ -197,10 +230,10 @@ pub fn chord_text(c: &Chord) -> String {
     s
 }
 
-/// Entradas cuya etiqueta contiene `query` (sin mayúsculas). La paleta no se lista a sí misma.
+/// Entradas cuya etiqueta contiene `query` (sin mayúsculas). La paleta no se lista a sí misma, ni las escondidas.
 pub fn filter(query: &str) -> Vec<&'static Entry> {
     let q = fold(query);
-    ACTIONS.iter().filter(|en| en.action != Action::Palette && fold(en.label).contains(&q)).collect()
+    ACTIONS.iter().filter(|en| en.action != Action::Palette && available(en.action) && fold(en.label).contains(&q)).collect()
 }
 
 /// Minúsculas y sin tildes: la paleta encuentra «Módulo» escribiendo «modulo».
@@ -256,6 +289,8 @@ mod tests {
         assert_eq!(from_key(&ch("J"), cs), Some(Action::ToggleChat));
     }
 
+    // En Windows las marcas están escondidas: `escondidas_en_windows`.
+    #[cfg(unix)]
     #[test]
     fn marcas_de_la_shell() {
         let cs = Mods { ctrl: true, shift: true, alt: false };
@@ -328,6 +363,27 @@ mod tests {
         assert_eq!(from_key_in_field(&ch("V"), cs), None, "pegar es del campo");
         assert_eq!(from_key_in_field(&ch("p"), Mods::default()), None, "una letra se escribe");
         assert_eq!(from_key_in_field(&ch("c"), c), None, "Ctrl+C lo trata overlay_keeps");
+    }
+
+    #[test]
+    fn escondidas_en_windows() {
+        use Action::*;
+        let escondidas: Vec<_> = ACTIONS.iter().map(|e| e.action).filter(|a| hidden_on_windows(*a)).collect();
+        assert_eq!(escondidas, [NewCodexChat, PrevPrompt, NextPrompt, CopyOutput, NewTask, EditGuard, Modules]);
+        for a in [QuickCopy, EditRules, ToggleRules, NewChat, Stats, Copy, Paste] {
+            assert!(!hidden_on_windows(a), "{a:?} funciona en Windows");
+        }
+        for a in escondidas {
+            assert_eq!(available(a), !cfg!(windows), "{a:?}");
+            assert_eq!(filter("").iter().any(|e| e.action == a), !cfg!(windows), "{a:?} en la paleta");
+        }
+        assert_eq!(codex_available(), !cfg!(windows));
+        assert_eq!(envs_available(), !cfg!(windows));
+        let cs = Mods { ctrl: true, shift: true, alt: false };
+        let esperado = if cfg!(windows) { None } else { Some(PrevPrompt) };
+        assert_eq!(from_key(&Key::Named(NamedKey::PageUp), cs), esperado, "en Windows la tecla llega al programa");
+        assert_eq!(from_key(&ch("S"), cs), if cfg!(windows) { None } else { Some(CopyOutput) });
+        assert_eq!(from_key(&ch("Y"), cs), Some(QuickCopy));
     }
 
     #[test]

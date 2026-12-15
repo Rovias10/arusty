@@ -692,7 +692,7 @@ impl Sidebar {
                                 }
                                 ui.close();
                             }
-                            if self.task_groups.contains(project) && ui.button("Nueva tarea en worktree…").clicked() {
+                            if self.task_groups.contains(project) && crate::actions::available(crate::actions::Action::NewTask) && ui.button("Nueva tarea en worktree…").clicked() {
                                 action = Some(SidebarAction::NewTask(project.clone()));
                                 ui.close();
                             }
@@ -1482,7 +1482,9 @@ impl Sidebar {
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut self.new_codex, false, "Chat con Claude");
-                ui.selectable_value(&mut self.new_codex, true, "Chat con Codex");
+                if crate::actions::codex_available() {
+                    ui.selectable_value(&mut self.new_codex, true, "Chat con Codex");
+                }
             });
             ui.weak("En:");
             let (codex, account) = (self.new_codex, self.default_account);
@@ -1548,7 +1550,7 @@ impl Sidebar {
             if pixel {
                 ui.spacing_mut().item_spacing.x = S1;
             }
-            for (name, agent) in LAUNCHERS {
+            for (name, agent) in launchers() {
                 let label = if c.skin == Skin::Terminal { format!("[{}]", name.to_lowercase()) } else { name.to_uppercase() };
                 if item(ui, label, launcher_color(c, agent), &hint).clicked() {
                     action = Some(self.launch(agent, cwd));
@@ -1571,7 +1573,7 @@ impl Sidebar {
         let hint = format!("en {}", cwd.display());
         ui.horizontal(|ui| {
             ui.add_space(S2);
-            for (name, agent) in LAUNCHERS {
+            for (name, agent) in launchers() {
                 if link(ui, name.into(), launcher_color(c, agent), &hint).clicked() {
                     action = Some(self.launch(agent, cwd));
                 }
@@ -1678,8 +1680,13 @@ pub(crate) fn fit_keys(needed: &[f32], avail: f32, drop: &[usize]) -> (Vec<usize
 
 /// Los tres lanzadores del pie: su nombre y el agente (`None`: la shell).
 /// El tercero abre la shell por defecto (`plataforma::default_shell`): fish aquí, PowerShell en Windows.
+/// «Codex» no sale donde Codex está escondido (`actions::codex_available`).
 const LAUNCHERS: [(&str, Option<Agent>); 3] =
     [("Claude", Some(Agent::Claude)), ("Codex", Some(Agent::Codex)), (if cfg!(windows) { "PowerShell" } else { "fish" }, None)];
+
+fn launchers() -> impl Iterator<Item = (&'static str, Option<Agent>)> {
+    LAUNCHERS.into_iter().filter(|(_, a)| *a != Some(Agent::Codex) || crate::actions::codex_available())
+}
 
 /// Color del lanzador de `agent` en las barras de texto: el acento de Claude, el de Codex o el texto normal.
 fn launcher_color(c: &Chrome, agent: Option<Agent>) -> Rgb {
@@ -2519,6 +2526,13 @@ fn expire_live_usage(live: &mut HashMap<u32, Vec<crate::usage::Limit>>, old: &[c
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn el_lanzador_de_codex_no_sale_en_windows() {
+        let names: Vec<_> = launchers().map(|(n, _)| n).collect();
+        let expected: &[&str] = if cfg!(windows) { &["Claude", "PowerShell"] } else { &["Claude", "Codex", "fish"] };
+        assert_eq!(names, expected);
+    }
 
     #[test]
     fn new_session_id_es_un_uuid_v4() {
