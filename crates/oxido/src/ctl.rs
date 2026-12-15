@@ -177,9 +177,14 @@ pub fn parse_op(req: &Request) -> Result<Op, String> {
     })
 }
 
-/// `$XDG_CONFIG_HOME/oxido/movil.token` (por defecto `~/.config/oxido/movil.token`): lo crea el puente del móvil.
+/// `$XDG_CONFIG_HOME/oxido/movil.token`, o `~/.config/oxido/movil.token` si no está o está vacía: la misma regla con
+/// que lo crea el puente del móvil.
 pub fn token_path() -> PathBuf {
-    std::env::var_os("XDG_CONFIG_HOME")
+    token_path_in(std::env::var_os("XDG_CONFIG_HOME"))
+}
+
+fn token_path_in(xdg: Option<std::ffi::OsString>) -> PathBuf {
+    xdg.filter(|x| !x.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(std::env::home_dir().map(PathBuf::into_os_string).unwrap_or_default()).join(".config"))
         .join("oxido/movil.token")
@@ -868,6 +873,9 @@ mod tests {
         assert!(!token_ok("", Some(&t)), "vacío");
         assert!(!token_ok("", Some("")), "fichero vacío: ningún token vale");
         assert!(!token_ok(&t, None), "sin fichero: ningún token vale");
+        assert_eq!(token_path_in(Some("/x".into())), Path::new("/x/oxido/movil.token"));
+        assert!(token_path_in(Some("".into())).ends_with(".config/oxido/movil.token"), "vacía: la de por defecto");
+        assert_eq!(token_path_in(None), token_path_in(Some("".into())));
 
         let dir = std::env::temp_dir().join(format!("oxido-ctl-token-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
