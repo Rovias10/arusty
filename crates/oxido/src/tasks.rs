@@ -86,7 +86,7 @@ pub fn parse(text: &str, stem: &str, home: &Path) -> Result<Project, String> {
 pub fn dir() -> PathBuf {
     std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config"))
+        .unwrap_or_else(|| PathBuf::from(std::env::home_dir().map(std::path::PathBuf::into_os_string).unwrap_or_default()).join(".config"))
         .join("oxido/proyectos")
 }
 
@@ -331,7 +331,7 @@ pub fn archive_problems(t: &Task) -> Result<(Vec<String>, bool), String> {
 pub fn diff_dir() -> PathBuf {
     std::env::var_os("XDG_CACHE_HOME")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".cache"))
+        .unwrap_or_else(|| PathBuf::from(std::env::home_dir().map(std::path::PathBuf::into_os_string).unwrap_or_default()).join(".cache"))
         .join("oxido/tareas")
 }
 

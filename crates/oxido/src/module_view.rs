@@ -47,7 +47,7 @@ fn read_until(module: &Module, timeout: Duration, stop: &AtomicBool, vars: &[(St
         std::thread::sleep(Duration::from_millis(20));
     }
     let s = run.state.lock().map_err(|_| "estado envenenado")?;
-    let home = std::env::var_os("HOME").map_or_else(|| std::path::PathBuf::from("/"), std::path::PathBuf::from);
+    let home = std::env::home_dir().map(std::path::PathBuf::into_os_string).map_or_else(|| std::path::PathBuf::from("/"), std::path::PathBuf::from);
     match s.code {
         Some(0) => crate::modules::parse_output(&s.out, &home),
         code => Err(format!("salió con código {}{}", code.unwrap_or(-1), tail(&s.err))),
@@ -832,7 +832,7 @@ fn notify(title: &str, body: &str) {
 
 /// El bucle del hilo: relee el `.toml` si cambia, ejecuta `leer` y espera `cada`.
 fn run(path: &Path, shared: &Mutex<Shared>, stop: &AtomicBool, now: &AtomicBool, vars: &[(String, String)], wake: impl Fn()) {
-    let home = std::env::var_os("HOME").map_or_else(|| PathBuf::from("/"), PathBuf::from);
+    let home = std::env::home_dir().map(std::path::PathBuf::into_os_string).map_or_else(|| PathBuf::from("/"), PathBuf::from);
     let lock = || shared.lock().unwrap_or_else(|e| e.into_inner());
     let mut modified: Option<SystemTime> = None;
     while !stop.load(Ordering::Relaxed) {

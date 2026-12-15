@@ -252,7 +252,7 @@ pub fn dir() -> PathBuf {
 
 /// Nombre y ruta de cada `.md` de la carpeta, ordenados por nombre. Si un fichero no se lee bien, su nombre es el `stem`.
 pub fn list(dir: &Path) -> Vec<(String, PathBuf)> {
-    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+    let home = PathBuf::from(std::env::home_dir().map(std::path::PathBuf::into_os_string).unwrap_or_default());
     let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
     let mut out: Vec<(String, PathBuf)> = entries
         .flatten()
@@ -323,7 +323,7 @@ pub fn log_line(e: &LogEntry) -> String {
 pub fn log_path(recipe: &Path) -> PathBuf {
     let data = std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/share"));
+        .unwrap_or_else(|| PathBuf::from(std::env::home_dir().map(std::path::PathBuf::into_os_string).unwrap_or_default()).join(".local/share"));
     let stem = recipe.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     data.join("oxido/recetas").join(format!("{stem}.log"))
 }

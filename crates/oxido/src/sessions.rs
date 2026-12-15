@@ -64,7 +64,7 @@ impl Roots {
         let of = |agent| roots.iter().filter(|(a, _)| *a == agent).map(|(_, p)| p.clone()).collect::<Vec<_>>();
         let codex = of(Agent::Codex);
         let codex_index = codex.first().and_then(|p| p.parent()).map_or_else(
-            || PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".codex/session_index.jsonl"),
+            || PathBuf::from(std::env::home_dir().map(std::path::PathBuf::into_os_string).unwrap_or_default()).join(".codex/session_index.jsonl"),
             |home| home.join("session_index.jsonl"),
         );
         Roots { claude: of(Agent::Claude), codex, codex_index }

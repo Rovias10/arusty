@@ -383,7 +383,7 @@ const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 
 /// `effortLevel` de `~/.claude/settings.json`, o `""` si no está.
 fn configured_effort() -> String {
-    let path = std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".claude/settings.json"));
+    let path = std::env::home_dir().map(std::path::PathBuf::into_os_string).map(|h| std::path::PathBuf::from(h).join(".claude/settings.json"));
     let json = path.and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
     serde_json::from_str::<serde_json::Value>(&json).ok().and_then(|v| v["effortLevel"].as_str().map(String::from)).unwrap_or_default()
 }
@@ -1164,7 +1164,7 @@ impl ChatPane {
             let (tx, rx) = mpsc::channel();
             let wake = self.wake.clone();
             std::thread::spawn(move || {
-                let path = std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".claude/settings.json"));
+                let path = std::env::home_dir().map(std::path::PathBuf::into_os_string).map(|h| std::path::PathBuf::from(h).join(".claude/settings.json"));
                 let _ = tx.send(path.and_then(|p| std::fs::read_to_string(p).ok()).map(|t| chat_state::current_config(&t)).unwrap_or_default());
                 wake();
             });
@@ -1720,7 +1720,7 @@ impl ChatPane {
         use crate::skins::retro;
         let (green, dim) = (rgb(look.fg), rgb(look.weak));
         let folder = self.view.cwd.as_deref().map(|p| {
-            let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+            let home = std::env::home_dir().map(std::path::PathBuf::into_os_string).map(PathBuf::from).unwrap_or_default();
             p.strip_prefix(&home).map_or_else(|_| p.display().to_string(), |rest| format!("~/{}", rest.display()))
         });
         let mode = if self.state.mode.is_empty() { "--" } else { self.state.mode.as_str() };

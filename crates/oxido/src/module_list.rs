@@ -151,7 +151,7 @@ impl ModuleList {
     pub fn reload(&self) {
         let (tx, wake) = (self.tx.clone(), self.wake.clone());
         let _ = std::thread::Builder::new().name("oxido-lista-modulos".into()).spawn(move || {
-            let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+            let home = PathBuf::from(std::env::home_dir().map(std::path::PathBuf::into_os_string).unwrap_or_default());
             if tx.send(read_lists(&crate::modules::dir(), &crate::recipes::dir(), &home)).is_ok() {
                 wake();
             }
@@ -192,7 +192,7 @@ impl ModuleList {
             body.label(RichText::new(caption(&look, "Leyendo…")).color(rgb(look.weak)));
             return action;
         };
-        let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+        let home = PathBuf::from(std::env::home_dir().map(std::path::PathBuf::into_os_string).unwrap_or_default());
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(&mut body, |ui| {
             let groups: [Group; 2] = [
                 ("Módulos", &lists.modules, crate::modules::dir(), "Crea un .toml en", Pick::Module),

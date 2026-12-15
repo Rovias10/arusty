@@ -94,7 +94,7 @@ pub fn pane_cwd(p: &SavedPane) -> (PathBuf, Option<String>) {
     if p.cwd.is_dir() {
         return (p.cwd.clone(), None);
     }
-    let near = p.cwd.ancestors().find(|a| a.is_dir()).map(PathBuf::from).unwrap_or_else(|| std::env::var_os("HOME").filter(|h| !h.is_empty()).map_or_else(|| "/".into(), PathBuf::from));
+    let near = p.cwd.ancestors().find(|a| a.is_dir()).map(PathBuf::from).unwrap_or_else(|| std::env::home_dir().map(std::path::PathBuf::into_os_string).filter(|h| !h.is_empty()).map_or_else(|| "/".into(), PathBuf::from));
     (near, Some(format!("El directorio ya no existe: {}", p.cwd.display())))
 }
 

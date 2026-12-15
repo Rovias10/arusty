@@ -168,7 +168,7 @@ fn memory_file(kind: Kind, path: &Path, name: &str) -> Option<Item> {
     let dir = path.parent().unwrap_or(Path::new("/"));
     for import in text.lines().filter_map(|l| l.trim().strip_prefix('@')).filter(|l| !l.is_empty() && !l.contains(' ')) {
         let p = match import.strip_prefix("~/") {
-            Some(rest) => PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(rest),
+            Some(rest) => PathBuf::from(std::env::home_dir().map(std::path::PathBuf::into_os_string).unwrap_or_default()).join(rest),
             None => dir.join(import),
         };
         bytes += std::fs::metadata(&p).map_or(0, |m| m.len() as usize);

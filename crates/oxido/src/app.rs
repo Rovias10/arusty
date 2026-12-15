@@ -649,7 +649,7 @@ fn color(c: Rgb) -> Color32 {
 }
 
 fn home() -> PathBuf {
-    PathBuf::from(std::env::var_os("HOME").unwrap_or_else(|| "/".into()))
+    PathBuf::from(std::env::home_dir().map(std::path::PathBuf::into_os_string).unwrap_or_else(|| "/".into()))
 }
 
 impl App {

@@ -38,7 +38,7 @@ pub struct Hit {
 
 /// `$XDG_CACHE_HOME/oxido/busqueda.db`.
 pub fn db_path() -> Option<PathBuf> {
-    crate::live::cache_dir(std::env::var_os("XDG_CACHE_HOME"), std::env::var_os("HOME")).map(|c| c.join("oxido/busqueda.db"))
+    crate::live::cache_dir(std::env::var_os("XDG_CACHE_HOME"), std::env::home_dir().map(std::path::PathBuf::into_os_string)).map(|c| c.join("oxido/busqueda.db"))
 }
 
 /// Abre el índice y lo crea si hace falta. Con otra `VERSION`, lo vacía.

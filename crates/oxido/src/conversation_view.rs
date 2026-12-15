@@ -915,7 +915,7 @@ fn link_action(url: &str, shift: bool) -> Option<ConvAction> {
 /// Convierte en enlaces las rutas de fichero que existen (`links::paths_in`): el enlace es la ruta absoluta, con
 /// `:línea` si la traía. Se hace una vez por mensaje, al parsearlo.
 fn link_paths(blocks: &mut [Block], cwd: &std::path::Path) {
-    let home = std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_default();
+    let home = std::env::home_dir().map(std::path::PathBuf::into_os_string).map(std::path::PathBuf::from).unwrap_or_default();
     let split = |spans: &mut Vec<markdown::Span>| {
         let mut out = Vec::with_capacity(spans.len());
         for s in spans.drain(..) {

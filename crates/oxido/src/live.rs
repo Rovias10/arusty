@@ -213,7 +213,7 @@ pub fn ancestors(pid: u32, proc_root: &Path) -> Vec<u32> {
 fn runtime_dir() -> PathBuf {
     std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".cache"))
+        .unwrap_or_else(|| PathBuf::from(std::env::home_dir().map(std::path::PathBuf::into_os_string).unwrap_or_default()).join(".cache"))
 }
 
 /// Deja solo letras, números, `_` y `-`: un nombre que venga del agente no puede salir de su carpeta.
@@ -247,7 +247,7 @@ fn write_atomic(dir: &Path, name: &str, data: &[u8]) -> io::Result<PathBuf> {
 /// `None` si ni `XDG_CACHE_HOME` ni `HOME` son rutas absolutas: con una relativa, el hook copiaría
 /// dentro del proyecto del agente.
 pub fn before_dir() -> Option<PathBuf> {
-    cache_dir(std::env::var_os("XDG_CACHE_HOME"), std::env::var_os("HOME")).map(|c| c.join("oxido/antes"))
+    cache_dir(std::env::var_os("XDG_CACHE_HOME"), std::env::home_dir().map(std::path::PathBuf::into_os_string)).map(|c| c.join("oxido/antes"))
 }
 
 /// `$XDG_CACHE_HOME` o, si no es absoluta, `$HOME/.cache`.

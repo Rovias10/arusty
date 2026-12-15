@@ -591,7 +591,7 @@ fn stem(path: &Path) -> String {
 
 /// El bucle del hilo: cada `CHECK_EVERY` mira la fecha del `.md` y, si cambió, lo relee y lo parte en pasos.
 fn run(path: &Path, shared: &Mutex<Shared>, stop: &AtomicBool, wake: impl Fn()) {
-    let home = std::env::var_os("HOME").map_or_else(|| PathBuf::from("/"), PathBuf::from);
+    let home = std::env::home_dir().map(std::path::PathBuf::into_os_string).map_or_else(|| PathBuf::from("/"), PathBuf::from);
     let mut modified: Option<SystemTime> = None;
     let mut first = true;
     while !stop.load(Ordering::Relaxed) {

@@ -225,7 +225,7 @@ impl Sidebar {
         let (usage_tx, usage_rx) = mpsc::channel();
         let (usage_ctl, ctl_rx) = mpsc::channel::<()>();
         std::thread::spawn(move || {
-            let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+            let home = PathBuf::from(std::env::home_dir().map(std::path::PathBuf::into_os_string).unwrap_or_default());
             let claude_json = std::env::var_os("CLAUDE_CONFIG_DIR")
                 .map_or_else(|| home.join(".claude.json"), |d| PathBuf::from(d).join(".claude.json"));
             let codex_roots = Roots::default_for_home().codex;
@@ -2114,7 +2114,7 @@ pub fn tokens(n: u64) -> String {
 }
 
 fn home() -> PathBuf {
-    PathBuf::from(std::env::var_os("HOME").unwrap_or_else(|| "/".into()))
+    PathBuf::from(std::env::home_dir().map(std::path::PathBuf::into_os_string).unwrap_or_else(|| "/".into()))
 }
 
 fn expand_home(path: &str) -> PathBuf {

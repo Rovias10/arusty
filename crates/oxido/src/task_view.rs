@@ -255,7 +255,7 @@ impl Tasks {
     fn load_projects(&self) {
         let (out, wake, dir) = (self.projects.clone(), self.wake.clone(), self.dir.clone());
         std::thread::spawn(move || {
-            let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+            let home = PathBuf::from(std::env::home_dir().map(std::path::PathBuf::into_os_string).unwrap_or_default());
             let list = tasks::list(&dir, &home)
                 .into_iter()
                 .map(|r| r.map(|p| {

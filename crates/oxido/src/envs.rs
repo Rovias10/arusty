@@ -122,7 +122,7 @@ pub fn path() -> PathBuf {
 pub fn aws_dir() -> PathBuf {
     std::env::var_os("OXIDO_AWS_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".aws"))
+        .unwrap_or_else(|| PathBuf::from(std::env::home_dir().map(std::path::PathBuf::into_os_string).unwrap_or_default()).join(".aws"))
 }
 
 
