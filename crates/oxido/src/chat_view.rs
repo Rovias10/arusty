@@ -741,10 +741,7 @@ impl ChatPane {
     /// borrador del relevo (`chat_state::relay_draft`) para editarlo y enviarlo. No llama al modelo.
     fn relay(&mut self, last_reply: &str, files: &[String], out: &mut Vec<ChatAction>) {
         let draft = chat_state::relay_draft(last_reply, files);
-        let Ok(id) = std::fs::read_to_string("/proc/sys/kernel/random/uuid") else {
-            return self.notice = Some("Sin id para la sesión nueva (/proc/sys/kernel/random/uuid)".into());
-        };
-        let id = id.trim().to_string();
+        let id = crate::sidebar::new_session_id();
         self.engine = None;
         self.state = ChatState::new(id.clone());
         self.view.clear();

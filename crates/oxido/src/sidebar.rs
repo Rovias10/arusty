@@ -2480,7 +2480,13 @@ pub fn needs_confirm(now: SystemTime, last_activity: SystemTime, status: &Status
 
 /// Id para `claude --session-id`: un UUID v4 que genera el kernel.
 pub fn new_session_id() -> String {
-    std::fs::read_to_string("/proc/sys/kernel/random/uuid").map(|s| s.trim().to_string()).unwrap_or_default()
+    use std::hash::{BuildHasher, Hasher};
+    // Cada `RandomState::new()` trae claves aleatorias del sistema: dos hashes de nada dan 128 bits al azar.
+    let half = || std::collections::hash_map::RandomState::new().build_hasher().finish();
+    let (a, b) = (half(), half());
+    let b = (b & 0x3fff_ffff_ffff_ffff) | 0x8000_0000_0000_0000; // variante RFC 4122
+    let a = (a & 0xffff_ffff_ffff_0fff) | 0x4000; // versión 4
+    format!("{:08x}-{:04x}-{:04x}-{:04x}-{:012x}", a >> 32, (a >> 16) & 0xffff, a & 0xffff, b >> 48, b & 0xffff_ffff_ffff)
 }
 
 /// Los límites de `base` (de `cswap`) con los de `live` (los que trajo el último turno de un chat) en su lugar, por
@@ -2511,6 +2517,18 @@ fn expire_live_usage(live: &mut HashMap<u32, Vec<crate::usage::Limit>>, old: &[c
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_session_id_es_un_uuid_v4() {
+        let a = new_session_id();
+        let b = new_session_id();
+        assert_ne!(a, b);
+        let parts: Vec<&str> = a.split('-').collect();
+        assert_eq!(parts.iter().map(|p| p.len()).collect::<Vec<_>>(), [8, 4, 4, 4, 12]);
+        assert!(parts[2].starts_with('4'));
+        assert!(matches!(parts[3].as_bytes()[0], b'8' | b'9' | b'a' | b'b'));
+        assert!(a.chars().all(|c| c == '-' || c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+    }
 
     #[test]
     fn una_cifra_nueva_de_cswap_manda_sobre_la_del_chat() {
