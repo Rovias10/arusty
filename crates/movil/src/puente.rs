@@ -13,12 +13,18 @@ pub const NO_TOKEN: &str = "falta el token o ya no vale: abre la URL de la tarje
 pub const LINK_USED: &str = "este enlace ya se usó y vale una sola vez. Si no fuiste tú, para el puente en Óxido \
     (paleta → Puente del móvil): alguien más tiene la URL";
 
+/// Petición con otra cabecera `Host`: una web con un dominio que apunta a la IP del puente (DNS rebinding) la manda
+/// con su dominio.
+pub const WRONG_HOST: &str = "la cabecera Host no es la dirección donde escucha el puente";
+
 /// Quién entra. El token de la URL que enseña Óxido vale una vez: ese primer `/?t=` crea `session`, y desde ahí solo
 /// vale ese secreto (cookie o `Authorization: Bearer`).
 pub struct Auth {
     pub token: String,
     /// Secreto de la sesión del móvil; `None` mientras el token no se ha usado.
     pub session: Option<String>,
+    /// `Host` que se atiende: la dirección de `--escuchar` (`SocketAddr` en texto; IPv6 entre corchetes).
+    pub host: String,
 }
 
 #[derive(Debug, PartialEq)]
@@ -63,6 +69,9 @@ fn ctl(op: &str, args: Value) -> Action {
 
 /// Qué hacer con una petición ya leída.
 pub fn route(req: &Request, auth: &Auth) -> Action {
+    if !req.header("host").is_some_and(|h| h.eq_ignore_ascii_case(&auth.host)) {
+        return fail(421, WRONG_HOST);
+    }
     if req.method == "GET"
         && req.path == "/"
         && let Some(t) = req.param("t")
@@ -170,17 +179,24 @@ mod tests {
     const S: &str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
 
     /// El token sin usar.
+    /// `Host` que manda el navegador al abrir `http://127.0.0.1:8765`.
+    const H: &str = "127.0.0.1:8765";
+
     fn fresh() -> Auth {
-        Auth { token: T.into(), session: None }
+        Auth { token: T.into(), session: None, host: H.into() }
     }
 
     /// El token ya usado: solo vale `S`.
     fn used() -> Auth {
-        Auth { token: T.into(), session: Some(S.into()) }
+        Auth { token: T.into(), session: Some(S.into()), host: H.into() }
     }
 
+    /// Petición con `Host: H` si `headers` no trae otro.
     fn req(method: &str, target: &str, headers: &[(&str, &str)], body: &str) -> Request {
         let mut raw = format!("{method} {target} HTTP/1.1\r\n");
+        if !headers.iter().any(|(n, _)| n.eq_ignore_ascii_case("host")) {
+            raw.push_str(&format!("Host: {H}\r\n"));
+        }
         for (n, v) in headers {
             raw.push_str(&format!("{n}: {v}\r\n"));
         }
@@ -241,6 +257,23 @@ mod tests {
         let c = format!("{COOKIE}={S}");
         assert_eq!(route(&req("GET", "/", &[("Cookie", &c)], ""), &used()), Action::Page);
         assert_eq!(route(&req("GET", "/", &[("Authorization", &bearer())], ""), &used()), Action::Page);
+    }
+
+    #[test]
+    fn solo_atiende_el_host_donde_escucha() {
+        let login = format!("/?t={T}");
+        for host in ["evil.example", "evil.example:8765", "localhost:8765", "127.0.0.1:8766", "127.0.0.1", "127.0.0.1:8765.evil.example"] {
+            assert_eq!(route(&req("GET", &login, &[("Host", host)], ""), &fresh()), fail(421, WRONG_HOST), "{host}");
+            assert_eq!(route(&req("GET", "/", &[("Host", host), ("Authorization", &bearer())], ""), &used()), fail(421, WRONG_HOST), "{host}");
+        }
+        let sin_host = crate::http::read_request(&mut format!("GET {login} HTTP/1.1\r\n\r\n").as_bytes()).unwrap();
+        assert_eq!(route(&sin_host, &fresh()), fail(421, WRONG_HOST));
+        assert_eq!(route(&req("GET", &login, &[("Host", H)], ""), &fresh()), Action::Login);
+        // IPv6, entre corchetes como lo escribe `SocketAddr`.
+        let v6 = Auth { host: "[fd7a:115c:a1e0::1]:8765".into(), ..fresh() };
+        assert_eq!(route(&req("GET", &login, &[("Host", "[fd7a:115c:a1e0::1]:8765")], ""), &v6), Action::Login);
+        assert_eq!(route(&req("GET", &login, &[("Host", "[FD7A:115C:A1E0::1]:8765")], ""), &v6), Action::Login);
+        assert_eq!(route(&req("GET", &login, &[("Host", "fd7a:115c:a1e0::1:8765")], ""), &v6), fail(421, WRONG_HOST));
     }
 
     #[test]

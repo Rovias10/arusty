@@ -84,8 +84,10 @@ mod unix {
             eprintln!("oxido-movil: {}", puente::UNSAFE_NETWORK);
         }
         let listener = TcpListener::bind(addr).unwrap_or_else(|e| exit(&format!("no se pudo escuchar en {addr}: {e}")));
+        let addr = listener.local_addr().unwrap_or(addr);
         eprintln!("escucha en http://{addr}");
-        serve(listener, Arc::new(Ctx { auth: Mutex::new(puente::Auth { token, session: None }), link }));
+        let auth = puente::Auth { token, session: None, host: addr.to_string() };
+        serve(listener, Arc::new(Ctx { auth: Mutex::new(auth), link }));
     }
 
     fn exit(msg: &str) -> ! {
@@ -263,7 +265,13 @@ mod unix {
             seen
         }
 
+        /// Manda `raw` con `Host: <addr>` tras la línea de petición, como un navegador.
         fn http(addr: std::net::SocketAddr, raw: &str) -> (u16, String) {
+            let (line, rest) = raw.split_once("\r\n").unwrap();
+            send(addr, &format!("{line}\r\nHost: {addr}\r\n{rest}"))
+        }
+
+        fn send(addr: std::net::SocketAddr, raw: &str) -> (u16, String) {
             let mut s = TcpStream::connect(addr).unwrap();
             s.write_all(raw.as_bytes()).unwrap();
             let mut out = String::new();
@@ -271,9 +279,6 @@ mod unix {
             (out[9..12].parse().unwrap(), out)
         }
 
-        fn ctx(token: String, link: Link) -> Ctx {
-            Ctx { auth: Mutex::new(puente::Auth { token, session: None }), link }
-        }
 
         #[test]
         fn el_secreto_de_sesion_es_de_64_hex_y_distinto_cada_vez() {
@@ -281,9 +286,10 @@ mod unix {
             assert!(is_token(&a) && is_token(&b) && a != b);
         }
 
-        fn start(ctx: Ctx) -> std::net::SocketAddr {
+        fn start(token: String, link: Link) -> std::net::SocketAddr {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let addr = listener.local_addr().unwrap();
+            let ctx = Ctx { auth: Mutex::new(puente::Auth { token, session: None, host: addr.to_string() }), link };
             std::thread::spawn(move || serve(listener, Arc::new(ctx)));
             addr
         }
@@ -305,8 +311,12 @@ mod unix {
             let seen = fake_oxido(oxido);
             let (token, link) = link(puente, || {}).unwrap();
             assert_eq!(token, TOKEN);
-            let addr = start(ctx(token, link));
+            let addr = start(token, link);
             let token_bearer = format!("Authorization: Bearer {TOKEN}\r\n");
+
+            // Otro `Host` (una web que apunta su dominio a 127.0.0.1) no llega ni al login.
+            let (status, _) = send(addr, &format!("GET /?t={TOKEN} HTTP/1.1\r\nHost: malo.example:{}\r\n\r\n", addr.port()));
+            assert_eq!(status, 421);
 
             let (status, _) = http(addr, "GET /api/sesiones HTTP/1.1\r\n\r\n");
             assert_eq!(status, 401);
