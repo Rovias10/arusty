@@ -343,7 +343,8 @@ impl ModulePane {
         ui.horizontal(|ui| {
             let color = if look.skin == Skin::Retro { look.accent } else { look.fg };
             let age = match s.read_at {
-                None if s.reading => "leyendo…".to_string(),
+                // También al recargar o en cada lectura lenta, no solo la primera.
+                _ if s.reading => "leyendo…".to_string(),
                 None => String::new(),
                 Some(t) => format!("hace {} s", t.elapsed().as_secs()),
             };
@@ -940,6 +941,8 @@ fn run(path: &Path, shared: &Mutex<Shared>, stop: &AtomicBool, now: &AtomicBool,
             && m.read.is_some()
         {
             lock().reading = true;
+            // La cabecera dice «leyendo…» y «Recargar» se desactiva ya, no al siguiente repintado.
+            wake();
             let result = read_until(m, m.limit, stop, vars);
             if stop.load(Ordering::Relaxed) {
                 return;
@@ -1398,6 +1401,25 @@ mod tests {
     #[cfg(unix)]
     fn sitio(texts: &[(String, egui::Rect)], t: &str) -> egui::Pos2 {
         texts.iter().find(|(x, _)| x == t).unwrap_or_else(|| panic!("no se pinta «{t}»: {texts:?}")).1.center()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recargar_dice_leyendo_mientras_lee() {
+        let dir = carpeta("leyendo");
+        let marca = dir.join("marca");
+        let path = dir.join("modulo.toml");
+        // La primera lectura es rápida; las siguientes tardan 2 s.
+        let sh = format!("if [ -e {m} ]; then sleep 2; fi; touch {m}; {UN_BLOQUE}", m = marca.display()).replace('\\', "\\\\").replace('"', "\\\"");
+        std::fs::write(&path, format!("cada = 60\nleer = [\"sh\", \"-c\", \"{sh}\"]\n")).unwrap();
+        let mut pane = ModulePane::new(path, || {});
+        espera(|| !pane.shared().blocks.is_empty() && !pane.shared().reading, Duration::from_secs(3));
+        let ctx = egui::Context::default();
+        let (texts, _) = cuadro(&ctx, &mut pane, vec![]);
+        clic(&ctx, &mut pane, sitio(&texts, "Recargar"));
+        espera(|| pane.shared().reading, Duration::from_secs(1));
+        let (texts, _) = cuadro(&ctx, &mut pane, vec![]);
+        assert!(texts.iter().any(|(t, _)| t == "leyendo…"), "la cabecera no dice «leyendo…»: {texts:?}");
     }
 
     #[cfg(unix)]

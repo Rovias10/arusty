@@ -1600,6 +1600,16 @@ impl App {
     }
 
     fn key_to_pane(&mut self, event: &KeyEvent) {
+        // `Ctrl+C` con texto seleccionado en un panel de módulo o de receta: egui lo copia (una etiqueta no toma el
+        // foco, así que egui no se queda la tecla y llega aquí).
+        let egui_pane = self.focused_pane().is_some_and(|p| p.module().is_some() || p.recipe().is_some());
+        if let Some(g) = self.gfx.as_mut()
+            && input::egui_pane_copies(&event.logical_key, self.mods, egui_pane, viewer_selection(&g.egui))
+        {
+            g.egui_state.egui_input_mut().events.push(egui::Event::Copy);
+            self.redraw();
+            return;
+        }
         // `Esc` en un panel de receta cierra su confirmación o corta el paso en marcha.
         if matches!(event.logical_key, Key::Named(NamedKey::Escape))
             && let Some(id) = self.focused_id()

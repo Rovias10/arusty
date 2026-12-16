@@ -172,6 +172,12 @@ pub fn is_ctrl_c(key: &Key, mods: Mods) -> bool {
     mods.ctrl && !mods.shift && !mods.alt && matches!(key, Key::Character(c) if c.eq_ignore_ascii_case("c"))
 }
 
+/// `Ctrl+C` en un panel sin terminal (módulo o receta: `egui_pane`) con texto seleccionado (`selection`) lo copia,
+/// como `Ctrl+Shift+C`. Sin selección no hace nada: el panel no tiene programa al que llegar.
+pub fn egui_pane_copies(key: &Key, mods: Mods, egui_pane: bool, selection: bool) -> bool {
+    egui_pane && selection && is_ctrl_c(key, mods)
+}
+
 /// Respuesta de una ventana de confirmación a una tecla: `Esc` cancela, Enter acepta y el resto no hace nada.
 pub fn confirm_key(key: &Key) -> Option<bool> {
     match key {
@@ -326,6 +332,14 @@ mod tests {
         assert!(viewer_keeps(&ch("c"), CTRL, true), "Ctrl+C con selección la copia");
         assert!(!viewer_keeps(&ch("c"), CTRL, false), "Ctrl+C sin selección va al agente");
         assert!(viewer_keeps(&ch("C"), Mods { shift: true, ..CTRL }, false), "Ctrl+Shift+C copia siempre");
+    }
+
+    #[test]
+    fn ctrl_c_copia_en_un_panel_de_egui_con_seleccion() {
+        assert!(egui_pane_copies(&ch("c"), CTRL, true, true), "módulo o receta con texto seleccionado: copia");
+        assert!(!egui_pane_copies(&ch("c"), CTRL, true, false), "sin selección no copia");
+        assert!(!egui_pane_copies(&ch("c"), CTRL, false, true), "en una consola, Ctrl+C va al programa");
+        assert!(!egui_pane_copies(&ch("c"), NONE, true, true), "una «c» suelta no copia");
         for k in [NamedKey::Escape, NamedKey::Tab, NamedKey::Enter, NamedKey::Backspace] {
             assert!(!viewer_keeps(&Key::Named(k), NONE, true), "{k:?} va al panel");
         }
