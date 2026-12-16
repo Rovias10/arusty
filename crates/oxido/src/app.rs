@@ -29,6 +29,10 @@ mod app_recipes;
 // Ahorro de tokens: «Carga inicial», tarjeta de sesión fría y «Compactar la sesión…» van en `app_savings.rs`.
 #[path = "app_savings.rs"]
 mod app_savings;
+// Puente del móvil (solo Linux): arrancarlo, pararlo y su tarjeta van en `app_phone.rs`.
+#[cfg(unix)]
+#[path = "app_phone.rs"]
+mod app_phone;
 use alacritty_terminal::grid::Scroll;
 use alacritty_terminal::index::{Column, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
@@ -82,6 +86,9 @@ pub enum UserEvent {
     Recipe(PaneId),
     /// El hilo `oxido-reglas` leyó `reglas.toml`: las reglas buenas y un error por regla rota (`rules::parse`).
     Rules(Vec<crate::rules::Rule>, Vec<String>),
+    /// El puente del móvil de esa vez (`App::phone_gen`) salió, con la última línea de su stderr.
+    #[cfg(unix)]
+    PhoneEnded(u64, Option<String>),
 }
 
 /// Lo elegido en la paleta: una acción o un módulo (su `.toml`).
@@ -322,6 +329,15 @@ pub struct App {
     stats: Option<crate::stats_view::StatsView>,
     /// Depuración: `OXIDO_ESTADISTICAS=<s>` cierra la ventana a los `s` segundos (para medir la RAM después).
     stats_close: Option<Instant>,
+    /// Puente del móvil en marcha (`app_phone.rs`); `None` parado. Soltarlo lo para.
+    #[cfg(unix)]
+    phone: Option<crate::phone::Bridge>,
+    /// Cuántas veces se arrancó el puente: `UserEvent::PhoneEnded` de uno ya parado no toca al nuevo.
+    #[cfg(unix)]
+    phone_gen: u64,
+    /// Tarjeta del puente del móvil (URL o error); `None` cerrada.
+    #[cfg(unix)]
+    phone_card: Option<app_phone::PhoneCard>,
     /// Ventana «Carga inicial» (`app_savings.rs`); `None` cerrada.
     inventory: Option<crate::inventory_view::InventoryView>,
     /// Chats que esperan a que la barra conozca su sesión para decidir la tarjeta de sesión fría
@@ -570,6 +586,12 @@ pub fn run(mut config: Config, first_command: Vec<String>, db: PathBuf) -> Resul
         agent_map: None,
         stats: None,
         stats_close: None,
+        #[cfg(unix)]
+        phone: None,
+        #[cfg(unix)]
+        phone_gen: 0,
+        #[cfg(unix)]
+        phone_card: None,
         inventory: None,
         cold_pending: vec![],
         cold: std::sync::mpsc::channel(),
@@ -1140,6 +1162,10 @@ impl App {
                 None => self.open_inventory(self.focused_cwd()),
             },
             Action::Compact => self.open_compact(),
+            #[cfg(unix)]
+            Action::PhoneBridge => self.phone_action(),
+            #[cfg(windows)]
+            Action::PhoneBridge => {}
             // Con la lista a la vista, cierra el visor.
             Action::Modules => {
                 if self.visor_visible && self.viewer.as_ref().is_some_and(|v| v.modules.is_some()) {
@@ -2834,6 +2860,8 @@ impl App {
         self.search_bar(ui.ctx());
         self.proposal_bar(ui.ctx());
         self.proposal_area(ui.ctx());
+        #[cfg(unix)]
+        self.phone_card_ui(ui.ctx());
         self.palette_bar(ui.ctx());
         self.env_notice_bar(ui.ctx());
         self.quick_copy_bar(ui.ctx());
@@ -3037,6 +3065,10 @@ impl App {
             None => "Editar reglas".to_string(),
         };
         let toggle_rules = if self.limiter.paused() { "Reanudar reglas" } else { "Pausar reglas" };
+        #[cfg(unix)]
+        let phone = if self.phone.is_some() { "Puente del móvil: ver la URL o parar" } else { "Puente del móvil: arrancar" };
+        #[cfg(windows)]
+        let phone = "Puente del móvil";
         let Some((query, sel)) = self.palette_open.as_mut() else { return };
         let id = palette_id();
         // Las flechas y Enter se consumen antes del campo: así no mueven su cursor.
@@ -3052,6 +3084,7 @@ impl App {
             let label = |e: &actions::Entry| match e.action {
                 Action::EditRules => edit_rules.clone(),
                 Action::ToggleRules => toggle_rules.to_string(),
+                Action::PhoneBridge => phone.to_string(),
                 _ => e.label.to_string(),
             };
             let acts = actions::filter(q).into_iter().filter(|e| e.action != Action::Fork || fork).filter(|e| e.action != Action::Compact || compact).map(|e| (label(e), e.chords.first().map(actions::chord_text).unwrap_or_default(), PaletteChoice::Action(e.action)));
@@ -4351,6 +4384,15 @@ impl ApplicationHandler<UserEvent> for App {
             self.open_stats();
             self.stats_close = v.parse::<u64>().ok().filter(|&s| s > 1).map(|s| Instant::now() + Duration::from_secs(s));
         }
+        // Prueba: `OXIDO_MOVIL=1` arranca el puente del móvil al inicio y, solo con esta variable, escribe su URL (con el
+        // token) en stderr para probarlo con curl.
+        #[cfg(unix)]
+        if std::env::var_os("OXIDO_MOVIL").is_some() {
+            self.phone_action();
+            if let Some(b) = &self.phone {
+                eprintln!("movil: {}", b.url);
+            }
+        }
         // Depuración: `OXIDO_INVENTARIO=<carpeta>` abre «Carga inicial» sobre esa carpeta al arrancar (relativa al cwd).
         if let Ok(dir) = std::env::var("OXIDO_INVENTARIO") {
             self.open_inventory(cwd.join(dir));
@@ -4515,6 +4557,8 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Tasks => return self.poll_tasks(),
             UserEvent::Recipe(id) => return self.on_recipe(id),
             UserEvent::Rules(rules, errors) => return self.set_rules(rules, errors),
+            #[cfg(unix)]
+            UserEvent::PhoneEnded(generation, last) => return self.phone_ended(generation, last),
             UserEvent::Module(id) => {
                 // La pestaña lleva el `nombre` del módulo, que se conoce al leer su fichero.
                 let mut entered = vec![];
@@ -4905,17 +4949,12 @@ impl App {
                 Ok(()) => return,
                 Err(r) => r,
             },
-            // Escrituras: una tarjeta que espera el clic (salvo con el token del móvil). La respuesta sale de
-            // `answer_proposal`.
-            Op::Send { session, text, phone } => {
-                if phone == crate::ctl::Phone::Rejected {
-                    self.ctl_log(&self.ctl_origin(&call.peer).0, "enviar", &session, &text, crate::ctl::PHONE_TOKEN_REJECTED);
-                }
-                match self.ctl_send(&call.peer, &session, &text, phone == crate::ctl::Phone::Yes, call.reply.clone()) {
-                    Ok(()) => return,
-                    Err(r) => r,
-                }
-            }
+            // Escrituras: una tarjeta que espera el clic (salvo lo que llega por el descriptor del puente del móvil). La
+            // respuesta sale de `answer_proposal`.
+            Op::Send { session, text } => match self.ctl_send(&call.peer, &session, &text, call.phone, call.reply.clone()) {
+                Ok(()) => return,
+                Err(r) => r,
+            },
             Op::OpenChat { dir, account, model, message } => {
                 let chat = crate::proposal::NewChat { dir: dir.into(), account, model, message };
                 match self.ctl_open_chat(&call.peer, chat, call.reply.clone()) {
@@ -4954,7 +4993,7 @@ impl App {
     }
 
     /// `enviar`: tarjeta de propuesta en el panel de la sesión, con «Mensaje de <origen>, vía Óxido:» delante. Solo
-    /// llega a sesiones con panel en Óxido. Con el token del móvil (`phone`), se envía ya (`ctl_phone_send`).
+    /// llega a sesiones con panel en Óxido. Desde el puente del móvil (`phone`), se envía ya (`ctl_phone_send`).
     fn ctl_send(&mut self, peer: &crate::ctl::Peer, prefix: &str, text: &str, phone: bool, reply: std::sync::mpsc::Sender<crate::ctl::Reply>) -> Result<(), crate::ctl::Reply> {
         use crate::ctl::Reply;
         // Sin repetidos: una sesión en dos paneles haría ambiguo su prefijo.
@@ -4979,7 +5018,7 @@ impl App {
         Ok(())
     }
 
-    /// `enviar` con el token del móvil: sin tarjeta, tal cual lo escribió el usuario. En un chat de Claude pone antes el
+    /// `enviar` desde el puente del móvil: sin tarjeta, tal cual lo escribió el usuario. En un chat de Claude pone antes el
     /// modo `auto` (`ChatPane::ensure_auto`); en una consola escribe el texto y Enter sin tocar el modo, y solo si la
     /// sesión espera su turno (`phone_console_ready`). Lo apunta en `ctl.log` con origen «móvil» y lo avisa con una
     /// notificación.

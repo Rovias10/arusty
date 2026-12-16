@@ -29,6 +29,8 @@ pub struct Config {
     /// Segundos a partir de los que una orden de la shell avisa al acabar si su panel no tiene el foco
     /// (`long_command`). 0 desactiva el aviso.
     pub long_command: u64,
+    /// Dónde escucha el puente del móvil (`[movil] escuchar`, «ip:puerto»). Lo valida `oxido-movil` al arrancar.
+    pub movil_listen: String,
 }
 
 #[derive(Clone, Debug)]
@@ -85,6 +87,7 @@ impl Default for Config {
             restore: true,
             stuck_tool_minutes: 10.0,
             long_command: 10,
+            movil_listen: "127.0.0.1:8765".into(),
         }
     }
 }
@@ -101,6 +104,13 @@ struct Raw {
     long_command: Option<u64>,
     #[serde(default)]
     theme: HashMap<String, String>,
+    #[serde(default)]
+    movil: RawMovil,
+}
+
+#[derive(Deserialize, Default)]
+struct RawMovil {
+    escuchar: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -150,6 +160,9 @@ impl Config {
         }
         if let Some(s) = raw.long_command {
             c.long_command = s;
+        }
+        if let Some(a) = raw.movil.escuchar.filter(|a| !a.trim().is_empty()) {
+            c.movil_listen = a.trim().to_string();
         }
         for (key, value) in raw.theme {
             let Some(rgb) = parse_hex(&value) else {
@@ -248,6 +261,13 @@ mod tests {
         assert_eq!(Config::default().long_command, 10);
         assert_eq!(Config::load(&temp_file("larga", "long_command = 60\n")).long_command, 60);
         assert_eq!(Config::load(&temp_file("larga-off", "long_command = 0\n")).long_command, 0);
+    }
+
+    #[test]
+    fn direccion_del_puente_del_movil() {
+        assert_eq!(Config::default().movil_listen, "127.0.0.1:8765");
+        assert_eq!(Config::load(&temp_file("movil", "[movil]\nescuchar = \"100.64.0.7:9000\"\n")).movil_listen, "100.64.0.7:9000");
+        assert_eq!(Config::load(&temp_file("movil-vacia", "[movil]\nescuchar = \"\"\n")).movil_listen, "127.0.0.1:8765");
     }
 
     #[test]

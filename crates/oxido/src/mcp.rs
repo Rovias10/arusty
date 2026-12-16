@@ -153,11 +153,7 @@ pub fn handle(line: &str, call: &mut dyn FnMut(Request) -> Result<Reply, CallErr
             if !known {
                 return error(id, -32602, &format!("Unknown tool: {name}"));
             }
-            let mut args = params.get("arguments").cloned().unwrap_or(json!({}));
-            // El token del móvil es solo del puente: por MCP, `enviar` siempre espera el clic.
-            if let Some(a) = args.as_object_mut() {
-                a.remove("token");
-            }
+            let args = params.get("arguments").cloned().unwrap_or(json!({}));
             let result = match call(Request { v: crate::ctl::VERSION, op: name.to_string(), args }) {
                 Ok(Reply { ok: true, datos, .. }) => tool_result(datos.unwrap_or(json!({}))),
                 Ok(Reply { error, .. }) => tool_error(&error.unwrap_or_else(|| "error sin motivo".into())),
@@ -241,17 +237,6 @@ mod tests {
         assert_eq!(no_call(r#"{"jsonrpc":"2.0","id":"a","method":"resources/list"}"#)["error"]["code"], -32601);
         let r = no_call(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"borrar","arguments":{}}}"#);
         assert_eq!(r["error"], json!({"code": -32602, "message": "Unknown tool: borrar"}));
-    }
-
-    #[test]
-    fn el_token_del_movil_no_pasa_por_mcp() {
-        let line = r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"enviar","arguments":{"sesion":"4f1c2a9e","texto":"hola","token":"abc"}}}"#;
-        let mut seen = None;
-        handle(line, &mut |req| {
-            seen = Some(req);
-            Ok(Reply::bad(crate::ctl::REJECTED))
-        });
-        assert_eq!(seen.unwrap().args, json!({"sesion": "4f1c2a9e", "texto": "hola"}));
     }
 
     #[test]

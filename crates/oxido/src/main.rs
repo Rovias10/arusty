@@ -38,6 +38,8 @@ mod module_list;
 mod live;
 mod envs;
 mod pane;
+#[cfg(unix)]
+mod phone;
 mod recipes;
 mod recipe_view;
 mod pixel_font;

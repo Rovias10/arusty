@@ -48,6 +48,7 @@ pub enum Action {
     Inventory,
     Compact,
     Modules,
+    PhoneBridge,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -143,6 +144,9 @@ pub const ACTIONS: &[Entry] = &[
     // Sin atajo: no queda ninguno libre y natural (`Ctrl+Shift+M` es el mapa de agentes; libres solo A, H, I, L, R y X).
     // También es el botón «Módulos» de la cabecera del visor.
     e(Action::Modules, "Módulos y recetas", &[]),
+    // Sin atajo: se usa poco. Arranca el puente del móvil y enseña su URL; con el puente en marcha, la tarjeta de la URL
+    // (con «Parar»). La paleta cambia la etiqueta según si corre.
+    e(Action::PhoneBridge, "Puente del móvil", &[]),
 ];
 
 /// Acciones que en Windows todavía no funcionan: no salen en la paleta ni responden a su atajo (la tecla llega al
@@ -153,11 +157,12 @@ pub const ACTIONS: &[Entry] = &[
 /// - `NewTask`: las tareas en worktree lanzan sus comprobaciones con `sh`.
 /// - `EditGuard`: la guardia solo entiende la gramática de Bash; falta decidir qué hacer con PowerShell.
 /// - `Modules`: módulos y recetas ejecutan sus comandos con `sh`.
+/// - `PhoneBridge`: el puente del móvil hereda un descriptor de un `socketpair` de Unix.
 ///
 /// Se quedan: «Copiar rápido» (`arboard`), las reglas (solo notifican o proponen mensajes) y todo lo de Claude.
 pub fn hidden_on_windows(a: Action) -> bool {
     use Action::*;
-    matches!(a, NewCodexChat | PrevPrompt | NextPrompt | CopyOutput | NewTask | EditGuard | Modules)
+    matches!(a, NewCodexChat | PrevPrompt | NextPrompt | CopyOutput | NewTask | EditGuard | Modules | PhoneBridge)
 }
 
 /// La acción funciona en este sistema. En Linux, siempre.
@@ -329,7 +334,7 @@ mod tests {
         let mut seen = std::collections::HashSet::new();
         for e in ACTIONS {
             assert!(!e.label.is_empty(), "{:?}", e.action);
-            assert!(!e.chords.is_empty() || matches!(e.action, Action::NewCodexChat | Action::Stats | Action::Fork | Action::FollowAgent | Action::NewTask | Action::EditGuard | Action::EditRules | Action::ToggleRules | Action::Inventory | Action::Compact | Action::Modules), "{:?} sin atajo", e.action);
+            assert!(!e.chords.is_empty() || matches!(e.action, Action::NewCodexChat | Action::Stats | Action::Fork | Action::FollowAgent | Action::NewTask | Action::EditGuard | Action::EditRules | Action::ToggleRules | Action::Inventory | Action::Compact | Action::Modules | Action::PhoneBridge), "{:?} sin atajo", e.action);
             for c in e.chords {
                 assert!(seen.insert(chord_text(c)), "atajo repetido: {}", chord_text(c));
             }
@@ -347,7 +352,7 @@ mod tests {
             NewTab, ClosePane, SplitVertical, SplitHorizontal, FocusLeft, FocusRight, FocusUp, FocusDown, NextTab, PrevTab,
             Copy, Paste, ToggleSidebar, Changes, Conversation, AgentMap, SearchSessions, FontBigger, FontSmaller, FontReset, NextWaiting,
             Palette, SearchHistory, Maximize, NewChat, NewCodexChat, ToggleChat, Fork, QuickCopy, PrevPrompt, NextPrompt, CopyOutput, Stats,
-            QuickSelect, FollowAgent, NewTask, EditGuard, EditRules, ToggleRules, Inventory, Compact, Modules,
+            QuickSelect, FollowAgent, NewTask, EditGuard, EditRules, ToggleRules, Inventory, Compact, Modules, PhoneBridge,
         ];
         assert_eq!(ACTIONS.iter().map(|e| e.action).collect::<Vec<_>>(), todas);
     }
@@ -369,7 +374,7 @@ mod tests {
     fn escondidas_en_windows() {
         use Action::*;
         let escondidas: Vec<_> = ACTIONS.iter().map(|e| e.action).filter(|a| hidden_on_windows(*a)).collect();
-        assert_eq!(escondidas, [NewCodexChat, PrevPrompt, NextPrompt, CopyOutput, NewTask, EditGuard, Modules]);
+        assert_eq!(escondidas, [NewCodexChat, PrevPrompt, NextPrompt, CopyOutput, NewTask, EditGuard, Modules, PhoneBridge]);
         for a in [QuickCopy, EditRules, ToggleRules, NewChat, Stats, Copy, Paste] {
             assert!(!hidden_on_windows(a), "{a:?} funciona en Windows");
         }

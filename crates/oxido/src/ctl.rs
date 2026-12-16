@@ -15,7 +15,7 @@ use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, Read, Write};
 #[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
@@ -46,12 +46,8 @@ const MAX_LINE: u64 = 128 * 1024;
 pub const NOT_RUNNING: &str = "Óxido no está abierto";
 pub const REJECTED: &str = "rechazado por el usuario";
 pub const NO_ANSWER: &str = "sin respuesta del usuario";
-/// Origen de un `enviar` con el token del móvil, en `ctl.log`.
+/// Origen en `ctl.log` de lo que llega por el descriptor del puente del móvil (`serve_phone`).
 pub const PHONE: &str = "móvil";
-/// Nombre del proceso del puente del móvil (binario `oxido-movil` de `crates/movil`): el único que puede usar el token.
-const PHONE_BRIDGE: &str = "oxido-movil";
-/// En `ctl.log`, un `enviar` con el token correcto que manda otro proceso.
-pub const PHONE_TOKEN_REJECTED: &str = "token del móvil rechazado: el proceso no es oxido-movil";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Request {
@@ -80,24 +76,12 @@ impl Reply {
     }
 }
 
-/// El token del móvil en un `enviar`.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Phone {
-    /// Sin token o con uno que no vale: espera el clic.
-    No,
-    /// Token correcto desde `oxido-movil`: se envía sin tarjeta.
-    Yes,
-    /// Token correcto desde otro proceso: espera el clic, como `No`, y se apunta en `ctl.log`.
-    Rejected,
-}
-
 #[derive(Clone, Debug, PartialEq)]
 pub enum Op {
     Sessions { project: Option<String>, open_only: bool },
     Status { session: String },
     Modules { name: Option<String> },
-    /// `phone`: si llegó con el token de `movil.token` y quién lo manda (lo decide `dispatch` con `phone_token`).
-    Send { session: String, text: String, phone: Phone },
+    Send { session: String, text: String },
     OpenChat { dir: String, account: Option<u32>, model: Option<String>, message: Option<String> },
     Notify { text: String, session: Option<String> },
     /// Mensajes de la sesión desde el índice `from` (`conversation_json`).
@@ -157,11 +141,7 @@ pub fn parse_op(req: &Request) -> Result<Op, String> {
         },
         "estado" => Op::Status { session: required(a, "sesion")? },
         "modulos" => Op::Modules { name: arg_str(a, "nombre")?.filter(|n| !n.is_empty()) },
-        "enviar" => {
-            // El token solo se valida como texto: lo compara `dispatch` con el fichero. Nunca sale en un error.
-            arg_str(a, "token")?;
-            Op::Send { session: required(a, "sesion")?, text: check_text("texto", required(a, "texto")?)?, phone: Phone::No }
-        }
+        "enviar" => Op::Send { session: required(a, "sesion")?, text: check_text("texto", required(a, "texto")?)? },
         "conversacion" => Op::Conversation {
             session: required(a, "sesion")?,
             from: match a.get("desde") {
@@ -190,48 +170,6 @@ pub fn parse_op(req: &Request) -> Result<Op, String> {
         "notificar" => Op::Notify { text: cut(&required(a, "texto")?, NOTIFY_MAX), session: arg_str(a, "sesion")?.filter(|s| !s.is_empty()) },
         other => return Err(format!("operación desconocida: {other}")),
     })
-}
-
-/// `$XDG_CONFIG_HOME/oxido/movil.token`, o `~/.config/oxido/movil.token` si no está o está vacía: la misma regla con
-/// que lo crea el puente del móvil.
-pub fn token_path() -> PathBuf {
-    token_path_in(std::env::var_os("XDG_CONFIG_HOME"))
-}
-
-fn token_path_in(xdg: Option<std::ffi::OsString>) -> PathBuf {
-    xdg.filter(|x| !x.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(std::env::home_dir().map(PathBuf::into_os_string).unwrap_or_default()).join(".config"))
-        .join("oxido/movil.token")
-}
-
-/// El token guardado en `path`, sin espacios alrededor. `None` si no existe o, en Unix, si otros usuarios pueden leerlo.
-pub fn read_token(path: &Path) -> Option<String> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if std::fs::metadata(path).ok()?.permissions().mode() & 0o077 != 0 {
-            return None;
-        }
-    }
-    Some(std::fs::read_to_string(path).ok()?.trim().to_string())
-}
-
-/// `given` es el token guardado (`stored`). Sin token guardado, o vacío, ninguno vale. Compara todos los bytes aunque
-/// el primero ya difiera: el tiempo no dice cuántos acertó (sí la longitud, que es fija).
-pub fn token_ok(given: &str, stored: Option<&str>) -> bool {
-    let Some(stored) = stored.filter(|s| !s.is_empty()) else { return false };
-    given.len() == stored.len() && given.bytes().zip(stored.bytes()).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
-}
-
-/// Qué vale el token de un `enviar` (`token_ok`) según quién conecta: `peer` y el nombre de su proceso (`name`). Solo
-/// `oxido-movil` sin un agente por encima: cualquier proceso del usuario puede leer `movil.token`, también un agente.
-pub fn phone_token(token_ok: bool, peer: &Peer, name: Option<&str>) -> Phone {
-    match (token_ok, peer.agent.is_none() && name == Some(PHONE_BRIDGE)) {
-        (false, _) => Phone::No,
-        (true, true) => Phone::Yes,
-        (true, false) => Phone::Rejected,
-    }
 }
 
 /// Un ítem de `conversacion`: `tipo`, `texto` y `at_ms` (0 si el ítem no lo tiene). El razonamiento no sale.
@@ -476,6 +414,8 @@ pub fn log_line(at: &str, origin: &str, op: &str, target: &str, text: &str, resu
 pub struct CtlCall {
     pub op: Op,
     pub peer: Peer,
+    /// Llegó por el descriptor del puente del móvil (`serve_phone`): `enviar` va sin tarjeta. Nunca por el socket.
+    pub phone: bool,
     pub reply: mpsc::Sender<Reply>,
 }
 
@@ -569,25 +509,49 @@ fn connection(mut stream: UnixStream, send: &dyn Fn(CtlCall), reads: &Throttle) 
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
     let reply = match read_line::<Request>(&mut stream) {
         Err(e) => Reply::bad(e),
-        Ok(req) => dispatch(req, pid, send, reads),
+        Ok(req) => dispatch(req, || Peer::read(pid), false, send, reads),
     };
     let _ = write_line(&mut stream, &reply);
 }
 
-fn dispatch(req: Request, pid: u32, send: &dyn Fn(CtlCall), reads: &Throttle) -> Reply {
+/// Atiende en el hilo `oxido-movil` el extremo de Óxido del descriptor del puente del móvil (`phone.rs`): una petición
+/// por línea y su respuesta en otra, como el socket, pero con autoridad de móvil (`CtlCall::phone`). La credencial es el
+/// propio descriptor: solo lo tiene el hijo que lanzó Óxido. El hilo acaba cuando el puente cierra su extremo.
+#[cfg(unix)]
+pub fn serve_phone(stream: UnixStream, peer: Peer, send: impl Fn(CtlCall) + Send + 'static) -> std::io::Result<std::thread::JoinHandle<()>> {
+    let mut out = stream.try_clone()?;
+    std::thread::Builder::new().name("oxido-movil".into()).spawn(move || {
+        let reads = Throttle::default();
+        let mut lines = std::io::BufReader::new(stream);
+        loop {
+            let mut line = String::new();
+            match (&mut lines).take(MAX_LINE).read_line(&mut line) {
+                Ok(0) | Err(_) => return,
+                // Sin salto de línea al llegar al tope: el resto de la línea quedaría como petición siguiente.
+                Ok(_) if !line.ends_with('\n') => return,
+                Ok(_) => {}
+            }
+            let reply = match serde_json::from_str::<Request>(line.trim_end()) {
+                Err(e) => Reply::bad(format!("la línea no es JSON válido: {e}")),
+                Ok(req) => dispatch(req, || peer.clone(), true, &send, &reads),
+            };
+            if write_line(&mut out, &reply).is_err() {
+                return;
+            }
+        }
+    })
+}
+
+/// Valida `req` y la pasa al hilo principal. `peer` se lee solo si la petición es válida (E/S en `/proc`).
+fn dispatch(req: Request, peer: impl FnOnce() -> Peer, phone: bool, send: &dyn Fn(CtlCall), reads: &Throttle) -> Reply {
     if req.v != VERSION {
         return Reply::bad(format!("versión de protocolo no soportada: {} (esta Óxido habla la {VERSION})", req.v));
     }
-    let mut op = match parse_op(&req) {
+    let op = match parse_op(&req) {
         Ok(op) => op,
         Err(e) => return Reply::bad(e),
     };
-    // Antes de mirar el token: quién conecta decide si el token vale (`phone_token`).
-    let peer = Peer::read(pid);
-    if let Op::Send { phone, .. } = &mut op {
-        let ok = req.args.get("token").and_then(Value::as_str).is_some_and(|t| token_ok(t, read_token(&token_path()).as_deref()));
-        *phone = phone_token(ok, &peer, crate::plataforma::process_name(pid).as_deref());
-    }
+    let peer = peer();
     if let Op::OpenChat { dir, .. } = &op
         && !Path::new(dir).is_dir()
     {
@@ -597,7 +561,7 @@ fn dispatch(req: Request, pid: u32, send: &dyn Fn(CtlCall), reads: &Throttle) ->
         reads.wait();
     }
     let (tx, rx) = mpsc::channel();
-    send(CtlCall { op, peer, reply: tx });
+    send(CtlCall { op, peer, phone, reply: tx });
     let write = timeout_for(&req.op) == CONFIRM_TIMEOUT;
     rx.recv_timeout(timeout_for(&req.op)).unwrap_or_else(|_| Reply::bad(if write { NO_ANSWER } else { "Óxido no contestó a tiempo" }))
 }
@@ -857,7 +821,7 @@ mod tests {
         assert_eq!(parse_op(&req("modulos", json!({"nombre": "salud"}))), Ok(Op::Modules { name: Some("salud".into()) }));
         assert_eq!(
             parse_op(&req("enviar", json!({"sesion": "4f1c2a9e", "texto": "Revisa el último commit."}))),
-            Ok(Op::Send { session: "4f1c2a9e".into(), text: "Revisa el último commit.".into(), phone: Phone::No })
+            Ok(Op::Send { session: "4f1c2a9e".into(), text: "Revisa el último commit.".into() })
         );
         assert_eq!(
             parse_op(&req("abrir_chat", json!({"carpeta": "/tmp", "cuenta": 2, "modelo": "claude-opus-5-5[1m]", "mensaje": "hola"}))),
@@ -873,7 +837,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_op_de_conversacion_y_enviar_con_token() {
+    fn parse_op_de_conversacion() {
         assert_eq!(parse_op(&req("conversacion", json!({"sesion": "4f1c2a9e"}))), Ok(Op::Conversation { session: "4f1c2a9e".into(), from: 0 }));
         assert_eq!(parse_op(&req("conversacion", json!({"sesion": "4f1c2a9e", "desde": 12}))), Ok(Op::Conversation { session: "4f1c2a9e".into(), from: 12 }));
         assert!(parse_op(&req("conversacion", json!({}))).is_err());
@@ -881,43 +845,7 @@ mod tests {
             assert!(parse_op(&req("conversacion", json!({"sesion": "4f1c2a9e", "desde": d}))).is_err(), "{d}");
         }
         assert!(parse_op(&req("conversacion", json!({"sesion": "x"}))).unwrap().is_read());
-        // `parse_op` no lee el fichero del token: nunca da `phone`; lo decide `dispatch`.
-        assert_eq!(
-            parse_op(&req("enviar", json!({"sesion": "4f1c2a9e", "texto": "hola", "token": "abc"}))),
-            Ok(Op::Send { session: "4f1c2a9e".into(), text: "hola".into(), phone: Phone::No })
-        );
-        let e = parse_op(&req("enviar", json!({"sesion": "4f1c2a9e", "texto": "hola", "token": 1234}))).unwrap_err();
-        assert!(e.contains("token") && !e.contains("1234"), "{e}");
         assert_eq!(timeout_for("conversacion"), READ_TIMEOUT);
-    }
-
-    #[test]
-    fn token_del_movil() {
-        let t = "a1".repeat(32);
-        assert!(token_ok(&t, Some(&t)));
-        assert!(!token_ok(&"b2".repeat(32), Some(&t)), "incorrecto");
-        assert!(!token_ok(&t[..63], Some(&t)), "más corto");
-        assert!(!token_ok("", Some(&t)), "vacío");
-        assert!(!token_ok("", Some("")), "fichero vacío: ningún token vale");
-        assert!(!token_ok(&t, None), "sin fichero: ningún token vale");
-        assert_eq!(token_path_in(Some("/x".into())), Path::new("/x/oxido/movil.token"));
-        assert!(token_path_in(Some("".into())).ends_with(".config/oxido/movil.token"), "vacía: la de por defecto");
-        assert_eq!(token_path_in(None), token_path_in(Some("".into())));
-
-        let dir = std::env::temp_dir().join(format!("oxido-ctl-token-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("movil.token");
-        assert_eq!(read_token(&path), None);
-        std::fs::write(&path, format!("{t}\n")).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-            assert_eq!(read_token(&path), None, "legible por otros: no vale");
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        }
-        assert_eq!(read_token(&path).as_deref(), Some(t.as_str()), "sin el salto de línea final");
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -1023,17 +951,39 @@ mod tests {
         assert_eq!(m, json!([{"nombre": "Salud", "error": null, "leido_hace_s": 3, "bloques": [{"tipo": "cifra", "titulo": "Servicio web", "valor": "ok"}]}]));
     }
 
+    /// Por el descriptor del puente las peticiones llegan con autoridad de móvil, en orden y con su respuesta; al
+    /// cerrar el puente su extremo, el hilo acaba.
+    #[cfg(unix)]
     #[test]
-    fn el_token_del_movil_solo_vale_desde_oxido_movil_sin_agente() {
-        let bridge = Peer { pid: 30, chain: vec![30, 1], agent: None, comm: "systemd".into() };
-        assert_eq!(phone_token(true, &bridge, Some("oxido-movil")), Phone::Yes);
-        assert_eq!(phone_token(false, &bridge, Some("oxido-movil")), Phone::No);
-        let under_agent = Peer { agent: Some(20), chain: vec![30, 20, 1], ..bridge.clone() };
-        assert_eq!(phone_token(true, &under_agent, Some("oxido-movil")), Phone::Rejected, "desciende de un agente");
-        assert_eq!(phone_token(false, &under_agent, Some("oxido-movil")), Phone::No);
-        for name in [Some("python3"), Some("oxido-movil2"), Some("oxido"), None] {
-            assert_eq!(phone_token(true, &bridge, name), Phone::Rejected, "{name:?}");
-        }
+    fn el_descriptor_del_puente_da_autoridad_de_movil() {
+        let (oxido, puente) = UnixStream::pair().unwrap();
+        let seen: Arc<Mutex<Vec<(Op, bool, u32)>>> = Arc::default();
+        let seen2 = seen.clone();
+        let peer = Peer { pid: 77, chain: vec![77], agent: None, comm: PHONE.into() };
+        let hilo = serve_phone(oxido, peer, move |c: CtlCall| {
+            seen2.lock().unwrap().push((c.op.clone(), c.phone, c.peer.pid));
+            let _ = c.reply.send(Reply::good(json!({ "resultado": "enviado" })));
+        })
+        .unwrap();
+        let mut w = puente.try_clone().unwrap();
+        let mut r = std::io::BufReader::new(puente);
+        let mut ask = |line: &str| {
+            w.write_all(format!("{line}\n").as_bytes()).unwrap();
+            let mut out = String::new();
+            r.read_line(&mut out).unwrap();
+            serde_json::from_str::<Reply>(&out).unwrap()
+        };
+        assert!(ask(r#"{"v":1,"op":"enviar","args":{"sesion":"4f1c2a9e","texto":"sigue"}}"#).ok);
+        assert!(ask(r#"{"v":1,"op":"sesiones","args":{}}"#).ok);
+        assert!(!ask("no es json").ok, "una línea mala tiene respuesta y no corta el canal");
+        assert!(!ask(r#"{"v":1,"op":"enviar","args":{"sesion":"x","texto":"/clear"}}"#).ok);
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2, "las peticiones malas no llegan al hilo principal");
+        assert_eq!(seen[0], (Op::Send { session: "4f1c2a9e".into(), text: "sigue".into() }, true, 77));
+        assert!(seen.iter().all(|(_, phone, _)| *phone));
+        drop(w);
+        drop(r);
+        hilo.join().unwrap();
     }
 
     #[test]
@@ -1102,9 +1052,11 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("oxido-ctl.sock");
         let seen: Arc<Mutex<Vec<Peer>>> = Arc::default();
-        let seen2 = seen.clone();
+        let phones: Arc<Mutex<Vec<bool>>> = Arc::default();
+        let (seen2, phones2) = (seen.clone(), phones.clone());
         listen(&path, move |c: CtlCall| {
             seen2.lock().unwrap().push(c.peer.clone());
+            phones2.lock().unwrap().push(c.phone);
             let snap = Snapshot { sessions: vec![info("4f1c2a9e-0000", "oxido", 1, true)], modules: vec![] };
             let reply = if c.op.is_read() { answer_read(&c.op, &snap) } else { Reply::bad(REJECTED) };
             let _ = c.reply.send(reply);
@@ -1124,8 +1076,12 @@ mod tests {
         assert_eq!(peer.chain.first(), Some(&std::process::id()));
         let r = call(&path, &req("enviar", json!({"sesion": "4f1c2a9e", "texto": "hola"})), Duration::from_secs(5)).unwrap();
         assert_eq!(r.error.as_deref(), Some(REJECTED));
+        // Un `token` en los argumentos no da nada: la API local siempre espera el clic.
+        let r = call(&path, &req("enviar", json!({"sesion": "4f1c2a9e", "texto": "hola", "token": "ab".repeat(32)})), Duration::from_secs(5)).unwrap();
+        assert_eq!(r.error.as_deref(), Some(REJECTED));
         let r = call(&path, &req("enviar", json!({"sesion": "4f1c2a9e", "texto": "/clear"})), Duration::from_secs(5)).unwrap();
-        assert!(!r.ok && seen.lock().unwrap().len() == 2, "una petición mala no llega al hilo principal");
+        assert!(!r.ok && seen.lock().unwrap().len() == 3, "una petición mala no llega al hilo principal");
+        assert_eq!(*phones.lock().unwrap(), [false; 3], "por el socket nada llega con autoridad de móvil");
         let r = call(&path, &Request { v: 9, op: "sesiones".into(), args: json!({}) }, Duration::from_secs(5)).unwrap();
         assert!(r.error.unwrap().contains("versión"));
         let r = call(&path, &req("abrir_chat", json!({"carpeta": "/no/existe/nunca"})), Duration::from_secs(5)).unwrap();
