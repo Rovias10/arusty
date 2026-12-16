@@ -48,6 +48,10 @@ pub const REJECTED: &str = "rechazado por el usuario";
 pub const NO_ANSWER: &str = "sin respuesta del usuario";
 /// Origen de un `enviar` con el token del móvil, en `ctl.log`.
 pub const PHONE: &str = "móvil";
+/// Nombre del proceso del puente del móvil (binario `oxido-movil` de `crates/movil`): el único que puede usar el token.
+const PHONE_BRIDGE: &str = "oxido-movil";
+/// En `ctl.log`, un `enviar` con el token correcto que manda otro proceso.
+pub const PHONE_TOKEN_REJECTED: &str = "token del móvil rechazado: el proceso no es oxido-movil";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Request {
@@ -76,13 +80,24 @@ impl Reply {
     }
 }
 
+/// El token del móvil en un `enviar`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Phone {
+    /// Sin token o con uno que no vale: espera el clic.
+    No,
+    /// Token correcto desde `oxido-movil`: se envía sin tarjeta.
+    Yes,
+    /// Token correcto desde otro proceso: espera el clic, como `No`, y se apunta en `ctl.log`.
+    Rejected,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Op {
     Sessions { project: Option<String>, open_only: bool },
     Status { session: String },
     Modules { name: Option<String> },
-    /// `phone`: llegó con el token de `movil.token` (lo decide `dispatch`): se envía sin tarjeta.
-    Send { session: String, text: String, phone: bool },
+    /// `phone`: si llegó con el token de `movil.token` y quién lo manda (lo decide `dispatch` con `phone_token`).
+    Send { session: String, text: String, phone: Phone },
     OpenChat { dir: String, account: Option<u32>, model: Option<String>, message: Option<String> },
     Notify { text: String, session: Option<String> },
     /// Mensajes de la sesión desde el índice `from` (`conversation_json`).
@@ -145,7 +160,7 @@ pub fn parse_op(req: &Request) -> Result<Op, String> {
         "enviar" => {
             // El token solo se valida como texto: lo compara `dispatch` con el fichero. Nunca sale en un error.
             arg_str(a, "token")?;
-            Op::Send { session: required(a, "sesion")?, text: check_text("texto", required(a, "texto")?)?, phone: false }
+            Op::Send { session: required(a, "sesion")?, text: check_text("texto", required(a, "texto")?)?, phone: Phone::No }
         }
         "conversacion" => Op::Conversation {
             session: required(a, "sesion")?,
@@ -207,6 +222,16 @@ pub fn read_token(path: &Path) -> Option<String> {
 pub fn token_ok(given: &str, stored: Option<&str>) -> bool {
     let Some(stored) = stored.filter(|s| !s.is_empty()) else { return false };
     given.len() == stored.len() && given.bytes().zip(stored.bytes()).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
+}
+
+/// Qué vale el token de un `enviar` (`token_ok`) según quién conecta: `peer` y el nombre de su proceso (`name`). Solo
+/// `oxido-movil` sin un agente por encima: cualquier proceso del usuario puede leer `movil.token`, también un agente.
+pub fn phone_token(token_ok: bool, peer: &Peer, name: Option<&str>) -> Phone {
+    match (token_ok, peer.agent.is_none() && name == Some(PHONE_BRIDGE)) {
+        (false, _) => Phone::No,
+        (true, true) => Phone::Yes,
+        (true, false) => Phone::Rejected,
+    }
 }
 
 /// Un ítem de `conversacion`: `tipo`, `texto` y `at_ms` (0 si el ítem no lo tiene). El razonamiento no sale.
@@ -557,8 +582,11 @@ fn dispatch(req: Request, pid: u32, send: &dyn Fn(CtlCall), reads: &Throttle) ->
         Ok(op) => op,
         Err(e) => return Reply::bad(e),
     };
+    // Antes de mirar el token: quién conecta decide si el token vale (`phone_token`).
+    let peer = Peer::read(pid);
     if let Op::Send { phone, .. } = &mut op {
-        *phone = req.args.get("token").and_then(Value::as_str).is_some_and(|t| token_ok(t, read_token(&token_path()).as_deref()));
+        let ok = req.args.get("token").and_then(Value::as_str).is_some_and(|t| token_ok(t, read_token(&token_path()).as_deref()));
+        *phone = phone_token(ok, &peer, crate::plataforma::process_name(pid).as_deref());
     }
     if let Op::OpenChat { dir, .. } = &op
         && !Path::new(dir).is_dir()
@@ -568,7 +596,6 @@ fn dispatch(req: Request, pid: u32, send: &dyn Fn(CtlCall), reads: &Throttle) ->
     if op.is_read() {
         reads.wait();
     }
-    let peer = Peer::read(pid);
     let (tx, rx) = mpsc::channel();
     send(CtlCall { op, peer, reply: tx });
     let write = timeout_for(&req.op) == CONFIRM_TIMEOUT;
@@ -830,7 +857,7 @@ mod tests {
         assert_eq!(parse_op(&req("modulos", json!({"nombre": "salud"}))), Ok(Op::Modules { name: Some("salud".into()) }));
         assert_eq!(
             parse_op(&req("enviar", json!({"sesion": "4f1c2a9e", "texto": "Revisa el último commit."}))),
-            Ok(Op::Send { session: "4f1c2a9e".into(), text: "Revisa el último commit.".into(), phone: false })
+            Ok(Op::Send { session: "4f1c2a9e".into(), text: "Revisa el último commit.".into(), phone: Phone::No })
         );
         assert_eq!(
             parse_op(&req("abrir_chat", json!({"carpeta": "/tmp", "cuenta": 2, "modelo": "claude-opus-5-5[1m]", "mensaje": "hola"}))),
@@ -857,7 +884,7 @@ mod tests {
         // `parse_op` no lee el fichero del token: nunca da `phone`; lo decide `dispatch`.
         assert_eq!(
             parse_op(&req("enviar", json!({"sesion": "4f1c2a9e", "texto": "hola", "token": "abc"}))),
-            Ok(Op::Send { session: "4f1c2a9e".into(), text: "hola".into(), phone: false })
+            Ok(Op::Send { session: "4f1c2a9e".into(), text: "hola".into(), phone: Phone::No })
         );
         let e = parse_op(&req("enviar", json!({"sesion": "4f1c2a9e", "texto": "hola", "token": 1234}))).unwrap_err();
         assert!(e.contains("token") && !e.contains("1234"), "{e}");
@@ -994,6 +1021,19 @@ mod tests {
         ];
         let m = answer_read(&Op::Modules { name: Some("salud".into()) }, &s).datos.unwrap();
         assert_eq!(m, json!([{"nombre": "Salud", "error": null, "leido_hace_s": 3, "bloques": [{"tipo": "cifra", "titulo": "Servicio web", "valor": "ok"}]}]));
+    }
+
+    #[test]
+    fn el_token_del_movil_solo_vale_desde_oxido_movil_sin_agente() {
+        let bridge = Peer { pid: 30, chain: vec![30, 1], agent: None, comm: "systemd".into() };
+        assert_eq!(phone_token(true, &bridge, Some("oxido-movil")), Phone::Yes);
+        assert_eq!(phone_token(false, &bridge, Some("oxido-movil")), Phone::No);
+        let under_agent = Peer { agent: Some(20), chain: vec![30, 20, 1], ..bridge.clone() };
+        assert_eq!(phone_token(true, &under_agent, Some("oxido-movil")), Phone::Rejected, "desciende de un agente");
+        assert_eq!(phone_token(false, &under_agent, Some("oxido-movil")), Phone::No);
+        for name in [Some("python3"), Some("oxido-movil2"), Some("oxido"), None] {
+            assert_eq!(phone_token(true, &bridge, name), Phone::Rejected, "{name:?}");
+        }
     }
 
     #[test]

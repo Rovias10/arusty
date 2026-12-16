@@ -4907,10 +4907,15 @@ impl App {
             },
             // Escrituras: una tarjeta que espera el clic (salvo con el token del móvil). La respuesta sale de
             // `answer_proposal`.
-            Op::Send { session, text, phone } => match self.ctl_send(&call.peer, &session, &text, phone, call.reply.clone()) {
-                Ok(()) => return,
-                Err(r) => r,
-            },
+            Op::Send { session, text, phone } => {
+                if phone == crate::ctl::Phone::Rejected {
+                    self.ctl_log(&self.ctl_origin(&call.peer).0, "enviar", &session, &text, crate::ctl::PHONE_TOKEN_REJECTED);
+                }
+                match self.ctl_send(&call.peer, &session, &text, phone == crate::ctl::Phone::Yes, call.reply.clone()) {
+                    Ok(()) => return,
+                    Err(r) => r,
+                }
+            }
             Op::OpenChat { dir, account, model, message } => {
                 let chat = crate::proposal::NewChat { dir: dir.into(), account, model, message };
                 match self.ctl_open_chat(&call.peer, chat, call.reply.clone()) {
