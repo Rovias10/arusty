@@ -149,3 +149,47 @@ pub fn alive(pid: u32) -> bool {
         ok && code == STILL_ACTIVE as u32
     }
 }
+
+/// AUMID con el que salen las notificaciones si `oxido instalar` lo registró, y su clave bajo `HKEY_CURRENT_USER`.
+pub const AUMID: &str = "Oxido";
+pub const AUMID_KEY: &str = r"Software\Classes\AppUserModelId\Oxido";
+
+/// `AUMID` si está registrado; si no, el de PowerShell, que todo Windows trae (la notificación sale a su nombre).
+fn app_id() -> &'static str {
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, KEY_READ, RegCloseKey, RegOpenKeyExW};
+    let key: Vec<u16> = AUMID_KEY.encode_utf16().chain([0]).collect();
+    let mut h = std::ptr::null_mut();
+    // SAFETY: `key` acaba en 0 y `h` solo se cierra si se abrió.
+    if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, key.as_ptr(), 0, KEY_READ, &mut h) } == 0 {
+        unsafe { RegCloseKey(h) };
+        AUMID
+    } else {
+        tauri_winrt_notification::Toast::POWERSHELL_APP_ID
+    }
+}
+
+/// Toast de Windows con `title` y `body` (vacío: sin cuerpo), mostrado desde su propio hilo. Con `go`, lleva el botón
+/// «Ir», y `go` se llama al pulsarlo o al pulsar la notificación. Solo mientras está en pantalla: sin servidor COM,
+/// desde el Centro de actividades el clic no llega (decisión del usuario).
+pub fn notify(title: String, body: String, go: Option<super::OnGo>) {
+    std::thread::spawn(move || {
+        use tauri_winrt_notification::Toast;
+        let mut toast = Toast::new(app_id()).title(&title);
+        if !body.is_empty() {
+            toast = toast.text1(&body);
+        }
+        if let Some(go) = go {
+            // `on_activated` pide `Fn`: el `FnOnce` se saca una sola vez.
+            let go = std::sync::Mutex::new(Some(go));
+            toast = toast.add_button("Ir", "ir").on_activated(move |_| {
+                if let Some(f) = go.lock().ok().and_then(|mut g| g.take()) {
+                    f(None);
+                }
+                Ok(())
+            });
+        }
+        if let Err(e) = toast.show() {
+            eprintln!("aviso: no se pudo mostrar la notificación: {e}");
+        }
+    });
+}

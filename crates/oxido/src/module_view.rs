@@ -820,14 +820,13 @@ fn stem(path: &Path) -> String {
     path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
-/// Notificación de un aviso del módulo (`modules::alerts`). `notify-send` sin `-A` sale enseguida; en los tests no
-/// se lanza.
+/// Notificación de un aviso del módulo (`modules::alerts`), sin botón. En los tests no se lanza.
 // ponytail: con el mismo módulo abierto en dos paneles, cada hilo avisa por su cuenta (dos notificaciones iguales).
 fn notify(title: &str, body: &str) {
     if cfg!(test) {
         return;
     }
-    let _ = std::process::Command::new("notify-send").args(["-a", "Óxido", "-i", "oxido", "--", title, body]).spawn().map(|mut c| c.wait());
+    crate::plataforma::notify(title.into(), body.into(), None);
 }
 
 /// El bucle del hilo: relee el `.toml` si cambia, ejecuta `leer` y espera `cada`.

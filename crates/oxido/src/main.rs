@@ -23,6 +23,7 @@ mod grid;
 mod guard;
 mod highlight;
 mod input;
+mod install;
 mod inventory;
 mod inventory_view;
 mod layout;
@@ -109,6 +110,9 @@ fn main() {
     match args.get(1).map(String::as_str) {
         Some("ctl") => std::process::exit(ctl::main(&args[2..])),
         Some("mcp") => std::process::exit(mcp::main()),
+        // Solo Windows; en Linux dice qué script usar y sale con 1.
+        Some("instalar") => std::process::exit(install::main(false)),
+        Some("desinstalar") => std::process::exit(install::main(true)),
         _ => {}
     }
     // Guardia de producción: hook `PreToolUse` de Claude Code. A diferencia de `hook`, sí responde. No vuelve.
@@ -124,6 +128,8 @@ fn main() {
         stats_view::child_main(&args[2..]);
     }
     migrate_from_tuterm();
+    #[cfg(windows)]
+    install::clean_old();
     if !std::env::args().any(|a| a == "--list-sessions") {
         // `Óxido -e programa args…` abre la primera pestaña con ese comando.
         let first: Vec<String> = std::env::args().skip_while(|a| a != "-e").skip(1).collect();
