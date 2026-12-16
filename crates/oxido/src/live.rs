@@ -304,19 +304,50 @@ pub fn prune_before(dir: &Path, max_age: Duration, now: SystemTime) {
     }
 }
 
+/// `e` como una línea JSON, lo que viaja por el canal.
+fn event_line(e: &HookEvent) -> Vec<u8> {
+    let mut line = serde_json::to_vec(e).unwrap_or_default();
+    line.push(b'\n');
+    line
+}
+
+/// Lee de `r` una línea JSON por evento hasta que se cierra y llama a `f` con cada una; las que no son un
+/// `HookEvent` se saltan. La usan los dos canales: el socket de Unix y la tubería de Windows.
+pub fn read_events(r: impl Read, mut f: impl FnMut(HookEvent)) {
+    use std::io::BufRead;
+    for line in io::BufReader::new(r).lines().map_while(Result::ok) {
+        if let Ok(e) = serde_json::from_str::<HookEvent>(&line) {
+            f(e);
+        }
+    }
+}
+
 /// Envía `e` a Óxido como una línea JSON. Si nadie escucha o tarda más de 50 ms, lo deja estar.
 #[cfg(unix)]
 pub fn send_event(socket: &Path, e: &HookEvent) {
     let Ok(mut s) = std::os::unix::net::UnixStream::connect(socket) else { return };
     let _ = s.set_write_timeout(Some(Duration::from_millis(50)));
-    let mut line = serde_json::to_vec(e).unwrap_or_default();
-    line.push(b'\n');
-    let _ = s.write_all(&line);
+    let _ = s.write_all(&event_line(e));
 }
 
-/// Windows: sin canal hasta la fase 2; el hook no envía nada.
+/// Named pipe de Windows que hace de `socket`: la ruta entra en el nombre, para que dos instancias de prueba con
+/// otro `XDG_RUNTIME_DIR` no choquen.
+#[cfg(any(windows, test))]
+pub fn pipe_name(socket: &Path) -> String {
+    format!(r"\\.\pipe\oxido-{}", path_key(&socket.to_string_lossy()))
+}
+
+/// Envía `e` a Óxido por su tubería. Si nadie escucha, lo deja estar (espera como mucho 50 ms si está ocupada).
 #[cfg(windows)]
-pub fn send_event(_socket: &Path, _e: &HookEvent) {}
+pub fn send_event(socket: &Path, e: &HookEvent) {
+    let _ = crate::plataforma::pipe::send(&pipe_name(socket), &event_line(e));
+}
+
+/// Escucha la tubería de `socket` en un hilo y llama a `f` con cada evento. Falla si otra Óxido ya la tiene.
+#[cfg(windows)]
+pub fn listen(socket: &Path, f: impl Fn(HookEvent) + Send + Sync + 'static) -> io::Result<()> {
+    crate::plataforma::pipe::serve(&pipe_name(socket), move |conn| read_events(conn, &f))
+}
 
 /// `oxido hook <claude|codex>`: lo ejecutan los hooks del agente. Siempre sale con 0 y sin escribir nada en
 /// la salida estándar, aunque algo falle: un hook de Óxido nunca puede cambiar lo que hace el agente.
@@ -1124,6 +1155,46 @@ mod tests {
         store_event(&d, &event("../fuera", Kind::Stop)).unwrap();
         assert!(d.join("fuera.json").exists());
         assert!(!d.parent().unwrap().join("fuera.json").exists());
+    }
+
+    #[test]
+    fn la_tuberia_se_llama_como_la_ruta_del_socket() {
+        let a = pipe_name(Path::new("C:\\Users\\a\\.cache\\oxido.sock"));
+        assert_eq!(a, format!(r"\\.\pipe\oxido-{}", path_key("C:\\Users\\a\\.cache\\oxido.sock")));
+        assert_ne!(a, pipe_name(Path::new("C:\\Users\\b\\.cache\\oxido.sock")));
+    }
+
+    #[test]
+    fn lee_una_linea_por_evento_y_salta_las_rotas() {
+        let mut data = serde_json::to_vec(&event("s1", Kind::Stop)).unwrap();
+        data.extend_from_slice(b"\nno es json\n");
+        data.extend(serde_json::to_vec(&event("s2", Kind::Stop)).unwrap());
+        let mut got = Vec::new();
+        read_events(&data[..], |e| got.push(e.session));
+        assert_eq!(got, ["s1", "s2"]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn el_evento_llega_por_la_tuberia() {
+        let socket = tmp("tuberia").join("o.sock");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let tx = std::sync::Mutex::new(tx);
+        listen(&socket, move |e| drop(tx.lock().unwrap().send(e.session))).unwrap();
+        send_event(&socket, &event("s1", Kind::Stop));
+        send_event(&socket, &event("s2", Kind::Stop));
+        let mut got = [rx.recv_timeout(Duration::from_secs(5)).unwrap(), rx.recv_timeout(Duration::from_secs(5)).unwrap()];
+        got.sort();
+        assert_eq!(got, ["s1", "s2"]);
+        assert!(listen(&socket, |_| {}).is_err(), "la segunda instancia no puede escuchar");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn envio_sin_escucha_no_se_cuelga() {
+        let t = std::time::Instant::now();
+        send_event(&tmp("sin-tuberia").join("o.sock"), &event("s1", Kind::Stop));
+        assert!(t.elapsed() < std::time::Duration::from_millis(200), "{:?}", t.elapsed());
     }
 
     #[cfg(unix)]

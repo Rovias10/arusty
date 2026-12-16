@@ -3537,17 +3537,24 @@ impl App {
         self.redraw();
     }
 
-    /// Windows: sin canal de hooks hasta la fase 2, así que no hay estado en vivo.
+    /// Escucha la tubería de los hooks (`live::listen`). Devuelve `true` si esta instancia la creó.
     #[cfg(windows)]
     fn listen_hooks(&self) -> bool {
-        false
+        let proxy = Mutex::new(self.proxy.clone());
+        let send = move |e| drop(proxy.lock().map(|p| p.send_event(UserEvent::Hook(Box::new(e)))));
+        match crate::live::listen(&crate::live::socket_path(), send) {
+            Ok(()) => true,
+            Err(e) => {
+                eprintln!("aviso: sin estado en vivo ({e}); ¿hay otro Óxido abierto?");
+                false
+            }
+        }
     }
 
     /// Escucha el socket de los hooks en un hilo y manda cada evento al bucle principal.
     /// Escucha el socket de los hooks. Devuelve `true` si esta instancia lo creó.
     #[cfg(unix)]
     fn listen_hooks(&self) -> bool {
-        use std::io::BufRead;
         use std::os::unix::net::{UnixListener, UnixStream};
         let path = crate::live::socket_path();
         // Un socket que queda de un Óxido que se cerró mal: si nadie contesta, se borra.
@@ -3565,11 +3572,9 @@ impl App {
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
-                for line in std::io::BufReader::new(stream).lines().map_while(Result::ok) {
-                    if let Ok(e) = serde_json::from_str::<crate::live::HookEvent>(&line) {
-                        let _ = proxy.lock().map(|p| p.send_event(UserEvent::Hook(Box::new(e))));
-                    }
-                }
+                crate::live::read_events(stream, |e| {
+                    let _ = proxy.lock().map(|p| p.send_event(UserEvent::Hook(Box::new(e))));
+                });
             }
         });
         true

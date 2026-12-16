@@ -1,5 +1,7 @@
 //! Windows.
 
+pub mod pipe;
+
 use std::ffi::OsString;
 use std::fs::{DirBuilder, OpenOptions};
 use std::path::Path;
