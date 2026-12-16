@@ -273,6 +273,8 @@ pub struct App {
     active: usize,
     /// Índice de la pestaña que se está arrastrando en la barra de pestañas.
     tab_drag: Option<usize>,
+    /// Pestaña activa que la barra ya desplazó a la vista; si `active` cambia, la barra la trae otra vez.
+    tab_scrolled: Option<usize>,
     next_id: PaneId,
     mods: Mods,
     font_pt: f32,
@@ -540,6 +542,7 @@ pub fn run(mut config: Config, first_command: Vec<String>, db: PathBuf) -> Resul
         tabs: vec![],
         active: 0,
         tab_drag: None,
+        tab_scrolled: None,
         next_id: 1,
         mods: Mods::default(),
         cell_px: (8.0, 16.0),
@@ -2563,6 +2566,14 @@ impl App {
         chat_summary(chat.model(), chat.mode(), context)
     }
 
+    /// El puente del móvil corre (solo Linux): el botón «Móvil» de la barra lleva `●`.
+    fn phone_running(&self) -> bool {
+        #[cfg(unix)]
+        return self.phone.is_some();
+        #[cfg(not(unix))]
+        false
+    }
+
     fn tab_bar(&mut self, ui: &mut egui::Ui, chrome: &crate::skins::Chrome) {
         // «Clásico» y «Terminal»: pestañas como la barra de estado de tmux. «Clásico» sobre la franja del tema y la
         // activa en vídeo inverso; «Terminal» sobre el fondo del tema y la activa en el color de acento.
@@ -2582,6 +2593,7 @@ impl App {
         let mut close = None;
         let mut new_tab = false;
         let mut modules = false;
+        let mut phone = false;
         let mut drag = self.tab_drag;
         let mut moved = None;
         let mut env_choice = None;
@@ -2617,137 +2629,184 @@ impl App {
             if ui.add(plain(icon)).on_hover_text(tip).clicked() {
                 self.sidebar_visible = !self.sidebar_visible;
             }
-            for (i, tab) in self.tabs.iter().enumerate() {
-                let dot_id = egui::IdSalt::new("punto");
-                // Tras el título, el entorno con el que arrancó cada panel de la pestaña («PROD»), con el estilo de la skin.
-                let tags = self.tab_tags(tab);
-                let expired = self.tags_expired(ui.ctx(), &tags);
-                let atoms = |text: egui::RichText| {
-                    let mut a = egui::Atoms::new((egui::Atom::custom(dot_id, egui::vec2(S2, S2)), text));
-                    if !tags.is_empty() {
-                        a.push_right(crate::skins::env_job(chrome, &tags, expired, SMALL));
-                    }
-                    a
-                };
-                let (r, fg) = if pixel {
-                    let (bg, border, fg) = if i == self.active {
-                        (color(chrome.focus_bg), pix::USER_BORDER, color(chrome.fg))
-                    } else {
-                        (pix::TOOL_BG, pix::TOOL_BORDER, color(chrome.weak))
-                    };
-                    let text = egui::RichText::new(cut(&self.tab_title(tab), 28)).monospace().size(TEXT).color(fg);
-                    let button = egui::Button::new(atoms(text)).sense(egui::Sense::click_and_drag());
-                    (button.fill(bg).stroke(Stroke::new(PIXEL_BORDER, border)).corner_radius(0.0).atom_ui(ui), fg)
-                } else {
-                    // Texto monoespaciado sin marco; la activa, en vídeo inverso.
-                    let active = i == self.active;
-                    let (bg, fg) = match (active, terminal, retro) {
-                        (true, true, _) => (Color32::TRANSPARENT, color(chrome.accent)),
-                        (true, _, true) => (band_bg, band_fg),
-                        (true, ..) => (band_fg, band_bg),
-                        (false, ..) => (Color32::TRANSPARENT, bar_fg),
-                    };
-                    let label = tmux_label(i, &self.tab_title(tab), active);
-                    let label = if retro { label.to_uppercase() } else { label };
-                    let text = egui::RichText::new(label).monospace().size(TEXT).color(fg);
-                    let button = egui::Button::new(atoms(text)).sense(egui::Sense::click_and_drag());
-                    // En «Clásico», la pestaña inactiva lleva el relleno de `skins::visuals` bajo el ratón.
-                    let button = if htop && !active { button } else { button.fill(bg) };
-                    let button = button.stroke(Stroke::NONE).corner_radius(0.0);
-                    (button.atom_ui(ui), fg)
-                };
-                // Punto de estado de todos los paneles de la pestaña, dentro de ella a la izquierda del texto.
-                if let (Some(dot), Some(rect)) = (self.tab_dot(tab), r.rect(dot_id)) {
-                    let c = match dot {
-                        crate::live::TabDot::Waiting => self.palette.wait,
-                        crate::live::TabDot::Running(a) => {
-                            ui.ctx().request_repaint_after(Duration::from_millis(500));
-                            self.palette.agent(a).gamma_multiply(themes::pulse(ui.input(|i| i.time)))
-                        }
-                    };
-                    ui.painter().circle_filled(rect.center(), S2 / 2.0, c);
-                    // Sobre el fondo de la pestaña activa el punto apenas se ve (1,02 a 1,16:1): lleva un borde del texto.
-                    if i == self.active {
-                        ui.painter().circle_stroke(rect.center(), S2 / 2.0, egui::Stroke::new(LINE, fg));
-                    }
-                    // «Sin ver»: un anillo alrededor del punto, en el color de espera; en «Píxel», un cuadrado, como sus cajas.
-                    if self.tab_unseen(tab) {
-                        let ring = egui::Stroke::new(LINE, self.palette.wait);
-                        if pixel {
-                            ui.painter().rect_stroke(rect.expand(S1 / 2.0), 0.0, ring, egui::StrokeKind::Outside);
-                        } else {
-                            ui.painter().circle_stroke(rect.center(), UNSEEN_RING, ring);
-                        }
-                    }
-                }
-                let r = r.response;
-                // Clic derecho: el entorno de los paneles nuevos de la pestaña (`app_envs.rs`). Escondido en Windows.
-                if actions::envs_available() {
-                    if r.secondary_clicked() {
-                        self.nudge_envs();
-                    }
-                    r.context_menu(|ui| {
-                        if let Some(c) = self.tab_env_menu(ui, i, chrome) {
-                            env_choice = Some(c);
-                        }
-                    });
-                }
-                rects.push(r.rect);
-                if r.clicked() {
-                    select = Some(i);
-                }
-                if r.middle_clicked() {
-                    close = Some(i);
-                }
-                if r.dragged() {
-                    drag = Some(i);
-                }
-                if r.drag_stopped() {
-                    moved = Some(i);
-                }
-                if drag.is_none() {
-                    r.on_hover_ui(|ui| {
-                        for id in tab.panes() {
-                            if let (Some(p), Some(u)) = (self.panes.get(&id), self.resources.get(&id)) {
-                                ui.label(format!("{}: {}", p.label, crate::resources::format(u)));
-                            }
-                        }
-                        self.tags_tooltip(ui, &tags);
-                        ui.label(if actions::envs_available() { "Clic central: cerrar · clic derecho: entorno" } else { "Clic central: cerrar" });
-                    });
-                }
-            }
-            // Arrastre: el destino es la pestaña cuyo centro queda más cerca del puntero en x.
-            if let (Some(from), Some(p)) = (drag, ui.input(|i| i.pointer.latest_pos())) {
-                let to = (0..rects.len()).min_by(|&a, &b| {
-                    (rects[a].center().x - p.x).abs().total_cmp(&(rects[b].center().x - p.x).abs())
-                });
-                if let Some(to) = to {
-                    if moved.is_some() {
-                        moved = Some(to);
-                    } else {
-                        // La pestaña cae en el borde del destino por el que llegó: izquierdo si viene de la derecha, derecho si no.
-                        let r = rects[to];
-                        let x = if to < from { r.left() } else { r.right() };
-                        let w = S1 / 2.0;
-                        let line = egui::Rect::from_min_max(egui::pos2(x - w / 2.0, r.top()), egui::pos2(x + w / 2.0, r.bottom()));
-                        ui.painter().rect_filled(line, 0.0, if pixel { pix::USER_BORDER } else { bar_fg });
-                    }
-                }
-            }
-            new_tab = ui.add(plain("+")).on_hover_text("Ctrl+Shift+T").clicked();
+            // Los botones de la derecha van primero y se quedan siempre a la vista; las pestañas usan lo que dejan, en
+            // una franja que se desplaza con la rueda si no caben (antes se metían debajo de «Módulos»).
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 self.appearance_menu(ui);
                 // Siempre a la vista: abre (o cierra) el modo «Módulos» del visor.
                 modules = actions::available(Action::Modules) && ui.add(plain("Módulos")).on_hover_text("Módulos y recetas").clicked();
-                // Solo si cabe en lo que dejan las pestañas: si no, se pintaría encima de ellas.
-                if let Some(text) = &summary {
-                    let galley = ui.painter().layout_no_wrap(text.clone(), egui::FontId::monospace(TEXT), bar_fg);
-                    if galley.size().x + S2 <= ui.available_width() {
-                        ui.add_space(S2);
-                        ui.label(egui::RichText::new(text).monospace().size(TEXT).color(bar_fg));
+                // El puente del móvil: arrancarlo o, si ya corre (punto verde), ver su tarjeta con la URL y el QR. El punto se
+                // pinta: las fuentes de egui no tienen `●`.
+                if actions::available(Action::PhoneBridge) {
+                    let running = self.phone_running();
+                    let tip = if running { "Puente del móvil en marcha: ver la URL y el QR" } else { "Arrancar el puente del móvil" };
+                    let r = ui.add(plain(if running { "Móvil   " } else { "Móvil" })).on_hover_text(tip);
+                    if running {
+                        let text = ui.painter().layout_no_wrap("Móvil".into(), egui::TextStyle::Button.resolve(ui.style()), bar_fg).size().x;
+                        let left = r.rect.left() + ui.spacing().button_padding.x + if pixel { PIXEL_BORDER } else { 0.0 };
+                        let at = egui::pos2(left + text + S1 + S2 / 2.0, r.rect.center().y);
+                        ui.painter().circle_filled(at, S2 / 2.0, self.palette.ok);
+                    }
+                    phone = r.clicked();
+                }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    let plus = ui.painter().layout_no_wrap("+".into(), egui::TextStyle::Button.resolve(ui.style()), bar_fg).size().x;
+                    let plus = plus + 2.0 * (ui.spacing().button_padding.x + PIXEL_BORDER) + ui.spacing().item_spacing.x;
+                    ui.style_mut().always_scroll_the_only_direction = true;
+                    let mut scrolled = None;
+                    egui::ScrollArea::horizontal()
+                        .id_salt("pestañas")
+                        .max_width((ui.available_width() - plus).max(0.0))
+                        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                        // Solo la rueda: arrastrar una pestaña la mueve, no desplaza la franja.
+                        .scroll_source(egui::scroll_area::ScrollSource::MOUSE_WHEEL)
+                        .show(ui, |ui| {
+                            ui.horizontal_centered(|ui| {
+                        for (i, tab) in self.tabs.iter().enumerate() {
+                            let dot_id = egui::IdSalt::new("punto");
+                            // Tras el título, el entorno con el que arrancó cada panel de la pestaña («PROD»), con el estilo de la skin.
+                            let tags = self.tab_tags(tab);
+                            let expired = self.tags_expired(ui.ctx(), &tags);
+                            let atoms = |text: egui::RichText| {
+                                let mut a = egui::Atoms::new((egui::Atom::custom(dot_id, egui::vec2(S2, S2)), text));
+                                if !tags.is_empty() {
+                                    a.push_right(crate::skins::env_job(chrome, &tags, expired, SMALL));
+                                }
+                                a
+                            };
+                            let (r, fg) = if pixel {
+                                let (bg, border, fg) = if i == self.active {
+                                    (color(chrome.focus_bg), pix::USER_BORDER, color(chrome.fg))
+                                } else {
+                                    (pix::TOOL_BG, pix::TOOL_BORDER, color(chrome.weak))
+                                };
+                                let text = egui::RichText::new(cut(&self.tab_title(tab), 28)).monospace().size(TEXT).color(fg);
+                                let button = egui::Button::new(atoms(text)).sense(egui::Sense::click_and_drag());
+                                (button.fill(bg).stroke(Stroke::new(PIXEL_BORDER, border)).corner_radius(0.0).atom_ui(ui), fg)
+                            } else {
+                                // Texto monoespaciado sin marco; la activa, en vídeo inverso.
+                                let active = i == self.active;
+                                let (bg, fg) = match (active, terminal, retro) {
+                                    (true, true, _) => (Color32::TRANSPARENT, color(chrome.accent)),
+                                    (true, _, true) => (band_bg, band_fg),
+                                    (true, ..) => (band_fg, band_bg),
+                                    (false, ..) => (Color32::TRANSPARENT, bar_fg),
+                                };
+                                let label = tmux_label(i, &self.tab_title(tab), active);
+                                let label = if retro { label.to_uppercase() } else { label };
+                                let text = egui::RichText::new(label).monospace().size(TEXT).color(fg);
+                                let button = egui::Button::new(atoms(text)).sense(egui::Sense::click_and_drag());
+                                // En «Clásico», la pestaña inactiva lleva el relleno de `skins::visuals` bajo el ratón.
+                                let button = if htop && !active { button } else { button.fill(bg) };
+                                let button = button.stroke(Stroke::NONE).corner_radius(0.0);
+                                (button.atom_ui(ui), fg)
+                            };
+                            // Punto de estado de todos los paneles de la pestaña, dentro de ella a la izquierda del texto.
+                            if let (Some(dot), Some(rect)) = (self.tab_dot(tab), r.rect(dot_id)) {
+                                let c = match dot {
+                                    crate::live::TabDot::Waiting => self.palette.wait,
+                                    crate::live::TabDot::Running(a) => {
+                                        ui.ctx().request_repaint_after(Duration::from_millis(500));
+                                        self.palette.agent(a).gamma_multiply(themes::pulse(ui.input(|i| i.time)))
+                                    }
+                                };
+                                ui.painter().circle_filled(rect.center(), S2 / 2.0, c);
+                                // Sobre el fondo de la pestaña activa el punto apenas se ve (1,02 a 1,16:1): lleva un borde del texto.
+                                if i == self.active {
+                                    ui.painter().circle_stroke(rect.center(), S2 / 2.0, egui::Stroke::new(LINE, fg));
+                                }
+                                // «Sin ver»: un anillo alrededor del punto, en el color de espera; en «Píxel», un cuadrado, como sus cajas.
+                                if self.tab_unseen(tab) {
+                                    let ring = egui::Stroke::new(LINE, self.palette.wait);
+                                    if pixel {
+                                        ui.painter().rect_stroke(rect.expand(S1 / 2.0), 0.0, ring, egui::StrokeKind::Outside);
+                                    } else {
+                                        ui.painter().circle_stroke(rect.center(), UNSEEN_RING, ring);
+                                    }
+                                }
+                            }
+                            let r = r.response;
+                            // Clic derecho: el entorno de los paneles nuevos de la pestaña (`app_envs.rs`). Escondido en Windows.
+                            if actions::envs_available() {
+                                if r.secondary_clicked() {
+                                    self.nudge_envs();
+                                }
+                                r.context_menu(|ui| {
+                                    if let Some(c) = self.tab_env_menu(ui, i, chrome) {
+                                        env_choice = Some(c);
+                                    }
+                                });
+                            }
+                            rects.push(r.rect);
+                // La pestaña activa entra en la franja cuando cambia (atajo, clic, pestaña nueva) y, una vez a la vista,
+                // la franja la deja: así la rueda puede llevarla a otra parte.
+                if i == self.active && self.tab_scrolled != Some(i) {
+                    if ui.clip_rect().contains_rect(r.rect) {
+                        scrolled = Some(i);
+                    } else {
+                        r.scroll_to_me(None);
+                        ui.ctx().request_repaint();
                     }
                 }
+                            if r.clicked() {
+                                select = Some(i);
+                            }
+                            if r.middle_clicked() {
+                                close = Some(i);
+                            }
+                            if r.dragged() {
+                                drag = Some(i);
+                            }
+                            if r.drag_stopped() {
+                                moved = Some(i);
+                            }
+                            if drag.is_none() {
+                                r.on_hover_ui(|ui| {
+                                    for id in tab.panes() {
+                                        if let (Some(p), Some(u)) = (self.panes.get(&id), self.resources.get(&id)) {
+                                            ui.label(format!("{}: {}", p.label, crate::resources::format(u)));
+                                        }
+                                    }
+                                    self.tags_tooltip(ui, &tags);
+                                    ui.label(if actions::envs_available() { "Clic central: cerrar · clic derecho: entorno" } else { "Clic central: cerrar" });
+                                });
+                            }
+                        }
+                        // Arrastre: el destino es la pestaña cuyo centro queda más cerca del puntero en x.
+                        if let (Some(from), Some(p)) = (drag, ui.input(|i| i.pointer.latest_pos())) {
+                            let to = (0..rects.len()).min_by(|&a, &b| {
+                                (rects[a].center().x - p.x).abs().total_cmp(&(rects[b].center().x - p.x).abs())
+                            });
+                            if let Some(to) = to {
+                                if moved.is_some() {
+                                    moved = Some(to);
+                                } else {
+                                    // La pestaña cae en el borde del destino por el que llegó: izquierdo si viene de la derecha, derecho si no.
+                                    let r = rects[to];
+                                    let x = if to < from { r.left() } else { r.right() };
+                                    let w = S1 / 2.0;
+                                    let line = egui::Rect::from_min_max(egui::pos2(x - w / 2.0, r.top()), egui::pos2(x + w / 2.0, r.bottom()));
+                                    ui.painter().rect_filled(line, 0.0, if pixel { pix::USER_BORDER } else { bar_fg });
+                                }
+                            }
+                        }
+                            });
+                        });
+                    if scrolled.is_some() {
+                        self.tab_scrolled = scrolled;
+                    }
+                    new_tab = ui.add(plain("+")).on_hover_text("Ctrl+Shift+T").clicked();
+                    // Solo si cabe en lo que dejan las pestañas: si no, se pintaría encima de ellas.
+                    if let Some(text) = &summary {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let galley = ui.painter().layout_no_wrap(text.clone(), egui::FontId::monospace(TEXT), bar_fg);
+                            if galley.size().x + S2 <= ui.available_width() {
+                                ui.add_space(S2);
+                                ui.label(egui::RichText::new(text).monospace().size(TEXT).color(bar_fg));
+                            }
+                        });
+                    }
+                });
             });
         });
         // Sin `moved` el arrastre sigue; con `moved` (al soltar) `moved` ya trae el destino.
@@ -2763,6 +2822,9 @@ impl App {
         }
         if modules {
             self.run_action(Action::Modules);
+        }
+        if phone {
+            self.run_action(Action::PhoneBridge);
         }
         if new_tab {
             let cwd = self.focused_cwd();
@@ -4544,6 +4606,11 @@ impl ApplicationHandler<UserEvent> for App {
             let at = Instant::now() + Duration::from_millis(1500);
             self.debug_search = Some((at, q));
             self.next_repaint = Some(at);
+        }
+        // Capturas: `OXIDO_PESTANAS=n` abre `n` pestañas más (barra de pestañas llena).
+        let extra: usize = std::env::var("OXIDO_PESTANAS").ok().and_then(|n| n.parse().ok()).unwrap_or(0);
+        for _ in 0..extra {
+            self.open_tab(&cwd, &argv);
         }
         // Medición: `OXIDO_BENCH_PANES=n` abre `n` paneles en total, repartidos en dos pestañas.
         let bench: usize = std::env::var("OXIDO_BENCH_PANES").ok().and_then(|n| n.parse().ok()).unwrap_or(0);
