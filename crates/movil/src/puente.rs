@@ -4,6 +4,7 @@
 use crate::http::{Request, Response};
 use serde_json::{Value, json};
 use std::net::{IpAddr, SocketAddr};
+use std::time::{Duration, Instant};
 
 /// Versión del protocolo de la API local (`ctl::VERSION`).
 pub const CTL_VERSION: u32 = 1;
@@ -17,22 +18,122 @@ pub const LINK_USED: &str = "este enlace ya se usó y vale una sola vez. Si no f
 /// con su dominio.
 pub const WRONG_HOST: &str = "la cabecera Host no es la dirección donde escucha el puente";
 
-/// Quién entra. El token de la URL que enseña Óxido vale una vez: ese primer `/?t=` crea `session`, y desde ahí solo
-/// vale ese secreto (cookie o `Authorization: Bearer`).
+/// Lo que ve el navegador si el usuario no acepta el acceso en Óxido, o si pasa `LOGIN_WAIT` sin respuesta.
+pub const REJECTED: &str = "Acceso rechazado: para el puente y arráncalo otra vez (paleta → Puente del móvil) para tener una URL nueva";
+/// Lo que espera un login a que el usuario lo acepte en Óxido (`ctl::CONFIRM_TIMEOUT` en `crates/oxido`).
+pub const LOGIN_WAIT: Duration = Duration::from_secs(120);
+/// Caracteres del `User-Agent` que llegan a la tarjeta de Óxido.
+pub const AGENT_MAX: usize = 120;
+
+/// Por dónde va el login. El token de la URL que enseña Óxido vale para un solo intento: el primer `/?t=` pregunta en
+/// Óxido y, si el usuario acepta, el navegador de ese intento recibe el secreto de la sesión. Desde ahí solo vale ese
+/// secreto (cookie o `Authorization: Bearer`). Quien lea la URL del portapapeles y llegue antes que el móvil tiene que
+/// pasar también por esa tarjeta.
+#[derive(Debug, PartialEq)]
+pub enum Login {
+    /// El token aún no se ha usado.
+    Fresh,
+    /// Óxido pregunta al usuario. `attempt` (aleatorio) solo lo tiene el navegador que abrió `/?t=`.
+    Pending { attempt: String, until: Instant },
+    /// El usuario aceptó: el navegador de `attempt` recoge `secret` en su próxima consulta de `/login/estado`.
+    Accepted { attempt: String, secret: String },
+    /// Rechazado o sin respuesta a tiempo: el token ya no vale.
+    Rejected { attempt: String },
+    /// Secreto de la sesión del móvil: lo único que vale ya.
+    Session(String),
+}
+
+/// Respuesta a `/login/estado?i=<intento>`.
+#[derive(Debug, PartialEq)]
+pub enum LoginStatus {
+    Waiting,
+    /// Aceptado: va en la cookie; sale una sola vez.
+    Cookie(String),
+    Rejected,
+    /// Otro intento, o ninguno.
+    Unknown,
+}
+
 pub struct Auth {
     pub token: String,
-    /// Secreto de la sesión del móvil; `None` mientras el token no se ha usado.
-    pub session: Option<String>,
+    pub login: Login,
     /// `Host` que se atiende: la dirección de `--escuchar` (`SocketAddr` en texto; IPv6 entre corchetes).
     pub host: String,
+}
+
+impl Auth {
+    pub fn new(token: String, host: String) -> Auth {
+        Auth { token, login: Login::Fresh, host }
+    }
+
+    /// El secreto de la sesión, si ya hay una.
+    pub fn session(&self) -> Option<&str> {
+        match &self.login {
+            Login::Session(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    /// `/?t=` válido (`Action::Login`): empieza el intento, que caduca en `LOGIN_WAIT`. Solo con el token sin usar.
+    pub fn begin(&mut self, attempt: String, now: Instant) {
+        if self.login == Login::Fresh {
+            self.login = Login::Pending { attempt, until: now + LOGIN_WAIT };
+        }
+    }
+
+    /// Respuesta de Óxido al intento `attempt`: `Some(secreto)` si el usuario aceptó. Si ya caducó, o es de otro
+    /// intento, no cambia nada.
+    pub fn resolve(&mut self, attempt: &str, secret: Option<String>) {
+        let Login::Pending { attempt: a, .. } = &self.login else { return };
+        if !same(a, attempt) {
+            return;
+        }
+        let attempt = attempt.to_string();
+        self.login = match secret {
+            Some(secret) => Login::Accepted { attempt, secret },
+            None => Login::Rejected { attempt },
+        };
+    }
+
+    /// `/login/estado?i=<attempt>`. Un intento pendiente pasado `LOGIN_WAIT` queda rechazado; uno aceptado entrega su
+    /// secreto y pasa a `Session`.
+    pub fn status(&mut self, attempt: &str, now: Instant) -> LoginStatus {
+        if let Login::Pending { attempt: a, until } = &self.login
+            && now >= *until
+        {
+            self.login = Login::Rejected { attempt: a.clone() };
+        }
+        match &self.login {
+            Login::Pending { attempt: a, .. } if same(a, attempt) => LoginStatus::Waiting,
+            Login::Rejected { attempt: a } if same(a, attempt) => LoginStatus::Rejected,
+            Login::Accepted { attempt: a, secret } if same(a, attempt) => {
+                let secret = secret.clone();
+                self.login = Login::Session(secret.clone());
+                LoginStatus::Cookie(secret)
+            }
+            _ => LoginStatus::Unknown,
+        }
+    }
+}
+
+/// El `User-Agent` tal como lo enseña la tarjeta de Óxido: sin caracteres de control y hasta `AGENT_MAX` caracteres.
+pub fn agent_label(ua: &str) -> String {
+    ua.chars().filter(|c| !c.is_control()).collect::<String>().trim().chars().take(AGENT_MAX).collect()
+}
+
+/// Petición `login_movil` para Óxido: la tarjeta «¿Dar acceso al móvil?» con la IP y el navegador de quien abrió `/?t=`.
+pub fn login_request(ip: &str, agent: &str) -> Value {
+    json!({"v": CTL_VERSION, "op": "login_movil", "args": {"ip": ip, "agente": agent_label(agent)}})
 }
 
 #[derive(Debug, PartialEq)]
 pub enum Action {
     /// La página.
     Page,
-    /// `/?t=<token>` válido: pone la cookie y redirige a `/`.
+    /// `/?t=<token>` válido y sin usar: pregunta en Óxido (`login_request`) y redirige a `/login/estado`.
     Login,
+    /// `/login/estado?i=<intento>`: espera, cookie o rechazo (`Auth::status`).
+    LoginStatus(String),
     /// Una petición para Óxido, por el descriptor.
     Ctl(Value),
     Fail { status: u16, msg: String },
@@ -76,13 +177,19 @@ pub fn route(req: &Request, auth: &Auth) -> Action {
         && req.path == "/"
         && let Some(t) = req.param("t")
     {
-        return match (same(t, &auth.token), &auth.session) {
-            (true, None) => Action::Login,
-            (true, Some(_)) => fail(401, LINK_USED),
+        return match (same(t, &auth.token), &auth.login) {
+            (true, Login::Fresh) => Action::Login,
+            (true, _) => fail(401, LINK_USED),
             (false, _) => fail(401, NO_TOKEN),
         };
     }
-    if !auth.session.as_deref().is_some_and(|s| authorized(req, s)) {
+    if req.method == "GET" && req.path == "/login/estado" {
+        return match req.param("i") {
+            Some(i) => Action::LoginStatus(i.to_string()),
+            None => fail(401, NO_TOKEN),
+        };
+    }
+    if !auth.session().is_some_and(|s| authorized(req, s)) {
         return fail(401, NO_TOKEN);
     }
     match (req.method.as_str(), req.path.as_str()) {
@@ -173,6 +280,7 @@ pub fn listen_addr(s: &str, any_network: bool) -> Result<SocketAddr, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{Duration, Instant};
 
     const T: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     /// Secreto de la sesión, creado en el primer login.
@@ -183,12 +291,12 @@ mod tests {
     const H: &str = "127.0.0.1:8765";
 
     fn fresh() -> Auth {
-        Auth { token: T.into(), session: None, host: H.into() }
+        Auth::new(T.into(), H.into())
     }
 
     /// El token ya usado: solo vale `S`.
     fn used() -> Auth {
-        Auth { token: T.into(), session: Some(S.into()), host: H.into() }
+        Auth { login: Login::Session(S.into()), ..fresh() }
     }
 
     /// Petición con `Host: H` si `headers` no trae otro.
@@ -351,5 +459,73 @@ mod tests {
         }
         assert!(listen_addr("localhost:8765", false).unwrap_err().contains("ip:puerto"));
         assert!(listen_addr("127.0.0.1", false).is_err());
+    }
+
+    #[test]
+    fn el_login_espera_a_que_lo_acepten_en_oxido() {
+        let t0 = Instant::now();
+        let mut auth = fresh();
+        let login = req("GET", &format!("/?t={T}"), &[], "");
+        assert_eq!(route(&login, &auth), Action::Login);
+        auth.begin("intento-1".into(), t0);
+        // Pendiente: el secreto no existe todavía y nada más entra.
+        assert_eq!(auth.session(), None);
+        assert_eq!(auth.status("intento-1", t0), LoginStatus::Waiting);
+        assert_eq!(auth.status("otro", t0), LoginStatus::Unknown);
+        assert_eq!(route(&req("GET", "/login/estado?i=intento-1", &[], ""), &auth), Action::LoginStatus("intento-1".into()));
+        // Un solo intento por token: mientras espera, otro `/?t=` da 401.
+        assert_eq!(route(&login, &auth), fail(401, LINK_USED));
+        // Aceptado: el navegador del intento recoge el secreto una vez.
+        auth.resolve("otro", Some(S.into()));
+        assert_eq!(auth.status("intento-1", t0), LoginStatus::Waiting, "la respuesta de otro intento no cuenta");
+        auth.resolve("intento-1", Some(S.into()));
+        assert_eq!(auth.session(), None, "hasta que el navegador lo recoge");
+        assert_eq!(auth.status("otro", t0), LoginStatus::Unknown);
+        assert_eq!(auth.status("intento-1", t0), LoginStatus::Cookie(S.into()));
+        assert_eq!(auth.session(), Some(S));
+        assert_eq!(auth.status("intento-1", t0), LoginStatus::Unknown, "el secreto sale una sola vez");
+        assert_eq!(route(&login, &auth), fail(401, LINK_USED));
+    }
+
+    #[test]
+    fn rechazado_o_caducado_el_token_no_vale_mas() {
+        let t0 = Instant::now();
+        let login = req("GET", &format!("/?t={T}"), &[], "");
+        let mut auth = fresh();
+        auth.begin("i".into(), t0);
+        auth.resolve("i", None);
+        assert_eq!(auth.status("i", t0), LoginStatus::Rejected);
+        assert_eq!(auth.status("i", t0), LoginStatus::Rejected);
+        assert_eq!(auth.session(), None);
+        assert_eq!(route(&login, &auth), fail(401, LINK_USED));
+        assert!(REJECTED.contains("para el puente") && REJECTED.contains("arráncalo"), "{REJECTED}");
+
+        let mut auth = fresh();
+        auth.begin("i".into(), t0);
+        assert_eq!(auth.status("i", t0 + LOGIN_WAIT - Duration::from_secs(1)), LoginStatus::Waiting);
+        assert_eq!(auth.status("i", t0 + LOGIN_WAIT), LoginStatus::Rejected);
+        // La respuesta de Óxido que llega tarde ya no da acceso.
+        auth.resolve("i", Some(S.into()));
+        assert_eq!(auth.status("i", t0 + LOGIN_WAIT), LoginStatus::Rejected);
+        assert_eq!(auth.session(), None);
+        assert_eq!(route(&login, &auth), fail(401, LINK_USED));
+    }
+
+    #[test]
+    fn el_estado_del_login_pide_el_id_del_intento() {
+        assert_eq!(route(&req("GET", "/login/estado", &[], ""), &fresh()), fail(401, NO_TOKEN));
+        assert_eq!(route(&req("GET", "/login/estado?i=x", &[("Host", "evil.example")], ""), &fresh()), fail(421, WRONG_HOST));
+    }
+
+    #[test]
+    fn pide_el_login_a_oxido_con_ip_y_navegador_saneado() {
+        assert_eq!(
+            login_request("100.64.0.7", "Mozilla/5.0 (Android)"),
+            json!({"v": 1, "op": "login_movil", "args": {"ip": "100.64.0.7", "agente": "Mozilla/5.0 (Android)"}})
+        );
+        assert_eq!(agent_label("  a\u{1b}[31mb\r\nc\u{7f}\t "), "a[31mbc");
+        let largo = "ñ".repeat(500);
+        assert_eq!(agent_label(&largo).chars().count(), AGENT_MAX);
+        assert_eq!(AGENT_MAX, 120);
     }
 }

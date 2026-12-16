@@ -2,7 +2,8 @@
 //! local). Lo arranca Óxido (`crates/oxido/src/phone.rs`) con un extremo de un `socketpair` como descriptor
 //! `OXIDO_MOVIL_FD`: por él llega primero el token de la URL y después va cada petición de `/api`, en el protocolo de
 //! la API local (`crates/oxido/src/ctl.rs`). Ese descriptor es lo que da al móvil su autoridad; el token solo vive en
-//! memoria y vale una vez: el primer login lo cambia por un secreto de sesión (`puente::Auth`). Solo Linux.
+//! memoria y vale para un solo intento: el primer `/?t=` pide a Óxido la tarjeta «¿Dar acceso al móvil?» (`login_movil`)
+//! y, solo si el usuario acepta, el navegador recibe un secreto de sesión (`puente::Auth`). Solo Linux.
 
 #![cfg_attr(not(unix), allow(dead_code))]
 
@@ -35,6 +36,11 @@ mod unix {
     use std::time::{Duration, Instant};
 
     const PAGE: &str = include_str!("pagina.html");
+    /// Mientras Óxido pregunta: se recarga sola cada 2 s (sin JavaScript) hasta la cookie o el rechazo.
+    const WAIT_PAGE: &str = "<!doctype html><meta charset=utf-8><meta name=viewport content=\"width=device-width\">\
+        <meta name=color-scheme content=\"light dark\"><meta http-equiv=refresh content=2><title>Óxido móvil</title>\
+        <p style=\"font:1.1rem sans-serif;margin:2rem\">Acepta el acceso en el PC: Óxido enseña la tarjeta «¿Dar acceso al móvil?».\
+        Esta página sigue sola.</p>";
     /// Conexiones HTTP atendidas a la vez; la siguiente recibe un 503.
     const MAX_CONNECTIONS: usize = 16;
     /// Lo que puede tardar en llegar una petición entera, y en salir su respuesta.
@@ -48,7 +54,7 @@ mod unix {
         \n                             (sin cifrar: cualquiera en esa red podría ver el token)";
 
     pub struct Ctx {
-        /// Bajo el `Mutex`, `route` y el login van juntos: dos `/?t=` a la vez no entran los dos.
+        /// Bajo el `Mutex`, `route` y `Auth::begin` van juntos: dos `/?t=` a la vez no empiezan dos intentos.
         pub auth: Mutex<puente::Auth>,
         pub link: Link,
     }
@@ -86,7 +92,7 @@ mod unix {
         let listener = TcpListener::bind(addr).unwrap_or_else(|e| exit(&format!("no se pudo escuchar en {addr}: {e}")));
         let addr = listener.local_addr().unwrap_or(addr);
         eprintln!("escucha en http://{addr}");
-        let auth = puente::Auth { token, session: None, host: addr.to_string() };
+        let auth = puente::Auth::new(token, addr.to_string());
         serve(listener, Arc::new(Ctx { auth: Mutex::new(auth), link }));
     }
 
@@ -170,7 +176,7 @@ mod unix {
             }
             let (ctx, open) = (ctx.clone(), open.clone());
             std::thread::spawn(move || {
-                connection(stream, &ctx);
+                connection(stream, ctx);
                 open.fetch_sub(1, Ordering::SeqCst);
             });
         }
@@ -193,37 +199,72 @@ mod unix {
         }
     }
 
-    fn connection(mut stream: TcpStream, ctx: &Ctx) {
+    fn connection(mut stream: TcpStream, ctx: Arc<Ctx>) {
         let _ = stream.set_write_timeout(Some(REQUEST_TIME));
         let read = http::read_request(&mut Deadline { stream: &stream, until: Instant::now() + REQUEST_TIME });
         let (line, response) = match read {
             Err(e) => ("-".to_string(), puente::error_json(e.status, e.msg)),
             // Solo método y ruta: la consulta puede llevar el token (`/?t=`).
-            Ok(req) => (format!("{} {}", req.method, req.path), respond(&req, ctx)),
+            Ok(req) => {
+                let ip = stream.peer_addr().map_or_else(|_| "?".into(), |a| a.ip().to_string());
+                (format!("{} {}", req.method, req.path), respond(&req, &ip, &ctx))
+            }
         };
         eprintln!("{line} {}", response.status);
         let _ = http::write_response(&mut stream, &response);
     }
 
-    fn respond(req: &http::Request, ctx: &Ctx) -> Response {
+    fn respond(req: &http::Request, ip: &str, ctx: &Arc<Ctx>) -> Response {
         let mut auth = ctx.auth.lock().unwrap_or_else(|e| e.into_inner());
-        let action = puente::route(req, &auth);
-        if action == Action::Login {
-            let Ok(secret) = new_secret() else { return Response::html(500, &fail_page("no se pudo crear el secreto de la sesión")) };
-            let mut r = Response::html(303, "");
-            r.headers.push(("Location", "/".into()));
-            r.headers.push(("Set-Cookie", puente::login_cookie(&secret)));
-            auth.session = Some(secret);
-            return r;
-        }
-        drop(auth);
-        match action {
+        match puente::route(req, &auth) {
             Action::Page => Response::html(200, PAGE),
-            Action::Login => unreachable!("atendido arriba"),
-            Action::Ctl(req) => puente::ctl_response(ctx.link.call(&req)),
+            Action::Login => {
+                let Ok(attempt) = new_secret() else { return Response::html(500, &fail_page("no se pudo crear el intento de acceso")) };
+                auth.begin(attempt.clone(), Instant::now());
+                drop(auth);
+                ask_oxido(ctx.clone(), attempt.clone(), puente::login_request(ip, req.header("user-agent").unwrap_or("")));
+                see_other(&format!("/login/estado?i={attempt}"))
+            }
+            Action::LoginStatus(attempt) => match auth.status(&attempt, Instant::now()) {
+                puente::LoginStatus::Waiting => Response::html(200, WAIT_PAGE),
+                puente::LoginStatus::Cookie(secret) => {
+                    let mut r = see_other("/");
+                    r.headers.push(("Set-Cookie", puente::login_cookie(&secret)));
+                    r
+                }
+                puente::LoginStatus::Rejected => Response::html(403, &fail_page(puente::REJECTED)),
+                puente::LoginStatus::Unknown => Response::html(401, &fail_page(puente::NO_TOKEN)),
+            },
+            Action::Ctl(call) => {
+                drop(auth);
+                puente::ctl_response(ctx.link.call(&call))
+            }
             Action::Fail { status, msg } if req.path.starts_with("/api/") => puente::error_json(status, &msg),
             Action::Fail { status, msg } => Response::html(status, &fail_page(&msg)),
         }
+    }
+
+    /// Pregunta a Óxido por el login del intento `attempt` en un hilo (la tarjeta espera hasta 120 s) y apunta la
+    /// respuesta en `ctx.auth`: el secreto de la sesión solo se crea si el usuario acepta.
+    fn ask_oxido(ctx: Arc<Ctx>, attempt: String, req: Value) {
+        let answer = |ctx: &Ctx, attempt: &str, accepted: bool| {
+            let secret = if accepted { new_secret().ok() } else { None };
+            ctx.auth.lock().unwrap_or_else(|e| e.into_inner()).resolve(attempt, secret);
+        };
+        let (c, a) = (ctx.clone(), attempt.clone());
+        let asked = std::thread::Builder::new().name("login".into()).spawn(move || {
+            let accepted = c.link.call(&req).is_ok_and(|v| v.get("ok").and_then(Value::as_bool) == Some(true));
+            answer(&c, &a, accepted);
+        });
+        if asked.is_err() {
+            answer(&ctx, &attempt, false);
+        }
+    }
+
+    fn see_other(to: &str) -> Response {
+        let mut r = Response::html(303, "");
+        r.headers.push(("Location", to.into()));
+        r
     }
 
     fn fail_page(msg: &str) -> String {
@@ -244,7 +285,8 @@ mod unix {
         const TOKEN: &str = "ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01";
 
         /// Óxido falso al otro lado del descriptor: manda el token y contesta cada petición; guarda las que recibe.
-        fn fake_oxido(stream: UnixStream) -> Arc<Mutex<Vec<Value>>> {
+        /// `login_movil` lo acepta si `accept`.
+        fn fake_oxido(stream: UnixStream, accept: bool) -> Arc<Mutex<Vec<Value>>> {
             let seen = Arc::new(Mutex::new(Vec::new()));
             let log = seen.clone();
             std::thread::spawn(move || {
@@ -256,6 +298,8 @@ mod unix {
                         Some("sesiones") => json!({"ok": true, "datos": [{"id": "s1", "titulo": "Arreglar", "estado": "tu-turno"}]}),
                         Some("conversacion") => json!({"ok": true, "datos": {"items": [{"tipo": "usuario", "texto": "hola", "at_ms": 1}], "total": 4}}),
                         Some("enviar") => json!({"ok": true, "datos": {"modo": "auto"}}),
+                        Some("login_movil") if accept => json!({"ok": true, "datos": {"aceptado": true}}),
+                        Some("login_movil") => json!({"ok": false, "error": "rechazado por el usuario"}),
                         _ => json!({"ok": false, "error": "operación desconocida"}),
                     };
                     log.lock().unwrap().push(req);
@@ -289,7 +333,7 @@ mod unix {
         fn start(token: String, link: Link) -> std::net::SocketAddr {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let addr = listener.local_addr().unwrap();
-            let ctx = Ctx { auth: Mutex::new(puente::Auth { token, session: None, host: addr.to_string() }), link };
+            let ctx = Ctx { auth: Mutex::new(puente::Auth::new(token, addr.to_string())), link };
             std::thread::spawn(move || serve(listener, Arc::new(ctx)));
             addr
         }
@@ -308,7 +352,7 @@ mod unix {
         #[test]
         fn lee_el_token_del_descriptor_y_manda_las_peticiones_por_el() {
             let (puente, oxido) = UnixStream::pair().unwrap();
-            let seen = fake_oxido(oxido);
+            let seen = fake_oxido(oxido, true);
             let (token, link) = link(puente, || {}).unwrap();
             assert_eq!(token, TOKEN);
             let addr = start(token, link);
@@ -323,10 +367,7 @@ mod unix {
             let (status, _) = http(addr, &format!("GET /api/sesiones HTTP/1.1\r\n{token_bearer}\r\n"));
             assert_eq!(status, 401, "el token de la URL no vale como Bearer");
 
-            let (status, login) = http(addr, &format!("GET /?t={TOKEN} HTTP/1.1\r\n\r\n"));
-            assert_eq!(status, 303);
-            assert!(login.contains("Location: /\r\n"));
-            let cookie = login.lines().find_map(|l| l.strip_prefix("Set-Cookie: ")).unwrap();
+            let cookie = login_until_answered(addr, "curl/8.11 \u{1b}[31m").expect("aceptado: la cookie llega");
             assert!(cookie.contains("HttpOnly") && cookie.contains("SameSite=Strict"));
             let cookie = cookie.split(';').next().unwrap();
             let secret = cookie.strip_prefix("oxido_movil=").unwrap();
@@ -371,10 +412,55 @@ mod unix {
             assert!(body.contains(r#""modo":"auto""#), "{body}");
 
             let seen = seen.lock().unwrap();
-            assert_eq!(seen.len(), 10);
-            assert_eq!(seen[0], json!({"v": 1, "op": "sesiones", "args": {}}));
-            assert_eq!(seen[1], json!({"v": 1, "op": "conversacion", "args": {"sesion": "s1", "desde": 3}}));
-            assert_eq!(seen[9], json!({"v": 1, "op": "enviar", "args": {"sesion": "s1", "texto": "sigue"}}), "sin token: la autoridad es el descriptor");
+            assert_eq!(seen.len(), 11);
+            assert_eq!(seen[0], json!({"v": 1, "op": "login_movil", "args": {"ip": "127.0.0.1", "agente": "curl/8.11 [31m"}}));
+            assert_eq!(seen[1], json!({"v": 1, "op": "sesiones", "args": {}}));
+            assert_eq!(seen[2], json!({"v": 1, "op": "conversacion", "args": {"sesion": "s1", "desde": 3}}));
+            assert_eq!(seen[10], json!({"v": 1, "op": "enviar", "args": {"sesion": "s1", "texto": "sigue"}}), "sin token: la autoridad es el descriptor");
+        }
+
+
+        /// Abre `/?t=` y sigue la página de espera hasta que Óxido contesta: `Some(Set-Cookie)` si aceptó, `None` si no.
+        /// Mientras espera, ni la página ni la redirección llevan cookie de sesión.
+        fn login_until_answered(addr: std::net::SocketAddr, agent: &str) -> Option<String> {
+            let (status, login) = http(addr, &format!("GET /?t={TOKEN} HTTP/1.1\r\nUser-Agent: {agent}\r\n\r\n"));
+            assert_eq!(status, 303, "{login}");
+            assert!(!login.contains("Set-Cookie"), "{login}");
+            let wait = login.lines().find_map(|l| l.strip_prefix("Location: ")).unwrap().to_string();
+            let id = wait.strip_prefix("/login/estado?i=").unwrap();
+            assert!(is_token(id) && id != TOKEN, "{wait}");
+            for _ in 0..100 {
+                let (status, page) = http(addr, &format!("GET {wait} HTTP/1.1\r\n\r\n"));
+                match status {
+                    200 => {
+                        assert!(page.contains("Acepta el acceso en el PC") && !page.contains("Set-Cookie"), "{page}");
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    303 => {
+                        assert!(page.contains("Location: /\r\n"), "{page}");
+                        return page.lines().find_map(|l| l.strip_prefix("Set-Cookie: ")).map(str::to_string);
+                    }
+                    403 => {
+                        assert!(page.contains("Acceso rechazado") && !page.contains("Set-Cookie"), "{page}");
+                        return None;
+                    }
+                    other => panic!("{other}: {page}"),
+                }
+            }
+            panic!("Óxido no contestó");
+        }
+
+        #[test]
+        fn rechazado_en_oxido_no_hay_cookie_y_el_token_no_vale_mas() {
+            let (puente, oxido) = UnixStream::pair().unwrap();
+            let seen = fake_oxido(oxido, false);
+            let (token, link) = link(puente, || {}).unwrap();
+            let addr = start(token, link);
+            assert_eq!(login_until_answered(addr, "Mozilla/5.0"), None);
+            let (status, again) = http(addr, &format!("GET /?t={TOKEN} HTTP/1.1\r\n\r\n"));
+            assert_eq!(status, 401);
+            assert!(again.contains("ya se usó") && !again.contains("Set-Cookie"), "{again}");
+            assert_eq!(seen.lock().unwrap().len(), 1, "un solo intento llega a Óxido");
         }
 
         #[test]
