@@ -174,13 +174,13 @@ fn autocompact_label(s: &Savings) -> &'static str {
 }
 
 /// Programa y argumentos de un arranque. `fresh`: sesión nueva (`chat::new_args`); con `Launch::fork`, la bifurcación
-/// (`chat::fork_args`); si no, `--resume`.
-pub fn launch_argv(l: &Launch, session: &str, fresh: bool, effort: Option<&str>, savings: &Savings) -> (String, Vec<String>) {
+/// (`chat::fork_args`); si no, `--resume`. `None` si algún id no es `sessions::valid_session_id`.
+pub fn launch_argv(l: &Launch, session: &str, fresh: bool, effort: Option<&str>, savings: &Savings) -> Option<(String, Vec<String>)> {
     let mut args = match &l.fork {
         Some(original) => chat::fork_args(original, session),
         None if fresh => chat::new_args(session, l.mode),
         None => chat::args(Some(session)),
-    };
+    }?;
     if let Some(e) = effort {
         args.extend(["--effort".to_string(), e.to_string()]);
     }
@@ -190,7 +190,7 @@ pub fn launch_argv(l: &Launch, session: &str, fresh: bool, effort: Option<&str>,
         argv[0] = l.program.clone();
     }
     let (program, args) = argv.split_first().map(|(p, a)| (p.clone(), a.to_vec())).unwrap_or_default();
-    if l.scope { resources::scoped(&program, &args) } else { (program, args) }
+    Some(if l.scope { resources::scoped(&program, &args) } else { (program, args) })
 }
 
 /// El id que sigue a `current` en `choices`, dando la vuelta; uno desconocido pasa al primero. `None` sin opciones.
@@ -1116,10 +1116,18 @@ impl ChatPane {
                 self.history = Some(chat::load_history(self.state.session.clone(), move || w()));
                 return;
             };
-            let (program, argv) = launch_argv(&self.launch, &self.state.session, self.fresh, self.effort_set.as_deref(), &self.savings);
+            let launched = launch_argv(&self.launch, &self.state.session, self.fresh, self.effort_set.as_deref(), &self.savings);
             self.effort_due = false;
-            let spawned = Chat::spawn_with(&program, &argv, &self.launch.env, &self.launch.cwd, reader, move || w()).map(Engine::Claude);
-            (program, spawned)
+            match launched {
+                Some((program, argv)) => {
+                    let spawned = Chat::spawn_with(&program, &argv, &self.launch.env, &self.launch.cwd, reader, move || w()).map(Engine::Claude);
+                    (program, spawned)
+                }
+                None => {
+                    let msg = format!("el id de sesión «{}» no es válido", self.state.session);
+                    (self.launch.program.clone(), Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, msg)))
+                }
+            }
         };
         match spawned {
             Ok(engine) => {
@@ -2856,9 +2864,9 @@ mod tests {
         assert_eq!(pane.pending_mode.as_deref(), Some("auto"));
         assert_eq!(pane.outbox.len(), 1);
         // `--resume` conserva el modo de la sesión: el arranque no lo pasa y vale el que fija `set_permission_mode`.
-        let (_, argv) = launch_argv(&pane.launch, "s1", false, None, &Savings::default());
+        let (_, argv) = launch_argv(&pane.launch, "s1", false, None, &Savings::default()).unwrap();
         assert!(!argv.iter().any(|a| a == "--permission-mode"), "{argv:?}");
-        let (_, fresh) = launch_argv(&pane.launch, "s1", true, None, &Savings::default());
+        let (_, fresh) = launch_argv(&pane.launch, "s1", true, None, &Savings::default()).unwrap();
         assert!(fresh.windows(2).any(|w| w == ["--permission-mode", "auto"]), "{fresh:?}");
         let mut codex = ChatPane::new(String::new(), String::new(), codex("no-existe-codex-acp"), || {});
         codex.state.mode = "read-only".into();
@@ -2934,11 +2942,11 @@ mod tests {
 
     #[test]
     fn el_esfuerzo_elegido_llega_a_claude() {
-        let (_, a) = launch_argv(&launch(None, false), "s1", true, Some("max"), &Savings::default());
+        let (_, a) = launch_argv(&launch(None, false), "s1", true, Some("max"), &Savings::default()).unwrap();
         assert!(a.windows(2).any(|w| w == ["--effort", "max"]));
-        let (_, a) = launch_argv(&launch(None, false), "s1", false, Some("low"), &Savings::default());
+        let (_, a) = launch_argv(&launch(None, false), "s1", false, Some("low"), &Savings::default()).unwrap();
         assert!(a.windows(2).any(|w| w == ["--effort", "low"]));
-        let (_, a) = launch_argv(&launch(None, false), "s1", false, None, &Savings::default());
+        let (_, a) = launch_argv(&launch(None, false), "s1", false, None, &Savings::default()).unwrap();
         assert!(!a.iter().any(|x| x == "--effort"));
     }
 
@@ -2954,34 +2962,51 @@ mod tests {
     }
 
     #[test]
+    fn no_lanza_claude_con_un_id_invalido() {
+        for id in ["--dangerously-skip-permissions", "-x"] {
+            for fresh in [true, false] {
+                assert_eq!(launch_argv(&launch(None, false), id, fresh, None, &Savings::default()), None, "{id:?} {fresh}");
+            }
+            let fork = Launch { fork: Some(id.into()), ..launch(None, false) };
+            assert_eq!(launch_argv(&fork, "s2", true, None, &Savings::default()), None, "fork {id:?}");
+        }
+        // El panel avisa en vez de lanzar.
+        let mut pane = ChatPane::new("-x".into(), String::new(), launch(None, false), || {});
+        pane.reader = Some(crate::conversation::Reader::new(stats::Agent::Claude));
+        let mut out = vec![];
+        pane.start(&mut out);
+        assert!(pane.engine.is_none() && !out.iter().any(|a| matches!(a, ChatAction::Started(_))));
+    }
+
+    #[test]
     fn argv_de_cada_arranque() {
-        let (p, a) = launch_argv(&launch(None, false), "s1", true, None, &Savings::default());
+        let (p, a) = launch_argv(&launch(None, false), "s1", true, None, &Savings::default()).unwrap();
         assert_eq!(p, "claude-falso");
         assert!(a.windows(2).any(|w| w == ["--session-id", "s1"]));
-        let (p, a) = launch_argv(&launch(None, false), "s1", false, None, &Savings::default());
+        let (p, a) = launch_argv(&launch(None, false), "s1", false, None, &Savings::default()).unwrap();
         assert_eq!(p, "claude-falso");
         assert!(a.windows(2).any(|w| w == ["--resume", "s1"]));
-        let (p, a) = launch_argv(&launch(Some(2), false), "s1", false, None, &Savings::default());
+        let (p, a) = launch_argv(&launch(Some(2), false), "s1", false, None, &Savings::default()).unwrap();
         assert_eq!(p, "cswap");
         assert_eq!(&a[..3], ["run", "2", "--"]);
-        let (p, a) = launch_argv(&launch(None, true), "s1", false, None, &Savings::default());
+        let (p, a) = launch_argv(&launch(None, true), "s1", false, None, &Savings::default()).unwrap();
         assert_eq!(p, "systemd-run");
         assert!(a.iter().any(|x| x == "claude-falso"));
         // Con entorno, las variables NO van en el argv (cualquiera lo lee en `/proc/<pid>/cmdline` y `systemd-run`
         // lo deja en el journal): `Chat::spawn_with` las pone en el entorno del proceso.
         let l = Launch { env: vec![("OXIDO_ENTORNO".into(), "prod".into()), ("TOKEN".into(), "s3cr3t".into())], ..launch(Some(2), true) };
-        let (p, a) = launch_argv(&l, "s1", false, None, &Savings::default());
+        let (p, a) = launch_argv(&l, "s1", false, None, &Savings::default()).unwrap();
         assert_eq!(p, "systemd-run");
         assert!(!a.iter().any(|x| x.contains("s3cr3t") || x.contains("OXIDO_ENTORNO") || x == "env"), "{a:?}");
     }
 
     #[test]
     fn el_arranque_lleva_las_opciones_de_ahorro() {
-        let (p, a) = launch_argv(&launch(None, false), "s1", false, None, &Savings { autocompact: "200000" });
+        let (p, a) = launch_argv(&launch(None, false), "s1", false, None, &Savings { autocompact: "200000" }).unwrap();
         assert_eq!(p, "claude-falso");
         assert!(a.windows(2).any(|w| w == ["--autocompact", "200000"]));
         // Por defecto, 1 millón de tokens.
-        let (_, a) = launch_argv(&launch(Some(2), true), "s1", false, None, &Savings::default());
+        let (_, a) = launch_argv(&launch(Some(2), true), "s1", false, None, &Savings::default()).unwrap();
         assert!(a.windows(2).any(|w| w == ["--autocompact", "1000000"]), "{a:?}");
     }
 
@@ -3053,7 +3078,7 @@ mod tests {
     #[test]
     fn la_bifurcacion_copia_la_original_con_el_id_nuevo() {
         let l = Launch { fork: Some("orig".into()), ..launch(Some(2), false) };
-        let (p, a) = launch_argv(&l, "nueva", false, None, &Savings::default());
+        let (p, a) = launch_argv(&l, "nueva", false, None, &Savings::default()).unwrap();
         assert_eq!(p, "cswap", "con la misma cuenta");
         assert!(a.windows(2).any(|w| w == ["--resume", "orig"]));
         assert!(a.iter().any(|x| x == "--fork-session"));

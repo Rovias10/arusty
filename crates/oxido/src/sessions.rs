@@ -142,8 +142,20 @@ pub fn group_by_project(sessions: &[Session]) -> Vec<(String, Vec<&Session>)> {
     groups
 }
 
-/// Directorio y comando para reanudar la sesión. Error si el directorio ya no existe.
+/// Un id de sesión que se puede pasar a `claude --resume` o `codex resume`: `[A-Za-z0-9-]{1,64}` y empieza por letra
+/// o número (Claude toma `--dangerously-skip-permissions` por una opción). Sale del nombre de un fichero o de un hook,
+/// y en Windows `cmd.exe` ejecutaría lo que vaya tras un `&` al lanzar `claude.cmd`.
+pub fn valid_session_id(id: &str) -> bool {
+    id.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+        && id.len() <= 64
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+/// Directorio y comando para reanudar la sesión. Error si el directorio ya no existe o el id no es `valid_session_id`.
 pub fn resume_command(s: &Session) -> Result<(PathBuf, Vec<String>), String> {
+    if !valid_session_id(&s.id) {
+        return Err(format!("El id de sesión «{}» no es válido: no se reanuda", s.id));
+    }
     if !s.cwd.is_dir() {
         return Err(format!("El directorio de la sesión ya no existe: {}", s.cwd.display()));
     }
@@ -372,7 +384,8 @@ fn codex_session(path: &Path, index: &HashMap<String, String>, store: &Store) ->
     if p["source"]["subagent"].is_object() {
         return None;
     }
-    let id = p["id"].as_str()?.to_string();
+    // El id va a `codex resume`: uno que no es `valid_session_id` no se lista.
+    let id = p["id"].as_str().filter(|id| valid_session_id(id))?.to_string();
     let title = match index.get(&id) {
         Some(name) => cut(name),
         None => store.cached_title(path, size).unwrap_or_else(|| {
@@ -646,6 +659,42 @@ mod tests {
     fn resume_cwd_inexistente_es_error() {
         let err = resume_command(&session(Agent::Claude, Path::new("/nonexistent/borrado"))).unwrap_err();
         assert!(err.contains("/nonexistent/borrado"));
+    }
+
+    /// Ids que `claude --resume` o `codex resume` tomarían por una opción (`claude --resume --version` lo demuestra).
+    const OPCIONES: [&str; 4] = ["--dangerously-skip-permissions", "-x", "-", "--"];
+
+    #[test]
+    fn un_id_que_empieza_por_guion_no_vale() {
+        for id in OPCIONES.into_iter().chain(["x&calc", "s1 --x", "ñ", "", &"a".repeat(65)]) {
+            assert!(!valid_session_id(id), "{id:?}");
+        }
+        for id in ["4f1c2a9e-7b3d-4e1a-9c2f-0123456789ab", "s1", "a-", "0-x", &"a".repeat(64)] {
+            assert!(valid_session_id(id), "{id:?}");
+        }
+    }
+
+    #[test]
+    fn no_reanuda_un_id_invalido() {
+        let d = tmp("resume-invalido");
+        for id in OPCIONES {
+            for agent in [Agent::Claude, Agent::Codex] {
+                let s = Session { id: id.into(), ..session(agent, &d) };
+                assert!(resume_command(&s).unwrap_err().contains("no es válido"), "{agent:?} {id:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn no_lista_sesiones_de_codex_con_un_id_invalido() {
+        let d = tmp("codex-invalido");
+        let meta = |id: &str| format!(r#"{{"type":"session_meta","payload":{{"id":"{id}","cwd":"/nonexistent/p","source":"cli"}}}}"#);
+        write(&d.join("codex/2026/11/01/rollout-a.jsonl"), &[&meta("cx-bueno")]);
+        write(&d.join("codex/2026/11/01/rollout-b.jsonl"), &[&meta("--dangerously-skip-permissions")]);
+        write(&d.join("codex/2026/11/01/rollout-c.jsonl"), &[&meta("-x")]);
+        write(&d.join("codex/2026/11/01/rollout-d.jsonl"), &[&meta("x&calc")]);
+        let s = discover(&roots(&d), &Store::open_in_memory().unwrap());
+        assert_eq!(s.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["cx-bueno"]);
     }
 
     #[test]

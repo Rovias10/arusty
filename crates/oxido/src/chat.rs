@@ -3,7 +3,7 @@
 
 use crate::agents::{Finder, read_lines};
 use crate::conversation::{Reader, Update};
-use crate::sessions::Roots;
+use crate::sessions::{Roots, valid_session_id};
 use serde_json::{Value, json};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::Path;
@@ -14,8 +14,9 @@ use std::time::{Duration, Instant};
 /// Bytes finales de stderr que se guardan para explicar una salida inesperada.
 const STDERR_TAIL: usize = 4096;
 
-/// Flags de Claude Code para hablar en `stream-json`; con `resume`, reanuda esa sesión.
-pub fn args(resume: Option<&str>) -> Vec<String> {
+/// Flags de Claude Code para hablar en `stream-json`; con `resume`, reanuda esa sesión. `None` si el id no es
+/// `valid_session_id`: con uno que empieza por `-`, Claude lo tomaría por una opción.
+pub fn args(resume: Option<&str>) -> Option<Vec<String>> {
     let mut v: Vec<String> = [
         "--output-format",
         "stream-json",
@@ -29,26 +30,29 @@ pub fn args(resume: Option<&str>) -> Vec<String> {
     .map(String::from)
     .into();
     if let Some(id) = resume {
+        if !valid_session_id(id) {
+            return None;
+        }
         v.extend(["--resume".to_string(), id.to_string()]);
     }
-    v
+    Some(v)
 }
 
 /// Flags de una sesión nueva: su id lo fija Óxido y arranca en `mode` («Nueva sesión»: `auto`; un chat que abre la API
 /// local: `default`, que pide permiso para cada herramienta). Al reanudar no se pasa el modo: `--resume` conserva el de
 /// la sesión.
-pub fn new_args(session: &str, mode: &str) -> Vec<String> {
-    let mut v = args(None);
+pub fn new_args(session: &str, mode: &str) -> Option<Vec<String>> {
+    let mut v = args(None).filter(|_| valid_session_id(session))?;
     v.extend(["--session-id", session, "--permission-mode", mode].map(String::from));
-    v
+    Some(v)
 }
 
 /// Flags de una bifurcación: `--fork-session` copia `original` en una sesión nueva con id `new`. Claude Code solo
 /// acepta `--session-id` junto a `--resume` si también va `--fork-session`. El modo es el de la original.
-pub fn fork_args(original: &str, new: &str) -> Vec<String> {
-    let mut v = args(Some(original));
+pub fn fork_args(original: &str, new: &str) -> Option<Vec<String>> {
+    let mut v = args(Some(original)).filter(|_| valid_session_id(new))?;
     v.extend(["--fork-session", "--session-id", new].map(String::from));
-    v
+    Some(v)
 }
 
 /// Lee en un hilo el transcript entero de `session` y envía una sola vez lo leído y el `Reader`, que el motor
@@ -551,12 +555,12 @@ mod tests {
 
     #[test]
     fn sesion_nueva_en_auto() {
-        let a = new_args("abc", "auto");
+        let a = new_args("abc", "auto").unwrap();
         assert!(a.windows(2).any(|w| w == ["--session-id", "abc"]));
         assert!(a.windows(2).any(|w| w == ["--permission-mode", "auto"]));
-        let d = new_args("abc", "default");
+        let d = new_args("abc", "default").unwrap();
         assert!(d.windows(2).any(|w| w == ["--permission-mode", "default"]) && !d.iter().any(|x| x == "auto"));
-        assert!(!args(Some("abc")).iter().any(|x| x == "--permission-mode"));
+        assert!(!args(Some("abc")).unwrap().iter().any(|x| x == "--permission-mode"));
     }
 
     #[test]
@@ -619,9 +623,20 @@ mod tests {
     }
 
     #[test]
+    fn no_arma_flags_con_un_id_invalido() {
+        for id in ["--dangerously-skip-permissions", "-x", "x&calc", ""] {
+            assert_eq!(args(Some(id)), None, "{id:?}");
+            assert_eq!(new_args(id, "auto"), None, "{id:?}");
+            assert_eq!(fork_args(id, "s2"), None, "{id:?}");
+            assert_eq!(fork_args("s1", id), None, "{id:?}");
+        }
+        assert!(fork_args("s1", "s2").is_some() && new_args("s1", "auto").is_some());
+    }
+
+    #[test]
     fn flags_y_lineas_de_entrada() {
-        assert_eq!(args(Some("abc")).last().map(String::as_str), Some("abc"));
-        assert!(args(None).contains(&"--permission-prompt-tool=stdio".to_string()));
+        assert_eq!(args(Some("abc")).unwrap().last().map(String::as_str), Some("abc"));
+        assert!(args(None).unwrap().contains(&"--permission-prompt-tool=stdio".to_string()));
         let u: Value = serde_json::from_str(&user_line("hola")).unwrap();
         assert_eq!((u["type"].as_str(), u["message"]["content"].as_str()), (Some("user"), Some("hola")));
         let c: Value = serde_json::from_str(&control_line("oxido-1", &json!({"subtype": "interrupt"}))).unwrap();
@@ -644,7 +659,7 @@ mod tests {
     fn turno_real() {
         let dir = std::env::temp_dir().join(format!("oxido-chat-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let mut argv = args(None);
+        let mut argv = args(None).unwrap();
         // Sin hooks: la sesión de prueba no debe llegar al Óxido del usuario ni notificar.
         argv.extend(["--model".into(), "haiku".into(), "--settings".into(), r#"{"disableAllHooks":true}"#.into()]);
         let chat = Chat::spawn("claude", &argv, &dir, Reader::new(stats::Agent::Claude), || {}).unwrap();
@@ -712,7 +727,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("oxido-chat-hist-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let id = crate::sidebar::new_session_id();
-        let first = Chat::spawn("claude", &real_argv(new_args(&id, "auto")), &dir, Reader::new(stats::Agent::Claude), || {}).unwrap();
+        let first = Chat::spawn("claude", &real_argv(new_args(&id, "auto").unwrap()), &dir, Reader::new(stats::Agent::Claude), || {}).unwrap();
         let (session, _) = real_turn(&first, "Responde solo: uno");
         assert_eq!(session, id);
         let pid = first.pid();
@@ -723,7 +738,7 @@ mod tests {
         assert_eq!(history.agent, Some(stats::Agent::Claude), "con transcript, el agente dice que la sesión existe");
         let mut items = vec![];
         crate::conversation::apply(&mut items, history);
-        let second = Chat::spawn("claude", &real_argv(args(Some(&id))), &dir, reader, || {}).unwrap();
+        let second = Chat::spawn("claude", &real_argv(args(Some(&id)).unwrap()), &dir, reader, || {}).unwrap();
         for u in real_turn(&second, "Responde solo: dos").1 {
             crate::conversation::apply(&mut items, u);
         }

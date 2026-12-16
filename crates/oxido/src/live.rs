@@ -85,7 +85,8 @@ fn tool_detail(v: &Value) -> Option<String> {
 /// Traduce el JSON que el agente pasa a un hook. `None` si no es un evento que interese o si está roto.
 pub fn parse_hook(agent: Agent, stdin: &str, pid: Option<u32>, now_ms: u64) -> Option<HookEvent> {
     let v: Value = serde_json::from_str(stdin).ok()?;
-    let session = v["session_id"].as_str().filter(|s| !s.is_empty())?.to_string();
+    // Un hook falso puede traer cualquier `session_id`; el id acaba en `claude --resume` o `codex resume`.
+    let session = v["session_id"].as_str().filter(|s| crate::sessions::valid_session_id(s))?.to_string();
     let (kind, detail) = match v["hook_event_name"].as_str()? {
         "SessionStart" => (Kind::Start, (v["source"] == "compact").then(|| "compact".to_string())),
         "UserPromptSubmit" => (Kind::Prompt, None),
@@ -997,6 +998,16 @@ mod tests {
         assert_eq!(kind("SessionEnd", r#","reason":"exit""#), Some((Kind::End, None)));
         let e = ev(Agent::Claude, &base("Stop", "")).unwrap();
         assert_eq!((e.session.as_str(), e.cwd.as_str(), e.pid, e.at, e.agent), ("s1", "/r", Some(42), 1_000, Agent::Claude));
+    }
+
+    #[test]
+    fn descarta_un_session_id_invalido() {
+        let hook = |id: &str| format!(r#"{{"session_id":"{id}","cwd":"/r","hook_event_name":"Stop"}}"#);
+        for id in ["--dangerously-skip-permissions", "-x", "x&calc", "s 1", &"a".repeat(65)] {
+            assert_eq!(ev(Agent::Claude, &hook(id)), None, "{id:?}");
+            assert_eq!(ev(Agent::Codex, &hook(id)), None, "{id:?}");
+        }
+        assert!(ev(Agent::Claude, &hook("4f1c2a9e-7b3d-4e1a-9c2f-0123456789ab")).is_some());
     }
 
     #[test]

@@ -3,6 +3,7 @@
 use crate::accounts;
 use crate::layout::{PaneId, Tab};
 use crate::live::{Status, WaitReason};
+use crate::sessions::valid_session_id;
 use crate::sidebar;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -92,12 +93,6 @@ pub fn pane_argv(p: &SavedPane, confirm: bool) -> Vec<String> {
 fn confirm_powershell(shell: &str, argv: Vec<String>) -> Vec<String> {
     let script = format!("Write-Host '{QUESTION}'\n$null = Read-Host\n$rest = @($argv | Select-Object -Skip 1)\n& $argv[0] @rest\nexit");
     crate::plataforma::powershell_argv(shell, &script, &argv)
-}
-
-/// Un id de sesión que se puede pasar a `claude --resume` o `codex resume`: `[A-Za-z0-9-]{1,64}`. Sale del nombre de
-/// un fichero, y en Windows `cmd.exe` ejecutaría lo que vaya tras un `&` al lanzar `claude.cmd`.
-pub fn valid_session_id(id: &str) -> bool {
-    (1..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
 /// El panel guardado vuelve como chat: un chat con sesión o, con Codex, también sin ella (el agente da el id al
@@ -262,7 +257,7 @@ exec "$@""#;
         let max = "a".repeat(64);
         assert_eq!(pane_argv(&pane(1, Some(&max)), false).len(), 3);
         // `cmd.exe` ejecutaría lo que va tras `&` al pasarle los argumentos de `claude.cmd`.
-        let raros = ["x&calc", "x|calc", "x\"&calc", "s1 --x", "../s1", "s1;calc", "s1'", "s1\n", "ñ", "", &"a".repeat(65)];
+        let raros = ["x&calc", "x|calc", "x\"&calc", "s1 --x", "../s1", "s1;calc", "s1'", "s1\n", "ñ", "", &"a".repeat(65), "--dangerously-skip-permissions", "-x"];
         for id in raros {
             for confirm in [false, true] {
                 assert!(pane_argv(&pane(1, Some(id)), confirm).is_empty(), "{id:?} {confirm}: la shell, sin reanudar");
