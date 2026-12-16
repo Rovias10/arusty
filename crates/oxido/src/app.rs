@@ -338,6 +338,9 @@ pub struct App {
     /// Tarjeta del puente del móvil (URL o error); `None` cerrada.
     #[cfg(unix)]
     phone_card: Option<app_phone::PhoneCard>,
+    /// Primer acceso de un móvil al puente, esperando «Aceptar» o «Rechazar»; `None` sin ninguno.
+    #[cfg(unix)]
+    phone_login: Option<app_phone::PhoneLogin>,
     /// Ventana «Carga inicial» (`app_savings.rs`); `None` cerrada.
     inventory: Option<crate::inventory_view::InventoryView>,
     /// Chats que esperan a que la barra conozca su sesión para decidir la tarjeta de sesión fría
@@ -592,6 +595,8 @@ pub fn run(mut config: Config, first_command: Vec<String>, db: PathBuf) -> Resul
         phone_gen: 0,
         #[cfg(unix)]
         phone_card: None,
+        #[cfg(unix)]
+        phone_login: None,
         inventory: None,
         cold_pending: vec![],
         cold: std::sync::mpsc::channel(),
@@ -2869,6 +2874,8 @@ impl App {
         self.proposal_area(ui.ctx());
         #[cfg(unix)]
         self.phone_card_ui(ui.ctx());
+        #[cfg(unix)]
+        self.phone_login_ui(ui.ctx());
         self.palette_bar(ui.ctx());
         self.env_notice_bar(ui.ctx());
         self.quick_copy_bar(ui.ctx());
@@ -4963,6 +4970,13 @@ impl App {
                 Ok(()) => return,
                 Err(r) => r,
             },
+            #[cfg(unix)]
+            Op::PhoneLogin { ip, agent } => match self.phone_login(ip, agent, call.reply.clone()) {
+                None => return,
+                Some(r) => r,
+            },
+            #[cfg(not(unix))]
+            Op::PhoneLogin { .. } => crate::ctl::Reply::bad(crate::ctl::PHONE_ONLY),
             Op::OpenChat { dir, account, model, message } => {
                 let chat = crate::proposal::NewChat { dir: dir.into(), account, model, message };
                 match self.ctl_open_chat(&call.peer, chat, call.reply.clone()) {

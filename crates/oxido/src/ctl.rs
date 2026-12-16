@@ -48,6 +48,8 @@ pub const REJECTED: &str = "rechazado por el usuario";
 pub const NO_ANSWER: &str = "sin respuesta del usuario";
 /// Origen en `ctl.log` de lo que llega por el descriptor del puente del móvil (`serve_phone`).
 pub const PHONE: &str = "móvil";
+/// Respuesta a un `login_movil` que llega por el socket de la API local: solo existe por el descriptor del puente.
+pub const PHONE_ONLY: &str = "`login_movil` solo llega por el puente del móvil";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Request {
@@ -86,6 +88,8 @@ pub enum Op {
     Notify { text: String, session: Option<String> },
     /// Mensajes de la sesión desde el índice `from` (`conversation_json`).
     Conversation { session: String, from: usize },
+    /// Primer acceso de un móvil al puente: espera a que el usuario lo acepte en Óxido (solo por `serve_phone`).
+    PhoneLogin { ip: String, agent: String },
 }
 
 impl Op {
@@ -97,7 +101,7 @@ impl Op {
 
 /// Lo que espera el hilo de la conexión a la respuesta del hilo principal, según la `op`.
 pub fn timeout_for(op: &str) -> Duration {
-    if matches!(op, "enviar" | "abrir_chat") { CONFIRM_TIMEOUT } else { READ_TIMEOUT }
+    if matches!(op, "enviar" | "abrir_chat" | "login_movil") { CONFIRM_TIMEOUT } else { READ_TIMEOUT }
 }
 
 fn arg_str(args: &Value, key: &str) -> Result<Option<String>, String> {
@@ -142,6 +146,13 @@ pub fn parse_op(req: &Request) -> Result<Op, String> {
         "estado" => Op::Status { session: required(a, "sesion")? },
         "modulos" => Op::Modules { name: arg_str(a, "nombre")?.filter(|n| !n.is_empty()) },
         "enviar" => Op::Send { session: required(a, "sesion")?, text: check_text("texto", required(a, "texto")?)? },
+        // Se enseñan en una tarjeta: sin caracteres de control y cortados.
+        "login_movil" => {
+            let shown = |key: &str, max: usize| -> Result<String, String> {
+                Ok(cut(&arg_str(a, key)?.unwrap_or_default().chars().filter(|c| !c.is_control()).collect::<String>(), max))
+            };
+            Op::PhoneLogin { ip: shown("ip", 64)?, agent: shown("agente", 120)? }
+        }
         "conversacion" => Op::Conversation {
             session: required(a, "sesion")?,
             from: match a.get("desde") {
@@ -551,6 +562,9 @@ fn dispatch(req: Request, peer: impl FnOnce() -> Peer, phone: bool, send: &dyn F
         Ok(op) => op,
         Err(e) => return Reply::bad(e),
     };
+    if matches!(op, Op::PhoneLogin { .. }) && !phone {
+        return Reply::bad(PHONE_ONLY);
+    }
     let peer = peer();
     if let Op::OpenChat { dir, .. } = &op
         && !Path::new(dir).is_dir()
@@ -834,6 +848,16 @@ mod tests {
         assert!(parse_op(&req("notificar", json!({}))).is_err());
         assert!(parse_op(&req("borrar", json!({}))).is_err());
         assert!(parse_op(&req("sesiones", json!([1]))).is_err());
+        // `login_movil`: la IP y el navegador se enseñan en una tarjeta; sin caracteres de control y cortados.
+        assert_eq!(
+            parse_op(&req("login_movil", json!({"ip": "100.64.0.7", "agente": "Mozilla/5.0\u{1b}[2J\n(Android)"}))),
+            Ok(Op::PhoneLogin { ip: "100.64.0.7".into(), agent: "Mozilla/5.0[2J(Android)".into() })
+        );
+        let Ok(Op::PhoneLogin { ip, agent }) = parse_op(&req("login_movil", json!({"ip": "1".repeat(300), "agente": "x".repeat(300)}))) else { panic!() };
+        assert!(ip.chars().count() <= 65 && agent.chars().count() <= 121, "{ip} {agent}");
+        assert_eq!(parse_op(&req("login_movil", json!({}))), Ok(Op::PhoneLogin { ip: String::new(), agent: String::new() }));
+        assert!(parse_op(&req("login_movil", json!({"agente": 3}))).is_err());
+        assert_eq!(timeout_for("login_movil"), CONFIRM_TIMEOUT);
     }
 
     #[test]
@@ -977,8 +1001,10 @@ mod tests {
         assert!(ask(r#"{"v":1,"op":"sesiones","args":{}}"#).ok);
         assert!(!ask("no es json").ok, "una línea mala tiene respuesta y no corta el canal");
         assert!(!ask(r#"{"v":1,"op":"enviar","args":{"sesion":"x","texto":"/clear"}}"#).ok);
+        assert!(ask(r#"{"v":1,"op":"login_movil","args":{"ip":"100.64.0.7","agente":"Mozilla/5.0"}}"#).ok);
         let seen = seen.lock().unwrap().clone();
-        assert_eq!(seen.len(), 2, "las peticiones malas no llegan al hilo principal");
+        assert_eq!(seen.len(), 3, "las peticiones malas no llegan al hilo principal");
+        assert_eq!(seen[2].0, Op::PhoneLogin { ip: "100.64.0.7".into(), agent: "Mozilla/5.0".into() });
         assert_eq!(seen[0], (Op::Send { session: "4f1c2a9e".into(), text: "sigue".into() }, true, 77));
         assert!(seen.iter().all(|(_, phone, _)| *phone));
         drop(w);
@@ -1081,6 +1107,10 @@ mod tests {
         assert_eq!(r.error.as_deref(), Some(REJECTED));
         let r = call(&path, &req("enviar", json!({"sesion": "4f1c2a9e", "texto": "/clear"})), Duration::from_secs(5)).unwrap();
         assert!(!r.ok && seen.lock().unwrap().len() == 3, "una petición mala no llega al hilo principal");
+        // `login_movil` solo existe por el descriptor del puente: por el socket ni llega al hilo principal.
+        let r = call(&path, &req("login_movil", json!({"ip": "127.0.0.1", "agente": "curl"})), Duration::from_secs(5)).unwrap();
+        assert!(!r.ok && r.error.as_deref() == Some(PHONE_ONLY), "{r:?}");
+        assert_eq!(seen.lock().unwrap().len(), 3);
         assert_eq!(*phones.lock().unwrap(), [false; 3], "por el socket nada llega con autoridad de móvil");
         let r = call(&path, &Request { v: 9, op: "sesiones".into(), args: json!({}) }, Duration::from_secs(5)).unwrap();
         assert!(r.error.unwrap().contains("versión"));
