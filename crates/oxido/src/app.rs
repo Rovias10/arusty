@@ -4975,8 +4975,9 @@ impl App {
     }
 
     /// `enviar` con el token del móvil: sin tarjeta, tal cual lo escribió el usuario. En un chat de Claude pone antes el
-    /// modo `auto` (`ChatPane::ensure_auto`); en una consola escribe el texto y Enter sin tocar el modo. Lo apunta en
-    /// `ctl.log` con origen «móvil» y lo avisa con una notificación.
+    /// modo `auto` (`ChatPane::ensure_auto`); en una consola escribe el texto y Enter sin tocar el modo, y solo si la
+    /// sesión espera su turno (`phone_console_ready`). Lo apunta en `ctl.log` con origen «móvil» y lo avisa con una
+    /// notificación.
     fn ctl_phone_send(&mut self, id: PaneId, session: &str, text: &str) -> crate::ctl::Reply {
         use crate::ctl::Reply;
         let Some(pane) = self.panes.get_mut(&id) else { return Reply::bad("la sesión no tiene panel en Óxido") };
@@ -4986,6 +4987,10 @@ impl App {
             self.chat_actions(id, actions);
             mode
         } else if let Some(t) = pane.term() {
+            let now = SystemTime::now();
+            if let Err(e) = phone_console_ready(&self.live.status(session, now, now)) {
+                return Reply::bad(e);
+            }
             t.term.lock().scroll_display(Scroll::Bottom);
             let mut bytes = crate::review::pty_bytes(text, t.mode().contains(TermMode::BRACKETED_PASTE));
             bytes.push(b'\r');
@@ -5190,8 +5195,34 @@ impl App {
     }
 }
 
+/// Un mensaje del móvil a una consola se escribe con Enter: solo si Claude terminó su turno y espera un mensaje. Con
+/// otro estado, el texto caería en la shell (y se ejecutaría) o en un diálogo de permiso (y lo contestaría).
+fn phone_console_ready(status: &crate::live::Status) -> Result<(), &'static str> {
+    use crate::live::{Status, WaitReason};
+    match status {
+        Status::Waiting(WaitReason::YourTurn) => Ok(()),
+        _ => Err("la sesión no está esperando un mensaje en la consola"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn el_movil_solo_escribe_en_una_consola_que_espera_su_turno() {
+        use crate::live::{Status, WaitReason};
+        assert_eq!(super::phone_console_ready(&Status::Waiting(WaitReason::YourTurn)), Ok(()));
+        let no = [
+            Status::Running { action: None },
+            Status::Waiting(WaitReason::Permission("Bash".into())),
+            Status::Waiting(WaitReason::Failed("límite".into())),
+            Status::Closed,
+            Status::NoData,
+        ];
+        for s in no {
+            assert_eq!(super::phone_console_ready(&s), Err("la sesión no está esperando un mensaje en la consola"), "{s:?}");
+        }
+    }
+
     #[test]
     fn aviso_en_powershell_con_el_texto_como_datos() {
         let msg = "El directorio ya no existe: C:\\x'; calc";
