@@ -18,13 +18,11 @@ impl App {
         self.redraw();
     }
 
-    /// Lanza `oxido-movil` (junto a Óxido o en el `PATH`) en `[movil] escuchar`. Sus peticiones llegan al bucle
+    /// Lanza `oxido-movil` (junto a Óxido, `phone::program`) en `[movil] escuchar`. Sus peticiones llegan al bucle
     /// principal como las de la API local (`UserEvent::Ctl`), con autoridad de móvil.
     fn start_phone(&mut self) -> Result<(), String> {
         let exe_dir = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf));
-        let Some(program) = crate::phone::program(exe_dir.as_deref()) else {
-            return Err(format!("No encuentro {} junto a Óxido ni en el PATH (se compila con cargo build --release -p movil).", crate::phone::PROGRAM));
-        };
+        let program = crate::phone::program(exe_dir.as_deref())?;
         let proxy = Mutex::new(self.proxy.clone());
         let send = move |call| {
             let _ = proxy.lock().map(|p| p.send_event(UserEvent::Ctl(Box::new(call))));

@@ -29,9 +29,14 @@ pub fn url(listen: &str, token: &str) -> String {
     format!("http://{listen}/?t={token}")
 }
 
-/// `oxido-movil` junto al ejecutable de Óxido (`exe_dir`) o, si no está, en el `PATH`.
-pub fn program(exe_dir: Option<&Path>) -> Option<PathBuf> {
-    exe_dir.map(|d| d.join(PROGRAM)).filter(|p| p.is_file()).or_else(|| crate::plataforma::find_program(PROGRAM))
+/// `oxido-movil` junto al ejecutable de Óxido (`exe_dir`). No se busca en el `PATH`: ahí podría haber puesto otro
+/// cualquier programa con el mismo usuario. Si no está, el error dice dónde tiene que estar.
+pub fn program(exe_dir: Option<&Path>) -> Result<PathBuf, String> {
+    let Some(path) = exe_dir.map(|d| d.join(PROGRAM)) else { return Err(format!("No sé dónde está Óxido para buscar {PROGRAM} junto a él.")) };
+    if path.is_file() {
+        return Ok(path);
+    }
+    Err(format!("Falta {}: tiene que estar junto a Óxido (lo instala scripts/instalar.sh).", path.display()))
 }
 
 /// El puente en marcha. Al soltarlo se para (`stop`).
@@ -130,7 +135,18 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("oxido-phone-prog-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join(PROGRAM), "").unwrap();
-        assert_eq!(program(Some(&dir)), Some(dir.join(PROGRAM)));
+        assert_eq!(program(Some(&dir)), Ok(dir.join(PROGRAM)));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Un `oxido-movil` en el `PATH` lo pondría ahí cualquiera con el mismo usuario: solo vale el de junto a Óxido.
+    #[test]
+    fn sin_el_puente_junto_al_ejecutable_dice_donde_tiene_que_estar() {
+        let dir = std::env::temp_dir().join(format!("oxido-phone-sin-prog-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let e = program(Some(&dir)).unwrap_err();
+        assert!(e.contains(&dir.join(PROGRAM).display().to_string()) && !e.contains("PATH"), "{e}");
+        assert!(program(None).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
