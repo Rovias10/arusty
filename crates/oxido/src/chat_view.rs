@@ -3266,6 +3266,61 @@ mod tests {
         }
     }
 
+    #[test]
+    fn seleccionar_entre_negrita_y_texto_copia_lo_arrastrado() {
+        use crate::conversation::{Item, Reader, Update};
+        let skin = crate::skins::Skin::Pixel;
+        // Largo: el trozo en negrita y el código empiezan a mitad de una línea partida.
+        let text = "Primero hay un trozo largo de texto normal que ocupa varias líneas en el panel para ver qué pasa al seleccionar. Después viene **algo en negrita** y sigue `un código` y termina con más texto normal hasta el final.";
+        let (mut pane, tx) = pane_with_history(vec![]);
+        tx.send((Update { appended: vec![Item::Reply { text: text.into(), at_ms: 0 }], agent: Some(stats::Agent::Claude), ..Default::default() }, Reader::new(stats::Agent::Claude))).unwrap();
+        pane.poll();
+        let ctx = egui::Context::default();
+        let theme = crate::config::Theme::default();
+        let look = crate::skins::look(skin, &theme, &crate::themes::palette(&theme));
+        // Un frame que devuelve cada texto pintado con su galley y su posición, y lo copiado.
+        let run = |pane: &mut ChatPane, events: Vec<egui::Event>| {
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(500.0, 600.0))), events, ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| {
+                pane.ui(ui, 0, &theme, &look, true, &ChatInfo::default());
+            });
+            out.textures_delta.clear();
+            fn walk(shape: &egui::Shape, out: &mut Vec<(std::sync::Arc<egui::Galley>, egui::Pos2)>) {
+                match shape {
+                    egui::Shape::Text(t) => out.push((t.galley.clone(), t.pos)),
+                    egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+                    _ => {}
+                }
+            }
+            let mut texts = vec![];
+            out.shapes.iter().for_each(|c| walk(&c.shape, &mut texts));
+            let copied = out.platform_output.commands.into_iter().find_map(|c| match c {
+                egui::OutputCommand::CopyText(t) => Some(t),
+                _ => None,
+            });
+            (texts, copied)
+        };
+        for _ in 0..3 {
+            run(&mut pane, vec![]);
+        }
+        let (texts, _) = run(&mut pane, vec![]);
+        // El centro de la letra `n` (en caracteres) de la palabra `word`, en el galley que la pinta.
+        let at = |word: &str, n: usize| {
+            let (g, pos) = texts.iter().find(|(g, _)| g.text().contains(word)).unwrap_or_else(|| panic!("no se pinta «{word}»"));
+            let c = g.text()[..g.text().find(word).unwrap()].chars().count() + n;
+            *pos + g.pos_from_cursor(egui::text::CCursor::new(c)).center().to_vec2() + egui::vec2(2.0, 0.0)
+        };
+        let press = |p, d| egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed: d, modifiers: Default::default() };
+        for ((from, n), (to, m), want) in [(("Primero", 2), ("trozo", 1), "imero hay un t"), (("seleccionar", 2), ("negrita", 3), "leccionar. Después viene algo en neg"), (("sigue", 2), ("termina", 3), "gue un código y ter")] {
+            let (a, b) = (at(from, n), at(to, m));
+            run(&mut pane, vec![egui::Event::PointerMoved(a), press(a, true)]);
+            run(&mut pane, vec![egui::Event::PointerMoved(b)]);
+            run(&mut pane, vec![egui::Event::PointerMoved(b), press(b, false)]);
+            let (_, copied) = run(&mut pane, vec![egui::Event::Copy]);
+            assert_eq!(copied.as_deref(), Some(want), "de «{from}» a «{to}»");
+        }
+    }
+
     fn click(at: egui::Pos2, pressed: bool) -> Vec<egui::Event> {
         let button = egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
         vec![egui::Event::PointerMoved(at), button]

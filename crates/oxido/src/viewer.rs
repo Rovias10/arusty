@@ -1382,6 +1382,42 @@ fn markdown_ui(ui: &mut egui::Ui, blocks: &[Block], code: &[(Vec<String>, Vec<To
 mod tests {
     use super::*;
 
+    #[test]
+    fn clic_en_un_enlace_de_un_parrafo() {
+        let theme = Theme::default();
+        let span = |t: &str, link: Option<&str>| Span { text: t.into(), bold: false, italic: false, strike: false, code: false, link: link.map(String::from) };
+        let spans = [span("ver ", None), span("aquí", Some("https://example.com")), span(" ya", None)];
+        let ctx = egui::Context::default();
+        let run = |events: Vec<egui::Event>| {
+            let mut clicked = None;
+            let mut shapes = vec![];
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 200.0))), events, ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| clicked = spans_ui(ui, &spans, 14.0, false, true, &theme));
+            out.textures_delta.clear();
+            for c in out.shapes {
+                if let egui::Shape::Text(t) = c.shape {
+                    shapes.push((t.galley, t.pos));
+                }
+            }
+            (clicked, shapes)
+        };
+        let (_, shapes) = run(vec![]);
+        let (_, shapes) = if shapes.is_empty() { run(vec![]) } else { (None, shapes) };
+        // El centro de la letra `n` del texto pintado, buscando en todos los galleys.
+        let at = |word: &str| {
+            let (g, pos) = shapes.iter().find(|(g, _)| g.text().contains(word)).unwrap();
+            let c = g.text()[..g.text().find(word).unwrap()].chars().count() + 1;
+            *pos + g.pos_from_cursor(egui::text::CCursor::new(c)).center().to_vec2()
+        };
+        let click = |p: egui::Pos2| {
+            let b = |pressed| egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+            run(vec![egui::Event::PointerMoved(p), b(true)]);
+            run(vec![b(false)]).0
+        };
+        assert_eq!(click(at("aquí")), Some("https://example.com".to_string()));
+        assert_eq!(click(at("ver")), None);
+    }
+
     /// Arrastrar una selección por debajo del código lo desplaza, y la selección sigue viva aunque la línea donde
     /// empezó ya no se vea.
     #[test]
