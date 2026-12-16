@@ -63,9 +63,12 @@ const QUESTION: &str =
 
 /// Orden del panel. Sin sesión, vacía (la shell). Con `confirm`, pregunta antes de reanudar: el comando va como
 /// argumentos posicionales de `sh -c` (`"$@"`), nunca dentro del texto del script; en Windows, con PowerShell
-/// (`confirm_powershell`).
+/// (`confirm_powershell`). Un id que no sea `[A-Za-z0-9-]{1,64}` tampoco se reanuda: sale del nombre del transcript, y en
+/// Windows `cmd.exe` ejecutaría lo que vaya tras un `&` al lanzar `claude.cmd`.
 pub fn pane_argv(p: &SavedPane, confirm: bool) -> Vec<String> {
-    let Some(id) = &p.session else { return vec![] };
+    let Some(id) = p.session.as_ref().filter(|id| (1..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')) else {
+        return vec![];
+    };
     let argv = match p.agent {
         Agent::Claude => accounts::claude_argv(p.account, &["--resume", id]),
         Agent::Codex => vec!["codex".into(), "resume".into(), id.clone()],
@@ -243,6 +246,23 @@ read -r _
 exec "$@""#;
             assert_eq!(asked[2], before, "el guion de Linux no cambia");
             assert!(asked.ends_with(&["claude".into(), "--resume".into(), "s1".into()]));
+        }
+    }
+
+    #[test]
+    fn un_id_de_sesion_raro_no_se_reanuda() {
+        let uuid = "4f1c2a9e-7b3d-4e1a-9c2f-0123456789ab";
+        assert_eq!(pane_argv(&pane(1, Some(uuid)), false), ["claude", "--resume", uuid]);
+        let max = "a".repeat(64);
+        assert_eq!(pane_argv(&pane(1, Some(&max)), false).len(), 3);
+        // `cmd.exe` ejecutaría lo que va tras `&` al pasarle los argumentos de `claude.cmd`.
+        let raros = ["x&calc", "x|calc", "x\"&calc", "s1 --x", "../s1", "s1;calc", "s1'", "s1\n", "ñ", "", &"a".repeat(65)];
+        for id in raros {
+            for confirm in [false, true] {
+                assert!(pane_argv(&pane(1, Some(id)), confirm).is_empty(), "{id:?} {confirm}: la shell, sin reanudar");
+                let codex = SavedPane { agent: Agent::Codex, ..pane(1, Some(id)) };
+                assert!(pane_argv(&codex, confirm).is_empty(), "codex {id:?} {confirm}");
+            }
         }
     }
 
