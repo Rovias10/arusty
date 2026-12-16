@@ -1361,6 +1361,7 @@ mod tests {
         text
     }
 
+    #[cfg(unix)]
     /// Un frame del panel en «Clásico» (en «Píxel» los botones no son texto) con `events`: cada texto pintado con su rectángulo, y lo que copió egui.
     fn cuadro(ctx: &egui::Context, pane: &mut ModulePane, events: Vec<egui::Event>) -> (Vec<(String, egui::Rect)>, Option<String>) {
         let theme = crate::config::Theme::default();
@@ -1386,6 +1387,7 @@ mod tests {
         (texts, copied)
     }
 
+    #[cfg(unix)]
     /// Clic en el centro de `at`: pulsar y soltar en dos frames.
     fn clic(ctx: &egui::Context, pane: &mut ModulePane, at: egui::Pos2) {
         let boton = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
@@ -1393,6 +1395,7 @@ mod tests {
         cuadro(ctx, pane, vec![boton(false)]);
     }
 
+    #[cfg(unix)]
     fn sitio(texts: &[(String, egui::Rect)], t: &str) -> egui::Pos2 {
         texts.iter().find(|(x, _)| x == t).unwrap_or_else(|| panic!("no se pinta «{t}»: {texts:?}")).1.center()
     }
