@@ -160,7 +160,15 @@ pub(crate) mod tests {
         let pid = child.id();
         assert!(alive(pid));
         assert_eq!(parent(pid), Some(std::process::id()));
-        let cmd = command_line(pid);
+        // Justo tras `spawn`, el hijo puede estar terminando el `exec` y su línea de órdenes leerse vacía un instante.
+        let mut cmd = command_line(pid);
+        for _ in 0..50 {
+            if cmd.first().is_some_and(|c| !c.is_empty()) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            cmd = command_line(pid);
+        }
         assert_eq!(std::path::Path::new(&cmd[0]).file_name().and_then(|n| n.to_str()), Some(name), "{cmd:?}");
         child.wait().unwrap();
         assert!(!alive(pid));
