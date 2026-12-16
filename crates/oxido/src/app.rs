@@ -4391,13 +4391,14 @@ impl ApplicationHandler<UserEvent> for App {
             self.open_stats();
             self.stats_close = v.parse::<u64>().ok().filter(|&s| s > 1).map(|s| Instant::now() + Duration::from_secs(s));
         }
-        // Prueba: `OXIDO_MOVIL=1` arranca el puente del móvil al inicio y, solo con esta variable, escribe su URL (con el
-        // token) en stderr para probarlo con curl.
+        // Prueba: `OXIDO_MOVIL=1` arranca el puente del móvil al inicio y, solo con esta variable y si stderr es una
+        // terminal, escribe su URL (con el token) en stderr para probarlo con curl.
         #[cfg(unix)]
         if std::env::var_os("OXIDO_MOVIL").is_some() {
             self.phone_action();
             if let Some(b) = &self.phone {
-                eprintln!("movil: {}", b.url);
+                use std::io::IsTerminal;
+                eprintln!("{}", crate::phone::stderr_line(&b.url, std::io::stderr().is_terminal()));
             }
         }
         // Depuración: `OXIDO_INVENTARIO=<carpeta>` abre «Carga inicial» sobre esa carpeta al arrancar (relativa al cwd).

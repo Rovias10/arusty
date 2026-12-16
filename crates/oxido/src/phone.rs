@@ -29,6 +29,12 @@ pub fn url(listen: &str, token: &str) -> String {
     format!("http://{listen}/?t={token}")
 }
 
+/// Lo que `OXIDO_MOVIL=1` escribe en stderr. La URL lleva el token: solo sale si stderr es una terminal
+/// (`terminal`), no si va a un fichero o a un registro que otro programa pueda leer.
+pub fn stderr_line(url: &str, terminal: bool) -> String {
+    if terminal { format!("movil: {url}") } else { "movil: stderr no es una terminal; la URL está en la tarjeta del puente".into() }
+}
+
 /// `oxido-movil` junto al ejecutable de Óxido (`exe_dir`). No se busca en el `PATH`: ahí podría haber puesto otro
 /// cualquier programa con el mismo usuario. Si no está, el error dice dónde tiene que estar.
 pub fn program(exe_dir: Option<&Path>) -> Result<PathBuf, String> {
@@ -128,6 +134,14 @@ mod tests {
         assert!(a.bytes().all(|c| c.is_ascii_hexdigit()));
         assert_ne!(a, b);
         assert_eq!(url("127.0.0.1:8765", "ab"), "http://127.0.0.1:8765/?t=ab");
+    }
+
+    #[test]
+    fn la_url_con_token_solo_sale_en_una_terminal() {
+        let u = url("127.0.0.1:8765", "ab");
+        assert_eq!(stderr_line(&u, true), format!("movil: {u}"));
+        let redirigido = stderr_line(&u, false);
+        assert!(!redirigido.contains("ab") && redirigido.contains("tarjeta"), "{redirigido}");
     }
 
     #[test]
