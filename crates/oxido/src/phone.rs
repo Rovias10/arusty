@@ -72,9 +72,11 @@ impl Bridge {
                 // Lo que escribe el puente sale en el stderr de Óxido; la última línea explica por qué salió.
                 let mut last = None;
                 for line in std::io::BufReader::new(stderr).lines().map_while(Result::ok) {
+                    // Sus errores ya empiezan por «oxido-movil: »: no se repite.
+                    let line = line.strip_prefix("oxido-movil: ").unwrap_or(&line);
                     eprintln!("{PROGRAM}: {line}");
                     if !line.trim().is_empty() {
-                        last = Some(line.strip_prefix("oxido-movil: ").unwrap_or(&line).to_string());
+                        last = Some(line.to_string());
                     }
                 }
                 ended(last);
