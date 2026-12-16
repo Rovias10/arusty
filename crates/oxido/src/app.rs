@@ -1984,13 +1984,15 @@ impl App {
         }
         let id = self.spawn_pane_with(&cwd, &restore::pane_argv(&p, confirm), env)?;
         if let Some(pane) = self.panes.get_mut(&id) {
-            pane.session_cwd = p.session.is_some().then_some(cwd);
+            // Un id que `pane_argv` no reanuda tampoco se enlaza: `Ctrl+Shift+J` lo pasaría a `claude --resume`.
+            let session = p.session.filter(|s| restore::valid_session_id(s));
+            pane.session_cwd = session.is_some().then_some(cwd);
             // Con la pregunta en pantalla el panel aún no es de la sesión: si se elige la shell, no debe enlazarse.
             // Si se reanuda, el hook `SessionStart` la enlaza por PID.
             if confirm {
-                pane.pending_session = p.session;
+                pane.pending_session = session;
             } else {
-                pane.session_id = p.session;
+                pane.session_id = session;
             }
             pane.account = p.account_name;
             pane.account_number = p.account;
@@ -2065,6 +2067,11 @@ impl App {
     /// Cierra el agente del panel `id`, espera a que salga y lanza en el mismo panel el chat o la consola de su sesión
     /// (`finish_switch`): el otro modo o, con `same`, el mismo (relanzar con otra cuenta).
     fn switch_pane(&mut self, id: PaneId, agent: Agent, same: bool) {
+        // El id va a `claude --resume` o `codex resume`: uno raro no se reanuda (`restore::valid_session_id`).
+        if self.panes.get(&id).and_then(|p| p.session_id.as_deref()).is_some_and(|s| !restore::valid_session_id(s)) {
+            self.show_viewer().show_notice("El id de la sesión de este panel no es válido: no se reanuda");
+            return;
+        }
         let Some(pane) = self.panes.get_mut(&id) else { return };
         let (to, done) = match std::mem::replace(&mut pane.body, crate::pane::Body::Switching) {
             crate::pane::Body::Chat(chat) if same => (Switch::Chat(agent), chat.close()),

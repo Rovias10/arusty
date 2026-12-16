@@ -66,7 +66,7 @@ const QUESTION: &str =
 /// (`confirm_powershell`). Un id que no sea `[A-Za-z0-9-]{1,64}` tampoco se reanuda: sale del nombre del transcript, y en
 /// Windows `cmd.exe` ejecutaría lo que vaya tras un `&` al lanzar `claude.cmd`.
 pub fn pane_argv(p: &SavedPane, confirm: bool) -> Vec<String> {
-    let Some(id) = p.session.as_ref().filter(|id| (1..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')) else {
+    let Some(id) = p.session.as_ref().filter(|id| valid_session_id(id)) else {
         return vec![];
     };
     let argv = match p.agent {
@@ -94,10 +94,16 @@ fn confirm_powershell(shell: &str, argv: Vec<String>) -> Vec<String> {
     crate::plataforma::powershell_argv(shell, &script, &argv)
 }
 
+/// Un id de sesión que se puede pasar a `claude --resume` o `codex resume`: `[A-Za-z0-9-]{1,64}`. Sale del nombre de
+/// un fichero, y en Windows `cmd.exe` ejecutaría lo que vaya tras un `&` al lanzar `claude.cmd`.
+pub fn valid_session_id(id: &str) -> bool {
+    (1..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
 /// El panel guardado vuelve como chat: un chat con sesión o, con Codex, también sin ella (el agente da el id al
-/// arrancar). Un chat de Claude sin sesión vuelve como shell, como antes.
+/// arrancar). Un chat de Claude sin sesión, o un chat con un id que no es `valid_session_id`, vuelve como shell.
 pub fn reopens_chat(p: &SavedPane) -> bool {
-    p.chat && (p.session.is_some() || p.agent == Agent::Codex)
+    p.chat && p.session.as_deref().map_or(p.agent == Agent::Codex, valid_session_id)
 }
 
 /// Preguntar antes de reanudar una sesión restaurada: con actividad de hace menos de 2 min y sin «cerrada»
@@ -263,7 +269,13 @@ exec "$@""#;
                 let codex = SavedPane { agent: Agent::Codex, ..pane(1, Some(id)) };
                 assert!(pane_argv(&codex, confirm).is_empty(), "codex {id:?} {confirm}");
             }
+            assert!(!valid_session_id(id), "{id:?}");
+            // Un chat restaurado con ese id tampoco se reanuda: vuelve como shell (`pane_argv` vacío).
+            for agent in [Agent::Claude, Agent::Codex] {
+                assert!(!reopens_chat(&SavedPane { chat: true, agent, ..pane(1, Some(id)) }), "chat {agent:?} {id:?}");
+            }
         }
+        assert!(valid_session_id(uuid) && valid_session_id(&max));
     }
 
     #[test]
