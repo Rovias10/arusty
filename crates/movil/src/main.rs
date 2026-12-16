@@ -40,7 +40,8 @@ mod unix {
     const MAX_REPLY: u64 = 16 * 1024 * 1024;
     const USAGE: &str = "Uso: oxido-movil [--escuchar <ip:puerto>] [--permitir-cualquier-red]\n\
         \n  --escuchar <ip:puerto>     dónde escuchar (por defecto 127.0.0.1:8765; con Tailscale, su IP 100.x)\
-        \n  --permitir-cualquier-red   deja escuchar en IP que no son el PC, Tailscale ni una red privada";
+        \n  --permitir-cualquier-red   deja escuchar en IP que no son el PC ni Tailscale, también en redes privadas\
+        \n                             (sin cifrar: cualquiera en esa red podría ver el token)";
 
     pub struct Ctx {
         pub token: String,
@@ -66,6 +67,9 @@ mod unix {
             }
         }
         let addr = puente::listen_addr(&listen, any).unwrap_or_else(|e| exit(&e));
+        if !puente::safe_ip(addr.ip()) {
+            eprintln!("oxido-movil: {}", puente::UNSAFE_NETWORK);
+        }
         let token_path = config_dir().join("movil.token");
         let token = load_or_create_token(&token_path).unwrap_or_else(|e| exit(&format!("{}: {e}", token_path.display())));
         let listener = TcpListener::bind(addr).unwrap_or_else(|e| exit(&format!("no se pudo escuchar en {addr}: {e}")));

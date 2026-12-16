@@ -120,17 +120,24 @@ pub fn error_json(status: u16, msg: &str) -> Response {
     Response::json(status, &json!({"ok": false, "error": msg}))
 }
 
-/// Direcciones donde escuchar sin `--permitir-cualquier-red`: el propio PC, Tailscale (100.64.0.0/10) y redes privadas.
+/// Direcciones donde escuchar sin `--permitir-cualquier-red`: el propio PC y Tailscale (100.64.0.0/10 y
+/// fd7a:115c:a1e0::/48), que cifra el tráfico. Las redes privadas no: la página y el token van por HTTP sin cifrar.
 pub fn safe_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
             let [a, b, ..] = v4.octets();
-            v4.is_loopback() || v4.is_private() || (a == 100 && (64..128).contains(&b))
+            v4.is_loopback() || (a == 100 && (64..128).contains(&b))
         }
-        // fc00::/7 incluye las direcciones IPv6 de Tailscale (fd7a:115c:a1e0::/48).
-        IpAddr::V6(v6) => v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00,
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            v6.is_loopback() || s[..3] == [0xfd7a, 0x115c, 0xa1e0]
+        }
     }
 }
+
+/// Aviso en stderr al escuchar, con `--permitir-cualquier-red`, en una IP que no es `safe_ip`.
+pub const UNSAFE_NETWORK: &str = "aviso: esta red no es el propio PC ni Tailscale. El tráfico va sin cifrar (HTTP): \
+    cualquiera en la red puede ver la página y el token, y con el token, escribir en tus sesiones";
 
 /// Valida `--escuchar`.
 pub fn listen_addr(s: &str, any_network: bool) -> Result<SocketAddr, String> {
@@ -139,7 +146,8 @@ pub fn listen_addr(s: &str, any_network: bool) -> Result<SocketAddr, String> {
         Ok(addr)
     } else {
         Err(format!(
-            "{} no es el propio PC, ni Tailscale (100.64.0.0/10), ni una red privada: cualquiera que llegue a ella vería la página. \
+            "{} no es el propio PC ni Tailscale (100.64.0.0/10, fd7a:115c:a1e0::/48). En otra red, también en una privada \
+             como la wifi de casa, el tráfico va sin cifrar y cualquiera en ella podría ver el token. \
              Si es lo que quieres, añade --permitir-cualquier-red",
             addr.ip()
         ))
@@ -262,10 +270,12 @@ mod tests {
 
     #[test]
     fn solo_escucha_en_redes_seguras_salvo_que_se_pida() {
-        for ok in ["127.0.0.1:8765", "[::1]:8765", "100.64.0.1:1", "100.127.255.254:1", "192.168.1.20:80", "10.0.0.2:80", "172.16.0.1:80", "[fd7a:115c:a1e0::1]:80"] {
+        for ok in ["127.0.0.1:8765", "127.8.0.1:1", "[::1]:8765", "100.64.0.1:1", "100.127.255.254:1", "[fd7a:115c:a1e0::1]:80", "[fd7a:115c:a1e0:ffff::9]:80"] {
             assert!(listen_addr(ok, false).is_ok(), "{ok}");
         }
-        for no in ["0.0.0.0:8765", "100.128.0.1:1", "100.63.0.1:1", "8.8.8.8:80", "[::]:80", "[2001:db8::1]:80"] {
+        // Las redes privadas también piden el permiso: la wifi de una cafetería es una de ellas, y el tráfico va sin cifrar.
+        let private = ["192.168.1.20:80", "10.0.0.2:80", "172.16.0.1:80", "172.31.255.1:80", "[fc00::1]:80", "[fd7a:115c:a1e1::1]:80"];
+        for no in private.into_iter().chain(["0.0.0.0:8765", "100.128.0.1:1", "100.63.0.1:1", "8.8.8.8:80", "[::]:80", "[2001:db8::1]:80"]) {
             assert!(listen_addr(no, false).unwrap_err().contains("--permitir-cualquier-red"), "{no}");
             assert!(listen_addr(no, true).is_ok(), "{no}");
         }
