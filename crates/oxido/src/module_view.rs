@@ -114,6 +114,12 @@ pub struct ModulePane {
     form: Option<Form>,
     /// Variables del entorno del panel; las lleva cada botón.
     vars: Vec<(String, String)>,
+    /// Alto de la consola de salida elegido arrastrando su borde; `None`, la mitad del panel. No se guarda en disco.
+    out_h: Option<f32>,
+    /// La consola de salida está desplegada.
+    out_open: bool,
+    /// Cuándo se pulsó «Copiar» de la consola: dice «Copiado» un rato.
+    copied_at: Option<Instant>,
 }
 
 impl ModulePane {
@@ -149,6 +155,9 @@ impl ModulePane {
             close: false,
             form: None,
             vars: vec![],
+            out_h: None,
+            out_open: true,
+            copied_at: None,
         }
     }
 
@@ -366,8 +375,8 @@ impl ModulePane {
             ui.label(RichText::new(e).color(rgb(look.error)));
         }
         drop(s);
-        let max_out = rect.height() / 2.0;
-        egui::Panel::bottom("modulo-botones").frame(egui::Frame::NONE).show(&mut ui, |ui| self.buttons_ui(ui, look, chrome, max_out));
+        let panel_h = rect.height();
+        egui::Panel::bottom("modulo-botones").frame(egui::Frame::NONE).show(&mut ui, |ui| self.buttons_ui(ui, look, chrome, panel_h));
         let s = self.shared();
         if let Some(e) = &s.error {
             ui.label(RichText::new(e).color(rgb(look.error)));
@@ -412,9 +421,9 @@ impl ModulePane {
         }
     }
 
-    /// Campos del botón pulsado, fila de botones, salida del último y ventana de confirmación. `max_out`: alto
-    /// máximo de la salida.
-    fn buttons_ui(&mut self, ui: &mut egui::Ui, look: &crate::skins::Look, chrome: &crate::skins::Chrome, max_out: f32) {
+    /// Campos del botón pulsado, fila de botones, salida del último y ventana de confirmación. `panel_h`: alto del
+    /// panel, del que sale el de la consola (la mitad, o lo que se elija arrastrando su borde).
+    fn buttons_ui(&mut self, ui: &mut egui::Ui, look: &crate::skins::Look, chrome: &crate::skins::Chrome, panel_h: f32) {
         use crate::conversation_view::{Mark, tool_mark};
         use crate::themes::scale::{S1, S2};
         use egui::RichText;
@@ -571,26 +580,81 @@ impl ModulePane {
                     Some(0) => (Mark::Ok, chrome.run, String::new()),
                     Some(c) => (Mark::Err, look.error, format!(" {c}")),
                 };
+                let (mut out_h, mut open, mut copy) = (self.out_h.unwrap_or(panel_h / 2.0), self.out_open, false);
+                // Borde de arriba: se arrastra para cambiar el alto de la consola.
+                if open {
+                    let (strip, drag) = ui.allocate_exact_size(egui::vec2(ui.available_width(), RESIZE_H), egui::Sense::drag());
+                    let drag = drag.on_hover_cursor(egui::CursorIcon::ResizeVertical);
+                    let c = if drag.hovered() || drag.dragged() { look.accent } else { look.weak };
+                    ui.painter().hline(strip.x_range(), strip.center().y, egui::Stroke::new(crate::themes::scale::LINE, rgb(c)));
+                    if drag.dragged() {
+                        out_h = (out_h - drag.drag_delta().y).clamp(OUT_MIN_H, (panel_h - OUT_FREE_H).max(OUT_MIN_H));
+                        self.out_h = Some(out_h);
+                    }
+                }
+                let copied = self.copied_at.is_some_and(|t| t.elapsed() < COPIED_FOR);
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(format!("$ {}", argv.join(" "))).monospace().color(rgb(look.fg)));
+                    let fold = RichText::new(caption(look, if open { "▾ Salida" } else { "▸ Salida" })).monospace().color(rgb(look.weak));
+                    if ui.add(egui::Button::new(fold).frame(false)).on_hover_text(if open { "Plegar la salida" } else { "Ver la salida" }).clicked() {
+                        open = !open;
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        copy = button(ui, look, if copied { "Copiado" } else { "Copiar" }, true).on_hover_text("Copiar la orden y toda su salida").clicked();
+                        ui.label(RichText::new(format!("{}{code}", tool_mark(mark))).monospace().color(rgb(color)));
                         if s.code.is_none() {
                             ui.label(RichText::new("Esc").color(rgb(look.weak)));
                         }
-                        ui.label(RichText::new(format!("{}{code}", tool_mark(mark))).monospace().color(rgb(color)));
+                        ui.add(egui::Label::new(RichText::new(format!("$ {}", argv.join(" "))).monospace().color(rgb(look.fg))).truncate());
                     });
                 });
-                egui::ScrollArea::vertical().max_height(max_out).stick_to_bottom(true).auto_shrink([false, true]).show(ui, |ui| {
-                    for (text, color) in [(&s.out, look.fg), (&s.err, look.weak)] {
-                        if !text.is_empty() {
-                            ui.label(RichText::new(text.trim_end()).monospace().color(rgb(color)));
+                if copy {
+                    ui.ctx().copy_text(output_text(argv, &s.out, &s.err));
+                    self.copied_at = Some(Instant::now());
+                }
+                if copied {
+                    ui.ctx().request_repaint_after(COPIED_FOR);
+                }
+                self.out_open = open;
+                if open {
+                    // Una sola etiqueta para stdout y stderr: la selección pasa de uno a otro sin saltos.
+                    let mono = egui::TextStyle::Monospace.resolve(ui.style());
+                    let mut job = egui::text::LayoutJob::default();
+                    for (text, c) in [(s.out.trim_end(), look.fg), (s.err.trim_end(), look.weak)] {
+                        if text.is_empty() {
+                            continue;
                         }
+                        if !job.text.is_empty() {
+                            job.append("\n", 0.0, egui::TextFormat::simple(mono.clone(), rgb(c)));
+                        }
+                        job.append(text, 0.0, egui::TextFormat::simple(mono.clone(), rgb(c)));
                     }
-                });
+                    egui::ScrollArea::vertical().min_scrolled_height(out_h).max_height(out_h).stick_to_bottom(true).auto_shrink([false, true]).show(ui, |ui| {
+                        if !job.text.is_empty() {
+                            ui.add(egui::Label::new(job).wrap());
+                        }
+                    });
+                }
             }
         }
     }
 }
+
+/// Lo que copia «Copiar» de la consola: la orden tras `$ `, stdout y stderr, sin líneas vacías al final.
+fn output_text(argv: &[String], out: &str, err: &str) -> String {
+    let mut t = format!("$ {}", argv.join(" "));
+    for part in [out, err].map(str::trim_end).into_iter().filter(|p| !p.is_empty()) {
+        t.push('\n');
+        t.push_str(part);
+    }
+    t
+}
+
+/// Alto del borde que se arrastra encima de la consola de salida, y su alto mínimo y lo que deja libre por arriba.
+const RESIZE_H: f32 = 6.0;
+const OUT_MIN_H: f32 = 60.0;
+const OUT_FREE_H: f32 = 120.0;
+/// Lo que «Copiar» de la consola dice «Copiado».
+const COPIED_FOR: Duration = Duration::from_millis(1500);
 
 /// Ancho que se reserva al botón «Recargar» de la cabecera (el de «Píxel», el más ancho).
 const RELOAD_W: f32 = 110.0;
@@ -1365,6 +1429,65 @@ mod tests {
         for want in ["B\n", "$ sh -c echo hecho; echo mal >&2; exit 2", "[FAIL] 2", "hecho"] {
             assert!(text.contains(want), "falta «{want}» en:\n{text}");
         }
+    }
+
+    #[test]
+    fn texto_de_la_salida() {
+        assert_eq!(output_text(&["echo".into(), "hola".into()], "hola\n", ""), "$ echo hola\nhola");
+        assert_eq!(output_text(&["x".into()], "", "mal\n"), "$ x\nmal");
+        assert_eq!(output_text(&["x".into()], "a\n", "b"), "$ x\na\nb");
+    }
+
+    /// Panel con un botón `echo hola` ya acabado y pintado dos veces.
+    #[cfg(unix)]
+    fn con_salida(nombre: &str) -> (ModulePane, egui::Context) {
+        let mut pane = ModulePane::new(con_boton(&carpeta(nombre), r#"["echo", "hola"]"#), || {});
+        espera(|| pane.shared().module.is_ok(), Duration::from_secs(3));
+        pane.start(ButtonRef::Toml(0), &HashMap::new()).unwrap();
+        espera(|| acabado(&mut pane), Duration::from_secs(3));
+        let ctx = egui::Context::default();
+        cuadro(&ctx, &mut pane, vec![]);
+        (pane, ctx)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copiar_la_salida() {
+        let (mut pane, ctx) = con_salida("copiar");
+        let (texts, _) = cuadro(&ctx, &mut pane, vec![]);
+        let at = sitio(&texts, "Copiar");
+        let boton = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        cuadro(&ctx, &mut pane, vec![egui::Event::PointerMoved(at), boton(true)]);
+        let (_, copied) = cuadro(&ctx, &mut pane, vec![boton(false)]);
+        assert_eq!(copied.as_deref(), Some("$ echo hola\nhola"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn seleccionar_la_salida() {
+        let (mut pane, ctx) = con_salida("seleccionar");
+        let (texts, _) = cuadro(&ctx, &mut pane, vec![]);
+        let r = texts.iter().find(|(t, _)| t == "hola").unwrap_or_else(|| panic!("no se pinta la salida: {texts:?}")).1;
+        let (a, b) = (r.left_center() + egui::vec2(1.0, 0.0), r.right_center() - egui::vec2(1.0, 0.0));
+        let boton = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        cuadro(&ctx, &mut pane, vec![egui::Event::PointerMoved(a), boton(a, true)]);
+        cuadro(&ctx, &mut pane, vec![egui::Event::PointerMoved(b)]);
+        cuadro(&ctx, &mut pane, vec![boton(b, false)]);
+        let (_, copied) = cuadro(&ctx, &mut pane, vec![egui::Event::Copy]);
+        assert!(copied.as_deref().is_some_and(|c| !c.is_empty() && "hola".contains(c)), "{copied:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn plegar_la_salida() {
+        let (mut pane, ctx) = con_salida("plegar");
+        let (texts, _) = cuadro(&ctx, &mut pane, vec![]);
+        clic(&ctx, &mut pane, sitio(&texts, "▾ Salida"));
+        let (texts, _) = cuadro(&ctx, &mut pane, vec![]);
+        assert!(!texts.iter().any(|(t, _)| t == "hola"), "plegada no enseña la salida: {texts:?}");
+        clic(&ctx, &mut pane, sitio(&texts, "▸ Salida"));
+        let (texts, _) = cuadro(&ctx, &mut pane, vec![]);
+        assert!(texts.iter().any(|(t, _)| t == "hola"), "desplegada la enseña: {texts:?}");
     }
 
     /// Módulo de un botón con `comando` = `argv` (en TOML) y `carpeta` = `dir`, sin `leer`.
