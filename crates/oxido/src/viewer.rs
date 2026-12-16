@@ -1139,39 +1139,45 @@ fn code_rows(ui: &mut egui::Ui, lines: &[String], toks: &[Toks], mark: Option<u3
 
 /// Pinta los tramos de un párrafo seguidos; con `wrap`, parte líneas donde haga falta. Devuelve el enlace pulsado.
 fn spans_ui(ui: &mut egui::Ui, spans: &[Span], size: f32, strong: bool, wrap: bool, theme: &Theme) -> Option<String> {
-    let mut clicked = None;
+    // Una sola etiqueta para todo el párrafo, con un formato por trozo. Con una etiqueta por trozo, soltar el arrastre
+    // pasado el final de una ruta copiaba el trozo de antes: egui daba el puntero a otra etiqueta.
     let (bg, fg) = (theme.background, theme.foreground);
-    let add = |ui: &mut egui::Ui| {
-        ui.spacing_mut().item_spacing.x = 0.0;
-        for s in spans {
-            let mut t = RichText::new(&s.text).size(size);
-            if s.code {
-                t = t.monospace().background_color(rgb(mix(bg, fg, 0.1)));
-            }
-            // egui no tiene fuente negrita: la negrita va en el color del texto y el resto, algo más tenue.
-            t = t.color(rgb(if s.bold || strong { fg } else { mix(bg, fg, 0.8) }));
-            if s.italic {
-                t = t.italics();
-            }
-            if s.strike {
-                t = t.strikethrough();
-            }
-            match &s.link {
-                Some(url) => {
-                    if ui.link(t.color(ui.visuals().hyperlink_color)).on_hover_text(url).clicked() {
-                        clicked = Some(url.clone());
-                    }
-                }
-                None => {
-                    ui.label(t);
-                }
-            }
+    let family = egui::TextStyle::Body.resolve(ui.style()).family;
+    let link_color = ui.visuals().hyperlink_color;
+    let mut job = egui::text::LayoutJob::default();
+    // Caracteres de cada enlace dentro del párrafo, para saber cuál hay bajo el ratón.
+    let mut links: Vec<(std::ops::Range<usize>, &str)> = Vec::new();
+    let mut at = 0;
+    for s in spans {
+        let font = if s.code { egui::FontId::monospace(size) } else { egui::FontId::new(size, family.clone()) };
+        // egui no tiene fuente negrita: la negrita va en el color del texto y el resto, algo más tenue.
+        let color = if s.link.is_some() { link_color } else { rgb(if s.bold || strong { fg } else { mix(bg, fg, 0.8) }) };
+        let mut format = egui::TextFormat::simple(font, color);
+        if s.code {
+            format.background = rgb(mix(bg, fg, 0.1));
         }
+        format.italics = s.italic;
+        if s.strike {
+            format.strikethrough = egui::Stroke::new(1.0, color);
+        }
+        let n = s.text.chars().count();
+        if let Some(url) = &s.link {
+            links.push((at..at + n, url));
+        }
+        job.append(&s.text, 0.0, format);
+        at += n;
+    }
+    let label = egui::Label::new(job).sense(egui::Sense::click());
+    let (pos, galley, response) = if wrap { label.wrap() } else { label.extend() }.layout_in_ui(ui);
+    let link_at = |p: egui::Pos2| {
+        let c = galley.cursor_from_pos(p - pos).index.0;
+        links.iter().find(|(r, _)| r.contains(&c)).map(|(_, url)| url.to_string())
     };
-    if wrap {
-        ui.horizontal_wrapped(add);
-    } else {
-        ui.horizontal(add);
+    let hovered = response.hover_pos().and_then(link_at);
+    egui::text_selection::LabelSelectionState::label_text_selection(ui, &response, pos, galley.clone(), rgb(fg), egui::Stroke::NONE);
+    let clicked = response.clicked().then(|| response.interact_pointer_pos().and_then(link_at)).flatten();
+    if let Some(url) = hovered {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(url);
     }
     clicked
 }
@@ -1381,6 +1387,54 @@ fn markdown_ui(ui: &mut egui::Ui, blocks: &[Block], code: &[(Vec<String>, Vec<To
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn seleccionar_un_enlace_copia_solo_el_enlace() {
+        let theme = Theme::default();
+        let span = |t: &str, link: Option<&str>| Span { text: t.into(), bold: false, italic: false, strike: false, code: false, link: link.map(String::from) };
+        let ruta = "/home/u/Escritorio/Artefactos/optimizacion/PROMPT-seguir.md";
+        // Arrastres que empiezan justo antes de la ruta y que acaban unos puntos después de su final, como al soltar
+        // a mano, con la ruta normal y entre comillas de código.
+        for (code, before, after) in [(false, 0.0, 0.0), (true, 0.0, 0.0), (false, 4.0, 0.0), (true, 4.0, 0.0), (false, 0.0, 6.0), (true, 3.0, 6.0)] {
+        let mut l = span(ruta, Some(ruta));
+        l.code = code;
+        let spans = [span("He apuntado el estado en ", None), l];
+        let ctx = egui::Context::default();
+        let run = |events: Vec<egui::Event>| {
+            let mut shapes = vec![];
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 200.0))), events, ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| {
+                spans_ui(ui, &spans, 14.0, false, true, &theme);
+            });
+            out.textures_delta.clear();
+            for c in out.shapes {
+                if let egui::Shape::Text(t) = c.shape {
+                    shapes.push((t.galley, t.pos));
+                }
+            }
+            let copied = out.platform_output.commands.into_iter().find_map(|c| match c {
+                egui::OutputCommand::CopyText(t) => Some(t),
+                _ => None,
+            });
+            (shapes, copied)
+        };
+        run(vec![]);
+        let (shapes, _) = run(vec![]);
+        let (g, pos) = shapes.iter().find(|(g, _)| g.text().contains("PROMPT")).cloned().unwrap();
+        let start = g.text().find(ruta).unwrap();
+        let at = |c: usize| pos + g.pos_from_cursor(egui::text::CCursor::new(c)).center().to_vec2();
+        // Del principio al final de la ruta.
+        let (a, b) = (at(g.text()[..start].chars().count()) - egui::vec2(before + 4.0, 0.0), at(g.text()[..start].chars().count() + ruta.chars().count()) + egui::vec2(after, 0.0));
+        let press = |p, d| egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed: d, modifiers: Default::default() };
+        run(vec![egui::Event::PointerMoved(a), press(a, true)]);
+        run(vec![egui::Event::PointerMoved(b)]);
+        run(vec![egui::Event::PointerMoved(b), press(b, false)]);
+        let (_, copied) = run(vec![egui::Event::Copy]);
+        // Lo copiado es la ruta entera, con como mucho un trozo del final del texto de antes si el arrastre empezó en él.
+        let full = format!("He apuntado el estado en {ruta}");
+        assert!(copied.as_deref().is_some_and(|c| c.ends_with(ruta) && full.ends_with(c)), "código {code}, antes {before}, después {after}: {copied:?}");
+        }
+    }
 
     #[test]
     fn clic_en_un_enlace_de_un_parrafo() {
