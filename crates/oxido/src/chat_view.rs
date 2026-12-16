@@ -917,6 +917,19 @@ impl ChatPane {
         self.state.mode = mode.to_string();
     }
 
+    /// Pone el modo `auto` antes de un mensaje que llega del móvil (allí no se pueden aprobar permisos). Con `claude`
+    /// vivo lo cambia `set_permission_mode`, que va por stdin antes que el mensaje; sin él, se aplica al arrancar.
+    /// Devuelve `false` con un agente ACP, que tiene sus propios modos: no se toca.
+    pub fn ensure_auto(&mut self) -> bool {
+        if self.acp() {
+            return false;
+        }
+        if self.state.mode != "auto" {
+            self.set_mode("auto");
+        }
+        true
+    }
+
     pub fn set_model(&mut self, model: &str) {
         match self.engine.as_mut() {
             Some(e) => {
@@ -2830,6 +2843,27 @@ mod tests {
             assert!(!console_pick(true, &format!("/{o} "), o), "con Codex, /{o} va al agente: se puede añadir texto");
         }
         assert!(!console_pick(true, "/hooks ", "hooks"), "Codex no tiene órdenes de consola");
+    }
+
+    #[test]
+    fn lo_del_movil_pone_auto_antes_del_mensaje() {
+        let (mut pane, _tx) = pane_with_history(vec![]);
+        pane.state.mode = "default".into();
+        assert!(pane.ensure_auto());
+        pane.send_external("hola");
+        assert_eq!(pane.state.mode, "auto");
+        // Sin proceso, el modo se aplica al arrancar (`set_permission_mode`), antes de entregar lo que espera.
+        assert_eq!(pane.pending_mode.as_deref(), Some("auto"));
+        assert_eq!(pane.outbox.len(), 1);
+        // `--resume` conserva el modo de la sesión: el arranque no lo pasa y vale el que fija `set_permission_mode`.
+        let (_, argv) = launch_argv(&pane.launch, "s1", false, None, &Savings::default());
+        assert!(!argv.iter().any(|a| a == "--permission-mode"), "{argv:?}");
+        let (_, fresh) = launch_argv(&pane.launch, "s1", true, None, &Savings::default());
+        assert!(fresh.windows(2).any(|w| w == ["--permission-mode", "auto"]), "{fresh:?}");
+        let mut codex = ChatPane::new(String::new(), String::new(), codex("no-existe-codex-acp"), || {});
+        codex.state.mode = "read-only".into();
+        assert!(!codex.ensure_auto(), "Codex tiene sus propios modos");
+        assert_eq!(codex.state.mode, "read-only");
     }
 
     #[test]

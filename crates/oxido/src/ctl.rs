@@ -15,7 +15,7 @@ use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, Read, Write};
 #[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
@@ -38,12 +38,16 @@ pub const READS_PER_SEC: usize = 20;
 const MAX_SESSIONS: usize = 50;
 const TITLE_MAX: usize = 120;
 const PREVIEW_MAX: usize = 300;
+/// Caracteres del resultado de una herramienta en `conversacion`.
+const TOOL_RESULT_MAX: usize = 200;
 /// Bytes de una línea de petición: 8.000 caracteres escapados caben de sobra.
 const MAX_LINE: u64 = 128 * 1024;
 
 pub const NOT_RUNNING: &str = "Óxido no está abierto";
 pub const REJECTED: &str = "rechazado por el usuario";
 pub const NO_ANSWER: &str = "sin respuesta del usuario";
+/// Origen de un `enviar` con el token del móvil, en `ctl.log`.
+pub const PHONE: &str = "móvil";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Request {
@@ -77,15 +81,18 @@ pub enum Op {
     Sessions { project: Option<String>, open_only: bool },
     Status { session: String },
     Modules { name: Option<String> },
-    Send { session: String, text: String },
+    /// `phone`: llegó con el token de `movil.token` (lo decide `dispatch`): se envía sin tarjeta.
+    Send { session: String, text: String, phone: bool },
     OpenChat { dir: String, account: Option<u32>, model: Option<String>, message: Option<String> },
     Notify { text: String, session: Option<String> },
+    /// Mensajes de la sesión desde el índice `from` (`conversation_json`).
+    Conversation { session: String, from: usize },
 }
 
 impl Op {
-    /// `sesiones`, `estado` y `modulos`: sin confirmación y con el tope de `READS_PER_SEC`.
+    /// `sesiones`, `estado`, `modulos` y `conversacion`: sin confirmación y con el tope de `READS_PER_SEC`.
     pub fn is_read(&self) -> bool {
-        matches!(self, Op::Sessions { .. } | Op::Status { .. } | Op::Modules { .. })
+        matches!(self, Op::Sessions { .. } | Op::Status { .. } | Op::Modules { .. } | Op::Conversation { .. })
     }
 }
 
@@ -135,7 +142,18 @@ pub fn parse_op(req: &Request) -> Result<Op, String> {
         },
         "estado" => Op::Status { session: required(a, "sesion")? },
         "modulos" => Op::Modules { name: arg_str(a, "nombre")?.filter(|n| !n.is_empty()) },
-        "enviar" => Op::Send { session: required(a, "sesion")?, text: check_text("texto", required(a, "texto")?)? },
+        "enviar" => {
+            // El token solo se valida como texto: lo compara `dispatch` con el fichero. Nunca sale en un error.
+            arg_str(a, "token")?;
+            Op::Send { session: required(a, "sesion")?, text: check_text("texto", required(a, "texto")?)?, phone: false }
+        }
+        "conversacion" => Op::Conversation {
+            session: required(a, "sesion")?,
+            from: match a.get("desde") {
+                None | Some(Value::Null) => 0,
+                Some(v) => v.as_u64().and_then(|n| usize::try_from(n).ok()).ok_or("`desde` tiene que ser un número entero desde 0")?,
+            },
+        },
         "abrir_chat" => {
             let dir = required(a, "carpeta")?;
             if !dir.starts_with('/') {
@@ -157,6 +175,88 @@ pub fn parse_op(req: &Request) -> Result<Op, String> {
         "notificar" => Op::Notify { text: cut(&required(a, "texto")?, NOTIFY_MAX), session: arg_str(a, "sesion")?.filter(|s| !s.is_empty()) },
         other => return Err(format!("operación desconocida: {other}")),
     })
+}
+
+/// `$XDG_CONFIG_HOME/oxido/movil.token`, o `~/.config/oxido/movil.token` si no está o está vacía: la misma regla con
+/// que lo crea el puente del móvil.
+pub fn token_path() -> PathBuf {
+    token_path_in(std::env::var_os("XDG_CONFIG_HOME"))
+}
+
+fn token_path_in(xdg: Option<std::ffi::OsString>) -> PathBuf {
+    xdg.filter(|x| !x.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(std::env::home_dir().map(PathBuf::into_os_string).unwrap_or_default()).join(".config"))
+        .join("oxido/movil.token")
+}
+
+/// El token guardado en `path`, sin espacios alrededor. `None` si no existe o, en Unix, si otros usuarios pueden leerlo.
+pub fn read_token(path: &Path) -> Option<String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if std::fs::metadata(path).ok()?.permissions().mode() & 0o077 != 0 {
+            return None;
+        }
+    }
+    Some(std::fs::read_to_string(path).ok()?.trim().to_string())
+}
+
+/// `given` es el token guardado (`stored`). Sin token guardado, o vacío, ninguno vale. Compara todos los bytes aunque
+/// el primero ya difiera: el tiempo no dice cuántos acertó (sí la longitud, que es fija).
+pub fn token_ok(given: &str, stored: Option<&str>) -> bool {
+    let Some(stored) = stored.filter(|s| !s.is_empty()) else { return false };
+    given.len() == stored.len() && given.bytes().zip(stored.bytes()).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
+}
+
+/// Un ítem de `conversacion`: `tipo`, `texto` y `at_ms` (0 si el ítem no lo tiene). El razonamiento no sale.
+fn item_json(item: &crate::conversation::Item) -> Option<Value> {
+    use crate::conversation::Item;
+    let (tipo, texto, at_ms) = match item {
+        Item::User { text, at_ms } => ("usuario", text.clone(), *at_ms),
+        Item::Reply { text, at_ms } => ("respuesta", text.clone(), *at_ms),
+        Item::Note { text, at_ms, .. } => ("nota", text.clone(), *at_ms),
+        Item::Interrupted => ("nota", "Interrumpido por el usuario".into(), 0),
+        Item::Tool { name, summary, result, error, .. } => {
+            let mut t = format!("{name}: {summary}");
+            if *error {
+                t += " (error)";
+            }
+            if let Some(r) = result.as_deref().map(str::trim).filter(|r| !r.is_empty()) {
+                t += &format!("\n{}", cut(r, TOOL_RESULT_MAX));
+            }
+            ("herramienta", t, 0)
+        }
+        Item::Thinking { .. } => return None,
+    };
+    Some(json!({ "tipo": tipo, "texto": texto, "at_ms": at_ms }))
+}
+
+/// Datos de `conversacion`: los ítems desde el índice `from` y el total. Los índices cuentan sobre la lista sin
+/// razonamiento.
+pub fn conversation_json(items: &[crate::conversation::Item], from: usize) -> Value {
+    let list: Vec<Value> = items.iter().filter_map(item_json).collect();
+    json!({ "items": list.get(from..).unwrap_or_default(), "total": list.len() })
+}
+
+/// Lee entero el transcript de `session` (E/S: va en un hilo aparte, no en el principal) y contesta `conversacion`.
+/// `closed`: la sesión no corre ni espera un permiso; su último comentario de Claude pasa a respuesta
+/// (`conversation::close_turn`), como en la vista «Conversación».
+pub fn read_conversation(roots: &crate::sessions::Roots, session: &str, from: usize, closed: bool) -> Reply {
+    use crate::conversation::{Reader, apply, close_turn};
+    let Some((agent, path)) = crate::agents::Finder::default().find(roots, session) else {
+        return Reply::bad(format!("la sesión «{session}» no tiene transcript"));
+    };
+    let mut reader = Reader::new(agent);
+    let mut items = vec![];
+    crate::agents::read_lines(&path, 0, |line| {
+        apply(&mut items, reader.feed(line));
+        true
+    });
+    if closed && agent == stats::Agent::Claude {
+        close_turn(&mut items);
+    }
+    Reply::good(conversation_json(&items, from))
 }
 
 /// Los `max` primeros caracteres de `s`, con `…` si sobraba algo.
@@ -453,10 +553,13 @@ fn dispatch(req: Request, pid: u32, send: &dyn Fn(CtlCall), reads: &Throttle) ->
     if req.v != VERSION {
         return Reply::bad(format!("versión de protocolo no soportada: {} (esta Óxido habla la {VERSION})", req.v));
     }
-    let op = match parse_op(&req) {
+    let mut op = match parse_op(&req) {
         Ok(op) => op,
         Err(e) => return Reply::bad(e),
     };
+    if let Op::Send { phone, .. } = &mut op {
+        *phone = req.args.get("token").and_then(Value::as_str).is_some_and(|t| token_ok(t, read_token(&token_path()).as_deref()));
+    }
     if let Op::OpenChat { dir, .. } = &op
         && !Path::new(dir).is_dir()
     {
@@ -548,6 +651,7 @@ const USAGE: &str = "uso: oxido ctl <orden> [--json]
   estado <sesion>
   modulos [<nombre>]
   enviar <sesion> <texto>            («-» como texto lee stdin)
+  conversacion <sesion> [--desde N]
   abrir-chat --carpeta <ruta> [--cuenta N] [--modelo M] [--mensaje T]
   notificar <texto> [--sesion <id>]
 Salida: 0 bien, 1 error, 2 rechazado o sin respuesta, 3 Óxido no está abierto.";
@@ -564,7 +668,7 @@ fn cli_request(args: &[String], stdin: &mut dyn FnMut() -> String) -> Result<(Re
         match a {
             "--json" => json_out = true,
             "--abiertas" => open_only = true,
-            "--proyecto" | "--carpeta" | "--cuenta" | "--modelo" | "--mensaje" | "--sesion" => {
+            "--proyecto" | "--carpeta" | "--cuenta" | "--modelo" | "--mensaje" | "--sesion" | "--desde" => {
                 let v = it.next().ok_or(format!("falta el valor de {a}"))?;
                 flags.insert(&a[2..], v.to_string());
             }
@@ -584,7 +688,15 @@ fn cli_request(args: &[String], stdin: &mut dyn FnMut() -> String) -> Result<(Re
             ("abrir_chat", json!({ "carpeta": flag("carpeta"), "cuenta": account, "modelo": flag("modelo"), "mensaje": flag("mensaje") }))
         }
         ("notificar", [t]) => ("notificar", json!({ "texto": t, "sesion": flag("sesion") })),
-        ("sesiones" | "estado" | "modulos" | "enviar" | "abrir-chat" | "notificar", _) => return Err(format!("argumentos de más o de menos para «{cmd}»")),
+        ("conversacion", [s]) => {
+            let from = flag("desde").map(|d| d.parse::<u64>().map_err(|_| format!("--desde {d}: no es un número"))).transpose()?;
+            let mut args = json!({ "sesion": s });
+            if let Some(d) = from {
+                args["desde"] = json!(d);
+            }
+            ("conversacion", args)
+        }
+        ("sesiones" | "estado" | "modulos" | "enviar" | "abrir-chat" | "notificar" | "conversacion", _) => return Err(format!("argumentos de más o de menos para «{cmd}»")),
         _ => return Err(format!("orden desconocida: {cmd}")),
     };
     Ok((Request { v: VERSION, op: op.into(), args }, json_out))
@@ -634,6 +746,11 @@ fn human(op: &str, datos: &Value) -> String {
             }
         }
         "notificar" => {}
+        "conversacion" => {
+            for i in datos.get("items").and_then(Value::as_array).into_iter().flatten() {
+                out += &format!("[{}] {}\n", field(i, "tipo"), field(i, "texto"));
+            }
+        }
         _ => out += &format!("{}\n", serde_json::to_string(datos).unwrap_or_default()),
     }
     out
@@ -713,7 +830,7 @@ mod tests {
         assert_eq!(parse_op(&req("modulos", json!({"nombre": "salud"}))), Ok(Op::Modules { name: Some("salud".into()) }));
         assert_eq!(
             parse_op(&req("enviar", json!({"sesion": "4f1c2a9e", "texto": "Revisa el último commit."}))),
-            Ok(Op::Send { session: "4f1c2a9e".into(), text: "Revisa el último commit.".into() })
+            Ok(Op::Send { session: "4f1c2a9e".into(), text: "Revisa el último commit.".into(), phone: false })
         );
         assert_eq!(
             parse_op(&req("abrir_chat", json!({"carpeta": "/tmp", "cuenta": 2, "modelo": "claude-opus-5-5[1m]", "mensaje": "hola"}))),
@@ -726,6 +843,98 @@ mod tests {
         assert!(parse_op(&req("notificar", json!({}))).is_err());
         assert!(parse_op(&req("borrar", json!({}))).is_err());
         assert!(parse_op(&req("sesiones", json!([1]))).is_err());
+    }
+
+    #[test]
+    fn parse_op_de_conversacion_y_enviar_con_token() {
+        assert_eq!(parse_op(&req("conversacion", json!({"sesion": "4f1c2a9e"}))), Ok(Op::Conversation { session: "4f1c2a9e".into(), from: 0 }));
+        assert_eq!(parse_op(&req("conversacion", json!({"sesion": "4f1c2a9e", "desde": 12}))), Ok(Op::Conversation { session: "4f1c2a9e".into(), from: 12 }));
+        assert!(parse_op(&req("conversacion", json!({}))).is_err());
+        for d in [json!(-1), json!("3"), json!(1.5)] {
+            assert!(parse_op(&req("conversacion", json!({"sesion": "4f1c2a9e", "desde": d}))).is_err(), "{d}");
+        }
+        assert!(parse_op(&req("conversacion", json!({"sesion": "x"}))).unwrap().is_read());
+        // `parse_op` no lee el fichero del token: nunca da `phone`; lo decide `dispatch`.
+        assert_eq!(
+            parse_op(&req("enviar", json!({"sesion": "4f1c2a9e", "texto": "hola", "token": "abc"}))),
+            Ok(Op::Send { session: "4f1c2a9e".into(), text: "hola".into(), phone: false })
+        );
+        let e = parse_op(&req("enviar", json!({"sesion": "4f1c2a9e", "texto": "hola", "token": 1234}))).unwrap_err();
+        assert!(e.contains("token") && !e.contains("1234"), "{e}");
+        assert_eq!(timeout_for("conversacion"), READ_TIMEOUT);
+    }
+
+    #[test]
+    fn token_del_movil() {
+        let t = "a1".repeat(32);
+        assert!(token_ok(&t, Some(&t)));
+        assert!(!token_ok(&"b2".repeat(32), Some(&t)), "incorrecto");
+        assert!(!token_ok(&t[..63], Some(&t)), "más corto");
+        assert!(!token_ok("", Some(&t)), "vacío");
+        assert!(!token_ok("", Some("")), "fichero vacío: ningún token vale");
+        assert!(!token_ok(&t, None), "sin fichero: ningún token vale");
+        assert_eq!(token_path_in(Some("/x".into())), Path::new("/x/oxido/movil.token"));
+        assert!(token_path_in(Some("".into())).ends_with(".config/oxido/movil.token"), "vacía: la de por defecto");
+        assert_eq!(token_path_in(None), token_path_in(Some("".into())));
+
+        let dir = std::env::temp_dir().join(format!("oxido-ctl-token-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("movil.token");
+        assert_eq!(read_token(&path), None);
+        std::fs::write(&path, format!("{t}\n")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert_eq!(read_token(&path), None, "legible por otros: no vale");
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        assert_eq!(read_token(&path).as_deref(), Some(t.as_str()), "sin el salto de línea final");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn conversacion_desde_un_transcript() {
+        use crate::conversation::{Item, ToolKind};
+        let tool = |result: Option<String>| Item::Tool { id: "t1".into(), name: "Bash".into(), summary: "cargo test".into(), kind: ToolKind::Plain, result, error: false, edit: None };
+        let items = vec![
+            Item::User { text: "arregla el login".into(), at_ms: 1 },
+            Item::Thinking { text: "pienso".into() },
+            Item::Note { text: "Voy a probar.".into(), author: None, at_ms: 2 },
+            tool(Some("x".repeat(1000))),
+            Item::Interrupted,
+            Item::Reply { text: "Arreglado.".into(), at_ms: 3 },
+        ];
+        let v = conversation_json(&items, 0);
+        assert_eq!(v["total"], 5, "el razonamiento no sale");
+        let list = v["items"].as_array().unwrap();
+        assert_eq!(list[0], json!({"tipo": "usuario", "texto": "arregla el login", "at_ms": 1}));
+        assert_eq!(list[1], json!({"tipo": "nota", "texto": "Voy a probar.", "at_ms": 2}));
+        assert_eq!(list[2]["tipo"], "herramienta");
+        let t = list[2]["texto"].as_str().unwrap();
+        assert!(t.starts_with("Bash: cargo test\n") && t.chars().count() < 400, "resumida y recortada: {t}");
+        assert_eq!(list[3]["tipo"], "nota");
+        assert_eq!(list[4], json!({"tipo": "respuesta", "texto": "Arreglado.", "at_ms": 3}));
+        let v = conversation_json(&items, 4);
+        assert_eq!((v["total"].as_u64(), v["items"].as_array().unwrap().len()), (Some(5), 1));
+        assert_eq!(conversation_json(&items, 99)["items"], json!([]));
+
+        // De un fichero: el último comentario pasa a respuesta solo si la sesión ya no corre.
+        let dir = std::env::temp_dir().join(format!("oxido-ctl-conv-{}", std::process::id()));
+        let proj = dir.join("projects/-tmp-x");
+        std::fs::create_dir_all(&proj).unwrap();
+        let lines = [
+            json!({"type":"user","timestamp":"2026-12-04T10:00:00.000Z","message":{"role":"user","content":"hola"}}),
+            json!({"type":"assistant","timestamp":"2026-12-04T10:00:01.000Z","message":{"id":"m1","role":"assistant","content":[{"type":"text","text":"Hola."}]}}),
+        ];
+        std::fs::write(proj.join("prueba-conv-0001.jsonl"), lines.iter().map(|l| format!("{l}\n")).collect::<String>()).unwrap();
+        let roots = crate::sessions::Roots { claude: vec![dir.join("projects")], codex: vec![], codex_index: dir.join("nada") };
+        let open = read_conversation(&roots, "prueba-conv-0001", 0, false).datos.unwrap();
+        assert_eq!((open["total"].as_u64(), open["items"][1]["tipo"].as_str()), (Some(2), Some("nota")));
+        let closed = read_conversation(&roots, "prueba-conv-0001", 1, true).datos.unwrap();
+        assert_eq!(closed["items"], json!([{"tipo": "respuesta", "texto": "Hola.", "at_ms": 1_796_378_401_000_u64}]));
+        assert!(!read_conversation(&roots, "no-existe-0000", 0, true).ok);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -817,6 +1026,11 @@ mod tests {
         assert_eq!((r.op.as_str(), r.args, j), ("sesiones", json!({"proyecto": "back", "abiertas": true}), true));
         let (r, _) = cli_request(&a("enviar 4f1c2a9e -"), &mut stdin).unwrap();
         assert_eq!(r.args["texto"], "desde stdin");
+        let (r, _) = cli_request(&a("conversacion 4f1c2a9e --desde 3 --json"), &mut stdin).unwrap();
+        assert_eq!((r.op.as_str(), r.args), ("conversacion", json!({"sesion": "4f1c2a9e", "desde": 3})));
+        let (r, _) = cli_request(&a("conversacion 4f1c2a9e"), &mut stdin).unwrap();
+        assert!(parse_op(&r).is_ok());
+        assert!(cli_request(&a("conversacion 4f1c2a9e --desde tres"), &mut stdin).is_err());
         let (r, _) = cli_request(&a("abrir-chat --carpeta /tmp --cuenta 2"), &mut stdin).unwrap();
         assert_eq!((r.op.as_str(), &r.args["cuenta"]), ("abrir_chat", &json!(2)));
         assert!(cli_request(&a("abrir-chat --cuenta dos"), &mut stdin).is_err());

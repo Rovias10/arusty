@@ -81,7 +81,7 @@ fn mcp_sin_oxido_contesta_is_error() {
     let (r, code) = mcp_session(&rt, "sesiones", json!({}));
     assert_eq!(code, 0);
     assert_eq!(r[0]["result"]["protocolVersion"], "2025-11-25");
-    assert_eq!(r[1]["result"]["tools"].as_array().unwrap().len(), 6);
+    assert_eq!(r[1]["result"]["tools"].as_array().unwrap().len(), 7);
     assert_eq!(r[2]["result"]["isError"], true);
     assert_eq!(r[2]["result"]["content"][0]["text"], "Óxido no está abierto");
     std::fs::remove_dir_all(&rt).unwrap();
