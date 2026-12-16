@@ -4,17 +4,12 @@
 use crate::http::{Request, Response};
 use serde_json::{Value, json};
 use std::net::{IpAddr, SocketAddr};
-use std::time::Duration;
 
 /// Versión del protocolo de la API local (`ctl::VERSION`).
 pub const CTL_VERSION: u32 = 1;
-/// Lo que se espera a Óxido en una lectura (`ctl::READ_TIMEOUT` es 5 s).
-pub const READ_WAIT: Duration = Duration::from_secs(6);
-/// Lo que se espera a Óxido en `enviar`: sin un token válido espera el clic del usuario (`ctl::CONFIRM_TIMEOUT`, 120 s).
-pub const SEND_WAIT: Duration = Duration::from_secs(125);
 pub const COOKIE: &str = "oxido_movil";
 pub const NOT_RUNNING: &str = "Óxido no está abierto en el PC: ábrelo y vuelve a intentarlo";
-pub const NO_TOKEN: &str = "falta el token o no es válido: abre la URL que imprime oxido-movil al arrancar";
+pub const NO_TOKEN: &str = "falta el token o ya no vale: abre la URL de la tarjeta «Puente del móvil» de Óxido";
 
 #[derive(Debug, PartialEq)]
 pub enum Action {
@@ -22,8 +17,8 @@ pub enum Action {
     Page,
     /// `/?t=<token>` válido: pone la cookie y redirige a `/`.
     Login,
-    /// Una petición para la API local y lo que se espera su respuesta.
-    Ctl { req: Value, wait: Duration },
+    /// Una petición para Óxido, por el descriptor.
+    Ctl(Value),
     Fail { status: u16, msg: String },
 }
 
@@ -46,14 +41,14 @@ pub fn authorized(req: &Request, token: &str) -> bool {
     bearer || cookie
 }
 
-/// Cabecera `Set-Cookie` de `Login`: solo la ve el servidor (`HttpOnly`) y no viaja desde otras webs (`SameSite`).
+/// Cabecera `Set-Cookie` de `Login`: solo la ve el servidor (`HttpOnly`) y no viaja desde otras webs (`SameSite`). Vale
+/// lo que dura este arranque del puente: el siguiente trae otro token.
 pub fn login_cookie(token: &str) -> String {
     format!("{COOKIE}={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=31536000")
 }
 
 fn ctl(op: &str, args: Value) -> Action {
-    let wait = if op == "enviar" { SEND_WAIT } else { READ_WAIT };
-    Action::Ctl { req: json!({"v": CTL_VERSION, "op": op, "args": args}), wait }
+    Action::Ctl(json!({"v": CTL_VERSION, "op": op, "args": args}))
 }
 
 /// Qué hacer con una petición ya leída.
@@ -89,7 +84,7 @@ pub fn route(req: &Request, token: &str) -> Action {
             let (Some(sesion), Some(texto)) = (text("sesion"), text("texto")) else {
                 return fail(400, "faltan `sesion` o `texto`");
             };
-            ctl("enviar", json!({ "sesion": sesion, "texto": texto, "token": token }))
+            ctl("enviar", json!({ "sesion": sesion, "texto": texto }))
         }
         (_, "/" | "/api/sesiones" | "/api/conversacion" | "/api/enviar") => fail(405, "método no permitido"),
         _ => fail(404, "no existe"),
@@ -100,7 +95,6 @@ pub fn route(req: &Request, token: &str) -> Action {
 #[derive(Debug, PartialEq)]
 pub enum CallError {
     NotRunning,
-    NoAnswer,
     Io(String),
 }
 
@@ -111,7 +105,6 @@ pub fn ctl_response(r: Result<Value, CallError>) -> Response {
         Ok(v) if v.get("ok").is_some() => Response::json(400, &v),
         Ok(_) => error_json(502, "Óxido contestó algo que no se entiende"),
         Err(CallError::NotRunning) => error_json(503, NOT_RUNNING),
-        Err(CallError::NoAnswer) => error_json(504, "Óxido no contestó a tiempo"),
         Err(CallError::Io(e)) => error_json(502, &format!("error hablando con Óxido: {e}")),
     }
 }
@@ -219,21 +212,21 @@ mod tests {
         assert_eq!(route(&req("GET", "/", &auth, ""), T), Action::Page);
         assert_eq!(
             route(&req("GET", "/api/sesiones", &auth, ""), T),
-            Action::Ctl { req: json!({"v": 1, "op": "sesiones", "args": {}}), wait: READ_WAIT }
+            Action::Ctl(json!({"v": 1, "op": "sesiones", "args": {}}))
         );
         assert_eq!(
             route(&req("GET", "/api/conversacion?sesion=abc-1&desde=12", &auth, ""), T),
-            Action::Ctl { req: json!({"v": 1, "op": "conversacion", "args": {"sesion": "abc-1", "desde": 12}}), wait: READ_WAIT }
+            Action::Ctl(json!({"v": 1, "op": "conversacion", "args": {"sesion": "abc-1", "desde": 12}}))
         );
         assert_eq!(
             route(&req("GET", "/api/conversacion?sesion=abc-1", &auth, ""), T),
-            Action::Ctl { req: json!({"v": 1, "op": "conversacion", "args": {"sesion": "abc-1"}}), wait: READ_WAIT }
+            Action::Ctl(json!({"v": 1, "op": "conversacion", "args": {"sesion": "abc-1"}}))
         );
         let mut post = auth.clone();
         post.push(("Content-Type", "application/json"));
         assert_eq!(
             route(&req("POST", "/api/enviar", &post, r#"{"sesion":"abc-1","texto":"hola\nmundo"}"#), T),
-            Action::Ctl { req: json!({"v": 1, "op": "enviar", "args": {"sesion": "abc-1", "texto": "hola\nmundo", "token": T}}), wait: SEND_WAIT }
+            Action::Ctl(json!({"v": 1, "op": "enviar", "args": {"sesion": "abc-1", "texto": "hola\nmundo"}}))
         );
     }
 
@@ -265,7 +258,6 @@ mod tests {
         let r = ctl_response(Err(CallError::NotRunning));
         assert_eq!(r.status, 503);
         assert!(String::from_utf8(r.body).unwrap().contains("no está abierto"));
-        assert_eq!(ctl_response(Err(CallError::NoAnswer)).status, 504);
     }
 
     #[test]

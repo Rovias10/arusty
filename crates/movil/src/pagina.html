@@ -89,7 +89,7 @@ async function api(url, opciones) {
   } catch (e) {
     throw new Error("No hay conexión con el PC. ¿Está encendido y el móvil en la misma red (o en Tailscale)?");
   }
-  if (r.status === 401) throw new Error("Falta el token o ya no vale. Abre otra vez en el móvil la URL que imprime oxido-movil.");
+  if (r.status === 401) throw new Error("Falta el token o ya no vale. Abre otra vez en el móvil la URL de la tarjeta «Puente del móvil» de Óxido.");
   let j = null;
   try { j = await r.json(); } catch (e) { /* sin JSON */ }
   if (!j || !j.ok) throw new Error((j && j.error) || ("Error " + r.status + " del puente."));
