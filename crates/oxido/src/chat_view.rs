@@ -3209,8 +3209,12 @@ mod tests {
 
     /// Un frame del chat con `events`: textos pintados con su rectángulo y lo que devuelve el chat.
     fn frame(ctx: &egui::Context, pane: &mut ChatPane, info: &ChatInfo, events: Vec<egui::Event>) -> (Vec<(String, egui::Rect)>, Vec<ChatAction>) {
+        frame_in(crate::skins::Skin::Clasico, ctx, pane, info, events)
+    }
+
+    fn frame_in(skin: crate::skins::Skin, ctx: &egui::Context, pane: &mut ChatPane, info: &ChatInfo, events: Vec<egui::Event>) -> (Vec<(String, egui::Rect)>, Vec<ChatAction>) {
         let theme = crate::config::Theme::default();
-        let look = crate::skins::look(crate::skins::Skin::Clasico, &theme, &crate::themes::palette(&theme));
+        let look = crate::skins::look(skin, &theme, &crate::themes::palette(&theme));
         let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(500.0, 600.0))), events, ..Default::default() };
         let mut acts = vec![];
         let mut out = ctx.run_ui(input, |ui| acts = pane.ui(ui, 0, &theme, &look, true, info));
@@ -3225,6 +3229,41 @@ mod tests {
         }
         out.shapes.iter().for_each(|c| walk(&c.shape, &mut texts));
         (texts, acts)
+    }
+
+    #[test]
+    fn un_texto_largo_en_el_cuadro_baja_de_linea() {
+        let (mut pane, _tx) = pane_with_history(vec![]);
+        let ctx = egui::Context::default();
+        use crate::skins::Skin;
+        for (skin, long) in [Skin::Clasico, Skin::Terminal, Skin::Retro, Skin::Pixel].into_iter().flat_map(|s| [(s, "palabra ".repeat(60)), (s, format!("http://127.0.0.1:8765/?t={}", "cfdc9a2d".repeat(12)))]) {
+            pane.input = long.clone();
+            frame_in(skin, &ctx, &mut pane, &ChatInfo::default(), vec![]);
+            let (texts, _) = frame_in(skin, &ctx, &mut pane, &ChatInfo::default(), vec![]);
+            let r = texts.iter().find(|(t, _)| *t == long).expect("el texto del cuadro").1;
+            assert!(r.right() <= 500.0 && r.height() > 30.0, "{skin:?} no baja de línea: {r:?}");
+        }
+    }
+
+    #[test]
+    fn un_mensaje_largo_de_la_conversacion_baja_de_linea() {
+        use crate::conversation::{Item, Reader, Update};
+        use crate::skins::Skin;
+        let long = format!("mira http://127.0.0.1:8765/?t={}", "cfdc9a2d".repeat(12));
+        for skin in [Skin::Clasico, Skin::Terminal, Skin::Retro, Skin::Pixel] {
+            let (mut pane, tx) = pane_with_history(vec![]);
+            let items = vec![Item::User { text: long.clone(), at_ms: 0 }, Item::Reply { text: long.clone(), at_ms: 0 }];
+            tx.send((Update { appended: items, agent: Some(stats::Agent::Claude), ..Default::default() }, Reader::new(stats::Agent::Claude))).unwrap();
+            pane.poll();
+            let ctx = egui::Context::default();
+            for _ in 0..3 {
+                frame_in(skin, &ctx, &mut pane, &ChatInfo::default(), vec![]);
+            }
+            let (texts, _) = frame_in(skin, &ctx, &mut pane, &ChatInfo::default(), vec![]);
+            assert!(texts.iter().filter(|(t, _)| t.contains("cfdc")).count() >= 2, "{skin:?}: no se pintan los dos mensajes: {texts:?}");
+            let wide: Vec<_> = texts.iter().filter(|(t, r)| t.contains("cfdc") && r.right() > 500.0).collect();
+            assert!(wide.is_empty(), "{skin:?}: {wide:?}");
+        }
     }
 
     fn click(at: egui::Pos2, pressed: bool) -> Vec<egui::Event> {
