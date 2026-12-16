@@ -2,7 +2,7 @@
 //! local). Lo arranca Óxido (`crates/oxido/src/phone.rs`) con un extremo de un `socketpair` como descriptor
 //! `OXIDO_MOVIL_FD`: por él llega primero el token de la URL y después va cada petición de `/api`, en el protocolo de
 //! la API local (`crates/oxido/src/ctl.rs`). Ese descriptor es lo que da al móvil su autoridad; el token solo vive en
-//! memoria y vale lo que dura este arranque. Solo Linux.
+//! memoria y vale una vez: el primer login lo cambia por un secreto de sesión (`puente::Auth`). Solo Linux.
 
 #![cfg_attr(not(unix), allow(dead_code))]
 
@@ -48,7 +48,8 @@ mod unix {
         \n                             (sin cifrar: cualquiera en esa red podría ver el token)";
 
     pub struct Ctx {
-        pub token: String,
+        /// Bajo el `Mutex`, `route` y el login van juntos: dos `/?t=` a la vez no entran los dos.
+        pub auth: Mutex<puente::Auth>,
         pub link: Link,
     }
 
@@ -84,7 +85,7 @@ mod unix {
         }
         let listener = TcpListener::bind(addr).unwrap_or_else(|e| exit(&format!("no se pudo escuchar en {addr}: {e}")));
         eprintln!("escucha en http://{addr}");
-        serve(listener, Arc::new(Ctx { token, link }));
+        serve(listener, Arc::new(Ctx { auth: Mutex::new(puente::Auth { token, session: None }), link }));
     }
 
     fn exit(msg: &str) -> ! {
@@ -100,6 +101,13 @@ mod unix {
             Some(fd) if fd > 2 => Ok(fd),
             _ => Err(format!("OXIDO_MOVIL_FD={} no es un descriptor válido: {NOT_FROM_OXIDO}", v.to_string_lossy())),
         }
+    }
+
+    /// Secreto de la sesión del móvil: 32 bytes de `/dev/urandom` en hexadecimal.
+    pub fn new_secret() -> io::Result<String> {
+        let mut bytes = [0u8; 32];
+        std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+        Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
     }
 
     fn is_token(s: &str) -> bool {
@@ -196,14 +204,20 @@ mod unix {
     }
 
     fn respond(req: &http::Request, ctx: &Ctx) -> Response {
-        match puente::route(req, &ctx.token) {
+        let mut auth = ctx.auth.lock().unwrap_or_else(|e| e.into_inner());
+        let action = puente::route(req, &auth);
+        if action == Action::Login {
+            let Ok(secret) = new_secret() else { return Response::html(500, &fail_page("no se pudo crear el secreto de la sesión")) };
+            let mut r = Response::html(303, "");
+            r.headers.push(("Location", "/".into()));
+            r.headers.push(("Set-Cookie", puente::login_cookie(&secret)));
+            auth.session = Some(secret);
+            return r;
+        }
+        drop(auth);
+        match action {
             Action::Page => Response::html(200, PAGE),
-            Action::Login => {
-                let mut r = Response::html(303, "");
-                r.headers.push(("Location", "/".into()));
-                r.headers.push(("Set-Cookie", puente::login_cookie(&ctx.token)));
-                r
-            }
+            Action::Login => unreachable!("atendido arriba"),
             Action::Ctl(req) => puente::ctl_response(ctx.link.call(&req)),
             Action::Fail { status, msg } if req.path.starts_with("/api/") => puente::error_json(status, &msg),
             Action::Fail { status, msg } => Response::html(status, &fail_page(&msg)),
@@ -257,6 +271,16 @@ mod unix {
             (out[9..12].parse().unwrap(), out)
         }
 
+        fn ctx(token: String, link: Link) -> Ctx {
+            Ctx { auth: Mutex::new(puente::Auth { token, session: None }), link }
+        }
+
+        #[test]
+        fn el_secreto_de_sesion_es_de_64_hex_y_distinto_cada_vez() {
+            let (a, b) = (new_secret().unwrap(), new_secret().unwrap());
+            assert!(is_token(&a) && is_token(&b) && a != b);
+        }
+
         fn start(ctx: Ctx) -> std::net::SocketAddr {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let addr = listener.local_addr().unwrap();
@@ -281,16 +305,13 @@ mod unix {
             let seen = fake_oxido(oxido);
             let (token, link) = link(puente, || {}).unwrap();
             assert_eq!(token, TOKEN);
-            let addr = start(Ctx { token, link });
-            let auth = format!("Authorization: Bearer {TOKEN}\r\n");
+            let addr = start(ctx(token, link));
+            let token_bearer = format!("Authorization: Bearer {TOKEN}\r\n");
 
             let (status, _) = http(addr, "GET /api/sesiones HTTP/1.1\r\n\r\n");
             assert_eq!(status, 401);
-
-            let (status, body) = http(addr, &format!("GET /api/sesiones HTTP/1.1\r\n{auth}\r\n"));
-            assert_eq!(status, 200);
-            let datos: Value = serde_json::from_str(body.split("\r\n\r\n").nth(1).unwrap()).unwrap();
-            assert_eq!(datos, json!({"ok": true, "datos": [{"id": "s1", "titulo": "Arreglar", "estado": "tu-turno"}]}));
+            let (status, _) = http(addr, &format!("GET /api/sesiones HTTP/1.1\r\n{token_bearer}\r\n"));
+            assert_eq!(status, 401, "el token de la URL no vale como Bearer");
 
             let (status, login) = http(addr, &format!("GET /?t={TOKEN} HTTP/1.1\r\n\r\n"));
             assert_eq!(status, 303);
@@ -298,6 +319,21 @@ mod unix {
             let cookie = login.lines().find_map(|l| l.strip_prefix("Set-Cookie: ")).unwrap();
             assert!(cookie.contains("HttpOnly") && cookie.contains("SameSite=Strict"));
             let cookie = cookie.split(';').next().unwrap();
+            let secret = cookie.strip_prefix("oxido_movil=").unwrap();
+            assert!(is_token(secret) && secret != TOKEN, "la cookie lleva un secreto nuevo, no el token: {secret}");
+
+            // El enlace vale una vez: el segundo intento (quien copió la URL) no entra.
+            let (status, again) = http(addr, &format!("GET /?t={TOKEN} HTTP/1.1\r\n\r\n"));
+            assert_eq!(status, 401);
+            assert!(again.contains("ya se usó") && !again.contains("Set-Cookie"), "{again}");
+            let (status, _) = http(addr, &format!("GET /api/sesiones HTTP/1.1\r\n{token_bearer}\r\n"));
+            assert_eq!(status, 401);
+            let auth = format!("Authorization: Bearer {secret}\r\n");
+
+            let (status, body) = http(addr, &format!("GET /api/sesiones HTTP/1.1\r\n{auth}\r\n"));
+            assert_eq!(status, 200);
+            let datos: Value = serde_json::from_str(body.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+            assert_eq!(datos, json!({"ok": true, "datos": [{"id": "s1", "titulo": "Arreglar", "estado": "tu-turno"}]}));
 
             let (status, page) = http(addr, &format!("GET / HTTP/1.1\r\nCookie: {cookie}\r\n\r\n"));
             assert_eq!(status, 200);

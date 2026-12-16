@@ -10,6 +10,16 @@ pub const CTL_VERSION: u32 = 1;
 pub const COOKIE: &str = "oxido_movil";
 pub const NOT_RUNNING: &str = "Óxido no está abierto en el PC: ábrelo y vuelve a intentarlo";
 pub const NO_TOKEN: &str = "falta el token o ya no vale: abre la URL de la tarjeta «Puente del móvil» de Óxido";
+pub const LINK_USED: &str = "este enlace ya se usó y vale una sola vez. Si no fuiste tú, para el puente en Óxido \
+    (paleta → Puente del móvil): alguien más tiene la URL";
+
+/// Quién entra. El token de la URL que enseña Óxido vale una vez: ese primer `/?t=` crea `session`, y desde ahí solo
+/// vale ese secreto (cookie o `Authorization: Bearer`).
+pub struct Auth {
+    pub token: String,
+    /// Secreto de la sesión del móvil; `None` mientras el token no se ha usado.
+    pub session: Option<String>,
+}
 
 #[derive(Debug, PartialEq)]
 pub enum Action {
@@ -32,7 +42,7 @@ pub fn same(a: &str, b: &str) -> bool {
     a.len() == b.len() && std::hint::black_box(a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y))) == 0
 }
 
-/// El token llega en `Authorization: Bearer <token>` o en la cookie `oxido_movil`.
+/// El secreto de la sesión llega en `Authorization: Bearer <secreto>` o en la cookie `oxido_movil`.
 pub fn authorized(req: &Request, token: &str) -> bool {
     let bearer = req.header("authorization").and_then(|h| h.strip_prefix("Bearer ")).is_some_and(|t| same(t.trim(), token));
     let cookie = req.header("cookie").is_some_and(|c| {
@@ -41,8 +51,8 @@ pub fn authorized(req: &Request, token: &str) -> bool {
     bearer || cookie
 }
 
-/// Cabecera `Set-Cookie` de `Login`: solo la ve el servidor (`HttpOnly`) y no viaja desde otras webs (`SameSite`). Vale
-/// lo que dura este arranque del puente: el siguiente trae otro token.
+/// Cabecera `Set-Cookie` de `Login` con el secreto de la sesión: solo la ve el servidor (`HttpOnly`) y no viaja desde
+/// otras webs (`SameSite`). Vale lo que dura este arranque del puente.
 pub fn login_cookie(token: &str) -> String {
     format!("{COOKIE}={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=31536000")
 }
@@ -52,14 +62,18 @@ fn ctl(op: &str, args: Value) -> Action {
 }
 
 /// Qué hacer con una petición ya leída.
-pub fn route(req: &Request, token: &str) -> Action {
+pub fn route(req: &Request, auth: &Auth) -> Action {
     if req.method == "GET"
         && req.path == "/"
         && let Some(t) = req.param("t")
     {
-        return if same(t, token) { Action::Login } else { fail(401, NO_TOKEN) };
+        return match (same(t, &auth.token), &auth.session) {
+            (true, None) => Action::Login,
+            (true, Some(_)) => fail(401, LINK_USED),
+            (false, _) => fail(401, NO_TOKEN),
+        };
     }
-    if !authorized(req, token) {
+    if !auth.session.as_deref().is_some_and(|s| authorized(req, s)) {
         return fail(401, NO_TOKEN);
     }
     match (req.method.as_str(), req.path.as_str()) {
@@ -152,6 +166,18 @@ mod tests {
     use super::*;
 
     const T: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    /// Secreto de la sesión, creado en el primer login.
+    const S: &str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+
+    /// El token sin usar.
+    fn fresh() -> Auth {
+        Auth { token: T.into(), session: None }
+    }
+
+    /// El token ya usado: solo vale `S`.
+    fn used() -> Auth {
+        Auth { token: T.into(), session: Some(S.into()) }
+    }
 
     fn req(method: &str, target: &str, headers: &[(&str, &str)], body: &str) -> Request {
         let mut raw = format!("{method} {target} HTTP/1.1\r\n");
@@ -163,7 +189,7 @@ mod tests {
     }
 
     fn bearer() -> String {
-        format!("Bearer {T}")
+        format!("Bearer {S}")
     }
 
     #[test]
@@ -175,33 +201,52 @@ mod tests {
     }
 
     #[test]
-    fn acepta_el_token_en_la_cabecera_o_en_la_cookie() {
-        assert!(authorized(&req("GET", "/", &[("Authorization", &bearer())], ""), T));
-        assert!(authorized(&req("GET", "/", &[("Cookie", &format!("otra=1; {COOKIE}={T}"))], ""), T));
-        assert!(!authorized(&req("GET", "/", &[], ""), T));
-        assert!(!authorized(&req("GET", "/", &[("Authorization", "Bearer malo")], ""), T));
-        assert!(!authorized(&req("GET", "/", &[("Authorization", T)], ""), T));
-        assert!(!authorized(&req("GET", "/", &[("Cookie", &format!("x{COOKIE}={T}"))], ""), T));
-        assert!(!authorized(&req("GET", "/", &[("Cookie", &format!("{COOKIE}=malo"))], ""), T));
+    fn acepta_el_secreto_en_la_cabecera_o_en_la_cookie() {
+        assert!(authorized(&req("GET", "/", &[("Authorization", &bearer())], ""), S));
+        assert!(authorized(&req("GET", "/", &[("Cookie", &format!("otra=1; {COOKIE}={S}"))], ""), S));
+        assert!(!authorized(&req("GET", "/", &[], ""), S));
+        assert!(!authorized(&req("GET", "/", &[("Authorization", "Bearer malo")], ""), S));
+        assert!(!authorized(&req("GET", "/", &[("Authorization", S)], ""), S));
+        assert!(!authorized(&req("GET", "/", &[("Cookie", &format!("x{COOKIE}={S}"))], ""), S));
+        assert!(!authorized(&req("GET", "/", &[("Cookie", &format!("{COOKIE}=malo"))], ""), S));
     }
 
     #[test]
     fn la_cookie_es_httponly_y_samesite_strict() {
-        let c = login_cookie(T);
-        assert!(c.starts_with(&format!("{COOKIE}={T};")));
+        let c = login_cookie(S);
+        assert!(c.starts_with(&format!("{COOKIE}={S};")));
         assert!(c.contains("HttpOnly") && c.contains("SameSite=Strict") && c.contains("Path=/"));
     }
 
     #[test]
     fn abrir_la_url_con_el_token_pone_la_cookie() {
-        assert_eq!(route(&req("GET", &format!("/?t={T}"), &[], ""), T), Action::Login);
-        assert_eq!(route(&req("GET", "/?t=malo", &[], ""), T), fail(401, NO_TOKEN));
+        assert_eq!(route(&req("GET", &format!("/?t={T}"), &[], ""), &fresh()), Action::Login);
+        assert_eq!(route(&req("GET", "/?t=malo", &[], ""), &fresh()), fail(401, NO_TOKEN));
+    }
+
+    #[test]
+    fn el_token_de_la_url_vale_una_sola_vez() {
+        let login = req("GET", &format!("/?t={T}"), &[], "");
+        assert_eq!(route(&login, &used()), fail(401, LINK_USED));
+        assert!(LINK_USED.contains("ya se usó") && LINK_USED.contains("para el puente"), "{LINK_USED}");
+        assert_eq!(route(&req("GET", "/?t=malo", &[], ""), &used()), fail(401, NO_TOKEN));
+        // Ni antes ni después del login vale el token de la URL como `Bearer` o como cookie.
+        for auth in [fresh(), used()] {
+            let t = format!("Bearer {T}");
+            assert_eq!(route(&req("GET", "/api/sesiones", &[("Authorization", &t)], ""), &auth), fail(401, NO_TOKEN));
+            let c = format!("{COOKIE}={T}");
+            assert_eq!(route(&req("GET", "/", &[("Cookie", &c)], ""), &auth), fail(401, NO_TOKEN));
+        }
+        // Tras el login, el secreto de la sesión vale en la cookie o en `Authorization`.
+        let c = format!("{COOKIE}={S}");
+        assert_eq!(route(&req("GET", "/", &[("Cookie", &c)], ""), &used()), Action::Page);
+        assert_eq!(route(&req("GET", "/", &[("Authorization", &bearer())], ""), &used()), Action::Page);
     }
 
     #[test]
     fn sin_token_todo_es_401() {
         for (m, p) in [("GET", "/"), ("GET", "/api/sesiones"), ("GET", "/api/conversacion?sesion=a"), ("POST", "/api/enviar"), ("GET", "/nada")] {
-            assert_eq!(route(&req(m, p, &[], ""), T), fail(401, NO_TOKEN), "{m} {p}");
+            assert_eq!(route(&req(m, p, &[], ""), &used()), fail(401, NO_TOKEN), "{m} {p}");
         }
     }
 
@@ -209,23 +254,23 @@ mod tests {
     fn traduce_cada_ruta_a_su_peticion_de_la_api_local() {
         let auth = [("Authorization", bearer())];
         let auth: Vec<(&str, &str)> = auth.iter().map(|(n, v)| (*n, v.as_str())).collect();
-        assert_eq!(route(&req("GET", "/", &auth, ""), T), Action::Page);
+        assert_eq!(route(&req("GET", "/", &auth, ""), &used()), Action::Page);
         assert_eq!(
-            route(&req("GET", "/api/sesiones", &auth, ""), T),
+            route(&req("GET", "/api/sesiones", &auth, ""), &used()),
             Action::Ctl(json!({"v": 1, "op": "sesiones", "args": {}}))
         );
         assert_eq!(
-            route(&req("GET", "/api/conversacion?sesion=abc-1&desde=12", &auth, ""), T),
+            route(&req("GET", "/api/conversacion?sesion=abc-1&desde=12", &auth, ""), &used()),
             Action::Ctl(json!({"v": 1, "op": "conversacion", "args": {"sesion": "abc-1", "desde": 12}}))
         );
         assert_eq!(
-            route(&req("GET", "/api/conversacion?sesion=abc-1", &auth, ""), T),
+            route(&req("GET", "/api/conversacion?sesion=abc-1", &auth, ""), &used()),
             Action::Ctl(json!({"v": 1, "op": "conversacion", "args": {"sesion": "abc-1"}}))
         );
         let mut post = auth.clone();
         post.push(("Content-Type", "application/json"));
         assert_eq!(
-            route(&req("POST", "/api/enviar", &post, r#"{"sesion":"abc-1","texto":"hola\nmundo"}"#), T),
+            route(&req("POST", "/api/enviar", &post, r#"{"sesion":"abc-1","texto":"hola\nmundo"}"#), &used()),
             Action::Ctl(json!({"v": 1, "op": "enviar", "args": {"sesion": "abc-1", "texto": "hola\nmundo"}}))
         );
     }
@@ -234,7 +279,7 @@ mod tests {
     fn rechaza_peticiones_de_la_api_incompletas() {
         let b = bearer();
         let json = [("Authorization", b.as_str()), ("Content-Type", "application/json")];
-        let status = |r: Request| match route(&r, T) {
+        let status = |r: Request| match route(&r, &used()) {
             Action::Fail { status, .. } => status,
             other => panic!("{other:?}"),
         };

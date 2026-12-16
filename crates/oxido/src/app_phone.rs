@@ -58,7 +58,7 @@ impl App {
             (Some(e), _) => (e.clone(), &["Cerrar"]),
             (None, Some(b)) => (
                 format!(
-                    "Abre esta URL una vez en el móvil (guarda una cookie y quita el token de la barra):\n\n{}\n\nCambia cada vez que arranca el puente. Quien la tenga puede escribir en tus sesiones sin confirmar.",
+                    "Abre esta URL en el móvil. Vale una sola vez: guarda una cookie y quita el token de la barra.\nSi al abrirla dice que ya se usó, alguien más la tiene: para el puente.\n\n{}\n\nCambia cada vez que arranca el puente. Quien la abra primero puede escribir en tus sesiones sin confirmar.",
                     b.url
                 ),
                 &["Copiar", "Cerrar", "Parar"],
