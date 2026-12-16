@@ -330,6 +330,7 @@ impl ModulePane {
         style(ui, look, chrome);
         let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink(S2)));
         let mut close = false;
+        let mut reload = false;
         ui.horizontal(|ui| {
             let color = if look.skin == Skin::Retro { look.accent } else { look.fg };
             let age = match s.read_at {
@@ -340,7 +341,7 @@ impl ModulePane {
             let age = RichText::new(caption(look, &age)).color(rgb(look.weak));
             let age_w = egui::WidgetText::from(age.clone()).into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Body).size().x;
             // El nombre se recorta para dejar sitio a «hace N s» y a la «×».
-            let title_w = (ui.available_width() - age_w - CLOSE_W - 2.0 * S2).max(0.0);
+            let title_w = (ui.available_width() - age_w - CLOSE_W - RELOAD_W - 3.0 * S2).max(0.0);
             ui.allocate_ui(egui::vec2(title_w, 0.0), |ui| {
                 if look.skin == Skin::Pixel {
                     title_ui(ui, look, &name, rgb(color));
@@ -351,6 +352,8 @@ impl ModulePane {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 close = close_button(ui, look);
                 ui.label(age);
+                // Lee ya, sin esperar a `cada` (por ejemplo tras `aws sso login`). No con una lectura en curso.
+                reload = button(ui, look, "Recargar", !s.reading).on_hover_text("Leer ya, sin esperar").clicked();
             });
         });
         if s.read_at.is_some() {
@@ -399,6 +402,9 @@ impl ModulePane {
         });
         drop(s);
         self.close |= close;
+        if reload {
+            self.refresh();
+        }
         // Los campos o la confirmación salen en el frame siguiente, en `buttons_ui`.
         if let Some(r) = pressed {
             self.open(r);
@@ -585,6 +591,9 @@ impl ModulePane {
         }
     }
 }
+
+/// Ancho que se reserva al botón «Recargar» de la cabecera (el de «Píxel», el más ancho).
+const RELOAD_W: f32 = 110.0;
 
 /// Ancho que se reserva a la «×» de la cabecera.
 pub(crate) const CLOSE_W: f32 = 16.0;
@@ -1286,6 +1295,61 @@ mod tests {
             out.shapes.iter().for_each(|c| textos(&c.shape, &mut text));
         }
         text
+    }
+
+    /// Un frame del panel en «Clásico» (en «Píxel» los botones no son texto) con `events`: cada texto pintado con su rectángulo, y lo que copió egui.
+    fn cuadro(ctx: &egui::Context, pane: &mut ModulePane, events: Vec<egui::Event>) -> (Vec<(String, egui::Rect)>, Option<String>) {
+        let theme = crate::config::Theme::default();
+        let pal = crate::themes::palette(&theme);
+        let skin = crate::skins::Skin::Clasico;
+        let (look, chrome) = (crate::skins::look(skin, &theme, &pal), crate::skins::chrome(skin, &theme, &pal));
+        let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 600.0))), events, ..Default::default() };
+        let mut out = ctx.run_ui(input, |ui| pane.ui(ui, &look, &chrome, true));
+        out.textures_delta.clear();
+        fn walk(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::Shape::Text(t) => out.push((t.galley.text().to_string(), egui::Rect::from_min_size(t.pos, t.galley.size()))),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+                _ => {}
+            }
+        }
+        let mut texts = vec![];
+        out.shapes.iter().for_each(|c| walk(&c.shape, &mut texts));
+        let copied = out.platform_output.commands.into_iter().find_map(|c| match c {
+            egui::OutputCommand::CopyText(t) => Some(t),
+            _ => None,
+        });
+        (texts, copied)
+    }
+
+    /// Clic en el centro de `at`: pulsar y soltar en dos frames.
+    fn clic(ctx: &egui::Context, pane: &mut ModulePane, at: egui::Pos2) {
+        let boton = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        cuadro(ctx, pane, vec![egui::Event::PointerMoved(at), boton(true)]);
+        cuadro(ctx, pane, vec![boton(false)]);
+    }
+
+    fn sitio(texts: &[(String, egui::Rect)], t: &str) -> egui::Pos2 {
+        texts.iter().find(|(x, _)| x == t).unwrap_or_else(|| panic!("no se pinta «{t}»: {texts:?}")).1.center()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recargar_lee_otra_vez() {
+        let dir = carpeta("recargar");
+        let cuenta = dir.join("cuenta");
+        let path = dir.join("modulo.toml");
+        let sh = format!("echo x >> {}; {UN_BLOQUE}", cuenta.display()).replace('\\', "\\\\").replace('"', "\\\"");
+        std::fs::write(&path, format!("cada = 60\nleer = [\"sh\", \"-c\", \"{sh}\"]\n")).unwrap();
+        let mut pane = ModulePane::new(path, || {});
+        let lineas = || std::fs::read_to_string(&cuenta).map_or(0, |t| t.lines().count());
+        espera(|| !pane.shared().blocks.is_empty() && !pane.shared().reading, Duration::from_secs(3));
+        assert_eq!(lineas(), 1);
+        let ctx = egui::Context::default();
+        let (texts, _) = cuadro(&ctx, &mut pane, vec![]);
+        let at = sitio(&texts, "Recargar");
+        clic(&ctx, &mut pane, at);
+        espera(|| lineas() == 2, Duration::from_secs(3));
     }
 
     #[cfg(unix)]
