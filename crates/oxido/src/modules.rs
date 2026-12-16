@@ -11,6 +11,8 @@ use std::time::Duration;
 pub struct Module {
     pub name: String,
     pub every: Duration,
+    /// Lo que puede tardar `leer` antes de cortarlo (clave `limite`; 30 s por defecto).
+    pub limit: Duration,
     pub read: Option<Vec<String>>,
     pub dir: PathBuf,
     pub buttons: Vec<Button>,
@@ -59,6 +61,7 @@ pub enum FieldKind {
 struct RawModule {
     nombre: Option<String>,
     cada: Option<i64>,
+    limite: Option<i64>,
     leer: Option<Vec<String>>,
     carpeta: Option<String>,
     avisar: Option<toml::Value>,
@@ -157,6 +160,11 @@ pub fn parse(text: &str, stem: &str, home: &Path) -> Result<Module, String> {
         Some(n) if n >= 1 => n as u64,
         Some(_) => return Err("`cada` es de 1 segundo como mínimo".into()),
     };
+    let limit = match raw.limite {
+        None => crate::module_view::LEER_TIMEOUT,
+        Some(n) if n >= 1 => Duration::from_secs(n as u64),
+        Some(_) => return Err("`limite` es de 1 segundo como mínimo".into()),
+    };
     let read = raw.leer.map(|v| argv_of(v, "`leer`", home)).transpose()?;
     let mut buttons = Vec::new();
     for b in raw.boton {
@@ -176,7 +184,7 @@ pub fn parse(text: &str, stem: &str, home: &Path) -> Result<Module, String> {
         None | Some("~") => home.to_path_buf(),
         Some(c) => PathBuf::from(expand(c, home)),
     };
-    Ok(Module { name: raw.nombre.unwrap_or_else(|| stem.to_string()), every: Duration::from_secs(every), read, dir, buttons, alert })
+    Ok(Module { name: raw.nombre.unwrap_or_else(|| stem.to_string()), every: Duration::from_secs(every), limit, read, dir, buttons, alert })
 }
 
 /// Carpeta de módulos: `$XDG_CONFIG_HOME/oxido/modulos` (por defecto `~/.config/oxido/modulos`).
@@ -627,6 +635,14 @@ mod tests {
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};
     use std::time::Duration;
+
+    #[test]
+    fn limite_de_leer() {
+        let home = Path::new("/h");
+        assert_eq!(parse("leer = [\"x\"]", "m", home).unwrap().limit, Duration::from_secs(30));
+        assert_eq!(parse("leer = [\"x\"]\nlimite = 90", "m", home).unwrap().limit, Duration::from_secs(90));
+        assert!(parse("leer = [\"x\"]\nlimite = 0", "m", home).unwrap_err().contains("limite"));
+    }
 
     #[cfg(unix)]
     const EJEMPLO: &str = r#"

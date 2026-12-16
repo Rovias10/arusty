@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
 
-/// Tiempo máximo de una lectura de `leer`.
+/// Lo que puede tardar `leer` si el módulo no dice otra cosa (`limite`).
 pub const LEER_TIMEOUT: Duration = Duration::from_secs(30);
 /// Paso de las esperas del hilo: lo que tarda en ver la parada o `refresh`.
 const STEP: Duration = Duration::from_millis(100);
@@ -867,7 +867,7 @@ fn run(path: &Path, shared: &Mutex<Shared>, stop: &AtomicBool, now: &AtomicBool,
             && m.read.is_some()
         {
             lock().reading = true;
-            let result = read_until(m, LEER_TIMEOUT, stop, vars);
+            let result = read_until(m, m.limit, stop, vars);
             if stop.load(Ordering::Relaxed) {
                 return;
             }
@@ -1003,6 +1003,16 @@ mod tests {
         let t = Instant::now();
         let err = read_once(&m, Duration::from_millis(300)).unwrap_err();
         assert!(err.contains("tardó") && t.elapsed() < Duration::from_secs(3), "{err} {:?}", t.elapsed());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn limite_corta_leer() {
+        let dir = carpeta("limite");
+        let path = dir.join("modulo.toml");
+        std::fs::write(&path, "cada = 1\nlimite = 1\nleer = [\"sh\", \"-c\", \"sleep 5\"]\n").unwrap();
+        let pane = ModulePane::new(path, || {});
+        espera(|| pane.shared().error.as_deref().is_some_and(|e| e.contains("tardó más de 1 s")), Duration::from_secs(4));
     }
 
     #[cfg(unix)]
