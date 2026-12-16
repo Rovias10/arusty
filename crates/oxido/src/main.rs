@@ -43,6 +43,8 @@ mod phone;
 mod recipes;
 mod recipe_view;
 mod pixel_font;
+#[cfg(unix)]
+mod qr;
 mod quick_copy;
 mod quick_select;
 mod profile;

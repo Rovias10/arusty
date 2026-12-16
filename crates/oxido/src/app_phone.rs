@@ -8,6 +8,8 @@ use super::*;
 pub(super) struct PhoneCard {
     pub error: Option<String>,
     pub shown: Instant,
+    /// El QR de la URL, calculado una vez al abrir la tarjeta.
+    pub qr: Option<crate::qr::Qr>,
 }
 
 /// Primer acceso de un móvil (`ctl::Op::PhoneLogin`): lo que enseña la tarjeta y a quién se contesta.
@@ -87,7 +89,8 @@ impl App {
     /// `Action::PhoneBridge`: sin puente, lo arranca y enseña la tarjeta; con él en marcha, solo la tarjeta.
     pub(super) fn phone_action(&mut self) {
         let error = if self.phone.is_none() { self.start_phone().err() } else { None };
-        self.phone_card = Some(PhoneCard { error, shown: Instant::now() });
+        let qr = self.phone.as_ref().filter(|_| error.is_none()).and_then(|b| crate::qr::Qr::encode(b.url.as_bytes()));
+        self.phone_card = Some(PhoneCard { error, shown: Instant::now(), qr });
         self.redraw();
     }
 
@@ -118,18 +121,18 @@ impl App {
         let Some(mut bridge) = self.phone.take() else { return };
         let code = bridge.wait().and_then(|s| s.code()).map_or_else(|| "sin código de salida".to_string(), |c| format!("código {c}"));
         let why = last.map(|l| format!(": {l}")).unwrap_or_default();
-        self.phone_card = Some(PhoneCard { error: Some(format!("El puente del móvil se paró ({code}){why}")), shown: Instant::now() });
+        self.phone_card = Some(PhoneCard { error: Some(format!("El puente del móvil se paró ({code}){why}")), shown: Instant::now(), qr: None });
         self.redraw();
     }
 
-    /// La tarjeta, arriba en el centro de la zona de paneles: la URL con «Copiar», «Cerrar» y «Parar», o el error.
+    /// La tarjeta, arriba en el centro de la zona de paneles: la URL con «Copiar», «Cerrar» y «Parar» y su QR, o el error.
     pub(super) fn phone_card_ui(&mut self, ctx: &egui::Context) {
         let Some(card) = &self.phone_card else { return };
         let (text, buttons): (String, &[&str]) = match (&card.error, &self.phone) {
             (Some(e), _) => (e.clone(), &["Cerrar"]),
             (None, Some(b)) => (
                 format!(
-                    "Abre esta URL en el móvil. Vale una sola vez: guarda una cookie y quita el token de la barra.\nSi al abrirla dice que ya se usó, alguien más la tiene: para el puente.\n\n{}\n\nCambia cada vez que arranca el puente. Quien la abra primero puede escribir en tus sesiones sin confirmar.",
+                    "Escanea el QR con el móvil o abre esta URL. Vale una sola vez: guarda una cookie y quita el token de la barra.\nSi al abrirla dice que ya se usó, alguien más la tiene: para el puente.\n\n{}\n\nCambia cada vez que arranca el puente. Quien la abra primero puede escribir en tus sesiones sin confirmar.",
                     b.url
                 ),
                 &["Copiar", "Cerrar", "Parar"],
@@ -139,7 +142,7 @@ impl App {
                 return;
             }
         };
-        let shown = card.shown;
+        let (shown, qr) = (card.shown, card.qr.as_ref());
         let (theme, pal) = (&self.config.theme, &self.palette);
         let look = crate::skins::look(self.chat_skin, theme, pal);
         let area = self.term_area;
@@ -152,6 +155,11 @@ impl App {
                 ui.set_width(w);
                 egui::Frame::NONE.fill(crate::viewer::rgb(look.bg)).corner_radius(RADIUS).show(ui, |ui| {
                     choice = crate::chat_view::proposal_card(ui, (theme, pal, &look), "Puente del móvil", None, "", &text, area.height() / 2.0, buttons, Some(shown));
+                    if let Some(qr) = qr.filter(|_| card.error.is_none()) {
+                        ui.add_space(S2);
+                        ui.vertical_centered(|ui| paint_qr(ui, qr));
+                        ui.add_space(S2);
+                    }
                 });
             });
         match choice.map(|i| buttons[i]) {
@@ -168,6 +176,28 @@ impl App {
             None => return,
         }
         ctx.request_repaint();
+    }
+}
+
+/// Módulos negros sobre blanco con el margen de 4 módulos que pide la norma, también en los temas oscuros: los lectores
+/// esperan oscuro sobre claro. Cada módulo mide un número entero de píxeles para que no salgan rayas entre ellos.
+fn paint_qr(ui: &mut egui::Ui, qr: &crate::qr::Qr) {
+    const MODULE: f32 = 4.0;
+    const BORDER: usize = 4;
+    let ppp = ui.ctx().pixels_per_point();
+    let m = (MODULE * ppp).round().max(1.0) / ppp;
+    let side = (qr.size + 2 * BORDER) as f32 * m;
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(side, side), egui::Sense::hover());
+    let origin = ((rect.min.to_vec2() * ppp).round() / ppp).to_pos2();
+    let painter = ui.painter();
+    painter.rect_filled(egui::Rect::from_min_size(origin, rect.size()), 0.0, Color32::WHITE);
+    for y in 0..qr.size {
+        for x in 0..qr.size {
+            if qr.dark(x, y) {
+                let at = origin + egui::vec2((x + BORDER) as f32 * m, (y + BORDER) as f32 * m);
+                painter.rect_filled(egui::Rect::from_min_size(at, egui::vec2(m, m)), 0.0, Color32::BLACK);
+            }
+        }
     }
 }
 
