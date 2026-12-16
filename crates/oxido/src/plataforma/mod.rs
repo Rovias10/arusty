@@ -62,6 +62,13 @@ pub(crate) fn powershell_argv(shell: &str, script: &str, args: &[String]) -> Vec
     [shell, "-NoLogo", "-NoExit", "-EncodedCommand"].into_iter().map(String::from).chain([b64.encode(utf16)]).collect()
 }
 
+/// Nombre de un ejecutable de Windows tal como lo compara `live::is_agent`: en minúsculas y sin `.exe`.
+#[cfg(any(windows, test))]
+pub(crate) fn exe_stem(name: &str) -> String {
+    let name = name.to_ascii_lowercase();
+    name.strip_suffix(".exe").map(str::to_string).unwrap_or(name)
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -136,6 +143,32 @@ pub(crate) mod tests {
         let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         assert_eq!(explorer_args(&a(&["https://x.dev/,C:\\malo.exe"])), a(&["\"https://x.dev/,C:\\malo.exe\""]));
         assert_eq!(explorer_args(&a(&["/select,", "C:\\a,b.rs"])), a(&["/select,", "\"C:\\a,b.rs\""]));
+    }
+
+    #[test]
+    fn un_hijo_vivo_tiene_padre_y_al_acabar_no_esta_vivo() {
+        #[cfg(unix)]
+        let (mut child, name) = (std::process::Command::new("sleep").arg("2").spawn().unwrap(), "sleep");
+        #[cfg(windows)]
+        let (mut child, name) = (
+            std::process::Command::new("cmd").args(["/c", "ping -n 2 127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().unwrap(),
+            "cmd",
+        );
+        let pid = child.id();
+        assert!(alive(pid));
+        assert_eq!(parent(pid), Some(std::process::id()));
+        let cmd = command_line(pid);
+        assert_eq!(std::path::Path::new(&cmd[0]).file_name().and_then(|n| n.to_str()), Some(name), "{cmd:?}");
+        child.wait().unwrap();
+        assert!(!alive(pid));
+        assert_eq!(parent(pid), None);
+    }
+
+    #[test]
+    fn nombre_del_exe_sin_extension() {
+        assert_eq!(exe_stem("node.exe"), "node");
+        assert_eq!(exe_stem("Claude.EXE"), "claude");
+        assert_eq!(exe_stem("codex-acp"), "codex-acp");
     }
 
     #[test]

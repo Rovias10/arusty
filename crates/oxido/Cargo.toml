@@ -48,11 +48,15 @@ wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 [target.'cfg(windows)'.dependencies]
 # Sin pkg-config en Windows: zstd compila su propia copia.
 zstd = "0.13"
+# Ya en el árbol (winit, alacritty_terminal): named pipe de los hooks, árbol de procesos (Toolhelp32) y si un PID
+# sigue vivo (`plataforma`).
 windows-sys = { version = "0.61", features = [
+    "Wdk_System_Threading",
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
+    "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_IO",
     "Win32_System_Pipes",
     "Win32_System_Threading",

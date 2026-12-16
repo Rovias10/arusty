@@ -150,16 +150,9 @@ pub fn persists(e: &HookEvent) -> bool {
     e.agent_id.is_none() && !matches!(e.kind, Kind::Subagent | Kind::Guard)
 }
 
-/// Padre de un proceso según `<proc_root>/<pid>/stat`. El nombre del proceso va entre paréntesis y puede
-/// tener espacios, así que se lee lo que hay después del último `)`.
-fn parent(pid: u32, proc_root: &Path) -> Option<u32> {
-    let stat = std::fs::read_to_string(proc_root.join(pid.to_string()).join("stat")).ok()?;
-    stat.rsplit_once(')')?.1.split_whitespace().nth(1)?.parse().ok()
-}
-
-fn is_agent(pid: u32, proc_root: &Path) -> bool {
-    let Ok(raw) = std::fs::read(proc_root.join(pid.to_string()).join("cmdline")) else { return false };
-    let args: Vec<String> = raw.split(|b| *b == 0).map(|a| String::from_utf8_lossy(a).into_owned()).collect();
+/// Si la línea de órdenes de un proceso (`plataforma::command_line`) es la de un agente. En Windows el primer
+/// elemento ya llega sin `.exe` y el segundo es la línea entera.
+fn is_agent(args: &[String]) -> bool {
     let base = |a: &str| Path::new(a).file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
     match base(args.first().map(String::as_str).unwrap_or("")).as_str() {
         "claude" | "claude.exe" | "codex" | "codex-acp" => true,
@@ -169,14 +162,19 @@ fn is_agent(pid: u32, proc_root: &Path) -> bool {
 }
 
 /// Primer antepasado de `start` (incluido) que es el proceso de un agente. Los hooks corren dentro de una
-/// shell, así que el padre directo no sirve. Como mucho 16 saltos.
-pub fn agent_pid(start: u32, proc_root: &Path) -> Option<u32> {
+/// shell, así que el padre directo no sirve.
+pub fn agent_pid(start: u32) -> Option<u32> {
+    agent_pid_by(start, crate::plataforma::parent, |p| is_agent(&crate::plataforma::command_line(p)))
+}
+
+/// `agent_pid` con el padre y la prueba de agente dados (los tests usan una tabla falsa). Como mucho 16 saltos.
+fn agent_pid_by(start: u32, parent: impl Fn(u32) -> Option<u32>, is_agent: impl Fn(u32) -> bool) -> Option<u32> {
     let mut pid = start;
     for _ in 0..16 {
-        if is_agent(pid, proc_root) {
+        if is_agent(pid) {
             return Some(pid);
         }
-        pid = parent(pid, proc_root).filter(|p| *p > 1)?;
+        pid = parent(pid).filter(|p| *p > 1)?;
     }
     None
 }
@@ -196,11 +194,15 @@ pub fn ctl_socket_path() -> PathBuf {
     runtime_dir().join("oxido-ctl.sock")
 }
 
-/// `pid` y sus antepasados, él primero (sube por `<proc_root>/<pid>/stat`, como mucho 32, sin el 1).
-pub fn ancestors(pid: u32, proc_root: &Path) -> Vec<u32> {
+/// `pid` y sus antepasados, él primero (como mucho 32, sin el 1).
+pub fn ancestors(pid: u32) -> Vec<u32> {
+    ancestors_by(pid, crate::plataforma::parent)
+}
+
+fn ancestors_by(pid: u32, parent: impl Fn(u32) -> Option<u32>) -> Vec<u32> {
     let mut chain = vec![pid];
     while chain.len() < 32
-        && let Some(p) = chain.last().and_then(|p| parent(*p, proc_root)).filter(|p| *p > 1)
+        && let Some(p) = chain.last().and_then(|p| parent(*p)).filter(|p| *p > 1)
     {
         chain.push(p);
     }
@@ -356,7 +358,7 @@ pub fn run_hook(agent: Agent) -> ! {
         let mut input = String::new();
         let _ = io::stdin().take(1 << 20).read_to_string(&mut input);
         let now = now_ms();
-        let pid = agent_pid(std::process::id(), Path::new("/proc"));
+        let pid = agent_pid(std::process::id());
         if let Ok(v) = serde_json::from_str::<Value>(&input)
             && let Some(dir) = before_dir()
         {
@@ -849,21 +851,6 @@ impl LiveStates {
 
 }
 
-/// `pid` es `ancestor` o desciende de él (sube por `<proc_root>/<pid>/stat`, como mucho 32 saltos).
-pub fn descends_from(pid: u32, ancestor: u32, proc_root: &Path) -> bool {
-    let mut p = pid;
-    for _ in 0..32 {
-        if p == ancestor {
-            return true;
-        }
-        match parent(p, proc_root) {
-            Some(next) if next > 1 => p = next,
-            _ => return false,
-        }
-    }
-    false
-}
-
 /// Final de un fichero (64 KB), para mirar la última línea del usuario de un transcript.
 pub fn read_tail(path: &Path) -> Option<String> {
     use std::io::{Seek, SeekFrom};
@@ -1103,29 +1090,35 @@ mod tests {
         }
     }
 
-    /// Crea un `/proc` falso: cada proceso con su `stat` (ppid en el 4.º campo) y su `cmdline`.
-    fn fake_proc(name: &str, procs: &[(u32, u32, &str)]) -> std::path::PathBuf {
-        let root = std::env::temp_dir().join(format!("oxido-proc-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        for (pid, ppid, cmd) in procs {
-            let d = root.join(pid.to_string());
-            std::fs::create_dir_all(&d).unwrap();
-            std::fs::write(d.join("stat"), format!("{pid} (x y) S {ppid} 1 1 0")).unwrap();
-            std::fs::write(d.join("cmdline"), cmd.replace(' ', "\0")).unwrap();
-        }
-        root
+    /// Tabla de procesos falsa (pid, ppid, línea de órdenes separada por espacios) y sus dos cierres: padre y agente.
+    fn fake<'a>(procs: &'a [(u32, u32, &'a str)]) -> (impl Fn(u32) -> Option<u32> + 'a, impl Fn(u32) -> bool + 'a) {
+        let find = move |pid: u32| procs.iter().find(|p| p.0 == pid);
+        (move |pid| find(pid).map(|p| p.1), move |pid| find(pid).is_some_and(|p| is_agent(&p.2.split(' ').map(String::from).collect::<Vec<_>>())))
     }
 
     #[test]
     fn pid_del_agente() {
-        let root = fake_proc("arbol", &[(10, 1, "/usr/bin/fish"), (20, 10, "/home/u/.local/bin/claude --resume x"), (30, 20, "/bin/sh -c oxido hook claude"), (40, 30, "oxido hook claude")]);
-        assert_eq!(agent_pid(40, &root), Some(20));
-        let root = fake_proc("codex", &[(5, 1, "node /x/@openai/codex/bin/codex.js"), (6, 5, "/x/vendor/bin/codex"), (7, 6, "sh -c hook")]);
-        assert_eq!(agent_pid(7, &root), Some(6), "el primer antepasado que es codex");
-        let root = fake_proc("acp", &[(8, 1, "/usr/bin/oxido"), (9, 8, "/x/bin/codex-acp"), (10, 9, "sh -c hook")]);
-        assert_eq!(agent_pid(10, &root), Some(9), "el codex-acp del chat de Codex");
-        let root = fake_proc("sin", &[(3, 1, "bash"), (4, 3, "sh")]);
-        assert_eq!(agent_pid(4, &root), None);
+        let (parent, agent) = fake(&[(10, 1, "/usr/bin/fish"), (20, 10, "/home/u/.local/bin/claude --resume x"), (30, 20, "/bin/sh -c oxido hook claude"), (40, 30, "oxido hook claude")]);
+        assert_eq!(agent_pid_by(40, &parent, &agent), Some(20));
+        let (parent, agent) = fake(&[(5, 1, "node /x/@openai/codex/bin/codex.js"), (6, 5, "/x/vendor/bin/codex"), (7, 6, "sh -c hook")]);
+        assert_eq!(agent_pid_by(7, &parent, &agent), Some(6), "el primer antepasado que es codex");
+        let (parent, agent) = fake(&[(8, 1, "/usr/bin/oxido"), (9, 8, "/x/bin/codex-acp"), (10, 9, "sh -c hook")]);
+        assert_eq!(agent_pid_by(10, &parent, &agent), Some(9), "el codex-acp del chat de Codex");
+        let (parent, agent) = fake(&[(3, 1, "bash"), (4, 3, "sh")]);
+        assert_eq!(agent_pid_by(4, &parent, &agent), None);
+        // Un PID reutilizado puede cerrar un ciclo: el recorrido acaba igual.
+        let (parent, agent) = fake(&[(3, 4, "bash"), (4, 3, "sh")]);
+        assert_eq!(agent_pid_by(4, &parent, &agent), None);
+    }
+
+    #[test]
+    fn agente_por_su_linea_de_ordenes() {
+        let a = |cmd: &str| is_agent(&cmd.split(' ').map(String::from).collect::<Vec<_>>());
+        assert!(a("/x/claude --resume y") && a("claude.exe") && a("codex") && a("codex-acp"));
+        assert!(a("node /x/@anthropic-ai/claude-code/cli.js") && a("node /x/codex.js"));
+        assert!(!a("node /x/servidor.js") && !a("fish") && !a(""));
+        // Windows: `plataforma::command_line` da el nombre del exe sin `.exe` y, detrás, la línea entera.
+        assert!(a("node \"C:\\Program_Files\\nodejs\\node.exe\" C:\\npm\\node_modules\\@anthropic-ai\\claude-code\\cli.js"));
     }
 
     fn tmp(name: &str) -> std::path::PathBuf {
@@ -1614,14 +1607,13 @@ mod tests {
 
 
     #[test]
-    fn descendiente_de_panel() {
-        let root = fake_proc("panel", &[(100, 1, "fish"), (200, 100, "claude"), (300, 200, "sh"), (400, 1, "otro")]);
-        assert!(descends_from(200, 100, &root));
-        assert!(descends_from(100, 100, &root));
-        assert!(!descends_from(400, 100, &root));
-        assert!(!descends_from(999, 100, &root), "un PID que no existe no desciende de nada");
-        assert_eq!(ancestors(300, &root), vec![300, 200, 100]);
-        assert_eq!(ancestors(999, &root), vec![999]);
+    fn antepasados_de_un_proceso() {
+        let (parent, _) = fake(&[(100, 1, "fish"), (200, 100, "claude"), (300, 200, "sh"), (400, 1, "otro")]);
+        assert_eq!(ancestors_by(300, &parent), vec![300, 200, 100]);
+        assert_eq!(ancestors_by(400, &parent), vec![400]);
+        assert_eq!(ancestors_by(999, &parent), vec![999], "un PID que no existe no tiene antepasados");
+        let (parent, _) = fake(&[(3, 4, "bash"), (4, 3, "sh")]);
+        assert_eq!(ancestors_by(3, &parent).len(), 32, "un ciclo para en 32");
     }
 
 

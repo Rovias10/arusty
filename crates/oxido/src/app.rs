@@ -1895,7 +1895,7 @@ impl App {
     /// Reabre las pestañas de `settings.restore`. `false` si no hay nada que restaurar o no se abrió ningún panel.
     fn restore_saved(&mut self) -> bool {
         // Las sesiones de los paneles del Óxido anterior murieron con él: que salgan «cerradas» y no pidan confirmación.
-        self.live.check_pids(|p| Path::new(&format!("/proc/{p}")).exists());
+        self.live.check_pids(crate::plataforma::alive);
         let Some(saved) = self.settings.as_ref().and_then(|s| s.get_setting("restore")).and_then(|j| restore::parse(&j)) else {
             return false;
         };
@@ -2047,14 +2047,19 @@ impl App {
             crate::pane::Body::Chat(chat) if same => (Switch::Chat(agent), chat.close()),
             crate::pane::Body::Chat(chat) => (Switch::Console { exists: chat.session_exists(), agent }, chat.close()),
             // Soltar el terminal cierra el PTY: su proceso recibe SIGHUP. Se espera a que desaparezca su PID.
+            // En Windows, ConPTY no manda SIGHUP: si a los 5 s sigue vivo, se mata con su árbol.
             crate::pane::Body::Term(term) => {
                 drop(term);
                 let (tx, rx) = std::sync::mpsc::channel();
                 let pid = pane.child_pid;
                 std::thread::spawn(move || {
                     let deadline = Instant::now() + Duration::from_secs(5);
-                    while Path::new(&format!("/proc/{pid}")).exists() && Instant::now() < deadline {
+                    while crate::plataforma::alive(pid) && Instant::now() < deadline {
                         std::thread::sleep(Duration::from_millis(100));
+                    }
+                    #[cfg(windows)]
+                    if crate::plataforma::alive(pid) {
+                        crate::plataforma::kill_group(pid, true);
                     }
                     let _ = tx.send(());
                 });
@@ -3599,9 +3604,10 @@ impl App {
             }
         }
         if let Some(pid) = e.pid {
-            let proc_root = Path::new("/proc");
+            // Una sola subida por el árbol por evento: en Windows cada salto es una instantánea de Toolhelp32.
+            let chain = crate::live::ancestors(pid);
             for pane in self.panes.values_mut() {
-                if crate::live::descends_from(pid, pane.child_pid, proc_root) {
+                if chain.contains(&pane.child_pid) {
                     // El `cwd` del primer hook de la sesión es su directorio de arranque (el agente aún no hizo `cd`).
                     if pane.session_id.as_deref() != Some(e.session.as_str()) {
                         pane.session_cwd = Some(PathBuf::from(&e.cwd));
@@ -3761,7 +3767,7 @@ impl App {
                 changed |= c.close_turn();
             }
         }
-        changed |= self.live.check_pids(|p| Path::new(&format!("/proc/{p}")).exists());
+        changed |= self.live.check_pids(crate::plataforma::alive);
         // Una herramienta colgada se avisa una vez, solo si su sesión tiene panel y ese panel no está a la vista.
         for (session, text) in self.live.check_stuck(crate::live::now_ms()) {
             changed = true;
