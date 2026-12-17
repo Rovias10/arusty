@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Instalador de Óxido para Pop!_OS 24.04. Un solo fichero: lleva el código dentro (tar.gz en base64
+# Instalador de Arusty para Pop!_OS 24.04. Un solo fichero: lleva el código dentro (tar.gz en base64
 # tras la línea __ARCHIVO__). Generado por scripts/empaquetar-pop.sh: no lo edites a mano.
 set -euo pipefail
 
@@ -7,7 +7,7 @@ AZUL=$'\033[1;34m'; ROJO=$'\033[1;31m'; FIN=$'\033[0m'
 msg() { printf '%s==>%s %s\n' "$AZUL" "$FIN" "$*"; }
 fallo() { printf '%sError:%s %s\n' "$ROJO" "$FIN" "$*" >&2; exit 1; }
 
-[ -f "$0" ] || fallo "Guarda el instalador en un fichero y ejecútalo con: bash oxido-instalador-pop.sh"
+[ -f "$0" ] || fallo "Guarda el instalador en un fichero y ejecútalo con: bash arusty-instalador-pop.sh"
 [ "$(id -u)" -ne 0 ] || fallo "No lo ejecutes como root ni con sudo. Pedirá la contraseña él solo cuando haga falta."
 command -v apt-get >/dev/null || fallo "Este instalador es para Pop!_OS o Ubuntu: no encuentro apt-get."
 
@@ -20,17 +20,17 @@ PAQUETES=(build-essential pkg-config libzstd-dev librsvg2-bin wl-clipboard libno
 
 cat <<TXT
 
-Óxido es una terminal para supervisar agentes de IA (Claude Code y Codex CLI).
+Arusty es una terminal para supervisar agentes de IA (Claude Code y Codex CLI).
 Este instalador hace cinco cosas:
 
   1. Instala paquetes con apt (te pedirá tu contraseña de sudo):
      ${PAQUETES[*]}
   2. Instala Rust con rustup, solo si no tienes cargo.
-  3. Compila Óxido desde el código que lleva dentro. Tarda unos minutos.
-  4. Copia el binario a ~/.local/bin/oxido, el icono y la entrada del lanzador.
-  5. Añade hooks de Óxido a ~/.claude/settings.json y a ~/.codex/hooks.json.
+  3. Compila Arusty desde el código que lleva dentro. Tarda unos minutos.
+  4. Copia el binario a ~/.local/bin/arusty, el icono y la entrada del lanzador.
+  5. Añade hooks de Arusty a ~/.claude/settings.json y a ~/.codex/hooks.json.
      Sirven para ver el estado de cada sesión. No tocan tus otros hooks.
-     Antes de cambiar cada fichero guarda una copia: <fichero>.antes-de-oxido.
+     Antes de cambiar cada fichero guarda una copia: <fichero>.antes-de-arusty.
 
 Se puede ejecutar varias veces sin duplicar nada.
 TXT
@@ -57,20 +57,20 @@ msg "Extrayendo el código."
 mkdir "$TMP/src"
 sed '1,/^__ARCHIVO__$/d' "$0" | base64 -d | tar -xz -C "$TMP/src"
 
-msg "Compilando e instalando Óxido (unos minutos)."
+msg "Compilando e instalando Arusty (unos minutos)."
 sh "$TMP/src/scripts/instalar.sh"
 
 # Copia de hooks.py para poder quitar los hooks sin el código fuente.
-mkdir -p "$HOME/.local/share/oxido"
-install -m 644 "$TMP/src/scripts/hooks.py" "$HOME/.local/share/oxido/hooks.py"
+mkdir -p "$HOME/.local/share/arusty"
+install -m 644 "$TMP/src/scripts/hooks.py" "$HOME/.local/share/arusty/hooks.py"
 
 cat <<TXT
 
-Óxido está instalado.
+Arusty está instalado.
 
-  Binario:   ~/.local/bin/oxido
-  Lanzador:  búscalo como «Óxido» en el lanzador de aplicaciones (puede tardar unos segundos en salir).
-  Terminal:  también puedes ejecutar «oxido» (si no lo encuentra, abre una terminal nueva).
+  Binario:   ~/.local/bin/arusty
+  Lanzador:  búscalo como «Arusty» en el lanzador de aplicaciones (puede tardar unos segundos en salir).
+  Terminal:  también puedes ejecutar «arusty» (si no lo encuentra, abre una terminal nueva).
 
 Requisitos al ejecutarlo:
   - Vulkan. Hace falta un driver: Mesa (Intel, AMD) o el driver propietario de NVIDIA.
@@ -80,14 +80,14 @@ Requisitos al ejecutarlo:
 
 Para desinstalar:
   1. Quita los hooks de Claude Code y Codex:
-       python3 -I ~/.local/share/oxido/hooks.py --quitar
+       python3 -I ~/.local/share/arusty/hooks.py --quitar
      Esto deja intactos tus demás hooks. Tus copias de seguridad siguen en
-     ~/.claude/settings.json.antes-de-oxido y ~/.codex/hooks.json.antes-de-oxido.
+     ~/.claude/settings.json.antes-de-arusty y ~/.codex/hooks.json.antes-de-arusty.
   2. Borra los ficheros instalados:
-       rm ~/.local/bin/oxido \\
-          ~/.local/share/icons/hicolor/scalable/apps/oxido.svg \\
-          ~/.local/share/icons/hicolor/256x256/apps/oxido.png \\
-          ~/.local/share/applications/oxido.desktop
-  3. Borra sus datos si quieres: rm -r ~/.local/share/oxido ~/.config/oxido
+       rm ~/.local/bin/arusty \\
+          ~/.local/share/icons/hicolor/scalable/apps/arusty.svg \\
+          ~/.local/share/icons/hicolor/256x256/apps/arusty.png \\
+          ~/.local/share/applications/arusty.desktop
+  3. Borra sus datos si quieres: rm -r ~/.local/share/arusty ~/.config/arusty
 TXT
 exit 0

@@ -161,6 +161,44 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47a64a0fd06e123e9e3cf3ad01432af17dcab8185e8023edcf184fe696f9675d"
 
 [[package]]
+name = "arusty"
+version = "0.2.1"
+dependencies = [
+ "alacritty_terminal",
+ "arboard",
+ "base64",
+ "chrono",
+ "egui",
+ "egui-wgpu",
+ "egui-winit",
+ "fancy-regex",
+ "glyphon",
+ "image",
+ "libc",
+ "memchr",
+ "polling",
+ "pollster",
+ "pulldown-cmark",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "similar",
+ "smithay-clipboard",
+ "stats",
+ "syntect",
+ "tauri-winrt-notification",
+ "toml",
+ "two-face",
+ "wayland-backend",
+ "wayland-client",
+ "wayland-protocols",
+ "wgpu",
+ "windows-sys 0.61.2",
+ "winit",
+ "zstd",
+]
+
+[[package]]
 name = "as-raw-xcb-connection"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1641,7 +1679,7 @@ dependencies = [
 
 [[package]]
 name = "movil"
-version = "0.1.0"
+version = "0.2.1"
 dependencies = [
  "serde_json",
 ]
@@ -2122,44 +2160,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "36820e9051aca1014ddc75770aab4d68bc1e9e632f0f5627c4086bc216fb583b"
 dependencies = [
  "ttf-parser",
-]
-
-[[package]]
-name = "oxido"
-version = "0.1.0"
-dependencies = [
- "alacritty_terminal",
- "arboard",
- "base64",
- "chrono",
- "egui",
- "egui-wgpu",
- "egui-winit",
- "fancy-regex",
- "glyphon",
- "image",
- "libc",
- "memchr",
- "polling",
- "pollster",
- "pulldown-cmark",
- "rusqlite",
- "serde",
- "serde_json",
- "similar",
- "smithay-clipboard",
- "stats",
- "syntect",
- "tauri-winrt-notification",
- "toml",
- "two-face",
- "wayland-backend",
- "wayland-client",
- "wayland-protocols",
- "wgpu",
- "windows-sys 0.61.2",
- "winit",
- "zstd",
 ]
 
 [[package]]
@@ -2934,7 +2934,7 @@ checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 
 [[package]]
 name = "stats"
-version = "0.1.0"
+version = "0.2.1"
 dependencies = [
  "chrono",
  "clap",

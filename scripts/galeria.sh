@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Galería de capturas de Óxido: la barra lateral con el visor («barra») y el mapa de agentes («mapa») de cada
+# Galería de capturas de Arusty: la barra lateral con el visor («barra») y el mapa de agentes («mapa») de cada
 # tema, sobre datos de prueba y una instancia aislada (scripts/probar.sh). Sirve para comparar antes y después
-# de un cambio visual. No lee ni escribe en ~/.claude, ~/.codex ni ~/.local/share/oxido.
+# de un cambio visual. No lee ni escribe en ~/.claude, ~/.codex ni ~/.local/share/arusty.
 # Uso: [ETIQUETA=x] scripts/galeria.sh [tema…]   (sin argumentos: los ocho temas de `themes::NAMES`)
 # Deja las capturas en /tmp/claude-1000/galeria/<AAAA-MM-DD-HHMMSS>[-ETIQUETA]/<tema>-{barra,mapa}.png.
 # La última línea que imprime es esa carpeta. Sale con 1 si falta alguna captura.
@@ -9,11 +9,11 @@ set -u
 command -v sqlite3 >/dev/null || { echo "falta sqlite3" >&2; exit 1; }
 cd "$(dirname "$0")/.."
 ROOT=$PWD
-OXIDO=$ROOT/target/release/oxido
-BASE=/tmp/claude-1000/oxido-prueba
+ARUSTY=$ROOT/target/release/arusty
+BASE=/tmp/claude-1000/arusty-prueba
 RT=/tmp/claude-1000/rt
 FIX=/tmp/claude-1000/galeria/fixture
-DB=$BASE/data/oxido/oxido.db
+DB=$BASE/data/arusty/arusty.db
 # probar.sh usa wayland-0 por defecto; en esta máquina el socket es wayland-1.
 export WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-/run/user/$(id -u)/wayland-1}
 
@@ -87,20 +87,20 @@ cat >"$FIX/panel.sh" <<EOF
 #!/usr/bin/env bash
 sleep 1
 export XDG_RUNTIME_DIR=$RT XDG_CACHE_HOME=$BASE/cache
-printf '{"session_id":"g-corre","cwd":"$FIX/proyectos/alfa","hook_event_name":"SessionStart","source":"startup"}' | $OXIDO hook claude
-printf '{"session_id":"g-corre","cwd":"$FIX/proyectos/alfa","hook_event_name":"PreToolUse","tool_name":"Edit","tool_use_id":"tu1","tool_input":{"file_path":"$FIX/proyectos/alfa/notas.md"}}' | $OXIDO hook claude
+printf '{"session_id":"g-corre","cwd":"$FIX/proyectos/alfa","hook_event_name":"SessionStart","source":"startup"}' | $ARUSTY hook claude
+printf '{"session_id":"g-corre","cwd":"$FIX/proyectos/alfa","hook_event_name":"PreToolUse","tool_name":"Edit","tool_use_id":"tu1","tool_input":{"file_path":"$FIX/proyectos/alfa/notas.md"}}' | $ARUSTY hook claude
 exec sleep 600
 EOF
 chmod +x "$FIX/panel.sh"
 
 # ---- Agentes falsos ----
-# Cada sesión sin panel necesita su propio proceso `claude` vivo: con el mismo PID para dos sesiones, Óxido
-# lo lee como un /clear y cierra la anterior. `falso.sh` envía los hooks con `oxido hook claude` y espera.
+# Cada sesión sin panel necesita su propio proceso `claude` vivo: con el mismo PID para dos sesiones, Arusty
+# lo lee como un /clear y cierra la anterior. `falso.sh` envía los hooks con `arusty hook claude` y espera.
 cat >"$FIX/falso.sh" <<EOF
 #!/usr/bin/env bash
 export XDG_RUNTIME_DIR=$RT XDG_CACHE_HOME=$BASE/cache
 for e in "\${@:2}"; do
-  printf '{"session_id":"%s","cwd":"$FIX/proyectos/beta","hook_event_name":%s}' "\$1" "\$e" | $OXIDO hook claude
+  printf '{"session_id":"%s","cwd":"$FIX/proyectos/beta","hook_event_name":%s}' "\$1" "\$e" | $ARUSTY hook claude
 done
 exec sleep 600
 EOF
@@ -110,29 +110,29 @@ falso() {
   FALSOS+=($!)
 }
 
-# captura <tema> <nombre> <ms> <var=valor…> -- <args de oxido…>: lanza Óxido, envía los hooks de las otras
+# captura <tema> <nombre> <ms> <var=valor…> -- <args de arusty…>: lanza Arusty, envía los hooks de las otras
 # sesiones y espera a que guarde la captura.
 captura() {
   local tema=$1 nombre=$2 ms=$3 vars=() ppm=$OUT/$1-$2.ppm
   shift 3
   while [ "$1" != -- ]; do vars+=("$1"); shift; done
   shift
-  rm -f "$RT/oxido.sock"
-  rm -rf "$RT/oxido/estado"
+  rm -f "$RT/arusty.sock"
+  rm -rf "$RT/arusty/estado"
   env "${vars[@]}" CLAUDE_CONFIG_DIR="$FIX/claude" CODEX_HOME="$FIX/codex" PATH=/usr/bin:/bin \
-    OXIDO_SCREENSHOT="$ppm:$ms" scripts/probar.sh "$@" >/dev/null &
+    ARUSTY_SCREENSHOT="$ppm:$ms" scripts/probar.sh "$@" >/dev/null &
   PID=$!
   for _ in $(seq 100); do
-    [ -S "$RT/oxido.sock" ] && break
+    [ -S "$RT/arusty.sock" ] && break
     kill -0 "$PID" 2>/dev/null || break
     sleep 0.1
   done
-  if [ -S "$RT/oxido.sock" ]; then
+  if [ -S "$RT/arusty.sock" ]; then
     falso g-permiso '"PreToolUse","tool_name":"Bash"' '"Notification","notification_type":"permission_prompt","message":"Claude needs your permission to use Bash"'
     falso g-turno '"Stop"'
     sleep 0.5
   else
-    echo "  Óxido no abrió el socket; mira $BASE/oxido.log"
+    echo "  Arusty no abrió el socket; mira $BASE/arusty.log"
   fi
   wait "$PID" 2>/dev/null
   PID=
@@ -152,9 +152,9 @@ for tema in "${TEMAS[@]}"; do
   slug=$(printf '%s' "$tema" | tr 'A-Z ' 'a-z-')
   echo "== $tema"
   sqlite3 "$DB" "CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT); INSERT OR REPLACE INTO settings VALUES ('theme', '$tema')"
-  captura "$slug" barra 6000 OXIDO_VISOR=crates/oxido/src/sidebar.rs:560 -- -e bash -c 'exec -a claude bash "$0"' "$FIX/panel.sh" \
+  captura "$slug" barra 6000 ARUSTY_VISOR=crates/arusty/src/sidebar.rs:560 -- -e bash -c 'exec -a claude bash "$0"' "$FIX/panel.sh" \
     || { echo "  falta $slug-barra"; FALTAN=1; }
-  captura "$slug" mapa 4000 OXIDO_AGENT_MAP=g-corre -- -e sh -c 'sleep 600' \
+  captura "$slug" mapa 4000 ARUSTY_AGENT_MAP=g-corre -- -e sh -c 'sleep 600' \
     || { echo "  falta $slug-mapa"; FALTAN=1; }
 done
 echo "$OUT"

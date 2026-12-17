@@ -76,13 +76,13 @@ pub fn usd(v: f64) -> String {
     format!("{v:.2} $")
 }
 
-/// `$XDG_CONFIG_HOME/oxido/pricing.toml`, o `~/.config/oxido/pricing.toml`.
+/// `$XDG_CONFIG_HOME/arusty/pricing.toml`, o `~/.config/arusty/pricing.toml`.
 pub fn default_pricing() -> PathBuf {
     std::env::var_os("XDG_CONFIG_HOME")
         .filter(|d| !d.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(std::env::home_dir().map(std::path::PathBuf::into_os_string).unwrap_or_default()).join(".config"))
-        .join("oxido/pricing.toml")
+        .join("arusty/pricing.toml")
 }
 
 impl Pricing {

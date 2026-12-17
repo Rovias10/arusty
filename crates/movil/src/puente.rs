@@ -1,5 +1,5 @@
-//! Lógica del puente sin E/S: token, enrutado, traducción de cada ruta a una petición de la API local de Óxido
-//! (`crates/oxido/src/ctl.rs`) y validación de `--escuchar`.
+//! Lógica del puente sin E/S: token, enrutado, traducción de cada ruta a una petición de la API local de Arusty
+//! (`crates/arusty/src/ctl.rs`) y validación de `--escuchar`.
 
 use crate::http::{Request, Response};
 use serde_json::{Value, json};
@@ -8,32 +8,32 @@ use std::time::{Duration, Instant};
 
 /// Versión del protocolo de la API local (`ctl::VERSION`).
 pub const CTL_VERSION: u32 = 1;
-pub const COOKIE: &str = "oxido_movil";
-pub const NOT_RUNNING: &str = "Óxido no está abierto en el PC: ábrelo y vuelve a intentarlo";
-pub const NO_TOKEN: &str = "falta el token o ya no vale: abre la URL de la tarjeta «Puente del móvil» de Óxido";
-pub const LINK_USED: &str = "este enlace ya se usó y vale una sola vez. Si no fuiste tú, para el puente en Óxido \
+pub const COOKIE: &str = "arusty_movil";
+pub const NOT_RUNNING: &str = "Arusty no está abierto en el PC: ábrelo y vuelve a intentarlo";
+pub const NO_TOKEN: &str = "falta el token o ya no vale: abre la URL de la tarjeta «Puente del móvil» de Arusty";
+pub const LINK_USED: &str = "este enlace ya se usó y vale una sola vez. Si no fuiste tú, para el puente en Arusty \
     (paleta → Puente del móvil): alguien más tiene la URL";
 
 /// Petición con otra cabecera `Host`: una web con un dominio que apunta a la IP del puente (DNS rebinding) la manda
 /// con su dominio.
 pub const WRONG_HOST: &str = "la cabecera Host no es la dirección donde escucha el puente";
 
-/// Lo que ve el navegador si el usuario no acepta el acceso en Óxido, o si pasa `LOGIN_WAIT` sin respuesta.
+/// Lo que ve el navegador si el usuario no acepta el acceso en Arusty, o si pasa `LOGIN_WAIT` sin respuesta.
 pub const REJECTED: &str = "Acceso rechazado: para el puente y arráncalo otra vez (paleta → Puente del móvil) para tener una URL nueva";
-/// Lo que espera un login a que el usuario lo acepte en Óxido (`ctl::CONFIRM_TIMEOUT` en `crates/oxido`).
+/// Lo que espera un login a que el usuario lo acepte en Arusty (`ctl::CONFIRM_TIMEOUT` en `crates/arusty`).
 pub const LOGIN_WAIT: Duration = Duration::from_secs(120);
-/// Caracteres del `User-Agent` que llegan a la tarjeta de Óxido.
+/// Caracteres del `User-Agent` que llegan a la tarjeta de Arusty.
 pub const AGENT_MAX: usize = 120;
 
-/// Por dónde va el login. El token de la URL que enseña Óxido vale para un solo intento: el primer `/?t=` pregunta en
-/// Óxido y, si el usuario acepta, el navegador de ese intento recibe el secreto de la sesión. Desde ahí solo vale ese
+/// Por dónde va el login. El token de la URL que enseña Arusty vale para un solo intento: el primer `/?t=` pregunta en
+/// Arusty y, si el usuario acepta, el navegador de ese intento recibe el secreto de la sesión. Desde ahí solo vale ese
 /// secreto (cookie o `Authorization: Bearer`). Quien lea la URL del portapapeles y llegue antes que el móvil tiene que
 /// pasar también por esa tarjeta.
 #[derive(Debug, PartialEq)]
 pub enum Login {
     /// El token aún no se ha usado.
     Fresh,
-    /// Óxido pregunta al usuario. `attempt` (aleatorio) solo lo tiene el navegador que abrió `/?t=`.
+    /// Arusty pregunta al usuario. `attempt` (aleatorio) solo lo tiene el navegador que abrió `/?t=`.
     Pending { attempt: String, until: Instant },
     /// El usuario aceptó: el navegador de `attempt` recoge `secret` en su próxima consulta de `/login/estado`.
     Accepted { attempt: String, secret: String },
@@ -81,7 +81,7 @@ impl Auth {
         }
     }
 
-    /// Respuesta de Óxido al intento `attempt`: `Some(secreto)` si el usuario aceptó. Si ya caducó, o es de otro
+    /// Respuesta de Arusty al intento `attempt`: `Some(secreto)` si el usuario aceptó. Si ya caducó, o es de otro
     /// intento, no cambia nada.
     pub fn resolve(&mut self, attempt: &str, secret: Option<String>) {
         let Login::Pending { attempt: a, .. } = &self.login else { return };
@@ -116,12 +116,12 @@ impl Auth {
     }
 }
 
-/// El `User-Agent` tal como lo enseña la tarjeta de Óxido: sin caracteres de control y hasta `AGENT_MAX` caracteres.
+/// El `User-Agent` tal como lo enseña la tarjeta de Arusty: sin caracteres de control y hasta `AGENT_MAX` caracteres.
 pub fn agent_label(ua: &str) -> String {
     ua.chars().filter(|c| !c.is_control()).collect::<String>().trim().chars().take(AGENT_MAX).collect()
 }
 
-/// Petición `login_movil` para Óxido: la tarjeta «¿Dar acceso al móvil?» con la IP y el navegador de quien abrió `/?t=`.
+/// Petición `login_movil` para Arusty: la tarjeta «¿Dar acceso al móvil?» con la IP y el navegador de quien abrió `/?t=`.
 pub fn login_request(ip: &str, agent: &str) -> Value {
     json!({"v": CTL_VERSION, "op": "login_movil", "args": {"ip": ip, "agente": agent_label(agent)}})
 }
@@ -130,11 +130,11 @@ pub fn login_request(ip: &str, agent: &str) -> Value {
 pub enum Action {
     /// La página.
     Page,
-    /// `/?t=<token>` válido y sin usar: pregunta en Óxido (`login_request`) y redirige a `/login/estado`.
+    /// `/?t=<token>` válido y sin usar: pregunta en Arusty (`login_request`) y redirige a `/login/estado`.
     Login,
     /// `/login/estado?i=<intento>`: espera, cookie o rechazo (`Auth::status`).
     LoginStatus(String),
-    /// Una petición para Óxido, por el descriptor.
+    /// Una petición para Arusty, por el descriptor.
     Ctl(Value),
     Fail { status: u16, msg: String },
 }
@@ -149,7 +149,7 @@ pub fn same(a: &str, b: &str) -> bool {
     a.len() == b.len() && std::hint::black_box(a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y))) == 0
 }
 
-/// El secreto de la sesión llega en `Authorization: Bearer <secreto>` o en la cookie `oxido_movil`.
+/// El secreto de la sesión llega en `Authorization: Bearer <secreto>` o en la cookie `arusty_movil`.
 pub fn authorized(req: &Request, token: &str) -> bool {
     let bearer = req.header("authorization").and_then(|h| h.strip_prefix("Bearer ")).is_some_and(|t| same(t.trim(), token));
     let cookie = req.header("cookie").is_some_and(|c| {
@@ -221,21 +221,21 @@ pub fn route(req: &Request, auth: &Auth) -> Action {
     }
 }
 
-/// Lo que puede salir mal hablando con Óxido.
+/// Lo que puede salir mal hablando con Arusty.
 #[derive(Debug, PartialEq)]
 pub enum CallError {
     NotRunning,
     Io(String),
 }
 
-/// La respuesta de la API local (`{"ok", "datos" | "error"}`) tal cual al navegador: 200 si `ok`, 400 si Óxido dijo que no.
+/// La respuesta de la API local (`{"ok", "datos" | "error"}`) tal cual al navegador: 200 si `ok`, 400 si Arusty dijo que no.
 pub fn ctl_response(r: Result<Value, CallError>) -> Response {
     match r {
         Ok(v) if v.get("ok").and_then(Value::as_bool) == Some(true) => Response::json(200, &v),
         Ok(v) if v.get("ok").is_some() => Response::json(400, &v),
-        Ok(_) => error_json(502, "Óxido contestó algo que no se entiende"),
+        Ok(_) => error_json(502, "Arusty contestó algo que no se entiende"),
         Err(CallError::NotRunning) => error_json(503, NOT_RUNNING),
-        Err(CallError::Io(e)) => error_json(502, &format!("error hablando con Óxido: {e}")),
+        Err(CallError::Io(e)) => error_json(502, &format!("error hablando con Arusty: {e}")),
     }
 }
 
@@ -437,7 +437,7 @@ mod tests {
     }
 
     #[test]
-    fn pasa_la_respuesta_de_oxido_al_navegador() {
+    fn pasa_la_respuesta_de_arusty_al_navegador() {
         assert_eq!(ctl_response(Ok(json!({"ok": true, "datos": []}))).status, 200);
         assert_eq!(ctl_response(Ok(json!({"ok": false, "error": "no hay ninguna sesión «x»"}))).status, 400);
         assert_eq!(ctl_response(Ok(json!("raro"))).status, 502);
@@ -462,7 +462,7 @@ mod tests {
     }
 
     #[test]
-    fn el_login_espera_a_que_lo_acepten_en_oxido() {
+    fn el_login_espera_a_que_lo_acepten_en_arusty() {
         let t0 = Instant::now();
         let mut auth = fresh();
         let login = req("GET", &format!("/?t={T}"), &[], "");
@@ -504,7 +504,7 @@ mod tests {
         auth.begin("i".into(), t0);
         assert_eq!(auth.status("i", t0 + LOGIN_WAIT - Duration::from_secs(1)), LoginStatus::Waiting);
         assert_eq!(auth.status("i", t0 + LOGIN_WAIT), LoginStatus::Rejected);
-        // La respuesta de Óxido que llega tarde ya no da acceso.
+        // La respuesta de Arusty que llega tarde ya no da acceso.
         auth.resolve("i", Some(S.into()));
         assert_eq!(auth.status("i", t0 + LOGIN_WAIT), LoginStatus::Rejected);
         assert_eq!(auth.session(), None);
@@ -518,7 +518,7 @@ mod tests {
     }
 
     #[test]
-    fn pide_el_login_a_oxido_con_ip_y_navegador_saneado() {
+    fn pide_el_login_a_arusty_con_ip_y_navegador_saneado() {
         assert_eq!(
             login_request("100.64.0.7", "Mozilla/5.0 (Android)"),
             json!({"v": 1, "op": "login_movil", "args": {"ip": "100.64.0.7", "agente": "Mozilla/5.0 (Android)"}})

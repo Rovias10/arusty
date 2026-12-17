@@ -1,39 +1,39 @@
 #!/usr/bin/env bash
-# Simula los hooks de Claude Code y Codex contra una instancia aislada de Óxido y comprueba el estado
+# Simula los hooks de Claude Code y Codex contra una instancia aislada de Arusty y comprueba el estado
 # en vivo de cada fila de la tabla de estados. Uso: scripts/simular-hooks.sh [caso…]
-# Casos: permiso-oxido permiso-fuera esc subagentes permiso-subagente stop-fondo clear compactar codex limite (sin argumentos: todos).
+# Casos: permiso-arusty permiso-fuera esc subagentes permiso-subagente stop-fondo clear compactar codex limite (sin argumentos: todos).
 # Imprime OK o FALLO por caso y sale con 1 si alguno falla. Solo mata el PID de la instancia que lanza.
 set -u
 cd "$(dirname "$0")/.."
 ROOT=$PWD
-OXIDO=$ROOT/target/release/oxido
-BASE=/tmp/claude-1000/oxido-prueba
+ARUSTY=$ROOT/target/release/arusty
+BASE=/tmp/claude-1000/arusty-prueba
 RT=/tmp/claude-1000/rt
-LOG=$BASE/oxido.log
-# probar.sh pone XDG_DATA_HOME=$BASE/data: ahí deja Óxido su base de datos y `login.log`.
-LOGIN=$BASE/data/oxido/login.log
+LOG=$BASE/arusty.log
+# probar.sh pone XDG_DATA_HOME=$BASE/data: ahí deja Arusty su base de datos y `login.log`.
+LOGIN=$BASE/data/arusty/login.log
 # probar.sh usa wayland-0 por defecto; en esta máquina el socket es wayland-1.
 export WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-/run/user/$(id -u)/wayland-1}
 mkdir -p "$BASE/cache"
 
-rm -f "$RT/oxido.sock"
-OXIDO_SCREENSHOT=$BASE/sim.ppm:90000 scripts/probar.sh -e sh -c 'sleep 600' >/dev/null &
+rm -f "$RT/arusty.sock"
+ARUSTY_SCREENSHOT=$BASE/sim.ppm:90000 scripts/probar.sh -e sh -c 'sleep 600' >/dev/null &
 PID=$!
 trap 'kill "$PID" 2>/dev/null' EXIT
 
 for _ in $(seq 100); do
-  [ -S "$RT/oxido.sock" ] && break
-  kill -0 "$PID" 2>/dev/null || { echo "Óxido se cerró al arrancar; mira $LOG"; exit 1; }
+  [ -S "$RT/arusty.sock" ] && break
+  kill -0 "$PID" 2>/dev/null || { echo "Arusty se cerró al arrancar; mira $LOG"; exit 1; }
   sleep 0.1
 done
-[ -S "$RT/oxido.sock" ] || { echo "Óxido no abrió $RT/oxido.sock en 10 s"; exit 1; }
+[ -S "$RT/arusty.sock" ] || { echo "Arusty no abrió $RT/arusty.sock en 10 s"; exit 1; }
 
-# Envía el JSON a `oxido hook <agente>` con el entorno de la instancia de prueba. El hook no puede
-# escribir nada ni salir con error. La pausa deja que Óxido procese el evento antes de leer el registro.
+# Envía el JSON a `arusty hook <agente>` con el entorno de la instancia de prueba. El hook no puede
+# escribir nada ni salir con error. La pausa deja que Arusty procese el evento antes de leer el registro.
 # La salida va a un fichero y se cuenta con `wc -c`: `$(…)` quitaría un salto de línea final.
 hook() {
   local rc bytes
-  printf '%s' "$2" | env XDG_RUNTIME_DIR=$RT XDG_CACHE_HOME=$BASE/cache "$OXIDO" hook "$1" >"$BASE/hook.out" 2>&1
+  printf '%s' "$2" | env XDG_RUNTIME_DIR=$RT XDG_CACHE_HOME=$BASE/cache "$ARUSTY" hook "$1" >"$BASE/hook.out" 2>&1
   rc=$?
   bytes=$(wc -c <"$BASE/hook.out")
   if [ "$bytes" -ne 0 ] || [ $rc -ne 0 ]; then
@@ -85,9 +85,9 @@ ev() {
 herramienta() { ev PreToolUse "\"tool_name\":\"$1\"${2:+,$2}"; }
 permiso() { ev Notification '"notification_type":"permission_prompt","message":"Claude needs your permission"'; }
 
-caso_permiso_oxido() {
+caso_permiso_arusty() {
   hook claude "$(herramienta Bash)" && hook claude "$(permiso)" && espera "$S" 'permiso:*' 2000 || return 1
-  echo "  la tecla que concede el permiso se prueba a mano y con fila1_permiso_concedido_desde_oxido"
+  echo "  la tecla que concede el permiso se prueba a mano y con fila1_permiso_concedido_desde_arusty"
 }
 
 caso_permiso_fuera() {
@@ -137,7 +137,7 @@ caso_stop_fondo() {
   hook claude "$(ev SubagentStart "$sub")" || return 1
   hook claude "$(ev Stop)" && espera "$S" tu-turno 1000 || return 1
   hook claude "$(herramienta Read "$sub")" || return 1
-  # El permiso del subagente se ve, y al concederlo fuera de Óxido la sesión vuelve a tu-turno.
+  # El permiso del subagente se ve, y al concederlo fuera de Arusty la sesión vuelve a tu-turno.
   hook claude "$(ev Notification "\"notification_type\":\"permission_prompt\",\"message\":\"Claude needs your permission\",$sub")" || return 1
   espera "$S" 'permiso:*' 1000 || return 1
   hook claude "$(ev PostToolUse "\"tool_name\":\"Bash\",$sub")" && espera "$S" tu-turno 1000 || return 1
@@ -154,7 +154,7 @@ caso_clear() {
   printf '{"session_id":"%s","cwd":"/tmp","hook_event_name":"SessionStart","source":"clear"}' "$b" >"$BASE/clear-b.json"
   # `is_agent` reconoce el proceso por el nombre de argv[0]. El `true` final evita que bash sustituya
   # el proceso por `sleep`, que ya no se llamaría `claude`.
-  local h="env XDG_RUNTIME_DIR=$RT XDG_CACHE_HOME=$BASE/cache $OXIDO hook claude"
+  local h="env XDG_RUNTIME_DIR=$RT XDG_CACHE_HOME=$BASE/cache $ARUSTY hook claude"
   bash -c "exec -a claude bash -c '$h <$BASE/clear-a.json; sleep 0.5; $h <$BASE/clear-b.json; sleep 3; true'" &
   espera "$a" 'cerrada' 3000 && espera "$b" tu-turno 3000
 }
@@ -191,7 +191,7 @@ caso_limite() {
 }
 
 CASOS=("$@")
-[ ${#CASOS[@]} -eq 0 ] && CASOS=(permiso-oxido permiso-fuera esc subagentes permiso-subagente stop-fondo clear compactar codex limite)
+[ ${#CASOS[@]} -eq 0 ] && CASOS=(permiso-arusty permiso-fuera esc subagentes permiso-subagente stop-fondo clear compactar codex limite)
 fallos=0
 for c in "${CASOS[@]}"; do
   S=sim-$c-$$

@@ -7,7 +7,7 @@
 - `session/prompt`: razonamiento, una herramienta (`tool_call` y `tool_call_update`) y el texto en `--trozos` trozos,
   uno cada `--pausa` segundos. Si el mensaje dice «permiso», antes pide permiso para una edición con `diff`.
   Tras `session/cancel` acaba con `stopReason: "cancelled"`.
-Uso: OXIDO_CODEX_ACP=scripts/acp-falso.py … (o `scripts/acp-falso.py --trozos 300 --pausa 0.03`).
+Uso: ARUSTY_CODEX_ACP=scripts/acp-falso.py … (o `scripts/acp-falso.py --trozos 300 --pausa 0.03`).
 """
 import json
 import queue

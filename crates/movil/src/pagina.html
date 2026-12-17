@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="color-scheme" content="light dark">
-<title>Óxido</title>
+<title>Arusty</title>
 <style>
 :root {
   --fondo: #f6f5f2; --panel: #ffffff; --texto: #1d1c1a; --suave: #6b6760; --borde: #dedad3;
@@ -89,7 +89,7 @@ async function api(url, opciones) {
   } catch (e) {
     throw new Error("No hay conexión con el PC. ¿Está encendido y el móvil en la misma red (o en Tailscale)?");
   }
-  if (r.status === 401) throw new Error("Falta el token o ya no vale. Abre otra vez en el móvil la URL de la tarjeta «Puente del móvil» de Óxido.");
+  if (r.status === 401) throw new Error("Falta el token o ya no vale. Abre otra vez en el móvil la URL de la tarjeta «Puente del móvil» de Arusty.");
   let j = null;
   try { j = await r.json(); } catch (e) { /* sin JSON */ }
   if (!j || !j.ok) throw new Error((j && j.error) || ("Error " + r.status + " del puente."));

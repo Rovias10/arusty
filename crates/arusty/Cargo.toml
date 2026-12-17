@@ -1,0 +1,66 @@
+[package]
+name = "arusty"
+version = "0.2.1"
+edition = "2024"
+license = "GPL-3.0-or-later"
+description = "Terminal para supervisar agentes IA"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+toml = { version = "0.9", default-features = false, features = ["display", "parse", "serde", "std"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
+stats = { path = "../stats" }
+serde_json = "1"
+winit = "0.30"
+alacritty_terminal = "0.26"
+# Ya en el árbol: `polling` (de alacritty_terminal) da los tipos de `tty::EventedReadWrite`, que implementa
+# `marks::MarkedPty`; `memchr` busca `ESC ]` en la salida del PTY.
+polling = "3"
+memchr = "2"
+egui = { version = "0.38", features = ["default_fonts", "monochrome_emoji_fonts"] }
+egui-wgpu = { version = "0.38", default-features = false }
+egui-winit = { version = "0.38", default-features = false, features = ["clipboard", "wayland", "links"] }
+glyphon = "0.12"
+wgpu = "30"
+pollster = "0.4"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+similar = "2"
+# Ya en el árbol (syntect): expresiones de las reglas de `guardia.toml`.
+fancy-regex = "0.16"
+syntect = { version = "5", default-features = false, features = ["parsing", "regex-fancy"] }
+two-face = { version = "0.5", default-features = false, features = ["syntect-fancy"] }
+pulldown-cmark = { version = "0.13", default-features = false }
+# Ya en el árbol (egui-winit): «Copiar rápido» copia con `exclude_from_history` para que Klipper no lo guarde.
+arboard = { version = "3.7", default-features = false, features = ["wayland-data-control"] }
+# Ya en el árbol (arboard y alacritty_terminal): PNG de las imágenes pegadas en el chat y su base64.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+base64 = "0.22"
+
+[target.'cfg(unix)'.dependencies]
+zstd = { version = "0.13", default-features = false, features = ["pkg-config"] }
+smithay-clipboard = "0.7"
+# Ya en el árbol (alacritty_terminal y winit): `SO_PEERCRED` del socket de la API local (`ctl.rs`).
+libc = "0.2"
+wayland-client = "0.31"
+wayland-backend = { version = "0.3", features = ["client_system"] }
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+
+[target.'cfg(windows)'.dependencies]
+# Sin pkg-config en Windows: zstd compila su propia copia.
+zstd = "0.13"
+# Toast de las notificaciones con botón «Ir» (`plataforma::notify`).
+tauri-winrt-notification = "0.8"
+# Ya en el árbol (winit, alacritty_terminal): named pipe de los hooks, árbol de procesos (Toolhelp32), si un PID
+# sigue vivo y el AUMID registrado (`plataforma`).
+windows-sys = { version = "0.61", features = [
+    "Wdk_System_Threading",
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+] }

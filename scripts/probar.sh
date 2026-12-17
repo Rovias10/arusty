@@ -1,14 +1,14 @@
 #!/bin/sh
-# Lanza una instancia de Óxido aislada: base de datos, configuración, caché y socket propios.
-# No toca nada del Óxido del usuario. Uso: scripts/probar.sh [args de oxido…]
-# `exec` deja el PID de Óxido como `$!` de quien lanza el script. El registro de estados
-# en vivo (`OXIDO_DEBUG_LIVE`) va a stderr, que se guarda en `oxido.log` (se vacía en cada arranque).
+# Lanza una instancia de Arusty aislada: base de datos, configuración, caché y socket propios.
+# No toca nada del Arusty del usuario. Uso: scripts/probar.sh [args de arusty…]
+# `exec` deja el PID de Arusty como `$!` de quien lanza el script. El registro de estados
+# en vivo (`ARUSTY_DEBUG_LIVE`) va a stderr, que se guarda en `arusty.log` (se vacía en cada arranque).
 # Enlaza `bus` y `systemd` del XDG_RUNTIME_DIR real en el de la prueba, para que `systemd-run --user`
 # funcione y cada panel salga en su scope. `SIN_SCOPE=1` quita esos enlaces: prueba sin bus de usuario.
-# (No se llama `OXIDO_*`: cualquier variable así desactiva la restauración.)
+# (No se llama `ARUSTY_*`: cualquier variable así desactiva la restauración.)
 set -e
 cd "$(dirname "$0")/.."
-BASE=/tmp/claude-1000/oxido-prueba
+BASE=/tmp/claude-1000/arusty-prueba
 # Con ruta relativa, Wayland la busca en XDG_RUNTIME_DIR: se fija antes de cambiarlo.
 case "${WAYLAND_DISPLAY:-wayland-0}" in
   /*) ;;
@@ -18,7 +18,7 @@ export WAYLAND_DISPLAY
 REAL_RT=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
 export XDG_RUNTIME_DIR=/tmp/claude-1000/rt
 export XDG_DATA_HOME=$BASE/data XDG_CONFIG_HOME=$BASE/config XDG_CACHE_HOME=$BASE/cache
-export OXIDO_DEBUG_LIVE=1
+export ARUSTY_DEBUG_LIVE=1
 mkdir -p "$BASE/data" "$BASE/config" "$BASE/cache"
 install -d -m 0700 "$XDG_RUNTIME_DIR"
 for n in bus systemd; do
@@ -28,5 +28,5 @@ for n in bus systemd; do
     ln -sfn "$REAL_RT/$n" "$XDG_RUNTIME_DIR/$n"
   fi
 done
-echo "registro: $BASE/oxido.log"
-exec ./target/release/oxido "$@" 2>"$BASE/oxido.log"
+echo "registro: $BASE/arusty.log"
+exec ./target/release/arusty "$@" 2>"$BASE/arusty.log"

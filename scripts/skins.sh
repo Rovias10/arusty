@@ -1,20 +1,21 @@
 #!/usr/bin/env bash
-# Capturas de las cuatro skins de Óxido (barra lateral, pestañas y un chat abierto) sobre una instancia aislada
+# Capturas de las cuatro skins de Arusty (barra lateral, pestañas y un chat abierto) sobre una instancia aislada
 # (scripts/probar.sh), con el tema que haya en su base de datos. Sirve para comparar antes y después de un cambio.
-# No escribe en ~/.claude, ~/.codex ni ~/.local/share/oxido: Óxido usa los XDG_* de probar.sh y el chat el fixture
+# No escribe en ~/.claude, ~/.codex ni ~/.local/share/arusty: Arusty usa los XDG_* de probar.sh y el chat el fixture
 # de CLAUDE_CONFIG_DIR. Pero la barra lateral de la instancia aislada sí lista las sesiones reales de ~/.claude.
 # El chat habla con scripts/claude-falso.sh; con AGENTE=codex, es un chat de Codex que habla con scripts/acp-falso.py
 # (carga la sesión acp-falso-1: un historial corto con una herramienta). ENVIAR=permiso abre su tarjeta de permiso.
 # Uso: [ETIQUETA=x] [MS=6000] [ENVIAR=texto] [MODULO=ruta.toml] [RECETA=ruta.md [PULSAR=1,3,4]] [ESTADISTICAS=1] [MODULOS=1] [AGENTE=codex] scripts/skins.sh [skin…]   (sin argumentos: las de `skins::ALL`)
 # Deja las capturas en /tmp/claude-1000/skins/<AAAA-MM-DD-HHMMSS>[-ETIQUETA]/<skin>.png.
 # ENVIAR (por defecto «hola») se envía al chat al abrirlo; ENVIAR= no envía nada y deja solo el historial.
-# MODULO abre ese módulo (OXIDO_MODULO) en vez del chat. ESTADISTICAS=1 abre «Estadísticas de uso» (OXIDO_ESTADISTICAS)
-# sobre los transcripts del fixture. RECETA abre esa receta (OXIDO_RECETA) y pulsa los pasos de PULSAR (por defecto
+# MODULO abre ese módulo (ARUSTY_MODULO) en vez del chat. ESTADISTICAS=1 abre «Estadísticas de uso» (ARUSTY_ESTADISTICAS)
+# sobre los transcripts del fixture. RECETA abre esa receta (ARUSTY_RECETA) y pulsa los pasos de PULSAR (por defecto
 # 1,3,4: con scripts/receta-ejemplo.md, uno bien, uno que falla y la ventana de confirmación abierta).
-# MODULOS=1 abre el visor en modo Módulos (OXIDO_MODULOS): lista $BASE/config/oxido/modulos y recetas.
-# sobre los transcripts del fixture. INVENTARIO=<carpeta> abre «Carga inicial» sobre ella (OXIDO_INVENTARIO; lee ~/.claude,
+# MODULOS=1 abre el visor en modo Módulos (ARUSTY_MODULOS): lista $BASE/config/arusty/modulos y recetas.
+# PATH_PRIMERO=<carpeta> va delante en el PATH de Arusty (programas falsos, p. ej. un `claude` que contesta `mcp list`).
+# sobre los transcripts del fixture. INVENTARIO=<carpeta> abre «Carga inicial» sobre ella (ARUSTY_INVENTARIO; lee ~/.claude,
 # sin escribir). FRIA=1 abre en chat la sesión g-fria del fixture (269.000 tokens de contexto hace 2 h y un fichero
-# cambiado) con su tarjeta de sesión fría (OXIDO_FRIA). ENVIAR=contexto hace que claude-falso.sh apunte 310.000 tokens
+# cambiado) con su tarjeta de sesión fría (ARUSTY_FRIA). ENVIAR=contexto hace que claude-falso.sh apunte 310.000 tokens
 # en el transcript de g-corre (fixture): sale el aviso de contexto alto.
 # La última línea que imprime es esa carpeta. Sale con 1 si falta alguna captura.
 set -u
@@ -24,10 +25,10 @@ command -v sqlite3 >/dev/null || { echo "falta sqlite3" >&2; exit 1; }
 [ -n "${RECETA:-}" ] && RECETA=$(realpath "$RECETA")
 cd "$(dirname "$0")/.."
 ROOT=$PWD
-BASE=/tmp/claude-1000/oxido-prueba
+BASE=/tmp/claude-1000/arusty-prueba
 RT=/tmp/claude-1000/rt
 FIX=/tmp/claude-1000/galeria/fixture
-DB=$BASE/data/oxido/oxido.db
+DB=$BASE/data/arusty/arusty.db
 export WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-/run/user/$(id -u)/wayland-1}
 
 SKINS=("$@")
@@ -43,7 +44,7 @@ limpiar() {
 }
 trap limpiar EXIT
 
-# Sesión g-corre del fixture de galeria.sh, en el cwd de este repo (el chat se abre en el cwd de Óxido) y con un
+# Sesión g-corre del fixture de galeria.sh, en el cwd de este repo (el chat se abre en el cwd de Arusty) y con un
 # intercambio para que el historial no salga vacío.
 dir=$FIX/claude/projects/$(printf '%s' "$ROOT" | sed 's/[^A-Za-z0-9]/-/g')
 mkdir -p "$dir"
@@ -56,14 +57,14 @@ iso() { date -u -d "$1 minutes ago" +%FT%TZ; }
 } >"$dir/g-corre.jsonl"
 
 ENVIAR=${ENVIAR-hola}
-ABRIR=(OXIDO_CHAT=g-corre)
-[ "${AGENTE:-}" = codex ] && ABRIR=(OXIDO_CHAT_CODEX=acp-falso-1 "OXIDO_CODEX_ACP=$ROOT/scripts/acp-falso.py")
-[ -n "$ENVIAR" ] && ABRIR+=("OXIDO_CHAT_ENVIAR=$ENVIAR")
-[ -n "${MODULO:-}" ] && ABRIR=("OXIDO_MODULO=$MODULO")
-[ -n "${RECETA:-}" ] && ABRIR=("OXIDO_RECETA=$RECETA" "OXIDO_RECETA_PULSAR=${PULSAR-1,3,4}")
-[ -n "${ESTADISTICAS:-}" ] && ABRIR=(OXIDO_ESTADISTICAS=1)
-[ -n "${MODULOS:-}" ] && ABRIR=(OXIDO_MODULOS=1)
-[ -n "${INVENTARIO:-}" ] && ABRIR=("OXIDO_INVENTARIO=$INVENTARIO")
+ABRIR=(ARUSTY_CHAT=g-corre)
+[ "${AGENTE:-}" = codex ] && ABRIR=(ARUSTY_CHAT_CODEX=acp-falso-1 "ARUSTY_CODEX_ACP=$ROOT/scripts/acp-falso.py")
+[ -n "$ENVIAR" ] && ABRIR+=("ARUSTY_CHAT_ENVIAR=$ENVIAR")
+[ -n "${MODULO:-}" ] && ABRIR=("ARUSTY_MODULO=$MODULO")
+[ -n "${RECETA:-}" ] && ABRIR=("ARUSTY_RECETA=$RECETA" "ARUSTY_RECETA_PULSAR=${PULSAR-1,3,4}")
+[ -n "${ESTADISTICAS:-}" ] && ABRIR=(ARUSTY_ESTADISTICAS=1)
+[ -n "${MODULOS:-}" ] && ABRIR=(ARUSTY_MODULOS=1)
+[ -n "${INVENTARIO:-}" ] && ABRIR=("ARUSTY_INVENTARIO=$INVENTARIO")
 if [ -n "${FRIA:-}" ]; then
   # Sesión fría: la última petición hace 2 h con 269.000 tokens de contexto y una edición de un fichero del repo.
   {
@@ -71,21 +72,21 @@ if [ -n "${FRIA:-}" ]; then
     printf '{"type":"user","cwd":"%s","timestamp":"%s","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t-f1","content":"ok"}]},"toolUseResult":{"filePath":"%s/notas/ventas.md","structuredPatch":[]}}\n' "$ROOT" "$(iso 125)" "$ROOT"
     printf '{"type":"assistant","cwd":"%s","timestamp":"%s","requestId":"r-f1","message":{"id":"m-f1","model":"claude-opus-5-5","content":[{"type":"text","text":"Informe resumido en notas/ventas.md: las ventas suben un 4 %% en el trimestre."}],"usage":{"input_tokens":1000,"cache_read_input_tokens":268000,"output_tokens":40,"cache_creation":{"ephemeral_1h_input_tokens":0}}}}\n' "$ROOT" "$(iso 120)"
   } >"$dir/g-fria.jsonl"
-  ABRIR=(OXIDO_FRIA=g-fria)
+  ABRIR=(ARUSTY_FRIA=g-fria)
 fi
 FALTAN=0
 for skin in "${SKINS[@]}"; do
   echo "== $skin"
   ppm=$OUT/$skin.ppm
   sqlite3 "$DB" "CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT); INSERT OR REPLACE INTO settings VALUES ('chat_skin', '$skin')"
-  rm -f "$RT/oxido.sock"
-  env CLAUDE_CONFIG_DIR="$FIX/claude" CODEX_HOME="$FIX/codex" PATH=/usr/bin:/bin \
-    OXIDO_CLAUDE="$ROOT/scripts/claude-falso.sh" "${ABRIR[@]}" \
-    OXIDO_SCREENSHOT="$ppm:${MS:-6000}" scripts/probar.sh -e sh -c 'sleep 600' >/dev/null &
+  rm -f "$RT/arusty.sock"
+  env CLAUDE_CONFIG_DIR="$FIX/claude" CODEX_HOME="$FIX/codex" PATH="${PATH_PRIMERO:+$PATH_PRIMERO:}/usr/bin:/bin" \
+    ARUSTY_CLAUDE="$ROOT/scripts/claude-falso.sh" "${ABRIR[@]}" \
+    ARUSTY_SCREENSHOT="$ppm:${MS:-6000}" scripts/probar.sh -e sh -c 'sleep 600' >/dev/null &
   PID=$!
   wait "$PID" 2>/dev/null
   PID=
-  if [ ! -s "$ppm" ]; then echo "  falta $skin (mira $BASE/oxido.log)"; FALTAN=1; continue; fi
+  if [ ! -s "$ppm" ]; then echo "  falta $skin (mira $BASE/arusty.log)"; FALTAN=1; continue; fi
   if command -v magick >/dev/null; then
     magick "$ppm" "${ppm%.ppm}.png" && rm -f "$ppm"
   elif command -v pnmtopng >/dev/null; then

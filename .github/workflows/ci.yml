@@ -33,12 +33,12 @@ jobs:
         shell: pwsh
         env:
           WGPU_BACKEND: dx12
-          OXIDO_SCREENSHOT: ${{ runner.temp }}\oxido.ppm:8000
+          ARUSTY_SCREENSHOT: ${{ runner.temp }}\arusty.ppm:8000
         run: |
-          cargo build --release -p oxido
-          ./target/release/oxido.exe -e pwsh -NoLogo -Command "Write-Output hola; Start-Sleep 30"
+          cargo build --release -p arusty
+          ./target/release/arusty.exe -e pwsh -NoLogo -Command "Write-Output hola; Start-Sleep 30"
       - uses: actions/upload-artifact@v4
         with:
           name: captura-windows
-          path: ${{ runner.temp }}\oxido.ppm
+          path: ${{ runner.temp }}\arusty.ppm
           if-no-files-found: error

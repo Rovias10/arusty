@@ -1,4 +1,6 @@
-# Óxido
+# Arusty: a terminal for Claude Code and Codex sessions
+
+**[Download for Windows and Linux](https://github.com/Rovias10/arusty/releases/latest)** · [Descargar para Windows y Linux](https://github.com/Rovias10/arusty/releases/latest)
 
 ![The four skins: Clásico, Terminal, Retro and Píxel](assets/skins.png)
 
@@ -9,7 +11,7 @@
 ## English
 
 When you run many Claude Code and Codex sessions at once, you lose track of which one is waiting for you.
-Óxido is a Rust terminal for Linux (Wayland) that shows every session, its live state, and takes you to the
+Arusty is a Rust terminal for Linux (Wayland) and Windows that shows every session, its live state, and takes you to the
 one that needs you. It runs locally, with no network of its own and no telemetry.
 
 | Feature | What it does |
@@ -20,17 +22,34 @@ one that needs you. It runs locally, with no network of its own and no telemetry
 | Viewers | Files, the changes of a session, its conversation, and a map of its subagents |
 | Modules | Your own panels: live numbers, bars and tables from a command, and buttons that run commands |
 | Terminal | Tabs and split panes, text rendered on the GPU, history search, command palette |
-| `oxido-stats` | Token usage of Claude Code and Codex from their local files |
+| Phone bridge | Follow and write to your sessions from your phone's browser; off until you turn it on, and the first access is accepted on the computer (Linux) |
+| `arusty-stats` | Token usage of Claude Code and Codex from their local files |
+
+On Windows, Codex, modules, recipes, worktree tasks, environments, shell integration and the phone bridge are not
+available yet.
 
 ### Install
 
-Needs stable Rust, Vulkan and `wl-clipboard`.
+**Windows 10 and 11.** Download `arusty-windows-x86_64.zip` from the [latest release](https://github.com/Rovias10/arusty/releases/latest), unzip it and run
+`arusty.exe`. `arusty.exe instalar` copies it to your programs folder, turns notifications on and adds the live-state
+hooks of Claude Code; `arusty.exe desinstalar` removes the hooks.
+
+**Linux (Wayland), without compiling.** Needs Vulkan and `wl-clipboard`. Download `arusty-linux-x86_64.tar.gz` from the
+[latest release](https://github.com/Rovias10/arusty/releases/latest) and run:
+
+```sh
+tar -xzf arusty-linux-x86_64.tar.gz
+install -Dm755 -t ~/.local/bin arusty/arusty arusty/arusty-movil
+python3 -I arusty/hooks.py     # live-state hooks of Claude Code and Codex
+```
+
+**Linux, from source.** Needs also stable Rust.
 
 ```sh
 scripts/instalar.sh
 ```
 
-It installs `~/.local/bin/oxido`, the icon and the launcher entry. It also adds the live-state hooks to
+It installs `~/.local/bin/arusty`, the icon and the launcher entry. It also adds the live-state hooks to
 `~/.claude/settings.json` and `~/.codex/hooks.json`, backing them up the first time. To remove them:
 `python3 scripts/hooks.py --quitar`.
 
@@ -45,18 +64,19 @@ It installs `~/.local/bin/oxido`, the icon and the launcher entry. It also adds 
 | `Ctrl+Shift+T` / `Ctrl+Shift+W` | New tab / close pane |
 | `Ctrl+Shift+D` / `Ctrl+Shift+E` | Split vertically / horizontally |
 
-The skin is chosen in «Apariencia» → «Skin». Configuration lives in `~/.config/oxido/config.toml`.
+The skin is chosen in «Apariencia» → «Skin». Configuration lives in `~/.config/arusty/config.toml`.
 
 ### Modules
 
 A module is a text file that shows live numbers and runs commands from buttons. Nothing is compiled. Put a `.toml`
-in `~/.config/oxido/modulos/` and open it from the palette (`Ctrl+Shift+P`, «Módulo: <name>»). It opens in a new
+in `~/.config/arusty/modulos/` and open it from the palette (`Ctrl+Shift+P`, «Módulo: <name>»). It opens in a new
 pane, follows the skin, and is restored on startup. Editing the file takes effect without reopening the pane.
 
 ```toml
 nombre = "Contenedores"            # title of the pane and of the palette entry; default: the file name
 cada = 5                           # seconds between reads; minimum 1; default 10
 leer = ["~/bin/estado-contenedores"]
+limite = 30                        # seconds `leer` may take before it is cut; minimum 1; default 30
 carpeta = "~"                      # working folder of every command; default ~
 avisar = true                      # notifies when a block turns `error` and when it is back to `ok`; "aviso" also warns
 
@@ -101,17 +121,17 @@ and an optional `estado` (`ok`, `aviso` or `error`):
 ]}
 ```
 
-If `leer` fails, takes more than 30 s or prints something else, the pane keeps the last good blocks dimmed and
+If `leer` fails, takes longer than `limite` or prints something else, the pane keeps the last good blocks dimmed and
 shows the error on top. `scripts/modulo-falso.sh` prints this format with changing numbers.
 
-With `avisar = true` (or `"error"`), Óxido sends a desktop notification when a block changes to `error`, and another
+With `avisar = true` (or `"error"`), Arusty sends a desktop notification when a block changes to `error`, and another
 one when it leaves it. With `avisar = "aviso"`, `aviso` notifies too. It only notifies on a change, never on every
 read, and never on the first read. Blocks are matched by `titulo` (by position if they have none).
 `scripts/modulo-falso.sh alerta` switches «En marcha» between `ok` and `error` every 10 s to try it.
 
 ### Rules
 
-A rule says «when X happens, then Y». Rules live in `~/.config/oxido/reglas.toml`; the palette entry «Editar
+A rule says «when X happens, then Y». Rules live in `~/.config/arusty/reglas.toml`; the palette entry «Editar
 reglas» creates it with commented examples and opens it. Saving the file takes effect without restarting.
 
 ```toml
@@ -144,8 +164,8 @@ cuenta = "reviewer"
 
 ## Español
 
-Con muchas sesiones de Claude Code y Codex abiertas a la vez, no sabes cuál te está esperando. Óxido es una
-terminal en Rust para Linux (Wayland) que enseña todas las sesiones y su estado en vivo, y te lleva a la que te
+Con muchas sesiones de Claude Code y Codex abiertas a la vez, no sabes cuál te está esperando. Arusty es una
+terminal en Rust para Linux (Wayland) y Windows que enseña todas las sesiones y su estado en vivo, y te lleva a la que te
 necesita. Funciona en local, sin red propia y sin telemetría.
 
 | Función | Qué hace |
@@ -156,17 +176,34 @@ necesita. Funciona en local, sin red propia y sin telemetría.
 | Visores | Ficheros, los cambios de una sesión, su conversación y el mapa de sus subagentes |
 | Módulos | Tus propios paneles: cifras, barras y tablas en vivo desde un comando, y botones que ejecutan comandos |
 | Terminal | Pestañas y paneles divididos, letra pintada en la GPU, búsqueda en el historial y paleta de órdenes |
-| `oxido-stats` | Uso de tokens de Claude Code y Codex desde sus ficheros locales |
+| Puente del móvil | Seguir y escribir a tus sesiones desde el navegador del móvil; apagado hasta que lo enciendes, y el primer acceso se acepta en el ordenador (Linux) |
+| `arusty-stats` | Uso de tokens de Claude Code y Codex desde sus ficheros locales |
+
+En Windows todavía no están Codex, los módulos, las recetas, las tareas en worktree, los entornos, la integración con
+la shell ni el puente del móvil.
 
 ### Instalar
 
-Necesita Rust estable, Vulkan y `wl-clipboard`.
+**Windows 10 y 11.** Descarga `arusty-windows-x86_64.zip` de la [última release](https://github.com/Rovias10/arusty/releases/latest), descomprímelo y abre
+`arusty.exe`. `arusty.exe instalar` lo copia a tu carpeta de programas, activa las notificaciones y añade los hooks del
+estado en vivo de Claude Code; `arusty.exe desinstalar` quita los hooks.
+
+**Linux (Wayland), sin compilar.** Necesita Vulkan y `wl-clipboard`. Descarga `arusty-linux-x86_64.tar.gz` de la
+[última release](https://github.com/Rovias10/arusty/releases/latest) y ejecuta:
+
+```sh
+tar -xzf arusty-linux-x86_64.tar.gz
+install -Dm755 -t ~/.local/bin arusty/arusty arusty/arusty-movil
+python3 -I arusty/hooks.py     # hooks del estado en vivo de Claude Code y Codex
+```
+
+**Linux, desde el código.** Necesita además Rust estable.
 
 ```sh
 scripts/instalar.sh
 ```
 
-Instala `~/.local/bin/oxido`, el icono y la entrada del lanzador. También añade los hooks del estado en vivo a
+Instala `~/.local/bin/arusty`, el icono y la entrada del lanzador. También añade los hooks del estado en vivo a
 `~/.claude/settings.json` y `~/.codex/hooks.json`, con una copia de seguridad la primera vez. Para quitarlos:
 `python3 scripts/hooks.py --quitar`.
 
@@ -183,13 +220,13 @@ Para Pop!_OS 24.04, `scripts/empaquetar-pop.sh` genera un instalador de un solo 
 | `Ctrl+Shift+T` / `Ctrl+Shift+W` | Pestaña nueva / cerrar panel |
 | `Ctrl+Shift+D` / `Ctrl+Shift+E` | Dividir en vertical / en horizontal |
 
-La skin se elige en «Apariencia» → «Skin». La configuración está en `~/.config/oxido/config.toml`
+La skin se elige en «Apariencia» → «Skin». La configuración está en `~/.config/arusty/config.toml`
 (`font.family`, `font.size`, `scrollback`, `dim_unfocused`, `editor`, `restore` y `[theme]`).
 
 ### Módulos
 
 Un módulo es un fichero de texto que enseña datos en vivo y ejecuta comandos desde botones. No se compila nada.
-Copia un `.toml` a `~/.config/oxido/modulos/` y ábrelo desde la paleta (`Ctrl+Shift+P`, «Módulo: <nombre>»). Se
+Copia un `.toml` a `~/.config/arusty/modulos/` y ábrelo desde la paleta (`Ctrl+Shift+P`, «Módulo: <nombre>»). Se
 abre en un panel nuevo, usa la skin elegida y se restaura al arrancar. Si editas el fichero, el cambio se ve sin
 reabrir el panel.
 
@@ -197,6 +234,7 @@ reabrir el panel.
 nombre = "Contenedores"            # título del panel y de la entrada de la paleta; sin él, el nombre del fichero
 cada = 5                           # segundos entre lecturas; mínimo 1; por defecto 10
 leer = ["~/bin/estado-contenedores"]
+limite = 30                        # segundos que puede tardar `leer` antes de cortarlo; mínimo 1; por defecto 30
 carpeta = "~"                      # carpeta de trabajo de todos los comandos; por defecto ~
 avisar = true                      # notifica cuando un bloque pasa a `error` y cuando vuelve a `ok`; "aviso" también avisa
 
@@ -241,17 +279,17 @@ defecto = "100"
 ]}
 ```
 
-Si `leer` falla, tarda más de 30 s o escribe otra cosa, el panel conserva los últimos bloques buenos atenuados y
+Si `leer` falla, tarda más de `limite` o escribe otra cosa, el panel conserva los últimos bloques buenos atenuados y
 enseña el error arriba. `scripts/modulo-falso.sh` escribe este formato con números que cambian.
 
-Con `avisar = true` (o `"error"`), Óxido manda una notificación cuando un bloque pasa a `error` y otra cuando sale
+Con `avisar = true` (o `"error"`), Arusty manda una notificación cuando un bloque pasa a `error` y otra cuando sale
 de él. Con `avisar = "aviso"`, el `aviso` también avisa. Solo avisa al cambiar de estado, nunca en cada lectura ni
 en la primera. Los bloques se reconocen por su `titulo` (por su posición si no lo tienen).
 `scripts/modulo-falso.sh alerta` cambia «En marcha» entre `ok` y `error` cada 10 s para probarlo.
 
 ### Reglas
 
-Una regla dice «cuando pasa X, entonces Y». Las reglas van en `~/.config/oxido/reglas.toml`; la entrada «Editar
+Una regla dice «cuando pasa X, entonces Y». Las reglas van en `~/.config/arusty/reglas.toml`; la entrada «Editar
 reglas» de la paleta lo crea con ejemplos comentados y lo abre. Al guardar el fichero, el cambio se ve sin reiniciar.
 
 ```toml
@@ -293,8 +331,14 @@ scripts/skins.sh       # capturas de las cuatro skins / screenshots of the four 
 
 ## Licencia / License
 
-Óxido es software libre bajo la [GPL-3.0 o posterior](LICENSE): puedes usarlo, estudiarlo, modificarlo y
+Arusty es software libre bajo la [GPL-3.0 o posterior](LICENSE): puedes usarlo, estudiarlo, modificarlo y
 redistribuirlo, y quien distribuya una versión modificada debe publicar su código con la misma licencia.
+Además, por la sección 7(b) de la GPL, quien lo distribuya o publique una obra basada en él debe conservar el
+fichero [NOTICE](NOTICE) y citar «Based on Arusty by Rodrigo Villanueva Asensio - https://github.com/Rovias10/arusty»
+en su README.
 
-Óxido is free software under the [GPL-3.0 or later](LICENSE): you can use, study, modify and redistribute it, and
+Arusty is free software under the [GPL-3.0 or later](LICENSE): you can use, study, modify and redistribute it, and
 anyone who distributes a modified version must publish its source under the same license.
+In addition, under section 7(b) of the GPL, anyone who distributes it or publishes a work based on it must keep the
+[NOTICE](NOTICE) file and credit "Based on Arusty by Rodrigo Villanueva Asensio - https://github.com/Rovias10/arusty"
+in their README.

@@ -1,8 +1,8 @@
-//! `oxido-movil`: página web para seguir y escribir a las sesiones de Óxido desde el móvil (por Tailscale o la red
-//! local). Lo arranca Óxido (`crates/oxido/src/phone.rs`) con un extremo de un `socketpair` como descriptor
-//! `OXIDO_MOVIL_FD`: por él llega primero el token de la URL y después va cada petición de `/api`, en el protocolo de
-//! la API local (`crates/oxido/src/ctl.rs`). Ese descriptor es lo que da al móvil su autoridad; el token solo vive en
-//! memoria y vale para un solo intento: el primer `/?t=` pide a Óxido la tarjeta «¿Dar acceso al móvil?» (`login_movil`)
+//! `arusty-movil`: página web para seguir y escribir a las sesiones de Arusty desde el móvil (por Tailscale o la red
+//! local). Lo arranca Arusty (`crates/arusty/src/phone.rs`) con un extremo de un `socketpair` como descriptor
+//! `ARUSTY_MOVIL_FD`: por él llega primero el token de la URL y después va cada petición de `/api`, en el protocolo de
+//! la API local (`crates/arusty/src/ctl.rs`). Ese descriptor es lo que da al móvil su autoridad; el token solo vive en
+//! memoria y vale para un solo intento: el primer `/?t=` pide a Arusty la tarjeta «¿Dar acceso al móvil?» (`login_movil`)
 //! y, solo si el usuario acepta, el navegador recibe un secreto de sesión (`puente::Auth`). Solo Linux.
 
 #![cfg_attr(not(unix), allow(dead_code))]
@@ -12,7 +12,7 @@ mod puente;
 
 #[cfg(not(unix))]
 fn main() {
-    eprintln!("oxido-movil solo funciona en Linux por ahora");
+    eprintln!("arusty-movil solo funciona en Linux por ahora");
     std::process::exit(1);
 }
 
@@ -36,19 +36,19 @@ mod unix {
     use std::time::{Duration, Instant};
 
     const PAGE: &str = include_str!("pagina.html");
-    /// Mientras Óxido pregunta: se recarga sola cada 2 s (sin JavaScript) hasta la cookie o el rechazo.
+    /// Mientras Arusty pregunta: se recarga sola cada 2 s (sin JavaScript) hasta la cookie o el rechazo.
     const WAIT_PAGE: &str = "<!doctype html><meta charset=utf-8><meta name=viewport content=\"width=device-width\">\
-        <meta name=color-scheme content=\"light dark\"><meta http-equiv=refresh content=2><title>Óxido móvil</title>\
-        <p style=\"font:1.1rem sans-serif;margin:2rem\">Acepta el acceso en el PC: Óxido enseña la tarjeta «¿Dar acceso al móvil?».\
+        <meta name=color-scheme content=\"light dark\"><meta http-equiv=refresh content=2><title>Arusty móvil</title>\
+        <p style=\"font:1.1rem sans-serif;margin:2rem\">Acepta el acceso en el PC: Arusty enseña la tarjeta «¿Dar acceso al móvil?».\
         Esta página sigue sola.</p>";
     /// Conexiones HTTP atendidas a la vez; la siguiente recibe un 503.
     const MAX_CONNECTIONS: usize = 16;
     /// Lo que puede tardar en llegar una petición entera, y en salir su respuesta.
     const REQUEST_TIME: Duration = Duration::from_secs(10);
-    /// Por qué se niega a arrancar sin el descriptor de Óxido.
-    pub const NOT_FROM_OXIDO: &str = "lo arranca Óxido (paleta → Puente del móvil)";
-    const USAGE: &str = "Uso: oxido-movil [--escuchar <ip:puerto>] [--permitir-cualquier-red]\n\
-        \n  Lo arranca Óxido (paleta → Puente del móvil), que le pasa el descriptor OXIDO_MOVIL_FD.\
+    /// Por qué se niega a arrancar sin el descriptor de Arusty.
+    pub const NOT_FROM_ARUSTY: &str = "lo arranca Arusty (paleta → Puente del móvil)";
+    const USAGE: &str = "Uso: arusty-movil [--escuchar <ip:puerto>] [--permitir-cualquier-red]\n\
+        \n  Lo arranca Arusty (paleta → Puente del móvil), que le pasa el descriptor ARUSTY_MOVIL_FD.\
         \n  --escuchar <ip:puerto>     dónde escuchar (por defecto 127.0.0.1:8765; con Tailscale, su IP 100.x)\
         \n  --permitir-cualquier-red   deja escuchar en IP que no son el PC ni Tailscale, también en redes privadas\
         \n                             (sin cifrar: cualquiera en esa red podría ver el token)";
@@ -77,17 +77,17 @@ mod unix {
                 other => exit(&format!("argumento desconocido: {other}\n\n{USAGE}")),
             }
         }
-        let fd = descriptor(std::env::var_os("OXIDO_MOVIL_FD")).unwrap_or_else(|e| exit(&e));
-        // SAFETY: Óxido deja abierto ese descriptor solo para este proceso (`phone.rs`); nada más lo usa aquí.
+        let fd = descriptor(std::env::var_os("ARUSTY_MOVIL_FD")).unwrap_or_else(|e| exit(&e));
+        // SAFETY: Arusty deja abierto ese descriptor solo para este proceso (`phone.rs`); nada más lo usa aquí.
         let stream = unsafe { UnixStream::from_raw_fd(fd) };
         if stream.local_addr().is_err() {
-            exit(&format!("OXIDO_MOVIL_FD={fd} no es un socket: {NOT_FROM_OXIDO}"));
+            exit(&format!("ARUSTY_MOVIL_FD={fd} no es un socket: {NOT_FROM_ARUSTY}"));
         }
-        // Óxido cerró su extremo (se cerró o paró el puente): el puente sale.
-        let (token, link) = link(stream, || std::process::exit(0)).unwrap_or_else(|e| exit(&format!("no llegó el token de Óxido: {e}")));
+        // Arusty cerró su extremo (se cerró o paró el puente): el puente sale.
+        let (token, link) = link(stream, || std::process::exit(0)).unwrap_or_else(|e| exit(&format!("no llegó el token de Arusty: {e}")));
         let addr = puente::listen_addr(&listen, any).unwrap_or_else(|e| exit(&e));
         if !puente::safe_ip(addr.ip()) {
-            eprintln!("oxido-movil: {}", puente::UNSAFE_NETWORK);
+            eprintln!("arusty-movil: {}", puente::UNSAFE_NETWORK);
         }
         let listener = TcpListener::bind(addr).unwrap_or_else(|e| exit(&format!("no se pudo escuchar en {addr}: {e}")));
         let addr = listener.local_addr().unwrap_or(addr);
@@ -97,17 +97,17 @@ mod unix {
     }
 
     fn exit(msg: &str) -> ! {
-        eprintln!("oxido-movil: {msg}");
+        eprintln!("arusty-movil: {msg}");
         std::process::exit(2);
     }
 
-    /// El descriptor que da `OXIDO_MOVIL_FD`. Sin la variable, o con 0, 1, 2 o algo que no es un número, no lo
-    /// arrancó Óxido.
+    /// El descriptor que da `ARUSTY_MOVIL_FD`. Sin la variable, o con 0, 1, 2 o algo que no es un número, no lo
+    /// arrancó Arusty.
     pub fn descriptor(var: Option<OsString>) -> Result<RawFd, String> {
-        let Some(v) = var else { return Err(format!("falta OXIDO_MOVIL_FD: {NOT_FROM_OXIDO}")) };
+        let Some(v) = var else { return Err(format!("falta ARUSTY_MOVIL_FD: {NOT_FROM_ARUSTY}")) };
         match v.to_str().and_then(|s| s.parse::<RawFd>().ok()) {
             Some(fd) if fd > 2 => Ok(fd),
-            _ => Err(format!("OXIDO_MOVIL_FD={} no es un descriptor válido: {NOT_FROM_OXIDO}", v.to_string_lossy())),
+            _ => Err(format!("ARUSTY_MOVIL_FD={} no es un descriptor válido: {NOT_FROM_ARUSTY}", v.to_string_lossy())),
         }
     }
 
@@ -122,14 +122,14 @@ mod unix {
         s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
     }
 
-    /// El descriptor de Óxido: una petición y su respuesta cada vez (`Mutex`). Un hilo lee las respuestas; al leer EOF
+    /// El descriptor de Arusty: una petición y su respuesta cada vez (`Mutex`). Un hilo lee las respuestas; al leer EOF
     /// suelta su lado del canal y `call` devuelve `NotRunning`.
     pub struct Link {
         conn: Mutex<(UnixStream, mpsc::Receiver<String>)>,
     }
 
-    /// Lee el token (la primera línea que manda Óxido) y arranca el hilo que lee las respuestas. `on_eof` se llama
-    /// cuando Óxido cierra su extremo.
+    /// Lee el token (la primera línea que manda Arusty) y arranca el hilo que lee las respuestas. `on_eof` se llama
+    /// cuando Arusty cierra su extremo.
     pub fn link(stream: UnixStream, on_eof: impl FnOnce() + Send + 'static) -> io::Result<(String, Link)> {
         let writer = stream.try_clone()?;
         let mut lines = io::BufReader::new(stream);
@@ -140,7 +140,7 @@ mod unix {
             return Err(io::Error::other("no es un token de 64 caracteres hexadecimales"));
         }
         let (tx, rx) = mpsc::channel();
-        std::thread::Builder::new().name("oxido".into()).spawn(move || {
+        std::thread::Builder::new().name("arusty".into()).spawn(move || {
             for line in lines.lines().map_while(Result::ok) {
                 if tx.send(line).is_err() {
                     break;
@@ -153,7 +153,7 @@ mod unix {
     }
 
     impl Link {
-        /// Manda `req` en una línea JSON y espera su línea de respuesta. Óxido siempre contesta (sus esperas tienen
+        /// Manda `req` en una línea JSON y espera su línea de respuesta. Arusty siempre contesta (sus esperas tienen
         /// tope): sin tiempo propio, una respuesta tardía nunca se cruza con la petición siguiente.
         pub fn call(&self, req: &Value) -> Result<Value, CallError> {
             let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
@@ -222,7 +222,7 @@ mod unix {
                 let Ok(attempt) = new_secret() else { return Response::html(500, &fail_page("no se pudo crear el intento de acceso")) };
                 auth.begin(attempt.clone(), Instant::now());
                 drop(auth);
-                ask_oxido(ctx.clone(), attempt.clone(), puente::login_request(ip, req.header("user-agent").unwrap_or("")));
+                ask_arusty(ctx.clone(), attempt.clone(), puente::login_request(ip, req.header("user-agent").unwrap_or("")));
                 see_other(&format!("/login/estado?i={attempt}"))
             }
             Action::LoginStatus(attempt) => match auth.status(&attempt, Instant::now()) {
@@ -244,9 +244,9 @@ mod unix {
         }
     }
 
-    /// Pregunta a Óxido por el login del intento `attempt` en un hilo (la tarjeta espera hasta 120 s) y apunta la
+    /// Pregunta a Arusty por el login del intento `attempt` en un hilo (la tarjeta espera hasta 120 s) y apunta la
     /// respuesta en `ctx.auth`: el secreto de la sesión solo se crea si el usuario acepta.
-    fn ask_oxido(ctx: Arc<Ctx>, attempt: String, req: Value) {
+    fn ask_arusty(ctx: Arc<Ctx>, attempt: String, req: Value) {
         let answer = |ctx: &Ctx, attempt: &str, accepted: bool| {
             let secret = if accepted { new_secret().ok() } else { None };
             ctx.auth.lock().unwrap_or_else(|e| e.into_inner()).resolve(attempt, secret);
@@ -271,7 +271,7 @@ mod unix {
         let msg = msg.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
         format!(
             "<!doctype html><meta charset=utf-8><meta name=viewport content=\"width=device-width\"><meta name=color-scheme content=\"light dark\">\
-             <title>Óxido móvil</title><p style=\"font:1.1rem sans-serif;margin:2rem\">{msg}</p>"
+             <title>Arusty móvil</title><p style=\"font:1.1rem sans-serif;margin:2rem\">{msg}</p>"
         )
     }
 
@@ -284,9 +284,9 @@ mod unix {
 
         const TOKEN: &str = "ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01";
 
-        /// Óxido falso al otro lado del descriptor: manda el token y contesta cada petición; guarda las que recibe.
+        /// Arusty falso al otro lado del descriptor: manda el token y contesta cada petición; guarda las que recibe.
         /// `login_movil` lo acepta si `accept`.
-        fn fake_oxido(stream: UnixStream, accept: bool) -> Arc<Mutex<Vec<Value>>> {
+        fn fake_arusty(stream: UnixStream, accept: bool) -> Arc<Mutex<Vec<Value>>> {
             let seen = Arc::new(Mutex::new(Vec::new()));
             let log = seen.clone();
             std::thread::spawn(move || {
@@ -339,20 +339,20 @@ mod unix {
         }
 
         #[test]
-        fn sin_oxido_movil_fd_se_niega() {
+        fn sin_arusty_movil_fd_se_niega() {
             let e = descriptor(None).unwrap_err();
-            assert!(e.contains(NOT_FROM_OXIDO), "{e}");
-            assert_eq!(NOT_FROM_OXIDO, "lo arranca Óxido (paleta → Puente del móvil)");
+            assert!(e.contains(NOT_FROM_ARUSTY), "{e}");
+            assert_eq!(NOT_FROM_ARUSTY, "lo arranca Arusty (paleta → Puente del móvil)");
             for v in ["", "tres", "-1", "0", "1", "2"] {
-                assert!(descriptor(Some(v.into())).unwrap_err().contains(NOT_FROM_OXIDO), "{v}");
+                assert!(descriptor(Some(v.into())).unwrap_err().contains(NOT_FROM_ARUSTY), "{v}");
             }
             assert_eq!(descriptor(Some("3".into())), Ok(3));
         }
 
         #[test]
         fn lee_el_token_del_descriptor_y_manda_las_peticiones_por_el() {
-            let (puente, oxido) = UnixStream::pair().unwrap();
-            let seen = fake_oxido(oxido, true);
+            let (puente, arusty) = UnixStream::pair().unwrap();
+            let seen = fake_arusty(arusty, true);
             let (token, link) = link(puente, || {}).unwrap();
             assert_eq!(token, TOKEN);
             let addr = start(token, link);
@@ -370,7 +370,7 @@ mod unix {
             let cookie = login_until_answered(addr, "curl/8.11 \u{1b}[31m").expect("aceptado: la cookie llega");
             assert!(cookie.contains("HttpOnly") && cookie.contains("SameSite=Strict"));
             let cookie = cookie.split(';').next().unwrap();
-            let secret = cookie.strip_prefix("oxido_movil=").unwrap();
+            let secret = cookie.strip_prefix("arusty_movil=").unwrap();
             assert!(is_token(secret) && secret != TOKEN, "la cookie lleva un secreto nuevo, no el token: {secret}");
 
             // El enlace vale una vez: el segundo intento (quien copió la URL) no entra.
@@ -420,7 +420,7 @@ mod unix {
         }
 
 
-        /// Abre `/?t=` y sigue la página de espera hasta que Óxido contesta: `Some(Set-Cookie)` si aceptó, `None` si no.
+        /// Abre `/?t=` y sigue la página de espera hasta que Arusty contesta: `Some(Set-Cookie)` si aceptó, `None` si no.
         /// Mientras espera, ni la página ni la redirección llevan cookie de sesión.
         fn login_until_answered(addr: std::net::SocketAddr, agent: &str) -> Option<String> {
             let (status, login) = http(addr, &format!("GET /?t={TOKEN} HTTP/1.1\r\nUser-Agent: {agent}\r\n\r\n"));
@@ -447,37 +447,37 @@ mod unix {
                     other => panic!("{other}: {page}"),
                 }
             }
-            panic!("Óxido no contestó");
+            panic!("Arusty no contestó");
         }
 
         #[test]
-        fn rechazado_en_oxido_no_hay_cookie_y_el_token_no_vale_mas() {
-            let (puente, oxido) = UnixStream::pair().unwrap();
-            let seen = fake_oxido(oxido, false);
+        fn rechazado_en_arusty_no_hay_cookie_y_el_token_no_vale_mas() {
+            let (puente, arusty) = UnixStream::pair().unwrap();
+            let seen = fake_arusty(arusty, false);
             let (token, link) = link(puente, || {}).unwrap();
             let addr = start(token, link);
             assert_eq!(login_until_answered(addr, "Mozilla/5.0"), None);
             let (status, again) = http(addr, &format!("GET /?t={TOKEN} HTTP/1.1\r\n\r\n"));
             assert_eq!(status, 401);
             assert!(again.contains("ya se usó") && !again.contains("Set-Cookie"), "{again}");
-            assert_eq!(seen.lock().unwrap().len(), 1, "un solo intento llega a Óxido");
+            assert_eq!(seen.lock().unwrap().len(), 1, "un solo intento llega a Arusty");
         }
 
         #[test]
         fn sale_al_leer_eof() {
-            let (puente, oxido) = UnixStream::pair().unwrap();
-            (&oxido).write_all(format!("{TOKEN}\n").as_bytes()).unwrap();
+            let (puente, arusty) = UnixStream::pair().unwrap();
+            (&arusty).write_all(format!("{TOKEN}\n").as_bytes()).unwrap();
             let (tx, rx) = mpsc::channel();
             let (_, link) = link(puente, move || tx.send(()).unwrap()).unwrap();
-            drop(oxido);
-            rx.recv_timeout(Duration::from_secs(5)).expect("Óxido cerró: el puente sale");
+            drop(arusty);
+            rx.recv_timeout(Duration::from_secs(5)).expect("Arusty cerró: el puente sale");
             assert_eq!(link.call(&json!({"v": 1, "op": "sesiones", "args": {}})), Err(CallError::NotRunning));
         }
 
         #[test]
         fn un_token_malo_en_el_descriptor_no_arranca() {
-            let (puente, oxido) = UnixStream::pair().unwrap();
-            (&oxido).write_all(b"corto\n").unwrap();
+            let (puente, arusty) = UnixStream::pair().unwrap();
+            (&arusty).write_all(b"corto\n").unwrap();
             assert!(link(puente, || {}).is_err());
         }
     }

@@ -17,7 +17,7 @@ defecto = "v1"
 
 # Receta de ejemplo
 
-Receta de prueba de Óxido: sus pasos solo usan `echo`, `sleep` y `false` en `/tmp/claude-1000`.
+Receta de prueba de Arusty: sus pasos solo usan `echo`, `sleep` y `false` en `/tmp/claude-1000`.
 Cada paso se ejecuta con su botón. Los campos de arriba llegan como `$destino` y `$entrega`.
 
 ## 1. Ver los valores

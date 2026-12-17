@@ -1,36 +1,42 @@
 #!/bin/sh
-# Instala Óxido para el usuario actual: binario en ~/.local/bin, icono y entrada del lanzador de KDE.
+# Instala Arusty para el usuario actual: binario en ~/.local/bin, icono y entrada del lanzador de KDE.
 # No necesita root. Para desinstalar, borra los cinco ficheros que imprime al final.
 set -e
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.cargo/bin:$HOME/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin:$PATH"
-cargo build --release -p oxido -p movil
+cargo build --release -p arusty -p movil
 
-BIN="$HOME/.local/bin/oxido"
-# Óxido solo lanza el puente del móvil si está junto a él.
-MOVIL="$HOME/.local/bin/oxido-movil"
+BIN="$HOME/.local/bin/arusty"
+# Arusty solo lanza el puente del móvil si está junto a él.
+MOVIL="$HOME/.local/bin/arusty-movil"
 ICONS="$HOME/.local/share/icons/hicolor"
-DESKTOP="$HOME/.local/share/applications/oxido.desktop"
+DESKTOP="$HOME/.local/share/applications/arusty.desktop"
 mkdir -p "$(dirname "$BIN")" "$ICONS/scalable/apps" "$ICONS/256x256/apps" "$(dirname "$DESKTOP")"
 
-install -m 755 target/release/oxido "$BIN"
-install -m 755 target/release/oxido-movil "$MOVIL"
-install -m 644 assets/oxido.svg "$ICONS/scalable/apps/oxido.svg"
-rsvg-convert -w 256 -h 256 assets/oxido.svg -o "$ICONS/256x256/apps/oxido.png"
+install -m 755 target/release/arusty "$BIN"
+install -m 755 target/release/arusty-movil "$MOVIL"
+install -m 644 assets/arusty.svg "$ICONS/scalable/apps/arusty.svg"
+rsvg-convert -w 256 -h 256 assets/arusty.svg -o "$ICONS/256x256/apps/arusty.png"
 
 cat > "$DESKTOP" <<DESK
 [Desktop Entry]
 Type=Application
-Name=Óxido
+Name=Arusty
 GenericName=Terminal para agentes
 Comment=Terminal para supervisar Claude Code y Codex
 Exec=$BIN
-Icon=oxido
+Icon=arusty
 Terminal=false
 Categories=System;TerminalEmulator;Development;
 Keywords=terminal;claude;codex;agentes;
-StartupWMClass=oxido
+StartupWMClass=arusty
 DESK
+
+# Hasta el 2026-12-17 se llamaba Óxido: `oxido` sigue funcionando (hooks o atajos viejos) y se quitan su icono y su
+# entrada del lanzador.
+ln -sf arusty "$HOME/.local/bin/oxido"
+ln -sf arusty-movil "$HOME/.local/bin/oxido-movil"
+rm -f "$HOME/.local/share/applications/oxido.desktop" "$ICONS/scalable/apps/oxido.svg" "$ICONS/256x256/apps/oxido.png"
 
 update-desktop-database "$(dirname "$DESKTOP")" 2>/dev/null || true
 gtk-update-icon-cache -q "$ICONS" 2>/dev/null || true
@@ -42,6 +48,6 @@ python3 -I scripts/hooks.py
 echo "Instalado:"
 echo "  $BIN"
 echo "  $MOVIL"
-echo "  $ICONS/scalable/apps/oxido.svg"
-echo "  $ICONS/256x256/apps/oxido.png"
+echo "  $ICONS/scalable/apps/arusty.svg"
+echo "  $ICONS/256x256/apps/arusty.png"
 echo "  $DESKTOP"

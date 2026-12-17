@@ -1,7 +1,7 @@
 //! Uso de tokens de Claude Code y Codex CLI leído de sus transcripts locales.
 //!
 //! `load` lee los ficheros en paralelo y devuelve un `Dataset` normalizado.
-//! `summarize` lo filtra y lo agrega. El binario `oxido-stats` solo pinta el `Summary`.
+//! `summarize` lo filtra y lo agrega. El binario `arusty-stats` solo pinta el `Summary`.
 
 mod cache;
 mod claude;
@@ -146,13 +146,13 @@ pub fn default_roots() -> Vec<(Agent, PathBuf)> {
     roots
 }
 
-/// `$XDG_CACHE_HOME/oxido/stats.db`, o `~/.cache/oxido/stats.db`.
+/// `$XDG_CACHE_HOME/arusty/stats.db`, o `~/.cache/arusty/stats.db`.
 pub fn default_cache() -> PathBuf {
     std::env::var_os("XDG_CACHE_HOME")
         .filter(|d| !d.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(std::env::home_dir().map(std::path::PathBuf::into_os_string).unwrap_or_default()).join(".cache"))
-        .join("oxido/stats.db")
+        .join("arusty/stats.db")
 }
 
 /// Lee todos los transcripts de `roots`, quita duplicados y resuelve el proyecto de cada fichero.

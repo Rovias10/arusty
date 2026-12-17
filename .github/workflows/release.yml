@@ -1,6 +1,6 @@
 name: Release
 
-# Al subir una etiqueta v*, compila Óxido para Windows (msvc) y Linux y adjunta los binarios a la release de esa
+# Al subir una etiqueta v*, compila Arusty para Windows (msvc) y Linux y adjunta los binarios a la release de esa
 # etiqueta como borrador. Quien publica revisa las notas y la publica a mano.
 on:
   push:
@@ -15,14 +15,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo build --release -p oxido
+      - run: cargo build --release -p arusty
       - name: Empaquetar
         shell: pwsh
-        run: Compress-Archive -Path target/release/oxido.exe, LICENSE -DestinationPath oxido-windows-x86_64.zip
+        run: Compress-Archive -Path target/release/arusty.exe, LICENSE, NOTICE -DestinationPath arusty-windows-x86_64.zip
       - uses: actions/upload-artifact@v4
         with:
           name: windows
-          path: oxido-windows-x86_64.zip
+          path: arusty-windows-x86_64.zip
           if-no-files-found: error
 
   linux:
@@ -33,15 +33,15 @@ jobs:
       - name: Dependencias del sistema
         run: sudo apt-get update && sudo apt-get install -y pkg-config libzstd-dev libwayland-dev libxkbcommon-dev
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo build --release -p oxido
+      - run: cargo build --release -p arusty -p movil
       - name: Empaquetar
         run: |
-          mkdir oxido && cp target/release/oxido LICENSE assets/oxido.svg oxido/
-          tar -czf oxido-linux-x86_64.tar.gz oxido
+          mkdir arusty && cp target/release/arusty target/release/arusty-movil LICENSE NOTICE assets/arusty.svg scripts/hooks.py arusty/
+          tar -czf arusty-linux-x86_64.tar.gz arusty
       - uses: actions/upload-artifact@v4
         with:
           name: linux
-          path: oxido-linux-x86_64.tar.gz
+          path: arusty-linux-x86_64.tar.gz
           if-no-files-found: error
 
   release:
@@ -52,11 +52,11 @@ jobs:
         with:
           merge-multiple: true
       - name: Sumas
-        run: sha256sum oxido-windows-x86_64.zip oxido-linux-x86_64.tar.gz > SHA256SUMS
+        run: sha256sum arusty-windows-x86_64.zip arusty-linux-x86_64.tar.gz > SHA256SUMS
       - name: Borrador de release con los binarios
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 \
-            || gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft --prerelease --title "Óxido ${GITHUB_REF_NAME#v}" --notes "Notas pendientes."
-          gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber oxido-windows-x86_64.zip oxido-linux-x86_64.tar.gz SHA256SUMS
+            || gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft --prerelease --title "Arusty ${GITHUB_REF_NAME#v}" --notes "Notas pendientes."
+          gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber arusty-windows-x86_64.zip arusty-linux-x86_64.tar.gz SHA256SUMS

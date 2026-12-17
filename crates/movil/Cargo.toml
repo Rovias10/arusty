@@ -1,12 +1,12 @@
 [package]
 name = "movil"
-version = "0.1.0"
+version = "0.2.1"
 edition = "2024"
 license = "GPL-3.0-or-later"
-description = "Puente web para seguir y escribir a las sesiones de Óxido desde el móvil"
+description = "Puente web para seguir y escribir a las sesiones de Arusty desde el móvil"
 
 [[bin]]
-name = "oxido-movil"
+name = "arusty-movil"
 path = "src/main.rs"
 
 [dependencies]

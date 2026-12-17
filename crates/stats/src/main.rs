@@ -1,4 +1,4 @@
-//! `oxido-stats`: pinta en la terminal el `Summary` de la librería `stats`.
+//! `arusty-stats`: pinta en la terminal el `Summary` de la librería `stats`.
 
 use chrono::{DateTime, Duration, Local, NaiveDate, Utc};
 use clap::{Parser, ValueEnum};
@@ -6,7 +6,7 @@ use stats::{Agent, Filter, Row, Summary, Totals, Window, human};
 
 #[derive(Parser)]
 #[command(
-    name = "oxido-stats",
+    name = "arusty-stats",
     about = "Uso de tokens de Claude Code y Codex CLI, leído de los transcripts locales"
 )]
 struct Args {
@@ -127,7 +127,7 @@ fn print_summary(s: &Summary, args: &Args) {
             }
         );
     }
-    println!("oxido-stats · {scope}");
+    println!("arusty-stats · {scope}");
 
     let t = &s.totals;
     let mut head = vec![

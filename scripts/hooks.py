@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Añade (o quita con --quitar) los hooks de Óxido en Claude Code y en Codex.
+"""Añade (o quita con --quitar) los hooks de Arusty en Claude Code y en Codex.
 
-Cada hook ejecuta `oxido hook <agente>`, que solo observa: sale siempre con 0 y sin escribir nada.
-En Claude Code añade además dos órdenes que sí responden: `oxido guardia` (`PreToolUse` de `Bash`: pide preguntar
-antes de las órdenes de `guardia.toml`) y `oxido contexto` (`SessionStart`: dice a Claude en qué entorno trabaja).
+Cada hook ejecuta `arusty hook <agente>`, que solo observa: sale siempre con 0 y sin escribir nada.
+En Claude Code añade además dos órdenes que sí responden: `arusty guardia` (`PreToolUse` de `Bash`: pide preguntar
+antes de las órdenes de `guardia.toml`) y `arusty contexto` (`SessionStart`: dice a Claude en qué entorno trabaja).
 Los hooks que ya hubiera (aws_guard, rtk…) no se tocan. La primera vez guarda una copia
-`<fichero>.antes-de-oxido` de cada configuración. Se puede ejecutar varias veces: no duplica nada.
+`<fichero>.antes-de-arusty` de cada configuración. Se puede ejecutar varias veces: no duplica nada.
 
 Uso: python3 -I scripts/hooks.py [--quitar]
 """
@@ -17,7 +17,7 @@ import sys
 import tempfile
 
 HOME = os.path.expanduser("~")
-OXIDO = os.path.join(HOME, ".local/bin/oxido")
+ARUSTY = os.path.join(HOME, ".local/bin/arusty")
 
 TARGETS = {
     "claude": (
@@ -31,13 +31,14 @@ TARGETS = {
 }
 
 
-# Órdenes de Óxido que responden: (evento, matcher o None, subcomando). Solo Claude Code.
+# Órdenes de Arusty que responden: (evento, matcher o None, subcomando). Solo Claude Code.
 EXTRA = {
     "claude": [("PreToolUse", "Bash", "guardia"), ("SessionStart", None, "contexto")],
     "codex": [],
 }
 
-OURS = ("oxido hook", "oxido guardia", "oxido contexto")
+# También los de `oxido`, el nombre anterior: al reinstalar se cambian por los de `arusty` en vez de duplicarse.
+OURS = tuple(f"{n} {o}" for n in ("arusty", "oxido") for o in ("hook", "guardia", "contexto"))
 
 
 def is_ours(group):
@@ -52,7 +53,7 @@ def group(command, matcher=None):
 
 def update(path, agent, events, remove):
     data = json.load(open(path)) if os.path.exists(path) else {}
-    backup = path + ".antes-de-oxido"
+    backup = path + ".antes-de-arusty"
     if os.path.exists(path) and not os.path.exists(backup):
         shutil.copy2(path, backup)
     hooks = data.setdefault("hooks", {})
@@ -63,8 +64,8 @@ def update(path, agent, events, remove):
         if not remove:
             if event in events:
                 # Sin `matcher`: se aplica a todas las herramientas.
-                groups.append(group(f"{OXIDO} hook {agent}"))
-            groups += [group(f"{OXIDO} {sub}", matcher) for e, matcher, sub in extra if e == event]
+                groups.append(group(f"{ARUSTY} hook {agent}"))
+            groups += [group(f"{ARUSTY} {sub}", matcher) for e, matcher, sub in extra if e == event]
         if groups != hooks.get(event, []):
             changed += 1
         if groups:
@@ -89,7 +90,7 @@ def main():
             continue
         n = update(path, agent, events, remove)
         verb = "quitados de" if remove else "añadidos a"
-        print(f"{agent}: hooks de Óxido {verb} {n} eventos en {path}")
+        print(f"{agent}: hooks de Arusty {verb} {n} eventos en {path}")
 
 
 if __name__ == "__main__":

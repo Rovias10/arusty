@@ -1,12 +1,12 @@
-# Precios para `oxido-stats`. Cópialo a ~/.config/oxido/pricing.toml
-# (o $XDG_CONFIG_HOME/oxido/pricing.toml). Sin ese fichero no se calcula coste.
+# Precios para `arusty-stats`. Cópialo a ~/.config/arusty/pricing.toml
+# (o $XDG_CONFIG_HOME/arusty/pricing.toml). Sin ese fichero no se calcula coste.
 #
 # Cada [[precio]] da dólares por millón de tokens de un modelo:
 #   entrada        input sin caché
 #   salida         output (incluye el razonamiento)
 #   cache_leida    lectura de caché
 #   cache_escrita  escritura de caché
-# `modelo` es el id tal como sale en los transcripts (`oxido-stats --by model`).
+# `modelo` es el id tal como sale en los transcripts (`arusty-stats --by model`).
 # Con `*` al final casa con cualquier id que empiece así. Si casan varios, gana el más largo.
 # Un modelo sin precio sale como «sin precio», nunca como 0 $.
 # Es el precio de la API: con un plan de suscripción no es lo que pagas, sino lo que costaría.

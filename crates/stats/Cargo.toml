@@ -1,12 +1,12 @@
 [package]
 name = "stats"
-version = "0.1.0"
+version = "0.2.1"
 edition = "2024"
 license = "GPL-3.0-or-later"
 description = "Uso de tokens de Claude Code y Codex CLI a partir de sus transcripts locales"
 
 [[bin]]
-name = "oxido-stats"
+name = "arusty-stats"
 path = "src/main.rs"
 
 [dependencies]

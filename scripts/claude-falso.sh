@@ -4,7 +4,7 @@
 # 300 trozos de texto (uno cada 30 ms), el mensaje entero y el `result`. Si el mensaje dice «permiso», antes pide
 # permiso para Write y espera la respuesta. Si dice «contexto», la respuesta trae un `usage` de 310.000 tokens y, con
 # CLAUDE_CONFIG_DIR (nunca en ~/.claude), lo apunta en el transcript de la sesión para que salga el aviso de contexto alto.
-# Uso: OXIDO_CLAUDE=scripts/claude-falso.sh OXIDO_CHAT=<id> OXIDO_CHAT_ENVIAR=hola scripts/probar.sh
+# Uso: ARUSTY_CLAUDE=scripts/claude-falso.sh ARUSTY_CHAT=<id> ARUSTY_CHAT_ENVIAR=hola scripts/probar.sh
 session=falso
 while [ $# -gt 0 ]; do
     case "$1" in
