@@ -36,7 +36,8 @@ jobs:
           ARUSTY_SCREENSHOT: ${{ runner.temp }}\arusty.ppm:8000
         run: |
           cargo build --release -p arusty
-          ./target/release/arusty.exe -e pwsh -NoLogo -Command "Write-Output hola; Start-Sleep 30"
+          # Subsistema «windows»: pwsh no espera a un programa con ventana salvo que se lea su salida.
+          ./target/release/arusty.exe -e pwsh -NoLogo -Command "Write-Output hola; Start-Sleep 30" | Out-Host
       - uses: actions/upload-artifact@v4
         with:
           name: captura-windows
