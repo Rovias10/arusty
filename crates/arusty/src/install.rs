@@ -112,6 +112,7 @@ mod windows {
             println!("Arusty instalado en {}", exe.display());
         }
         aumid(remove);
+        shortcut(&exe, remove);
         hooks(&exe.to_string_lossy(), remove)?;
         if remove {
             println!("Para quitar el programa, borra la carpeta {}", dir.display());
@@ -153,6 +154,36 @@ mod windows {
             Ok(s) if s.success() => println!("Notificaciones: AUMID «{}» {}", crate::plataforma::AUMID, if remove { "borrado" } else { "registrado" }),
             _ if remove => {} // no estaba registrado
             _ => eprintln!("aviso: no se pudo registrar el AUMID; las notificaciones saldrán a nombre de PowerShell"),
+        }
+    }
+
+    /// Crea (o borra) `Arusty.lnk` en el menú Inicio del usuario. Sin crates de COM: lo crea `WScript.Shell` desde
+    /// `powershell.exe`, que viene con Windows.
+    fn shortcut(exe: &Path, remove: bool) {
+        let Some(appdata) = std::env::var_os("APPDATA") else { return };
+        let lnk = PathBuf::from(appdata).join(r"Microsoft\Windows\Start Menu\Programs\Arusty.lnk");
+        if remove {
+            if std::fs::remove_file(&lnk).is_ok() {
+                println!("Menú Inicio: acceso directo borrado");
+            }
+            return;
+        }
+        let q = |p: &Path| p.to_string_lossy().replace('\'', "''");
+        let script = format!(
+            "$s = (New-Object -ComObject WScript.Shell).CreateShortcut('{}'); $s.TargetPath = '{}'; $s.WorkingDirectory = $env:USERPROFILE; $s.Save()",
+            q(&lnk),
+            q(exe)
+        );
+        let ok = Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if ok {
+            println!("Menú Inicio: acceso directo en {}", lnk.display());
+        } else {
+            eprintln!("aviso: no se pudo crear el acceso directo del menú Inicio");
         }
     }
 

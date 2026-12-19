@@ -30,6 +30,60 @@ pub fn new_group(c: &mut std::process::Command) -> &mut std::process::Command {
     c.creation_flags(0x0000_0200)
 }
 
+/// Lanza `c` sin ventana de consola (`CREATE_NO_WINDOW`). Arusty usa el subsistema «windows»: sin esto, cada
+/// programa de consola que lanza (`claude.cmd`, `cswap`, `git`, `taskkill`) abriría una ventana negra.
+pub fn no_window(c: &mut std::process::Command) -> &mut std::process::Command {
+    use std::os::windows::process::CommandExt;
+    c.creation_flags(0x0800_0000)
+}
+
+/// Job Object con `KILL_ON_JOB_CLOSE`: al soltarlo, Windows mata todos los procesos que contiene. El chat mete en uno
+/// a `claude.cmd`, que lanza `node`: matar solo al hijo directo dejaría `node` suelto.
+pub struct Job(windows_sys::Win32::Foundation::HANDLE);
+
+// SAFETY: el handle de un Job Object vale en cualquier hilo; solo se cierra una vez, en `drop`.
+unsafe impl Send for Job {}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        // SAFETY: handle propio, abierto en `job_for` y no cerrado antes.
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0) };
+    }
+}
+
+/// Crea un Job Object y mete en él a `child`. `None` si Windows lo rechaza; el chat funciona igual.
+// ponytail: `child` ya corre al entrar en el Job; un nieto lanzado antes de `AssignProcessToJobObject` quedaría
+// fuera. Para cerrarlo, lanzar con `CREATE_SUSPENDED` y reanudar el hilo tras asignarlo.
+pub fn job_for(child: &std::process::Child) -> Option<Job> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::JobObjects::*;
+    // SAFETY: llamadas a la API de Win32 con punteros a datos locales válidos durante la llamada.
+    unsafe {
+        let job = Job(CreateJobObjectW(std::ptr::null(), std::ptr::null()));
+        if job.0.is_null() {
+            return None;
+        }
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let size = std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32;
+        let ok = SetInformationJobObject(job.0, JobObjectExtendedLimitInformation, (&raw const info).cast(), size) != 0
+            && AssignProcessToJobObject(job.0, child.as_raw_handle()) != 0;
+        ok.then_some(job)
+    }
+}
+
+/// Si el proceso no tiene salida estándar (subsistema «windows» lanzado desde una terminal), escribe en la consola de
+/// quien lo lanzó. Con la salida redirigida (un hook, un script) no toca nada.
+pub fn attach_parent_console() {
+    use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_OUTPUT_HANDLE};
+    // SAFETY: llamadas sin punteros.
+    unsafe {
+        if GetStdHandle(STD_OUTPUT_HANDLE).is_null() {
+            AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
+}
+
 /// Corta `pid` y sus descendientes con `taskkill /T` (`/F` con `hard`). Sin `/F`, Windows pide cerrar solo a los
 /// programas con ventana.
 // ponytail: taskkill mata el árbol por PID padre; Job Object cuando la fase 3 ofrezca !comando en Windows.
@@ -39,7 +93,7 @@ pub fn kill_group(pid: u32, hard: bool) {
     if hard {
         args.insert(0, "/F");
     }
-    let _ = std::process::Command::new("taskkill")
+    let _ = no_window(&mut std::process::Command::new("taskkill"))
         .args(args)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())

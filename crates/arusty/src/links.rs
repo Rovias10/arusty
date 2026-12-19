@@ -233,6 +233,7 @@ fn run(argv: &[String]) -> bool {
     let Some((prog, args)) = argv.split_first() else { return false };
     use std::process::{Command, Stdio};
     let mut cmd = Command::new(prog);
+    crate::plataforma::no_window(&mut cmd); // `code.cmd` abriría una consola
     #[cfg(windows)]
     if prog == "explorer" {
         use std::os::windows::process::CommandExt;

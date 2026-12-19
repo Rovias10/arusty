@@ -303,6 +303,8 @@ pub(crate) const STDERR_WAIT: Duration = Duration::from_secs(1);
 pub struct Chat {
     /// Siempre `Some` salvo dentro de `drop`.
     child: Option<Child>,
+    /// Windows: el Job Object del proceso y sus hijos (`node`); se suelta cuando el proceso ha salido.
+    job: Option<crate::plataforma::Job>,
     stdin: Stdin,
     pub rx: mpsc::Receiver<Event>,
     next_id: u64,
@@ -326,7 +328,10 @@ impl Chat {
         reader: Reader,
         wake: impl Fn() + Send + 'static,
     ) -> io::Result<Chat> {
-        let mut child = Command::new(program)
+        // En Windows, `claude` es `claude.cmd` (npm): `Command::new` solo prueba `.exe`.
+        #[cfg(windows)]
+        let program = crate::plataforma::find_program(program).unwrap_or_else(|| program.into());
+        let mut child = crate::plataforma::no_window(&mut Command::new(program))
             .args(argv)
             .envs(vars.iter().map(|(k, v)| (k, v)))
             .current_dir(cwd)
@@ -334,6 +339,7 @@ impl Chat {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()?;
+        let job = crate::plataforma::job_for(&child);
         let stdin: Stdin = Arc::new(Mutex::new(child.stdin.take()));
         let (stdout, stderr) = (child.stdout.take().expect("stdout con pipe"), child.stderr.take().expect("stderr con pipe"));
         let (err_tx, err_rx) = mpsc::channel();
@@ -370,7 +376,7 @@ impl Chat {
             let _ = tx.send(Event::Exited { stderr });
             wake();
         });
-        Ok(Chat { child: Some(child), stdin, rx, next_id: 0 })
+        Ok(Chat { child: Some(child), job, stdin, rx, next_id: 0 })
     }
 
     pub fn pid(&self) -> u32 {
@@ -424,13 +430,13 @@ impl Chat {
         // Sin `interrupt`, Claude acaba el turno entero antes de salir (20 s en una prueba).
         let _ = self.interrupt();
         self.stdin.lock().unwrap_or_else(|e| e.into_inner()).take();
-        shutdown_child(self.child.take())
+        shutdown_child(self.child.take(), self.job.take())
     }
 }
 
 /// Espera en un hilo a que `child` salga solo y lo mata si tarda más de `EXIT_GRACE`. Avisa por el canal al acabar
 /// (al momento si no hay proceso).
-pub(crate) fn shutdown_child(child: Option<Child>) -> mpsc::Receiver<()> {
+pub(crate) fn shutdown_child(child: Option<Child>, job: Option<crate::plataforma::Job>) -> mpsc::Receiver<()> {
     let (tx, rx) = mpsc::channel();
     let Some(mut child) = child else {
         let _ = tx.send(());
@@ -445,6 +451,8 @@ pub(crate) fn shutdown_child(child: Option<Child>) -> mpsc::Receiver<()> {
             let _ = child.kill();
         }
         let _ = child.wait();
+        #[allow(clippy::drop_non_drop)] // en Unix, `Job` está vacío
+        drop(job); // Windows: mata lo que quede del árbol (`node`)
         let _ = tx.send(());
     });
     rx

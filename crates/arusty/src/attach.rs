@@ -177,7 +177,7 @@ pub fn blocks(text: &str, images: &[(Vec<u8>, &str)], files: &[PathBuf]) -> Valu
 pub fn project_files(root: &std::path::Path, limit: usize) -> Vec<String> {
     // La config del repo puede venir de otro (un clon): `core.fsmonitor` ejecutaría un programa suyo con `ls-files`.
     // Se anula en la línea de órdenes, que manda sobre la del repo.
-    let git = std::process::Command::new("git")
+    let git = crate::plataforma::no_window(&mut std::process::Command::new("git"))
         .arg("-C")
         .arg(root)
         .args(["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "ls-files", "-co", "--exclude-standard", "-z"])

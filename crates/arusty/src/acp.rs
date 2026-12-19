@@ -860,7 +860,7 @@ impl AcpChat {
     fn shutdown(&mut self) -> mpsc::Receiver<()> {
         let _ = self.interrupt();
         lock(&self.stdin).take();
-        crate::chat::shutdown_child(self.child.take())
+        crate::chat::shutdown_child(self.child.take(), None)
     }
 }
 

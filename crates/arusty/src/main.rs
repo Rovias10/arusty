@@ -1,3 +1,4 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
 mod agent_map;
 mod acp;
 mod accounts;
@@ -127,6 +128,12 @@ fn migrate_old_names() {
 }
 
 fn main() {
+    // Windows: con el subsistema «windows» (arriba), un doble clic y cada hook no abren consola. Las órdenes de texto
+    // escriben en la consola de quien las lanzó.
+    #[cfg(windows)]
+    if std::env::args().nth(1).is_some_and(|a| ["instalar", "desinstalar", "ctl", "--list-sessions"].contains(&a.as_str())) {
+        plataforma::attach_parent_console();
+    }
     // Modo hook: lo ejecutan los hooks de Claude Code y de Codex. Va antes que nada y no vuelve.
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("hook") {

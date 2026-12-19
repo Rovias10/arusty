@@ -78,7 +78,7 @@ pub fn parse_list(json: &str) -> Option<Vec<Account>> {
 
 /// Ejecuta `cswap list --json`. `None` si `cswap` no está instalado o falla.
 pub fn list() -> Option<Vec<Account>> {
-    let out = std::process::Command::new("cswap").args(["list", "--json"]).output().ok()?;
+    let out = crate::plataforma::no_window(&mut std::process::Command::new("cswap")).args(["list", "--json"]).output().ok()?;
     if !out.status.success() {
         return None;
     }
@@ -100,7 +100,7 @@ pub fn claude_argv(account: Option<u32>, args: &[&str]) -> Vec<String> {
 
 /// Cambia la cuenta global de Claude Code (`cswap switch N`). Afecta también a VS Code.
 pub fn switch_global(number: u32) -> Result<(), String> {
-    let out = std::process::Command::new("cswap").args(["switch", &number.to_string()]).output().map_err(|e| e.to_string())?;
+    let out = crate::plataforma::no_window(&mut std::process::Command::new("cswap")).args(["switch", &number.to_string()]).output().map_err(|e| e.to_string())?;
     if out.status.success() { Ok(()) } else { Err(String::from_utf8_lossy(&out.stderr).trim().to_string()) }
 }
 

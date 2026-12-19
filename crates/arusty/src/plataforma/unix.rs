@@ -28,6 +28,18 @@ pub fn os_string_from_bytes(b: Vec<u8>) -> OsString {
 }
 
 /// Lanza `c` en su propio grupo de procesos: `kill_group` corta también lo que lance.
+/// En Unix no hay ventanas de consola: no cambia nada.
+pub fn no_window(c: &mut std::process::Command) -> &mut std::process::Command {
+    c
+}
+
+/// En Unix el chat corta su grupo con el hijo directo; no hay Job Object.
+pub struct Job;
+
+pub fn job_for(_child: &std::process::Child) -> Option<Job> {
+    None
+}
+
 pub fn new_group(c: &mut std::process::Command) -> &mut std::process::Command {
     use std::os::unix::process::CommandExt;
     c.process_group(0)
