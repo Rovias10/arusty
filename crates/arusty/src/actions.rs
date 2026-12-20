@@ -153,16 +153,15 @@ pub const ACTIONS: &[Entry] = &[
 /// programa). Es la única lista; los botones fuera de la tabla preguntan a `available`, `codex_available` o
 /// `envs_available`. Diseño: «Funciones escondidas en Windows».
 /// - `NewCodexChat`: Codex se queda escondido hasta que alguien con cuenta lo pruebe en Windows.
-/// - `NewTask`: las tareas en worktree lanzan sus comprobaciones con `sh`.
 /// - `EditGuard`: la guardia solo entiende la gramática de Bash; falta decidir qué hacer con PowerShell.
 /// - `PhoneBridge`: el puente del móvil hereda un descriptor de un `socketpair` de Unix.
 ///
-/// Se quedan: los módulos y las recetas (sus comandos van por `spawn_argv_env`; los bloques `pwsh` de una receta corren en
-/// PowerShell), «Copiar rápido» (`arboard`), las reglas (solo notifican o proponen mensajes), todo lo de Claude y los
+/// Se quedan: las tareas en worktree (`NewTask`: `git` sin ventana y las comprobaciones sin `nice`), los módulos y las
+/// recetas (sus comandos van por `spawn_argv_env`; los bloques `pwsh` de una receta corren en PowerShell), «Copiar rápido» (`arboard`), las reglas (solo notifican o proponen mensajes), todo lo de Claude y los
 /// saltos entre órdenes y «Copiar la salida» (`marks::PWSH_PROMPT` da a pwsh las marcas OSC 133).
 pub fn hidden_on_windows(a: Action) -> bool {
     use Action::*;
-    matches!(a, NewCodexChat | NewTask | EditGuard | PhoneBridge)
+    matches!(a, NewCodexChat | EditGuard | PhoneBridge)
 }
 
 /// La acción funciona en este sistema. En Linux, siempre.
@@ -175,10 +174,10 @@ pub fn codex_available() -> bool {
     available(Action::NewCodexChat)
 }
 
-/// Entornos por pestaña y `aws sso login` (clic derecho en la pestaña, entradas de la paleta): escondidos en Windows
-/// hasta la entrega de tareas y entornos.
+/// Entornos por pestaña y `aws sso login` (clic derecho en la pestaña, entradas de la paleta): funcionan en los dos
+/// sistemas (`envs::login_argv` usa PowerShell en Windows).
 pub fn envs_available() -> bool {
-    !cfg!(windows)
+    true
 }
 
 /// La acción de una tecla con sus modificadores. `Alt` la descarta; `Ctrl` y `Shift` tienen que coincidir. Una acción
@@ -374,7 +373,8 @@ mod tests {
     fn escondidas_en_windows() {
         use Action::*;
         let escondidas: Vec<_> = ACTIONS.iter().map(|e| e.action).filter(|a| hidden_on_windows(*a)).collect();
-        assert_eq!(escondidas, [NewCodexChat, NewTask, EditGuard, PhoneBridge]);
+        assert_eq!(escondidas, [NewCodexChat, EditGuard, PhoneBridge]);
+        assert!(available(NewTask), "las tareas en worktree funcionan en Windows");
         for a in [Modules, QuickCopy, EditRules, ToggleRules, NewChat, Stats, Copy, Paste, PrevPrompt, NextPrompt, CopyOutput] {
             assert!(!hidden_on_windows(a), "{a:?} funciona en Windows");
         }
@@ -383,7 +383,7 @@ mod tests {
             assert_eq!(filter("").iter().any(|e| e.action == a), !cfg!(windows), "{a:?} en la paleta");
         }
         assert_eq!(codex_available(), !cfg!(windows));
-        assert_eq!(envs_available(), !cfg!(windows));
+        assert!(envs_available(), "los entornos funcionan en Windows");
         let cs = Mods { ctrl: true, shift: true, alt: false };
         assert_eq!(from_key(&Key::Named(NamedKey::PageUp), cs), Some(PrevPrompt));
         assert_eq!(from_key(&ch("S"), cs), Some(CopyOutput));

@@ -188,11 +188,11 @@ pub fn create_steps(p: &Project, t: &Task) -> Vec<Step> {
     steps
 }
 
-/// Comprobar: cada orden de `comprobar` con `nice`, en el worktree.
+/// Comprobar: cada orden de `comprobar` en el worktree, con `nice` en Unix (Windows no lo tiene).
 pub fn check_steps(p: &Project, t: &Task) -> Vec<Step> {
     p.check
         .iter()
-        .map(|argv| Step { argv: std::iter::once("nice".to_string()).chain(argv.iter().cloned()).collect(), dir: t.worktree() })
+        .map(|argv| Step { argv: if cfg!(unix) { std::iter::once("nice".to_string()).chain(argv.iter().cloned()).collect() } else { argv.clone() }, dir: t.worktree() })
         .collect()
 }
 
@@ -289,7 +289,10 @@ pub fn admit(limits: &[usize], mut running: usize) -> Vec<usize> {
 
 /// `git -C dir args…`: su salida sin el salto final o, si falla, su stderr. E/S: en un hilo.
 pub fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
-    let out = std::process::Command::new("git")
+    let mut cmd = std::process::Command::new("git");
+    // Sin ventana de consola en Windows (Arusty usa el subsistema «windows»).
+    crate::plataforma::no_window(&mut cmd);
+    let out = cmd
         .arg("-C")
         .arg(dir)
         .args(args)
@@ -374,7 +377,6 @@ mod tests {
         parse(text, "p", &home()).unwrap_err()
     }
 
-    #[cfg(unix)]
     fn task(repo: &Path) -> Task {
         Task {
             project: "p".into(),
@@ -389,7 +391,6 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     fn project(repo: &Path) -> Project {
         Project {
             stem: "p".into(),
@@ -434,26 +435,32 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     #[test]
     fn ordenes_exactas_de_cada_accion() {
         let (r, t) = (Path::new("/r"), task(Path::new("/r")));
         let lines = |s: Vec<Step>| s.iter().map(|s| shell_line(&s.argv)).collect::<Vec<_>>();
-        assert_eq!(t.worktree(), PathBuf::from("/r/.claude/worktrees/login"));
+        // Las rutas se citan con `shell_line`: en Windows llevan `\` y salen entre comillas.
+        let q = |p: &Path| shell_line(&[p.to_string_lossy().into_owned()]);
+        let (repo, wt) = (q(r), q(&t.worktree()));
+        assert_eq!(t.worktree(), r.join(".claude/worktrees").join("login"));
         assert_eq!(
             lines(create_steps(&project(r), &t)),
-            ["git -C /r worktree add -b tarea/login /r/.claude/worktrees/login main", "sh -c 'echo listo > preparado.txt'"]
+            [format!("git -C {repo} worktree add -b tarea/login {wt} main"), "sh -c 'echo listo > preparado.txt'".to_string()]
         );
         assert_eq!(create_steps(&project(r), &t)[1].dir, t.worktree(), "preparar va en el worktree");
-        assert_eq!(lines(check_steps(&project(r), &t)), ["nice sh -c 'test -f preparado.txt'", "nice true"]);
-        assert_eq!(lines(merge_steps(&t)), ["git -C /r merge --ff-only tarea/login"]);
-        assert_eq!(lines(archive_steps(&t, false, true)), ["git -C /r worktree remove /r/.claude/worktrees/login", "git -C /r branch -d tarea/login"]);
+        let nice = if cfg!(unix) { "nice " } else { "" };
+        assert_eq!(lines(check_steps(&project(r), &t)), [format!("{nice}sh -c 'test -f preparado.txt'"), format!("{nice}true")]);
+        assert_eq!(lines(merge_steps(&t)), [format!("git -C {repo} merge --ff-only tarea/login")]);
+        assert_eq!(
+            lines(archive_steps(&t, false, true)),
+            [format!("git -C {repo} worktree remove {wt}"), format!("git -C {repo} branch -d tarea/login")]
+        );
         assert_eq!(
             lines(archive_steps(&t, true, true)),
-            ["git -C /r worktree remove --force /r/.claude/worktrees/login", "git -C /r branch -D tarea/login"]
+            [format!("git -C {repo} worktree remove --force {wt}"), format!("git -C {repo} branch -D tarea/login")]
         );
-        assert_eq!(lines(archive_steps(&t, false, false))[0], "git -C /r worktree prune");
-        assert_eq!(shell_line(&diff_steps(&t)[0].argv), "git -C /r/.claude/worktrees/login diff main...tarea/login");
+        assert_eq!(lines(archive_steps(&t, false, false))[0], format!("git -C {repo} worktree prune"));
+        assert_eq!(shell_line(&diff_steps(&t)[0].argv), format!("git -C {wt} diff main...tarea/login"));
         assert_eq!(shell_line(&["echo".into(), "it's".into(), String::new()]), r"echo 'it'\''s' ''");
     }
 
@@ -482,10 +489,11 @@ mod tests {
         assert_eq!(admit(&[1, 3], 1), [1]);
     }
 
-    /// Repo de prueba en `/tmp/claude-1000/tareas-prueba/<nombre>-<pid>`, con un commit en `main`.
-    #[cfg(unix)]
+    /// Repo de prueba en `/tmp/claude-1000/tareas-prueba/<nombre>-<pid>` (en Windows, en la carpeta temporal), con un
+    /// commit en `main`.
     fn test_repo(name: &str) -> PathBuf {
-        let repo = PathBuf::from(format!("/tmp/claude-1000/tareas-prueba/{name}-{}", std::process::id()));
+        let base = if cfg!(unix) { PathBuf::from("/tmp/claude-1000/tareas-prueba") } else { std::env::temp_dir().join("arusty-tareas-prueba") };
+        let repo = base.join(format!("{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&repo);
         std::fs::create_dir_all(&repo).unwrap();
         run(&repo, &["git", "init", "-q", "-b", "main"]);
@@ -494,20 +502,19 @@ mod tests {
         repo
     }
 
-    #[cfg(unix)]
     fn run(dir: &Path, argv: &[&str]) {
         let s = std::process::Command::new(argv[0]).args(&argv[1..]).current_dir(dir).status().unwrap();
         assert!(s.success(), "{argv:?}");
     }
 
-    #[cfg(unix)]
     fn commit(dir: &Path, msg: &str) {
         run(dir, &["git", "add", "-A"]);
-        run(dir, &["git", "-c", "user.name=p", "-c", "user.email=p@p", "-c", "core.hooksPath=/dev/null", "commit", "-qm", msg]);
+        // Sin los hooks globales del usuario; en Windows no hay `/dev/null` y un repo recién creado no trae hooks.
+        let hooks = if cfg!(unix) { ["-c", "core.hooksPath=/dev/null"] } else { ["-c", "advice.detachedHead=false"] };
+        run(dir, &["git", "-c", "user.name=p", "-c", "user.email=p@p", hooks[0], hooks[1], "commit", "-qm", msg]);
     }
 
     /// Ejecuta los pasos como `task_view::Job`: con `bang::spawn_argv`, en orden, parando en el primero que falla.
-    #[cfg(unix)]
     fn run_steps(steps: &[Step]) -> Result<(), String> {
         for s in steps {
             let r = crate::bang::spawn_argv(&s.argv, &s.dir, || {}).map_err(|e| e.to_string())?;
@@ -578,6 +585,30 @@ mod tests {
         assert!(run_steps(&archive_steps(&t, false, true)).is_err(), "branch -d se niega");
         run_steps(&archive_steps(&t, true, t.worktree().is_dir())).unwrap();
         assert!(git(&repo, &["rev-parse", "--verify", "--quiet", "refs/heads/tarea/login"]).is_err());
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    /// Crear y archivar una tarea con el `git` de Windows. Sin `git` (Wine) no se prueba, salvo en el CI de GitHub
+    /// (`GITHUB_ACTIONS`), donde falla.
+    #[cfg(windows)]
+    #[test]
+    fn crear_y_archivar_una_tarea_en_windows() {
+        if crate::plataforma::find_program("git").is_none() {
+            assert!(std::env::var_os("GITHUB_ACTIONS").is_none(), "el CI de Windows no encuentra git");
+            eprintln!("sin git: no se prueba");
+            return;
+        }
+        let repo = test_repo("windows");
+        let (p, t) = (Project { prepare: None, check: vec![], ..project(&repo) }, task(&repo));
+        let branch_exists = || git(&repo, &["rev-parse", "--verify", "--quiet", "refs/heads/tarea/login"]).is_ok();
+        assert!(!branch_exists());
+        run_steps(&create_steps(&p, &t)).unwrap();
+        assert!(branch_exists(), "la rama tarea/login existe");
+        assert!(t.worktree().join("a.txt").is_file(), "el worktree trae los ficheros de main");
+        assert_eq!(archive_problems(&t).unwrap(), (vec![], true));
+        run_steps(&archive_steps(&t, false, true)).unwrap();
+        assert!(!t.worktree().exists());
+        assert!(!branch_exists(), "la rama se borró");
         let _ = std::fs::remove_dir_all(&repo);
     }
 }

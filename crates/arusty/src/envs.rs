@@ -224,9 +224,17 @@ pub fn create(path: &Path) -> std::io::Result<()> {
 
 /// Argv del panel de «aws sso login»: lo lanza el usuario con un clic. Al acabar espera un Enter para que se vea el
 /// resultado; el perfil va como argumento posicional, nunca dentro del texto del script.
+#[cfg(unix)]
 pub fn login_argv(profile: &str) -> Vec<String> {
     const SCRIPT: &str = r#"aws sso login --profile "$1"; printf '\n%s\n' 'Enter: cerrar este panel'; read -r _"#;
     ["sh", "-c", SCRIPT, "arusty", profile].iter().map(|s| s.to_string()).collect()
+}
+
+/// En Windows, el mismo panel con PowerShell: el perfil llega en `$argv[0]` (`powershell_argv` lo pasa como dato).
+#[cfg(windows)]
+pub fn login_argv(profile: &str) -> Vec<String> {
+    const SCRIPT: &str = "aws sso login --profile $argv[0]; Write-Host ''; Read-Host 'Enter: cerrar este panel'; exit";
+    crate::plataforma::powershell_argv(&crate::plataforma::default_shell(), SCRIPT, &[profile.to_string()])
 }
 
 /// `perfil → (url de inicio, región)` de la sesión SSO de cada perfil de `~/.aws/config`: con `sso_session` (bloque
@@ -420,8 +428,20 @@ AWS_PROFILE = "staging"
     #[test]
     fn el_login_lleva_el_perfil_como_argumento() {
         let a = login_argv("prod; rm -rf ~");
-        assert_eq!(a.last().map(String::as_str), Some("prod; rm -rf ~"));
-        assert!(!a[2].contains("prod"));
+        #[cfg(unix)]
+        {
+            assert_eq!(a.last().map(String::as_str), Some("prod; rm -rf ~"));
+            assert!(!a[2].contains("prod"));
+        }
+        // En Windows el guion va en `-EncodedCommand` y el perfil en el bloque `$argv` (base64), nunca en el texto.
+        #[cfg(windows)]
+        {
+            assert!(a.contains(&"-NoExit".to_string()), "{a:?}");
+            let script = crate::plataforma::tests::decode_powershell(a.last().unwrap());
+            assert!(script.contains("aws sso login --profile $argv[0]"), "{script}");
+            assert!(!script.contains("prod") && !script.contains("rm -rf"), "{script}");
+            assert_eq!(crate::plataforma::tests::powershell_args(&script), ["prod; rm -rf ~"]);
+        }
     }
 
     #[test]
