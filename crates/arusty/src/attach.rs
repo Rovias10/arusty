@@ -78,7 +78,8 @@ PathBuf::from(crate::plataforma::os_string_from_bytes(percent_decode(uri)))
             None if Path::new(line).is_absolute() => PathBuf::from(line),
             None => return vec![],
         };
-        if !path.exists() {
+        // Lo pegado puede venir de un programa (OSC 52): una ruta de red no se mira en disco.
+        if !crate::plataforma::may_check_on_disk(&path) || !path.exists() {
             return vec![];
         }
         paths.push(path);
@@ -321,6 +322,17 @@ mod tests {
         prune_images(&dir, std::time::Duration::from_secs(3600), now + std::time::Duration::from_secs(7200));
         assert!(!p.exists(), "vieja: se borra");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// En Windows, un texto pegado con una ruta de red no llega a `exists()` (ver `plataforma::may_check_on_disk`).
+    #[cfg(windows)]
+    #[test]
+    fn en_windows_no_mira_rutas_de_red_pegadas() {
+        let device = crate::plataforma::tests::device_path(Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml").as_path());
+        assert!(Path::new(&device).exists(), "{device}");
+        for text in [device.as_str(), r"\\servidor\x\a.txt", "file:////servidor/x/a.txt"] {
+            assert!(pasted_paths(text).is_empty(), "{text}");
+        }
     }
 
     #[test]

@@ -905,7 +905,7 @@ fn link_action(url: &str, shift: bool) -> Option<ConvAction> {
         _ => (url, None),
     };
     let path = std::path::Path::new(path);
-    if !path.is_absolute() || !path.exists() {
+    if !path.is_absolute() || !crate::plataforma::may_check_on_disk(path) || !path.exists() {
         return None;
     }
     let path = path.to_path_buf();
@@ -958,7 +958,7 @@ fn image_paths(blocks: &[Block]) -> Vec<std::path::PathBuf> {
         for link in spans.iter().filter_map(|s| s.link.as_deref()) {
             // `link_paths` deja `ruta:línea`; una imagen no tiene línea.
             let path = std::path::Path::new(link.rsplit_once(':').filter(|(_, n)| n.parse::<u32>().is_ok()).map_or(link, |(p, _)| p));
-            if path.is_absolute() && crate::attach::image_media(path).is_some() && path.exists() && !out.iter().any(|o| o == path) {
+            if path.is_absolute() && crate::attach::image_media(path).is_some() && crate::plataforma::may_check_on_disk(path) && path.exists() && !out.iter().any(|o| o == path) {
                 out.push(path.to_path_buf());
             }
         }
@@ -1887,6 +1887,23 @@ mod tests {
         for bad in ["-rf", "javascript:alert(1)", "smb://servidor/x", "file:///etc/passwd", "relativo/Cargo.toml", "/no/existe/nada.rs"] {
             assert!(link_action(bad, false).is_none(), "{bad}");
         }
+    }
+
+    /// En Windows, un enlace o una imagen de un mensaje con una ruta de red no llega a `exists()`.
+    #[cfg(windows)]
+    #[test]
+    fn en_windows_no_mira_rutas_de_red_de_un_mensaje() {
+        let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let device = crate::plataforma::tests::device_path(&repo.join("Cargo.toml"));
+        assert!(std::path::Path::new(&device).exists(), "{device}");
+        for url in [device.as_str(), r"\\servidor\x\a.txt", "//servidor/x/a.txt"] {
+            assert!(link_action(url, false).is_none(), "{url}");
+        }
+        let png = crate::plataforma::tests::device_path(&repo.join("../../assets/skins.png"));
+        assert!(std::path::Path::new(&png).exists(), "{png}");
+        // En Markdown, `\\` escribe una `\`.
+        let blocks = markdown::parse(&format!("![a]({}) ![b](//servidor/x/b.png)", png.replace('\\', "\\\\")));
+        assert!(image_paths(&blocks).is_empty(), "{blocks:?}");
     }
 
     #[test]

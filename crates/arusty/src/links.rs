@@ -136,10 +136,16 @@ fn file_target(word: &str, cwd: &Path, home: &Path) -> Option<Target> {
     if path.trim_matches('/').is_empty() || !(path.contains('/') || has_ext) {
         return None;
     }
-    let full = match path.strip_prefix("~/") {
-        Some(rest) => home.join(rest),
-        None => cwd.join(path),
+    let (base, piece) = match path.strip_prefix("~/") {
+        Some(rest) => (home, rest),
+        None => (cwd, path),
     };
+    // Una ruta de red no se mira en disco. Se mira el trozo que se une: si es absoluto, `join` sustituye a la base
+    // (`~/\\servidor\x`).
+    if !crate::plataforma::may_check_on_disk(Path::new(piece)) {
+        return None;
+    }
+    let full = base.join(piece);
     full.exists().then(|| Target::File { path: full, line: nums.first().copied(), col: nums.get(1).copied() })
 }
 
@@ -292,6 +298,24 @@ mod tests {
     fn en_windows_un_fichero_sin_editor_se_ensena_en_su_carpeta() {
         let f = Target::File { path: "C:\\x\\malo.bat".into(), line: None, col: None };
         assert_eq!(command(&f, None, false), ["explorer", "/select,", "C:\\x\\malo.bat"]);
+    }
+
+    /// En Windows, una ruta de red sacada de la salida de un panel o de un mensaje no llega a `exists()`: abriría una
+    /// conexión SMB y mandaría el hash NTLM del usuario. La ruta `\\.\` lleva a un fichero que existe: si se mirase el
+    /// disco, saldría como enlace.
+    #[cfg(windows)]
+    #[test]
+    fn en_windows_no_mira_rutas_de_red() {
+        let device = crate::plataforma::tests::device_path(&root().join("Cargo.toml"));
+        assert!(Path::new(&device).exists(), "{device}");
+        // Tras `~/`, una ruta absoluta sustituye a la carpeta personal en `join`.
+        let (home_device, home_slashes) = (format!("~/{device}"), format!("~/{}", device.replace('\\', "/")));
+        for word in [device.as_str(), r"\\servidor\x\a.txt", "//servidor/x/a.txt", &home_device, &home_slashes, r"~/\\servidor\x\a.txt"] {
+            let text = format!("mira {word} ya");
+            assert!(found(&text).is_empty(), "{word}");
+            assert!(paths_in(&text, &root(), Path::new("/no-existe")).is_empty(), "{word}");
+        }
+        assert_eq!(found("mira Cargo.toml ya").len(), 1, "una ruta relativa al cwd del panel sí");
     }
 
     #[test]

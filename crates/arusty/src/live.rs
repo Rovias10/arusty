@@ -280,6 +280,10 @@ pub fn save_before(dir: &Path, input: &Value, now_ms: u64) -> io::Result<Option<
     if session.is_empty() {
         return Ok(None);
     }
+    // El hook corre antes de que el usuario apruebe la edición: una ruta de red no se mira en disco.
+    if !crate::plataforma::may_check_on_disk(Path::new(file)) {
+        return Ok(None);
+    }
     match std::fs::metadata(file) {
         Ok(m) if m.is_file() && m.len() <= MAX_BEFORE => {}
         _ => return Ok(None),
@@ -1656,6 +1660,21 @@ mod tests {
         let out = d.join("copias");
         save_before(&out, &entrada("Edit", &a, None), 42).unwrap().unwrap();
         assert!(out.join("s1").join(format!("{}-42", path_key(a.to_str().unwrap()))).exists());
+    }
+
+    /// En Windows, el `file_path` de una edición que es una ruta de red no se mira en disco: el hook corre antes de que
+    /// el usuario apruebe la edición.
+    #[cfg(windows)]
+    #[test]
+    fn en_windows_no_copia_rutas_de_red() {
+        let d = tmp("antes-red");
+        let a = d.join("a.rs");
+        std::fs::write(&a, "uno\n").unwrap();
+        let device = crate::plataforma::tests::device_path(&a);
+        assert!(Path::new(&device).exists(), "{device}");
+        let out = d.join("copias");
+        assert_eq!(save_before(&out, &entrada("Edit", Path::new(&device), Some("t")), 1).unwrap(), None);
+        assert!(!out.exists());
     }
 
     #[test]

@@ -107,6 +107,31 @@ pub fn is_local_absolute(path: &str) -> bool {
     return path.starts_with('/');
 }
 
+/// Se puede mirar en disco `path`, una ruta sacada de un texto que no escribió el usuario: la salida de un panel, un
+/// transcript o la respuesta de un agente. En Unix, siempre. En Windows, `exists()` o `metadata()` sobre una ruta de
+/// red (`\\servidor\x`, `//servidor/x`, `\\?\UNC\…`) abre una conexión SMB y manda el hash NTLM del usuario: ver
+/// `windows_may_check_on_disk`. Va antes de cada acceso a disco con una ruta así.
+pub fn may_check_on_disk(path: &std::path::Path) -> bool {
+    #[cfg(windows)]
+    return windows_may_check_on_disk(&path.to_string_lossy());
+    #[cfg(unix)]
+    {
+        let _ = path;
+        true
+    }
+}
+
+/// En Windows, de un texto solo se miran en disco las rutas relativas (las une `cwd` del panel o el documento) y las
+/// de una letra de unidad, también con `\\?\` delante. Las que empiezan por `\` o `/` sin letra de unidad (UNC,
+/// `\\.\`, `\\?\UNC\`, `\foo`) no. Se compila también en Unix para probarla.
+#[cfg(any(windows, test))]
+pub(crate) fn windows_may_check_on_disk(path: &str) -> bool {
+    match path.strip_prefix(r"\\?\") {
+        Some(rest) => is_drive_path(rest),
+        None => is_drive_path(path) || !path.starts_with(['\\', '/']),
+    }
+}
+
 /// `C:\…` o `C:/…`. No valen `C:foo` ni `\foo`, que dependen de la unidad o de la carpeta actual, ni las rutas UNC o de
 /// dispositivo (`\\?\`, `\\.\`). Se compila también en Unix para probarla.
 #[cfg(any(windows, test))]
@@ -139,6 +164,23 @@ pub(crate) mod tests {
             assert!(b.chars().all(|c| c.is_ascii_alphanumeric() || "+/=".contains(c)), "solo base64 entre comillas: {b}");
             String::from_utf8(base64::engine::general_purpose::STANDARD.decode(b).unwrap()).unwrap()
         }).collect()
+    }
+
+    /// `\\.\` + la ruta de `path` (un fichero local que existe), para probar que una ruta que no es de disco no llega
+    /// a `exists()`: sin el filtro, `exists()` la encontraría.
+    #[cfg(windows)]
+    pub(crate) fn device_path(path: &std::path::Path) -> String {
+        format!(r"\\.\{}", path.canonicalize().unwrap().display().to_string().trim_start_matches(r"\\?\"))
+    }
+
+    #[test]
+    fn de_un_texto_solo_se_miran_en_disco_las_rutas_locales_en_windows() {
+        for ok in [r"C:\a.txt", "c:/a", r"\\?\C:\x", "src/a.rs", "~/a.rs", "a.txt", "C:foo"] {
+            assert!(windows_may_check_on_disk(ok), "{ok}");
+        }
+        for bad in [r"\\servidor\x\a.txt", "//servidor/x", r"\\?\UNC\s\x", r"\\.\pipe\x", r"\\.\C:\x", r"\foo", "/tmp/x", r"\\?\Volume{1}\a"] {
+            assert!(!windows_may_check_on_disk(bad), "{bad}");
+        }
     }
 
     #[test]

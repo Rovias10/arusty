@@ -275,12 +275,15 @@ fn link_action(url: &str, doc: &Path) -> Option<ViewerAction> {
     let path = url.split(['?', '#']).next().unwrap_or_default();
     if lower.starts_with("file://") {
         let path = &path["file://".len()..];
-        return path.starts_with('/').then(|| ViewerAction::OpenFile(percent_decode(path), None));
+        let path = Some(percent_decode(path)).filter(|p| crate::plataforma::may_check_on_disk(p) && path.starts_with('/'));
+        return path.map(|p| ViewerAction::OpenFile(p, None));
     }
     if path.is_empty() || path.split('/').next().is_some_and(|s| s.contains(':')) {
         return None;
     }
-    Some(ViewerAction::OpenFile(doc.parent().unwrap_or(Path::new("/")).join(percent_decode(path)), None))
+    // Una ruta de red no se abre: el visor la leería con `metadata()`.
+    let path = Some(percent_decode(path)).filter(|p| crate::plataforma::may_check_on_disk(p))?;
+    Some(ViewerAction::OpenFile(doc.parent().unwrap_or(Path::new("/")).join(path), None))
 }
 
 /// `%20` → espacio, y así con cada `%XX`; lo demás se queda igual.
@@ -385,12 +388,13 @@ pub struct Viewer {
 }
 
 /// Fichero que abre «Seguir al agente» con el evento `e`: el de su herramienta (`HookEvent::file`) si `e` es de
-/// `session`, la sesión del panel con foco. Una ruta relativa se resuelve contra el `cwd` del hook.
+/// `session`, la sesión del panel con foco. Una ruta relativa se resuelve contra el `cwd` del hook. La ruta la elige
+/// el agente y el visor la lee sin un clic: una ruta de red no se abre (`plataforma::may_check_on_disk`).
 pub fn follow_target(e: &crate::live::HookEvent, session: Option<&str>) -> Option<(PathBuf, Option<u32>)> {
     if e.kind != crate::live::Kind::Tool || session != Some(e.session.as_str()) {
         return None;
     }
-    let (path, line) = e.file.as_ref()?;
+    let (path, line) = e.file.as_ref().filter(|(p, _)| crate::plataforma::may_check_on_disk(Path::new(p)))?;
     Some((Path::new(&e.cwd).join(path), *line))
 }
 
@@ -1649,6 +1653,17 @@ mod tests {
         std::fs::remove_file(p).unwrap();
     }
 
+    /// En Windows, un enlace del Markdown a una ruta de red no se abre: el visor la leería con `metadata()`.
+    #[cfg(windows)]
+    #[test]
+    fn en_windows_un_enlace_a_una_ruta_de_red_no_se_abre() {
+        let doc = Path::new(r"C:\r\docs\plan.md");
+        for url in [r"\\servidor\x\a.md", "//servidor/x/a.md", "file:////servidor/x/a.md", r"\\?\UNC\s\x\a.md"] {
+            assert!(link_action(url, doc).is_none(), "{url}");
+        }
+        assert!(matches!(link_action("spec.md", doc), Some(ViewerAction::OpenFile(..))), "una relativa al documento sí");
+    }
+
     #[test]
     fn enlaces_del_markdown() {
         let doc = Path::new("/r/docs/plan.md");
@@ -1660,7 +1675,9 @@ mod tests {
         assert!(matches!(link_action("HTTP://a.b", doc), Some(ViewerAction::OpenUrl(_))));
         assert_eq!(file("spec.md#uno").as_deref(), Some(Path::new("/r/docs/spec.md")));
         assert_eq!(file("mi%20plan.md?v=2").as_deref(), Some(Path::new("/r/docs/mi plan.md")));
-        assert_eq!(file("file:///tmp/a%20b/x.rs#L3").as_deref(), Some(Path::new("/tmp/a b/x.rs")));
+        // En Windows, una ruta sin letra de unidad no se abre (`plataforma::may_check_on_disk`).
+        let tmp = cfg!(unix).then_some(Path::new("/tmp/a b/x.rs"));
+        assert_eq!(file("file:///tmp/a%20b/x.rs#L3").as_deref(), tmp);
         // Ni otros esquemas ni `file://` con host: con `xdg-open` podrían lanzar un programa.
         for nada in ["#uno", "mailto:a@b.c", "steam://run/1", "file://host/x", "javascript:alert(1)", ""] {
             assert!(link_action(nada, doc).is_none(), "{nada}");
@@ -1724,8 +1741,10 @@ mod tests {
             let json = format!(r#"{{"session_id":"s1","hook_event_name":"{name}","tool_name":"{tool}","tool_input":{input},"cwd":"/repo"}}"#);
             crate::live::parse_hook(stats::Agent::Claude, &json, None, 0).unwrap()
         };
-        let read = hook("PreToolUse", "Read", r#"{"file_path":"/repo/src/a.rs","offset":120,"limit":40}"#);
-        assert_eq!(follow_target(&read, Some("s1")), Some((PathBuf::from("/repo/src/a.rs"), Some(120))));
+        // En Windows, una ruta absoluta lleva letra de unidad (`plataforma::may_check_on_disk`).
+        let abs = if cfg!(windows) { "C:/repo/src/a.rs" } else { "/repo/src/a.rs" };
+        let read = hook("PreToolUse", "Read", &format!(r#"{{"file_path":"{abs}","offset":120,"limit":40}}"#));
+        assert_eq!(follow_target(&read, Some("s1")), Some((PathBuf::from(abs), Some(120))));
         assert_eq!(follow_target(&read, Some("otra")), None, "solo la sesión del panel con foco");
         assert_eq!(follow_target(&read, None), None);
         for tool in ["Edit", "MultiEdit", "Write"] {
@@ -1735,7 +1754,14 @@ mod tests {
         assert_eq!(follow_target(&hook("PreToolUse", "Bash", r#"{"command":"cat a.rs"}"#), Some("s1")), None);
         assert_eq!(follow_target(&hook("PreToolUse", "Grep", r#"{"pattern":"x","path":"/repo"}"#), Some("s1")), None);
         assert_eq!(follow_target(&hook("PostToolUse", "Read", r#"{"file_path":"/repo/a.rs"}"#), Some("s1")), None, "solo antes de usarla");
-        assert_eq!(follow_target(&hook("PreToolUse", "Read", r#"{"file_path":"/repo/a.rs","offset":0}"#), Some("s1")).unwrap().1, None);
+        assert_eq!(follow_target(&hook("PreToolUse", "Read", &format!(r#"{{"file_path":"{abs}","offset":0}}"#)), Some("s1")).unwrap().1, None);
+        // En Windows, «Seguir al agente» no abre una ruta de red: el visor la leería sin que nadie haga clic.
+        if cfg!(windows) {
+            for path in [r"\\\\servidor\\x\\a.rs", "//servidor/x/a.rs", r"\\\\?\\UNC\\s\\x\\a.rs"] {
+                let e = hook("PreToolUse", "Read", &format!(r#"{{"file_path":"{path}"}}"#));
+                assert_eq!(follow_target(&e, Some("s1")), None, "{path}");
+            }
+        }
     }
 
     #[test]
