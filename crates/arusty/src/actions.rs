@@ -152,15 +152,14 @@ pub const ACTIONS: &[Entry] = &[
 /// Acciones que en Windows todavía no funcionan: no salen en la paleta ni responden a su atajo (la tecla llega al
 /// programa). Es la única lista; los botones fuera de la tabla preguntan a `available` o
 /// `envs_available`. Diseño: «Funciones escondidas en Windows».
-/// - `EditGuard`: la guardia solo entiende la gramática de Bash; falta decidir qué hacer con PowerShell.
 /// - `PhoneBridge`: el puente del móvil hereda un descriptor de un `socketpair` de Unix.
 ///
-/// Se quedan: las tareas en worktree (`NewTask`: `git` sin ventana y las comprobaciones sin `nice`), los módulos y las
+/// Se quedan: la guardia (`EditGuard`: vigila las herramientas Bash y PowerShell de Claude Code), las tareas en worktree (`NewTask`: `git` sin ventana y las comprobaciones sin `nice`), los módulos y las
 /// recetas (sus comandos van por `spawn_argv_env`; los bloques `pwsh` de una receta corren en PowerShell), «Copiar rápido» (`arboard`), las reglas (solo notifican o proponen mensajes), todo lo de Claude y los
 /// saltos entre órdenes y «Copiar la salida» (`marks::PWSH_PROMPT` da a pwsh las marcas OSC 133).
 pub fn hidden_on_windows(a: Action) -> bool {
     use Action::*;
-    matches!(a, EditGuard | PhoneBridge)
+    matches!(a, PhoneBridge)
 }
 
 /// La acción funciona en este sistema. En Linux, siempre.
@@ -372,7 +371,8 @@ mod tests {
     fn escondidas_en_windows() {
         use Action::*;
         let escondidas: Vec<_> = ACTIONS.iter().map(|e| e.action).filter(|a| hidden_on_windows(*a)).collect();
-        assert_eq!(escondidas, [EditGuard, PhoneBridge]);
+        assert_eq!(escondidas, [PhoneBridge]);
+        assert!(available(EditGuard), "la guardia vigila Bash y PowerShell");
         assert!(available(NewTask), "las tareas en worktree funcionan en Windows");
         for a in [Modules, QuickCopy, EditRules, ToggleRules, NewChat, Stats, Copy, Paste, PrevPrompt, NextPrompt, CopyOutput] {
             assert!(!hidden_on_windows(a), "{a:?} funciona en Windows");

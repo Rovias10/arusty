@@ -2,7 +2,7 @@
 """Añade (o quita con --quitar) los hooks de Arusty en Claude Code y en Codex.
 
 Cada hook ejecuta `arusty hook <agente>`, que solo observa: sale siempre con 0 y sin escribir nada.
-En Claude Code añade además dos órdenes que sí responden: `arusty guardia` (`PreToolUse` de `Bash`: pide preguntar
+En Claude Code añade además dos órdenes que sí responden: `arusty guardia` (`PreToolUse` de `Bash` y `PowerShell`: pide preguntar
 antes de las órdenes de `guardia.toml`) y `arusty contexto` (`SessionStart`: dice a Claude en qué entorno trabaja).
 Los hooks que ya hubiera (aws_guard, rtk…) no se tocan. La primera vez guarda una copia
 `<fichero>.antes-de-arusty` de cada configuración. Se puede ejecutar varias veces: no duplica nada.
@@ -33,7 +33,7 @@ TARGETS = {
 
 # Órdenes de Arusty que responden: (evento, matcher o None, subcomando). Solo Claude Code.
 EXTRA = {
-    "claude": [("PreToolUse", "Bash", "guardia"), ("SessionStart", None, "contexto")],
+    "claude": [("PreToolUse", "Bash|PowerShell", "guardia"), ("SessionStart", None, "contexto")],
     "codex": [],
 }
 

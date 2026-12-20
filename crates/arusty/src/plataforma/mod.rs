@@ -115,7 +115,6 @@ pub(crate) fn is_drive_path(path: &str) -> bool {
 }
 
 /// Nombre de un ejecutable de Windows tal como lo compara `live::is_agent`: en minúsculas y sin `.exe`.
-#[cfg(any(windows, test))]
 pub(crate) fn exe_stem(name: &str) -> String {
     let name = name.to_ascii_lowercase();
     name.strip_suffix(".exe").map(str::to_string).unwrap_or(name)

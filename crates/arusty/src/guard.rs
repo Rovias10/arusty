@@ -1,14 +1,17 @@
-//! Guardia de producción: `arusty guardia`, hook `PreToolUse` de Claude Code con `matcher: "Bash"`. Lee las reglas de
+//! Guardia de producción: `arusty guardia`, hook `PreToolUse` de Claude Code con `matcher: "Bash|PowerShell"` (las
+//! dos herramientas mandan la orden en `tool_input.command` y se comparan con las mismas reglas). Lee las reglas de
 //! `guardia.toml` y, si una casa con la orden, pide a Claude Code que pregunte al usuario
 //! (`permissionDecision: "ask"`). Nunca responde `deny` y siempre sale con 0.
 //!
 //! Sin fichero, con el fichero roto o sin reglas que valgan en este entorno, no escribe nada. Con reglas, falla cerrado:
-//! si no puede leer la orden (entrada de más de `MAX_INPUT`, JSON roto, `Bash` sin `command`) o una expresión falla al
-//! comparar, pregunta con el motivo `UNCHECKED`. También pregunta si comprobar la orden pasa de `MAX_FORMS` formas, de
-//! `MAX_BYTES` o de `TIME_LIMIT`, y si la orden lleva una expansión de llaves sin comillas (`{a,b}`).
+//! si no puede leer la orden (entrada de más de `MAX_INPUT`, JSON roto, `Bash` o `PowerShell` sin `command`) o una
+//! expresión falla al comparar, pregunta con el motivo `UNCHECKED`. También pregunta si comprobar la orden pasa de
+//! `MAX_FORMS` formas, de `MAX_BYTES` o de `TIME_LIMIT`, si la orden lleva una expansión de llaves sin comillas
+//! (`{a,b}`) y si no se ve lo que ejecuta (`pwsh -EncodedCommand`, `pwsh -File`, `iex $x`; ver `inners`).
 //!
 //! Cada regla se compara con varias formas de la orden (`candidates`): los trozos entre operadores, esos trozos sin
-//! comillas, lo que va dentro de `sh -c`, `eval`, `$( … )` y comillas invertidas, y la orden entera sin comillas.
+//! comillas, lo que va dentro de `sh -c`, `eval`, `$( … )`, comillas invertidas, `pwsh -Command`, `cmd /c` e `iex`,
+//! y la orden entera sin comillas.
 //! La guardia es una capa más de seguridad, no un sandbox: una orden bastante enrevesada (variables, base64) puede
 //! pasar sin que ninguna regla case. Para cerrar el paso de verdad están los permisos de `settings.json`.
 
@@ -32,10 +35,11 @@ const TIME_LIMIT: std::time::Duration = std::time::Duration::from_millis(20);
 const DEPTH: usize = 3;
 
 /// Lo que escribe «Editar reglas de la guardia» la primera vez.
-const EXAMPLE: &str = r#"# Guardia de producción de Arusty. Antes de cada orden de Bash, Claude Code ejecuta `arusty guardia`: si una regla
-# casa con la orden, Claude pregunta antes de ejecutarla, aunque vaya en modo auto.
+const EXAMPLE: &str = r#"# Guardia de producción de Arusty. Antes de cada orden de Bash o de PowerShell, Claude Code ejecuta
+# `arusty guardia`: si una regla casa con la orden, Claude pregunta antes de ejecutarla, aunque vaya en modo auto.
 # La orden se parte por &&, ||, ;, |, & y saltos de línea (fuera de comillas). Cada regla se compara con cada trozo,
-# con el trozo sin comillas, con lo que va dentro de sh -c, eval, $( ) y comillas invertidas, y con la orden entera.
+# con el trozo sin comillas, con lo que va dentro de sh -c, eval, $( ), comillas invertidas, pwsh -Command, cmd /c
+# e iex, y con la orden entera. Una orden codificada (pwsh -EncodedCommand) o un guion (pwsh -File) siempre pregunta.
 # Usa \b y no ^ para que la regla case también tras `env X=1` o dentro de `sh -c "…"`.
 # La guardia es una capa más, no un sandbox: una orden muy enrevesada (variables, base64) puede pasar.
 #   nombre        lo que sale en la tarjeta de permiso: «Guardia: <nombre>»
@@ -84,11 +88,20 @@ pub fn create(path: &Path) -> std::io::Result<()> {
     }
 }
 
+/// Carácter de escape de una orden de Bash (y de `sh -c`, `eval`…).
+const BASH: char = '\\';
+/// Carácter de escape de una orden de PowerShell (herramienta `PowerShell`, `pwsh -c`, `iex`, `cmd /c`): allí `\`
+/// separa carpetas (`C:\temp\`) y no escapa nada.
+const PS: char = '`';
+/// Carácter de escape de cmd (cada orden de `cmd /c`, ya partida con `cmd_split`): `^a` es `a` y `^^` es `^`.
+const CMD: char = '^';
+
 /// Trozos de una orden de shell: la parte por `&&`, `||`, `;`, `|`, `|&`, `&` y saltos de línea que no van entre
-/// comillas ni escapados con `\`. Un `&` de redirección (`2>&1`, `>&`, `&>`) no parte. Cada trozo va sin espacios a los
-/// lados, sin `&`, `|`, `(` ni `{` delante y sin `)` ni `}` detrás (`(cd x && make)` da `cd x` y `make`). Los trozos
-/// vacíos se descartan.
-pub fn split(cmd: &str) -> Vec<&str> {
+/// comillas ni escapados con `esc` (`BASH` o `PS`). Un `&` de redirección (`2>&1`, `>&`, `&>`) no parte. Cada trozo va
+/// sin espacios a los lados, sin `&`, `|`, `(` ni `{` delante y sin `)` ni `}` detrás (`(cd x && make)` da `cd x` y
+/// `make`). Los trozos vacíos se descartan.
+pub fn split(cmd: &str, esc: char) -> Vec<&str> {
+    let e = esc as u8;
     let b = cmd.as_bytes();
     let mut out = Vec::new();
     let (mut start, mut i, mut quote) = (0, 0, None::<u8>);
@@ -103,11 +116,11 @@ pub fn split(cmd: &str) -> Vec<&str> {
     while i < b.len() {
         let c = b[i];
         match quote {
-            Some(b'"') if c == b'\\' => i += 1,
+            Some(b'"') if c == e => i += 1,
             Some(q) if c == q => quote = None,
             Some(_) => {}
             None => match c {
-                b'\\' => i += 1,
+                _ if c == e => i += 1,
                 b'\'' | b'"' => quote = Some(c),
                 b';' | b'\n' | b'|' | b'&' => {
                     let next = b.get(i + 1).copied();
@@ -130,22 +143,24 @@ pub fn split(cmd: &str) -> Vec<&str> {
     out
 }
 
-/// `s` sin comillas y con los escapes `\x` cambiados por `x`: `ter'raform' \apply` da `terraform apply`.
-fn unquote(s: &str) -> String {
+/// `s` sin comillas y con los escapes (`esc` y un carácter) cambiados por el carácter: `ter'raform' \apply` da
+/// `terraform apply` en Bash, y `` a`ws `` da `aws` en PowerShell.
+fn unquote(s: &str, esc: char) -> String {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars();
     while let Some(c) = chars.next() {
         match c {
             '\'' | '"' => {}
-            '\\' => out.extend(chars.next()),
+            _ if c == esc => out.extend(chars.next()),
             _ => out.push(c),
         }
     }
     out
 }
 
-/// Palabras de un trozo como las ve la shell: separadas por espacios fuera de comillas, sin comillas ni escapes.
-fn words(s: &str) -> Vec<String> {
+/// Palabras de un trozo como las ve la shell: separadas por espacios fuera de comillas, sin comillas ni escapes. `esc`
+/// es el carácter de escape: `\` en las shells de Unix y la comilla invertida en PowerShell (allí `\` separa carpetas).
+fn words(s: &str, esc: char) -> Vec<String> {
     let (mut out, mut cur, mut quote, mut has) = (Vec::new(), String::new(), None::<char>, false);
     let mut chars = s.chars();
     while let Some(c) = chars.next() {
@@ -161,7 +176,7 @@ fn words(s: &str) -> Vec<String> {
                 has = true;
             }
             (Some(q), c) if c == q => quote = None,
-            (None | Some('"'), '\\') => {
+            (None | Some('"'), c) if c == esc => {
                 cur.extend(chars.next());
                 has = true;
             }
@@ -177,10 +192,81 @@ fn words(s: &str) -> Vec<String> {
     out
 }
 
+/// Nombre en minúsculas del parámetro `arg` de `pwsh`/`powershell`, sin el `-`, `--` o `/` de delante (`-Enc` da
+/// `enc`). `None` si `arg` no es un parámetro con nombre (`deploy.ps1`, `-`, `/tmp/x.ps1`).
+fn ps_param(arg: &str) -> Option<String> {
+    let name = arg.strip_prefix(['-', '/'])?.trim_start_matches('-').to_ascii_lowercase();
+    (!name.is_empty() && name.chars().all(|c| c.is_ascii_alphabetic())).then_some(name)
+}
+
+/// `name` (de `ps_param`) es `full` o un prefijo suyo de al menos `min` letras: PowerShell acepta cualquier prefijo
+/// sin ambigüedad (`-enc`, `-Comm`).
+fn is_param(name: &str, full: &str, min: usize) -> bool {
+    name.len() >= min && full.starts_with(name)
+}
+
+/// Lo que ejecuta `pwsh` (`pwsh` es `true`) o `powershell` con los argumentos `args`: el resto tras `-Command` (o
+/// cualquier prefijo: `-c`, `-Comm`) o, en `powershell`, desde el primer argumento suelto. `Err` si no se puede saber:
+/// `-EncodedCommand` (`-e`, `-ec`, `-enc`…; no se decodifica), un guion (`-File`, o en `pwsh` el primer argumento
+/// suelto), la entrada estándar (`-Command -`) o un argumento con `-` o `/` delante que no es un parámetro (`-enc X`
+/// en una sola palabra). `Ok(None)` si no ejecuta ninguna orden (`pwsh -NoProfile`).
+fn ps_command(args: &[String], pwsh: bool) -> Result<Option<String>, ()> {
+    // Parámetros que llevan valor: la palabra siguiente es suya. Si falta uno, su valor se lee como argumento suelto,
+    // que pregunta (`pwsh`) o se compara como orden (`powershell`).
+    const VALUED: [(&str, usize); 10] = [
+        ("executionpolicy", 2),
+        ("windowstyle", 1),
+        ("workingdirectory", 2),
+        ("inputformat", 2),
+        ("outputformat", 1),
+        ("configurationname", 3),
+        ("custompipename", 2),
+        ("settingsfile", 2),
+        ("version", 1),
+        ("psconsolefile", 1),
+    ];
+    let command = |parts: Vec<&str>| match parts.join(" ") {
+        c if c.trim() == "-" => Err(()),
+        c if c.trim().is_empty() => Ok(None),
+        c => Ok(Some(c)),
+    };
+    let rest = |k: usize| args[k..].iter().map(String::as_str);
+    let mut k = 0;
+    while k < args.len() {
+        let a = args[k].as_str();
+        if !a.starts_with(['-', '/']) {
+            return if pwsh { Err(()) } else { command(rest(k).collect()) };
+        }
+        // `-Param:valor` lleva el valor pegado. Un parámetro que no se entiende (`-enc X` en una sola palabra, la
+        // lista `-NoP,-enc`) pregunta.
+        let (name, value) = a.split_once(':').map_or((a, None), |(n, v)| (n, Some(v)));
+        let n = ps_param(name).ok_or(())?;
+        if hides(&n) {
+            return Err(());
+        }
+        if is_param(&n, "command", 1) || is_param(&n, "commandwithargs", 1) || n == "cwa" {
+            return command(value.into_iter().chain(rest(k + 1)).collect());
+        }
+        let valued = VALUED.iter().any(|&(full, min)| is_param(&n, full, min)) || matches!(n.as_str(), "ep" | "wd" | "if" | "of");
+        k += if valued && value.is_none() { 2 } else { 1 };
+    }
+    Ok(None)
+}
+
+/// El parámetro `n` (de `ps_param`) de `pwsh`/`powershell` esconde lo que se ejecuta: `-EncodedCommand`,
+/// `-EncodedArguments` o `-File`, o un prefijo suyo (`-e`, `-enc`, `-f`), y los alias `-ec` y `-ea`.
+fn hides(n: &str) -> bool {
+    is_param(n, "encodedcommand", 1) || is_param(n, "encodedarguments", 1) || n == "ec" || n == "ea" || is_param(n, "file", 1)
+}
+
 /// Órdenes que un trozo ejecuta por dentro: lo de `$( … )` y entre comillas invertidas, el guion de `sh -c`,
-/// `bash -c`, `zsh -c` y `fish -c` (también `-lc`, `-ec`…) y lo que sigue a `eval`. `None` si pasan de `MAX_FORMS`
-/// órdenes o de `MAX_BYTES`: cada `$(` copia hasta el final del trozo y `$($($(…` crecería con el cuadrado.
-fn inners(piece: &str) -> Option<Vec<String>> {
+/// `bash -c`, `zsh -c` y `fish -c` (también `-lc`, `-ec`…) y lo que sigue a `eval`. De PowerShell y cmd: lo de
+/// `pwsh`/`powershell -Command` (`ps_command`), `cmd /c` (o `/k`, `/r`), `iex`/`Invoke-Expression` y `& { … }`/`. { … }`.
+/// `None` si pasan de `MAX_FORMS` órdenes o de `MAX_BYTES` (cada `$(` copia hasta el final del trozo y `$($($(…`
+/// crecería con el cuadrado) y si no se ve lo que ejecutan: una orden codificada, un guion de PowerShell o un `iex`
+/// sin texto literal (`iex $x`, `… | iex`). `esc` es el escape del trozo (`BASH` o `PS`); cada orden de dentro va con
+/// el suyo: `BASH` dentro de `sh -c` y `eval`, `PS` dentro de PowerShell y cmd, y el del trozo dentro de `$( … )`.
+fn inners(piece: &str, esc: char) -> Option<Vec<(String, char)>> {
     let mut out = Vec::new();
     let b = piece.as_bytes();
     let (mut from, mut bytes) = (0, 0);
@@ -200,38 +286,134 @@ fn inners(piece: &str) -> Option<Vec<String>> {
             j += 1;
         }
         bytes += j - start;
-        out.push(piece[start..j].to_string());
+        out.push((piece[start..j].to_string(), esc));
         from = start;
     }
-    out.extend(piece.split('`').skip(1).step_by(2).map(String::from));
-    let w = words(piece);
+    // Las comillas invertidas solo ejecutan en Bash; en PowerShell escapan.
+    if esc == BASH {
+        out.extend(piece.split('`').skip(1).step_by(2).map(|s| (s.to_string(), BASH)));
+    }
+    let w = words(piece, esc);
     let mut eval = false;
     for (k, word) in w.iter().enumerate() {
         match word.rsplit('/').next().unwrap_or(word) {
             // Un solo `eval` por trozo: los siguientes los abre el nivel de abajo.
             "eval" if !eval => {
                 eval = true;
-                out.push(w[k + 1..].join(" "));
+                out.push((w[k + 1..].join(" "), BASH));
             }
             "sh" | "bash" | "zsh" | "fish" => {
                 let flag = w[k + 1..].iter().position(|a| a.starts_with('-') && !a.starts_with("--") && a.contains('c'));
-                out.extend(flag.and_then(|f| w.get(k + 2 + f)).cloned());
+                out.extend(flag.and_then(|f| w.get(k + 2 + f)).map(|s| (s.clone(), BASH)));
             }
             _ => {}
         }
     }
-    (out.len() <= MAX_FORMS && out.iter().map(String::len).sum::<usize>() <= MAX_BYTES).then_some(out)
+    // Bloque de PowerShell: `. { … }` (`& { … }` ya lo quita `split`).
+    if let Some(block) = piece.strip_prefix('.').map(str::trim_start).and_then(|r| r.strip_prefix('{')) {
+        out.push((block.trim_end_matches('}').to_string(), PS));
+    }
+    // PowerShell y cmd: una sola orden por trozo (lo que sigue lo abre el nivel de abajo), así el trozo se copia una vez.
+    // Cada búsqueda de parámetros para en el primer argumento suelto: `cmd cmd cmd…` no crece con el cuadrado.
+    // Las palabras se leen con el escape del trozo, que decide lo que de verdad reciben `pwsh` y `cmd`. Si leídas como
+    // PowerShell salen otras (una ruta `"C:\…\pwsh.exe"` en Bash), se miran también así.
+    let other = (esc != PS).then(|| words(piece, PS)).filter(|p| *p != w);
+    for w in std::iter::once(w).chain(other) {
+        for (k, word) in w.iter().enumerate() {
+            let rest = &w[k + 1..];
+            match crate::plataforma::exe_stem(word.rsplit(['/', '\\']).next().unwrap_or(word)).as_str() {
+                name @ ("pwsh" | "powershell") => {
+                    // Como argumento de otra orden (`Start-Process powershell -ArgumentList '-NoP','-enc',…`), sus
+                    // argumentos pueden ir juntos en una palabra o en una lista: un `-enc` o un `-File` entre ellos pregunta.
+                    let token = |c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '/');
+                    if k > 0 && rest.iter().flat_map(|a| a.split(token)).filter_map(ps_param).any(|n| hides(&n)) {
+                        return None;
+                    }
+                    // Sin orden (`Ok(None)`), `ps_command` ya ha leído todos los argumentos que siguen.
+                    out.extend(ps_command(rest, name == "pwsh").ok()?.map(|c| (c, PS)));
+                    break;
+                }
+                // `cmd /s /c orden`, `cmd /corden`.
+                "cmd" => {
+                    let is_c = |a: &&String| a.len() >= 2 && matches!(&a.as_bytes()[..2], [b'/', b'c' | b'C' | b'k' | b'K' | b'r' | b'R']);
+                    let Some(c) = rest.iter().take_while(|a| a.starts_with('/')).position(|a| is_c(&a)) else { continue };
+                    let line = std::iter::once(&rest[c][2..]).chain(rest[c + 1..].iter().map(String::as_str)).collect::<Vec<_>>().join(" ");
+                    out.extend(cmd_split(&line)?.into_iter().map(|p| (p.to_string(), CMD)));
+                    break;
+                }
+                "iex" | "invoke-expression" => {
+                    let rest = if rest.first().and_then(|a| ps_param(a)).is_some_and(|n| is_param(&n, "command", 1)) { &rest[1..] } else { rest };
+                    let text = rest.join(" ");
+                    // Sin texto (lo lee de la tubería), con una variable o con una expresión: no se ve qué ejecuta.
+                    if text.trim().is_empty() || text.contains(['$', '(']) {
+                        return None;
+                    }
+                    out.push((text, PS));
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    (out.len() <= MAX_FORMS && out.iter().map(|o| o.0.len()).sum::<usize>() <= MAX_BYTES).then_some(out)
 }
 
-/// `cmd` sin las continuaciones de línea (`\` seguida de salto de línea) fuera de comillas y entre comillas dobles,
-/// como hace la shell antes de partir la orden.
-fn join_lines(cmd: &str) -> String {
+/// Órdenes de una línea de cmd (`cmd /c …`): la parte por `&`, `|` y saltos de línea fuera de comillas dobles (`&&` y
+/// `||` dejan un trozo vacío, que se descarta). Fuera de comillas, `^` escapa el carácter siguiente: `^&` no parte. Los
+/// trozos se quedan con sus `^`; `collect` los quita con el escape `CMD`. Las comillas simples y la comilla invertida no
+/// son especiales en cmd. Con alguna `"`, añade los trozos de partir sin comillas y, desde cada `&` o `|`, el resto de la
+/// línea: al pasar los argumentos, PowerShell y Bash vuelven a poner comillas, y cmd puede recibir otras que las que se
+/// reconstruyen aquí (`a" "b & kubectl … "x&y" …"`: la orden va del `&` al final). `None` si pasa de `MAX_FORMS` trozos
+/// o de `MAX_BYTES`.
+fn cmd_split(line: &str) -> Option<Vec<&str>> {
+    fn split<'a>(line: &'a str, quotes: bool, out: &mut Vec<&'a str>) -> Option<()> {
+        let b = line.as_bytes();
+        let (mut start, mut i, mut quote) = (0, 0, false);
+        while i < b.len() {
+            match b[i] {
+                b'"' if quotes => quote = !quote,
+                b'^' if !quote => i += 1,
+                b'&' | b'|' | b'\n' if !quote => {
+                    out.push(&line[start..i]);
+                    if !quotes {
+                        out.push(&line[i + 1..]);
+                    }
+                    start = i + 1;
+                }
+                _ => {}
+            }
+            i += 1;
+            // Cada resto copia hasta el final de la línea: se corta antes de crecer con el cuadrado.
+            if out.len() > 2 * MAX_FORMS {
+                return None;
+            }
+        }
+        out.push(&line[start.min(b.len())..]);
+        Some(())
+    }
+    let mut out = Vec::new();
+    split(line, true, &mut out)?;
+    if line.contains('"') {
+        split(line, false, &mut out)?;
+    }
+    out.retain(|p| !p.trim().is_empty());
+    (out.len() <= MAX_FORMS && out.iter().map(|p| p.len()).sum::<usize>() <= MAX_BYTES).then_some(out)
+}
+
+/// `cmd` sin las continuaciones de línea (`esc` seguido de salto de línea; en PowerShell también de `\r\n`) fuera de
+/// comillas simples, como hace la shell antes de partir la orden.
+fn join_lines(cmd: &str, esc: char) -> String {
     let mut out = String::with_capacity(cmd.len());
     let (mut chars, mut quote) = (cmd.chars(), None::<char>);
     while let Some(c) = chars.next() {
         match (quote, c) {
-            (None | Some('"'), '\\') => match chars.next() {
+            (None | Some('"'), _) if c == esc => match chars.next() {
                 Some('\n') => {}
+                Some('\r') if esc == PS && chars.clone().next() == Some('\n') => {
+                    chars.next();
+                }
                 Some(n) => {
                     out.push(c);
                     out.push(n);
@@ -255,7 +437,7 @@ fn join_lines(cmd: &str) -> String {
 /// `cmd` lleva una expansión de llaves sin comillas con coma (`{a,b}`): la shell la convierte en palabras que las
 /// reglas no ven. Cuenta también `{a,'b c'}` y `{a,{b}}`. No cuentan `${x,,}` ni un grupo `{ a; b; }` (un espacio o un
 /// operador sin comillas cierran la palabra).
-fn braces(cmd: &str) -> bool {
+fn braces(cmd: &str, esc: char) -> bool {
     // Una entrada por `{` abierta en la palabra: `PARAM` para `${`, `COMMA` si ya lleva una coma sin comillas.
     const OPEN: u8 = 0;
     const COMMA: u8 = 1;
@@ -265,7 +447,7 @@ fn braces(cmd: &str) -> bool {
     while i < b.len() {
         let c = b[i];
         match (quote, c) {
-            (None | Some(b'"'), b'\\') => i += 1,
+            (None | Some(b'"'), _) if c == esc as u8 => i += 1,
             (None, b'\'' | b'"') => quote = Some(c),
             (Some(q), _) if c == q => quote = None,
             (Some(_), _) => {}
@@ -286,9 +468,10 @@ fn braces(cmd: &str) -> bool {
 
 /// Todas las formas de `cmd` con las que se compara cada regla: la orden entera sin comillas y, de cada trozo
 /// (`split`), el trozo, el trozo sin comillas y, hasta `DEPTH` niveles, las formas de lo que ejecuta por dentro.
-/// Antes quita las continuaciones de línea (`join_lines`). `None` si hay que preguntar sin comparar: una expansión de
-/// llaves (`braces`) o pasar de `MAX_FORMS`, de `MAX_BYTES` o de `deadline`.
-pub fn candidates(cmd: &str, deadline: std::time::Instant) -> Option<Vec<String>> {
+/// Antes quita las continuaciones de línea (`join_lines`). `esc` es el escape de la orden (`BASH` o `PS`). `None` si
+/// hay que preguntar sin comparar: una expansión de llaves (`braces`), una orden dentro de otra más allá de `DEPTH`
+/// niveles, lo que `inners` no puede ver o pasar de `MAX_FORMS`, de `MAX_BYTES` o de `deadline`.
+pub fn candidates(cmd: &str, deadline: std::time::Instant, esc: char) -> Option<Vec<String>> {
     struct Work {
         out: Vec<String>,
         bytes: usize,
@@ -301,28 +484,37 @@ pub fn candidates(cmd: &str, deadline: std::time::Instant) -> Option<Vec<String>
             (self.out.len() <= MAX_FORMS && self.bytes <= MAX_BYTES && std::time::Instant::now() < self.deadline).then_some(())
         }
     }
-    fn collect(cmd: &str, depth: usize, w: &mut Work) -> Option<()> {
-        let cmd = join_lines(cmd);
-        if braces(&cmd) {
+    fn collect(cmd: &str, esc: char, depth: usize, w: &mut Work) -> Option<()> {
+        let cmd = join_lines(cmd, esc);
+        // Solo Bash expande llaves: en PowerShell `{…}` es un bloque o un hashtable (`@{a=1,2}`) y cmd no las expande.
+        if esc == BASH && braces(&cmd, esc) {
             return None;
         }
-        w.push(unquote(&cmd))?;
-        for piece in split(&cmd) {
-            let plain = unquote(piece);
+        w.push(unquote(&cmd, esc))?;
+        for piece in split(&cmd, esc) {
+            let plain = unquote(piece, esc);
             if plain != piece {
                 w.push(plain)?;
             }
+            // cmd quita los `^` (también el de `^"`) y el programa, las comillas: `--context ^"prod^"` llega como
+            // `--context prod`.
+            if esc == CMD && piece.contains(['^', '"']) {
+                w.push(piece.replace(['^', '"'], ""))?;
+            }
             w.push(piece.to_string())?;
-            if depth < DEPTH {
-                for inner in inners(piece)? {
-                    collect(&inner, depth + 1, w)?;
-                }
+            let inner = inners(piece, esc)?;
+            // En el último nivel, una orden dentro de otra ya no se abre: pregunta.
+            if depth == DEPTH && !inner.is_empty() {
+                return None;
+            }
+            for (inner, esc) in inner {
+                collect(&inner, esc, depth + 1, w)?;
             }
         }
         Some(())
     }
     let mut w = Work { out: Vec::new(), bytes: 0, deadline };
-    collect(cmd, 0, &mut w)?;
+    collect(cmd, esc, 0, &mut w)?;
     let mut out = w.out;
     out.retain(|c| !c.trim().is_empty());
     out.sort_unstable();
@@ -364,14 +556,14 @@ pub fn rules(text: &str, env: Option<&str>) -> Option<Vec<Rule>> {
 }
 
 /// Motivo de la primera regla que casa con alguna forma de `command` (`candidates`): «Guardia: <nombre>». Si ninguna
-/// casa pero alguna expresión falló al comparar, `UNCHECKED`. `None` si nada casa.
-pub fn check(rules: &[Rule], command: &str) -> Option<String> {
-    check_until(rules, command, std::time::Instant::now() + TIME_LIMIT)
+/// casa pero alguna expresión falló al comparar, `UNCHECKED`. `None` si nada casa. `esc`: `BASH` o `PS`.
+pub fn check(rules: &[Rule], command: &str, esc: char) -> Option<String> {
+    check_until(rules, command, std::time::Instant::now() + TIME_LIMIT, esc)
 }
 
 /// `check` con un límite de tiempo: pasado `deadline`, `UNCHECKED`.
-fn check_until(rules: &[Rule], command: &str, deadline: std::time::Instant) -> Option<String> {
-    let Some(forms) = candidates(command, deadline) else { return Some(UNCHECKED.to_string()) };
+fn check_until(rules: &[Rule], command: &str, deadline: std::time::Instant, esc: char) -> Option<String> {
+    let Some(forms) = candidates(command, deadline, esc) else { return Some(UNCHECKED.to_string()) };
     let mut failed = false;
     for r in rules {
         for f in &forms {
@@ -389,8 +581,8 @@ fn check_until(rules: &[Rule], command: &str, deadline: std::time::Instant) -> O
 }
 
 /// Motivo para preguntar a partir de la entrada del hook, con `rules` ya filtradas por entorno y no vacías. Una
-/// entrada demasiado larga, que no es JSON o un `Bash` sin `command` dan `UNCHECKED`. Otra herramienta sin
-/// `command` (`Monitor` también pasa por `matcher: "Bash"`) no pregunta.
+/// entrada demasiado larga, que no es JSON o un `Bash` o `PowerShell` sin `command` dan `UNCHECKED`. Otra herramienta
+/// sin `command` (`Monitor` también pasa por el matcher de `Bash`) no pregunta.
 pub fn from_hook(input: &[u8], rules: &[Rule]) -> Option<String> {
     let unchecked = || Some(UNCHECKED.to_string());
     if input.len() as u64 > MAX_INPUT {
@@ -398,8 +590,8 @@ pub fn from_hook(input: &[u8], rules: &[Rule]) -> Option<String> {
     }
     let Ok(v) = serde_json::from_slice::<Value>(input) else { return unchecked() };
     match v["tool_input"]["command"].as_str() {
-        Some(command) => check(rules, command),
-        None if v["tool_name"].as_str().is_some_and(|t| t != "Bash") => None,
+        Some(command) => check(rules, command, if v["tool_name"] == "PowerShell" { PS } else { BASH }),
+        None if v["tool_name"].as_str().is_some_and(|t| t != "Bash" && t != "PowerShell") => None,
         None => unchecked(),
     }
 }
@@ -453,23 +645,23 @@ mod tests {
 
     #[test]
     fn parte_por_operadores_fuera_de_comillas() {
-        assert_eq!(split("cd x && terraform apply || echo no; ls | wc -l\nmake"), ["cd x", "terraform apply", "echo no", "ls", "wc -l", "make"]);
-        assert_eq!(split(r#"echo "a && b; c | d" && rm 'x || y'"#), [r#"echo "a && b; c | d""#, "rm 'x || y'"]);
-        assert_eq!(split(r"echo a\;b; ls"), [r"echo a\;b", "ls"]);
-        assert_eq!(split(r#"echo "dice \"a;b\"" ; ls"#), [r#"echo "dice \"a;b\"""#, "ls"]);
-        assert_eq!(split("terraform apply 2>&1 | tee log"), ["terraform apply 2>&1", "tee log"]);
-        assert_eq!(split("make >&2 &>/dev/null &>> log"), ["make >&2 &>/dev/null &>> log"], "un & de redirección no parte");
-        assert_eq!(split("sleep 1 & terraform apply"), ["sleep 1", "terraform apply"]);
-        assert_eq!(split("make |& terraform apply"), ["make", "terraform apply"]);
-        assert_eq!(split("(cd infra && terraform destroy)"), ["cd infra", "terraform destroy"]);
-        assert_eq!(split("{ kubectl delete pod x; }"), ["kubectl delete pod x"]);
-        assert_eq!(split("  ;; && "), Vec::<&str>::new());
-        assert_eq!(split("echo 'sin cerrar && rm"), ["echo 'sin cerrar && rm"]);
-        assert_eq!(split("ls ñ;ls"), ["ls ñ", "ls"]);
+        assert_eq!(split("cd x && terraform apply || echo no; ls | wc -l\nmake", BASH), ["cd x", "terraform apply", "echo no", "ls", "wc -l", "make"]);
+        assert_eq!(split(r#"echo "a && b; c | d" && rm 'x || y'"#, BASH), [r#"echo "a && b; c | d""#, "rm 'x || y'"]);
+        assert_eq!(split(r"echo a\;b; ls", BASH), [r"echo a\;b", "ls"]);
+        assert_eq!(split(r#"echo "dice \"a;b\"" ; ls"#, BASH), [r#"echo "dice \"a;b\"""#, "ls"]);
+        assert_eq!(split("terraform apply 2>&1 | tee log", BASH), ["terraform apply 2>&1", "tee log"]);
+        assert_eq!(split("make >&2 &>/dev/null &>> log", BASH), ["make >&2 &>/dev/null &>> log"], "un & de redirección no parte");
+        assert_eq!(split("sleep 1 & terraform apply", BASH), ["sleep 1", "terraform apply"]);
+        assert_eq!(split("make |& terraform apply", BASH), ["make", "terraform apply"]);
+        assert_eq!(split("(cd infra && terraform destroy)", BASH), ["cd infra", "terraform destroy"]);
+        assert_eq!(split("{ kubectl delete pod x; }", BASH), ["kubectl delete pod x"]);
+        assert_eq!(split("  ;; && ", BASH), Vec::<&str>::new());
+        assert_eq!(split("echo 'sin cerrar && rm", BASH), ["echo 'sin cerrar && rm"]);
+        assert_eq!(split("ls ñ;ls", BASH), ["ls ñ", "ls"]);
     }
 
     fn ask(rules_text: &str, command: &str, env: Option<&str>) -> Option<String> {
-        check(&rules(rules_text, env).unwrap(), command)
+        check(&rules(rules_text, env).unwrap(), command, BASH)
     }
 
     const RULES: &str = r#"
@@ -533,11 +725,149 @@ orden = '^terraform (apply|destroy)'
             assert_eq!(ask(r, cmd, None).as_deref(), Some("Guardia: tf"), "se escapa: {cmd}");
         }
         assert_eq!(ask(r, "terraform plan 2>&1 | tee log", None), None);
-        // Más de `DEPTH` niveles: ya no se abre, y la regla con ^ no casa con la orden entera.
-        assert_eq!(ask(r, r#"sh -c "sh -c 'sh -c \"sh -c terraform\\ apply\"'""#, None), None);
-        // Con \b en vez de ^, la misma regla casa con la forma del último nivel que se abre.
+        // Más de `DEPTH` niveles: ya no se abre y pregunta, con ^ o sin él.
         let sin_ancla = "[[regla]]\nnombre = \"tf\"\norden = '\\bterraform (apply|destroy)'\n";
-        assert_eq!(ask(sin_ancla, r#"sh -c "sh -c 'sh -c \"sh -c terraform\\ apply\"'""#, None).as_deref(), Some("Guardia: tf"));
+        for r in [r, sin_ancla] {
+            assert_eq!(ask(r, r#"sh -c "sh -c 'sh -c \"sh -c terraform\\ apply\"'""#, None).as_deref(), Some(UNCHECKED));
+        }
+        // `DEPTH` niveles todavía se abren (como `bash -c "sh -c 'eval terraform destroy'"` arriba).
+        assert_eq!(ask(r, r#"sh -c "sh -c 'eval terraform apply'""#, None).as_deref(), Some("Guardia: tf"));
+    }
+
+    const K: &str = "[[regla]]\nnombre = \"k\"\norden = '^kubectl delete\\b.*--context prod'\n";
+    const K_SIN_ANCLA: &str = "[[regla]]\nnombre = \"k\"\norden = '\\bkubectl delete\\b.*--context prod'\n";
+
+    fn ask_ps(rules_text: &str, command: &str) -> Option<String> {
+        from_hook(&ps_hook(command), &rules(rules_text, None).unwrap())
+    }
+
+    #[test]
+    fn powershell_continuacion_de_linea() {
+        for r in [K, K_SIN_ANCLA] {
+            for cmd in ["kubectl delete ns x `\n  --context prod", "kubectl delete ns x `\r\n  --context prod", "kubectl `\ndelete ns x --context prod"] {
+                assert_eq!(ask_ps(r, cmd).as_deref(), Some("Guardia: k"), "{cmd:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn powershell_codificada_dentro_de_otra_orden() {
+        for cmd in [
+            "Start-Process powershell -ArgumentList '-enc ZQBjAGgAbwA='",
+            "Start-Process powershell -ArgumentList '-NoP','-enc','ZQBjAGgAbwA='",
+            "Start-Process powershell -ArgumentList '-NoP', '-enc', 'ZQBjAGgAbwA='",
+            "Start-Process -FilePath pwsh -ArgumentList ('-e','ZQBjAGgAbwA=')",
+            "Start-Process pwsh -ArgumentList '-File','x.ps1'",
+            "Start-Process pwsh -ArgumentList '-c','kubectl delete ns x --context prod'",
+            "powershell -enc:ZQBjAGgAbwA=",
+            "powershell -EncodedCommand:ZQBjAGgAbwA=",
+        ] {
+            assert_eq!(ask_ps(K, cmd).as_deref(), Some(UNCHECKED), "{cmd}");
+            assert_eq!(ask(K, cmd, None).as_deref(), Some(UNCHECKED), "por Bash: {cmd}");
+        }
+        // `-Param:valor` con un parámetro normal sigue leyendo la orden.
+        assert_eq!(ask_ps(K, "pwsh -ExecutionPolicy:Bypass -c 'kubectl delete ns x --context prod'").as_deref(), Some("Guardia: k"));
+        assert_eq!(ask_ps(K, "pwsh -NoProfile -c Get-Date"), None);
+    }
+
+    #[test]
+    fn mas_alla_de_depth_pregunta() {
+        for r in [K, K_SIN_ANCLA] {
+            assert_eq!(ask_ps(r, "cmd /c cmd /c cmd /c cmd /c pwsh -enc ZQBjAGgAbwA=").as_deref(), Some(UNCHECKED));
+            assert_eq!(ask_ps(r, "cmd /c cmd /c cmd /c cmd /c kubectl delete ns x --context prod").as_deref(), Some(UNCHECKED));
+            assert_eq!(ask_ps(r, "cmd /c cmd /c cmd /c pwsh -enc ZQBjAGgAbwA=").as_deref(), Some(UNCHECKED));
+        }
+    }
+
+    #[test]
+    fn cmd_parte_como_cmd() {
+        for r in [K, K_SIN_ANCLA] {
+            // La comilla invertida no escapa nada en cmd: el `&` parte.
+            assert_eq!(ask_ps(r, "cmd /c 'echo `& kubectl delete ns x --context prod'").as_deref(), Some("Guardia: k"));
+            assert_eq!(ask_ps(r, "cmd /c \"echo ``& kubectl delete ns x --context prod\"").as_deref(), Some("Guardia: k"));
+            assert_eq!(ask(r, "cmd /c \"echo ``& kubectl delete ns x --context prod\"", None).as_deref(), Some("Guardia: k"));
+            // Ni la comilla simple: `'` no abre comillas en cmd.
+            assert_eq!(ask_ps(r, "cmd /c \"echo ' & kubectl delete ns x --context prod\"").as_deref(), Some("Guardia: k"));
+            // `^^` es un `^`, y el `&` que sigue parte.
+            assert_eq!(ask_ps(r, "cmd /c 'echo a ^^& kubectl delete ns x --context prod'").as_deref(), Some("Guardia: k"));
+        }
+        // `^&` es un `&` que no parte: con `^`, la regla no casa (cmd solo hace echo).
+        assert_eq!(ask_ps(K, "cmd /c 'echo a^& kubectl delete ns x --context prod'"), None);
+        assert_eq!(cmd_split("echo a^& b & c ^^& d").unwrap(), ["echo a^& b ", " c ^^", " d"]);
+        // Con comillas dobles, también los trozos de partir sin ellas y, desde cada `&` o `|`, el resto de la línea.
+        assert_eq!(
+            cmd_split("echo \"a & b\" && c || d").unwrap(),
+            ["echo \"a & b\" ", " c ", " d", "echo \"a ", " b\" && c || d", " b\" ", "& c || d", " c || d", " c ", "| d", " d", " d"]
+        );
+    }
+
+    #[test]
+    fn cmd_comillas_que_no_cuadran() {
+        for r in [K, K_SIN_ANCLA] {
+            for cmd in [
+                // cmd quita `^` y el programa quita las comillas: llega `--context prod`.
+                r#"cmd /c 'kubectl delete ns x --context ^"prod^"'"#,
+                r#"cmd /c 'kubectl delete ns x --context ^"pr^"od'"#,
+                // La guardia reconstruye `a" b & kubectl …`, pero cmd recibe `a" "b & kubectl …"` y el `&` parte.
+                r#"cmd /c 'a"' 'b & kubectl delete ns x --context prod'"#,
+            ] {
+                assert_eq!(ask_ps(r, cmd).as_deref(), Some("Guardia: k"), "PowerShell: {cmd}");
+                assert_eq!(ask(r, cmd, None).as_deref(), Some("Guardia: k"), "Bash: {cmd}");
+            }
+        }
+    }
+
+    #[test]
+    fn cmd_comillas_con_operadores_dentro() {
+        // cmd recibe `a" "b & kubectl delete ns "x&y" --context prod"`: su segunda orden va del `&` al final de la línea.
+        for r in [K, K_SIN_ANCLA] {
+            for cmd in [
+                r#"cmd /c 'a"' 'b & kubectl delete ns "x&y" --context prod'"#,
+                r#"cmd /c 'echo a"' 'b & kubectl delete ns "x|y" --context prod'"#,
+                r#"cmd /c 'a"' 'b & kubectl delete "--context" "&" ns --context prod'"#,
+            ] {
+                assert_eq!(ask_ps(r, cmd).as_deref(), Some("Guardia: k"), "PowerShell: {cmd}");
+                assert_eq!(ask(r, cmd, None).as_deref(), Some("Guardia: k"), "Bash: {cmd}");
+            }
+        }
+        // Una línea larga con comillas: cada `&` añade la orden hasta el final, y el trabajo sigue acotado.
+        let long = format!("cmd /c '{}kubectl delete ns x --context prod'", (0..1000).map(|i| format!("\"a{i}\" & ")).collect::<String>());
+        let start = std::time::Instant::now();
+        for answer in [ask_ps(K, &long), ask(K, &long, None)] {
+            assert!(matches!(answer.as_deref(), Some("Guardia: k" | UNCHECKED)), "{answer:?}");
+        }
+        assert!(start.elapsed() < std::time::Duration::from_secs(1), "{:?}", start.elapsed());
+    }
+
+    #[test]
+    fn palabras_de_pwsh_y_cmd_con_el_escape_de_bash() {
+        for r in [K, K_SIN_ANCLA] {
+            for cmd in [
+                r"pwsh -c kubectl\ delete ns x --context prod",
+                r"cmd /c kubectl\ delete ns x --context prod",
+                r#"pwsh -c "kubectl delete ns x \"--context\" prod""#,
+                r#"pwsh -c "kubectl\ delete ns x --context prod""#,
+            ] {
+                assert_eq!(ask(r, cmd, None).as_deref(), Some("Guardia: k"), "{cmd}");
+            }
+        }
+    }
+
+    #[test]
+    fn powershell_la_barra_inversa_no_escapa() {
+        for r in [K, K_SIN_ANCLA] {
+            for cmd in [
+                r"dir C:\; kubectl delete ns x --context prod",
+                r#"Get-ChildItem "C:\temp\"; kubectl delete ns x --context prod"#,
+                r"cd C:\temp\ && kubectl delete ns x --context prod",
+                r#"pwsh -c "dir C:\temp\; kubectl delete ns x --context prod""#,
+            ] {
+                assert_eq!(ask_ps(r, cmd).as_deref(), Some("Guardia: k"), "{cmd}");
+            }
+        }
+        // En Bash, `\;` sigue escapando: no parte la orden.
+        assert_eq!(split(r"dir C:\; ls", BASH), [r"dir C:\; ls"]);
+        assert_eq!(split(r"dir C:\; ls", PS), [r"dir C:\", "ls"]);
     }
 
     #[test]
@@ -558,7 +888,7 @@ orden = '^terraform (apply|destroy)'
         // Una expresión que falla al comparar (límite de vuelta atrás agotado) pregunta.
         let re = fancy_regex::RegexBuilder::new(r"(?=a)(a+)+\1b").backtrack_limit(10).build().unwrap();
         let failing = [Rule { name: "lenta".into(), re }];
-        assert_eq!(check(&failing, &"a".repeat(30)).as_deref(), Some(UNCHECKED));
+        assert_eq!(check(&failing, &"a".repeat(30), BASH).as_deref(), Some(UNCHECKED));
     }
 
     #[test]
@@ -567,30 +897,38 @@ orden = '^terraform (apply|destroy)'
         let list = rules(r, None).unwrap();
         let far = std::time::Instant::now() + std::time::Duration::from_secs(60);
         // Más de `MAX_FORMS` formas.
-        assert!(candidates(&"true;".repeat(MAX_FORMS + 1), far).is_none());
+        assert!(candidates(&"true;".repeat(MAX_FORMS + 1), far, BASH).is_none());
         assert_eq!(ask(r, &"true;".repeat(MAX_FORMS + 1), None).as_deref(), Some(UNCHECKED));
-        assert!(candidates(&"true;".repeat(100), far).is_some());
+        assert!(candidates(&"true;".repeat(100), far, BASH).is_some());
         // Más de `MAX_BYTES`: cada nivel de `bash -c` copia el guion entero.
         let big = format!("bash -c \"bash -c 'echo {}'\"", "x".repeat(MAX_INPUT as usize));
-        assert!(candidates(&big, far).is_none());
+        assert!(candidates(&big, far, BASH).is_none());
         // Pasado el tiempo.
-        assert_eq!(check_until(&list, "ls", std::time::Instant::now()).as_deref(), Some(UNCHECKED));
+        assert_eq!(check_until(&list, "ls", std::time::Instant::now(), BASH).as_deref(), Some(UNCHECKED));
         // Un solo `eval` por trozo.
-        assert_eq!(inners("eval eval eval terraform apply").unwrap(), ["eval eval terraform apply"]);
+        assert_eq!(inners("eval eval eval terraform apply", BASH).unwrap(), [("eval eval terraform apply".to_string(), BASH)]);
         assert_eq!(ask(r, "eval eval terraform apply", None).as_deref(), Some("Guardia: tf"));
         // `$($($(…`: cada `$(` copia hasta el final; se corta antes de crecer con el cuadrado.
         let nested = "echo $(".repeat(MAX_INPUT as usize / 7);
         let start = std::time::Instant::now();
-        assert!(inners(&nested).is_none());
+        assert!(inners(&nested, BASH).is_none());
         assert_eq!(ask(r, &nested, None).as_deref(), Some(UNCHECKED));
         assert!(start.elapsed() < std::time::Duration::from_secs(1), "{:?}", start.elapsed());
+        // Muchas veces `cmd` o `pwsh` en un trozo: cada una no vuelve a leer el resto del trozo.
+        for many in ["cmd ".repeat(MAX_INPUT as usize / 4), "pwsh -w ".repeat(MAX_INPUT as usize / 8), "iex x ".repeat(MAX_INPUT as usize / 6)] {
+            let start = std::time::Instant::now();
+            inners(&many, BASH);
+            assert!(start.elapsed() < std::time::Duration::from_secs(1), "{:?}", start.elapsed());
+        }
     }
 
     #[test]
     fn continuacion_de_linea() {
         let r = "[[regla]]\nnombre = \"tf\"\norden = '^terraform apply'\n";
-        assert_eq!(join_lines("terra\\\nform \\\napply"), "terraform apply");
-        assert_eq!(join_lines("echo \"a\\\nb\" 'c\\\nd'"), "echo \"ab\" 'c\\\nd'", "entre comillas simples se queda");
+        assert_eq!(join_lines("terra\\\nform \\\napply", BASH), "terraform apply");
+        assert_eq!(join_lines("echo \"a\\\nb\" 'c\\\nd'", BASH), "echo \"ab\" 'c\\\nd'", "entre comillas simples se queda");
+        assert_eq!(join_lines("a `\r\nb `\nc 'd`\ne'", PS), "a b c 'd`\ne'", "PowerShell: comilla invertida, LF o CRLF");
+        assert_eq!(join_lines("a `\nb", BASH), "a `\nb", "en Bash la comilla invertida no continúa la línea");
         assert_eq!(ask(r, "terra\\\nform apply", None).as_deref(), Some("Guardia: tf"));
         assert_eq!(ask(r, "ls && terraform \\\napply -auto-approve", None).as_deref(), Some("Guardia: tf"));
         assert_eq!(ask(r, "sh -c \"terraform \\\napply\"", None).as_deref(), Some("Guardia: tf"));
@@ -605,6 +943,124 @@ orden = '^terraform (apply|destroy)'
         for cmd in ["echo '{a,b}'", "echo \"{a,b}\"", "echo ${x,,}", "{ ls; pwd; }", "awk '{print $1,$2}' f", "find . -exec rm {} \\;", "echo \\{a,b\\}"] {
             assert_eq!(ask(r, cmd, None), None, "{cmd}");
         }
+    }
+
+    #[test]
+    fn las_llaves_de_powershell_no_son_expansion() {
+        let r = "[[regla]]\nnombre = \"tf\"\norden = '^terraform apply'\n";
+        for cmd in ["Get-Process | Select-Object {$_.A,$_.B}", "$h = @{a=1,2}"] {
+            assert_eq!(ask_ps(r, cmd), None, "{cmd}");
+        }
+    }
+
+    const PROD: &str = "[[regla]]\nnombre = \"prod\"\norden = '^aws s3 rm\\b.*--profile prod'\n";
+
+    fn ps_hook(cmd: &str) -> Vec<u8> {
+        json!({"tool_name": "PowerShell", "tool_input": {"command": cmd}}).to_string().into_bytes()
+    }
+
+    #[test]
+    fn powershell_con_la_misma_regla() {
+        let list = rules("[[regla]]\nnombre = \"prod\"\norden = '--profile prod'\n", None).unwrap();
+        assert_eq!(from_hook(&ps_hook("aws s3 rm s3://x --profile prod"), &list).as_deref(), Some("Guardia: prod"));
+        assert_eq!(from_hook(&ps_hook("Get-ChildItem"), &list), None);
+        let list = rules(PROD, None).unwrap();
+        // La comilla invertida escapa en PowerShell: a`ws es aws.
+        assert_eq!(from_hook(&ps_hook("a`ws s3 rm s3://x --profile prod"), &list).as_deref(), Some("Guardia: prod"));
+    }
+
+    #[test]
+    fn pwsh_command_dentro() {
+        for cmd in [
+            r#"pwsh -Command "aws s3 rm s3://x --profile prod""#,
+            r#"pwsh -c 'aws s3 rm s3://x --profile prod'"#,
+            r#"pwsh -command "aws s3 rm s3://x --profile prod""#,
+            r#"pwsh -Comm "aws s3 rm s3://x --profile prod""#,
+            "pwsh -c aws s3 rm s3://x --profile prod",
+            r#"powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "aws s3 rm s3://x --profile prod""#,
+            r#"powershell /c "aws s3 rm s3://x --profile prod""#,
+            r#""C:\Program Files\PowerShell\7\pwsh.exe" -NoLogo -c "aws s3 rm s3://x --profile prod""#,
+            r#"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -c "aws s3 rm s3://x --profile prod""#,
+            "pwsh -nop -c { aws s3 rm s3://x --profile prod }",
+            r#"powershell "aws s3 rm s3://x --profile prod""#,
+        ] {
+            assert_eq!(ask(PROD, cmd, None).as_deref(), Some("Guardia: prod"), "se escapa: {cmd}");
+        }
+        for cmd in [r#"pwsh -NoProfile -Command "Get-Date""#, "pwsh", "pwsh -Version", "pwsh -c aws s3 ls --profile prod"] {
+            assert_eq!(ask(PROD, cmd, None), None, "{cmd}");
+        }
+    }
+
+    #[test]
+    fn cmd_c_dentro() {
+        for cmd in [
+            r#"cmd /c "aws s3 rm s3://x --profile prod""#,
+            "cmd.exe /C aws s3 rm s3://x --profile prod",
+            "cmd /k aws s3 rm s3://x --profile prod",
+            r#"C:\Windows\System32\cmd.exe /s /c "aws s3 rm s3://x --profile prod""#,
+            "cmd /c a^ws s3 rm s3://x --profile prod",
+            "CMD /caws s3 rm s3://x --profile prod",
+        ] {
+            assert_eq!(ask(PROD, cmd, None).as_deref(), Some("Guardia: prod"), "se escapa: {cmd}");
+        }
+        assert_eq!(ask(PROD, "cmd /c dir", None), None);
+    }
+
+    #[test]
+    fn iex_dentro() {
+        for cmd in [
+            r#"iex "aws s3 rm s3://x --profile prod""#,
+            "Invoke-Expression 'aws s3 rm s3://x --profile prod'",
+            r#"invoke-expression -Command "aws s3 rm s3://x --profile prod""#,
+            "& { aws s3 rm s3://x --profile prod }",
+            ". { aws s3 rm s3://x --profile prod }",
+            ".{aws s3 rm s3://x --profile prod}",
+        ] {
+            assert_eq!(ask(PROD, cmd, None).as_deref(), Some("Guardia: prod"), "se escapa: {cmd}");
+        }
+        assert_eq!(ask(PROD, "iex 'Get-Date'", None), None);
+        // Lo que `iex` ejecuta no se ve: pregunta.
+        for cmd in [
+            "iex $orden",
+            "'aws s3 rm s3://x --profile prod' | iex",
+            "iex (Get-Content orden.txt)",
+            "[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('ZQBjAGgAbwA=')) | Invoke-Expression",
+            r#"iex "aws s3 rm $destino --profile prod""#,
+        ] {
+            assert_eq!(ask(PROD, cmd, None).as_deref(), Some(UNCHECKED), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn codificada_pregunta() {
+        let list = rules(PROD, None).unwrap();
+        assert_eq!(from_hook(&ps_hook("pwsh -EncodedCommand ZQBjAGgAbwA="), &list).as_deref(), Some(UNCHECKED));
+        for cmd in [
+            "pwsh -enc ZQBjAGgAbwA=",
+            "pwsh -e ZQBjAGgAbwA=",
+            "pwsh -ec ZQBjAGgAbwA=",
+            "pwsh -En ZQBjAGgAbwA=",
+            "pwsh -EncodedC ZQBjAGgAbwA=",
+            "powershell /enc ZQBjAGgAbwA=",
+            "powershell.exe -NoP -W Hidden -enc ZQBjAGgAbwA=",
+            "pwsh -EncodedArguments ZQBjAGgAbwA= -c x",
+            "ls; pwsh -enc ZQBjAGgAbwA=",
+            "bash -c 'pwsh -enc ZQBjAGgAbwA='",
+            // Un guion o la entrada estándar: tampoco se ve lo que ejecuta.
+            "pwsh -File deploy.ps1",
+            "pwsh -f deploy.ps1",
+            "pwsh deploy.ps1",
+            "echo x | pwsh -c -",
+        ] {
+            assert_eq!(ask(PROD, cmd, None).as_deref(), Some(UNCHECKED), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn powershell_sin_command_falla_cerrado() {
+        let list = rules(PROD, None).unwrap();
+        assert_eq!(from_hook(br#"{"tool_name":"PowerShell","tool_input":{}}"#, &list).as_deref(), Some(UNCHECKED));
+        assert_eq!(from_hook(br#"{"tool_name":"PowerShell","tool_input":{"command":3}}"#, &list).as_deref(), Some(UNCHECKED));
     }
 
     #[test]

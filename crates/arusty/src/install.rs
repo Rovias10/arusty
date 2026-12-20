@@ -26,7 +26,7 @@ const EVENTS: [&str; 13] = [
 
 #[cfg(any(windows, test))]
 /// Órdenes de Arusty que responden: (evento, matcher, subcomando). Sus eventos están también en `EVENTS`.
-const EXTRA: [(&str, Option<&str>, &str); 2] = [("PreToolUse", Some("Bash"), "guardia"), ("SessionStart", None, "contexto")];
+const EXTRA: [(&str, Option<&str>, &str); 2] = [("PreToolUse", Some("Bash|PowerShell"), "guardia"), ("SessionStart", None, "contexto")];
 
 pub fn main(remove: bool) -> i32 {
     #[cfg(not(windows))]
@@ -290,7 +290,7 @@ mod tests {
             assert_eq!(v["hooks"]["Stop"], json!([{"hooks": [{"type": "command", "command": EXE, "args": ["hook", "claude"], "timeout": 5}]}]));
             let pre = v["hooks"]["PreToolUse"].as_array().unwrap();
             assert_eq!(pre.len(), 2);
-            assert_eq!(pre[1], json!({"matcher": "Bash", "hooks": [{"type": "command", "command": EXE, "args": ["guardia"], "timeout": 5}]}));
+            assert_eq!(pre[1], json!({"matcher": "Bash|PowerShell", "hooks": [{"type": "command", "command": EXE, "args": ["guardia"], "timeout": 5}]}));
             assert_eq!(v["hooks"]["SessionStart"][1]["hooks"][0]["args"], json!(["contexto"]));
             assert!(v["hooks"]["SessionStart"][1].get("matcher").is_none());
         }
@@ -302,6 +302,15 @@ mod tests {
         assert_eq!(merge_hooks(&once, EXE, false).unwrap(), once);
         // Windows no distingue mayúsculas en las rutas.
         assert_eq!(merge_hooks(&once, &EXE.to_uppercase(), false).unwrap().matches("\"Stop\"").count(), 1);
+    }
+
+    #[test]
+    fn instalar_sobre_el_matcher_viejo_lo_sustituye() {
+        let old = json!({"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": EXE, "args": ["guardia"], "timeout": 5}]}]}}).to_string();
+        let v = parse(&merge_hooks(&old, EXE, false).unwrap());
+        let pre = v["hooks"]["PreToolUse"].as_array().unwrap();
+        assert_eq!(pre.len(), 2, "el hook de estado y la guardia, sin el grupo viejo: {pre:?}");
+        assert_eq!(pre[1]["matcher"], "Bash|PowerShell");
     }
 
     #[test]
