@@ -2,9 +2,9 @@
 
 **[Download for Windows and Linux](https://github.com/Rovias10/arusty/releases/latest)** · [Descargar para Windows y Linux](https://github.com/Rovias10/arusty/releases/latest)
 
-![The four skins: Clásico, Terminal, Retro and Píxel](assets/skins.png)
+![The four skins: Clásico, Terminal, Retro and Píxel](assets/skins.gif)
 
-*Clásico · Terminal (top) — Retro · Píxel (bottom)*
+*The four skins: Clásico, Terminal, Retro and Píxel ([all four side by side](assets/skins.png))*
 
 [English](#english) · [Español](#español)
 
@@ -25,14 +25,34 @@ one that needs you. It runs locally, with no network of its own and no telemetry
 | Phone bridge | Follow and write to your sessions from your phone's browser; off until you turn it on, and the first access is accepted on the computer (Linux) |
 | `arusty-stats` | Token usage of Claude Code and Codex from their local files |
 
+### How it compares
+
+Claude Squad, Conductor and cmux are good at running many agents in parallel. Arusty starts from the other end: it
+watches every Claude Code and Codex session on your machine, wherever you started it.
+
+| Tool | What it is | Platforms |
+|---|---|---|
+| [Claude Squad](https://github.com/smtg-ai/claude-squad) | Terminal UI that runs several agents in tmux, each in its own git worktree | macOS, Linux |
+| [Conductor](https://conductor.build) | Desktop app that runs several Claude Code agents in parallel worktrees | macOS |
+| [cmux](https://github.com/manaflow-ai/cmux) | Terminal built on Ghostty, with vertical tabs and notifications for coding agents | macOS |
+| **Arusty** | Terminal and session dashboard in one window | Linux (Wayland), Windows |
+
+What Arusty adds, as far as we know (December 2026; open an issue if something here is wrong):
+
+- **Sessions started anywhere.** Sessions from VS Code, another terminal or a script show up with their live state,
+  because the state comes from Claude Code hooks, not from the process Arusty launched.
+- **Chat without the console, with skins.** Four skins that paint the chat, the sidebar and the tabs.
+- **What each session costs.** Prompt cache state per session, plan usage, and token use per project with `arusty-stats`.
+- **Your own panels.** Modules turn any command into live numbers, bars, tables and buttons.
+
 On Windows, Codex, modules, recipes, worktree tasks, environments, shell integration and the phone bridge are not
 available yet.
 
 ### Install
 
-**Windows 10 and 11.** Download `arusty-windows-x86_64.zip` from the [latest release](https://github.com/Rovias10/arusty/releases/latest), unzip it and run
-`arusty.exe`. `arusty.exe instalar` copies it to your programs folder, turns notifications on and adds the live-state
-hooks of Claude Code; `arusty.exe desinstalar` removes the hooks.
+**Windows 10 and 11.** Download `arusty-windows-x86_64.zip` from the [latest release](https://github.com/Rovias10/arusty/releases/latest), unzip it and
+double-click `instalar.cmd`. It copies Arusty to your programs folder, adds it to the Start menu, turns notifications on
+and adds the live-state hooks of Claude Code. To remove it: `arusty.exe desinstalar | Out-Host` in PowerShell.
 
 **Linux (Wayland), without compiling.** Needs Vulkan and `wl-clipboard`. Download `arusty-linux-x86_64.tar.gz` from the
 [latest release](https://github.com/Rovias10/arusty/releases/latest) and run:
@@ -179,14 +199,36 @@ necesita. Funciona en local, sin red propia y sin telemetría.
 | Puente del móvil | Seguir y escribir a tus sesiones desde el navegador del móvil; apagado hasta que lo enciendes, y el primer acceso se acepta en el ordenador (Linux) |
 | `arusty-stats` | Uso de tokens de Claude Code y Codex desde sus ficheros locales |
 
+### Comparación
+
+Claude Squad, Conductor y cmux sirven para lanzar muchos agentes en paralelo. Arusty empieza por el otro lado: vigila
+todas las sesiones de Claude Code y Codex de tu máquina, las hayas abierto donde las hayas abierto.
+
+| Herramienta | Qué es | Sistemas |
+|---|---|---|
+| [Claude Squad](https://github.com/smtg-ai/claude-squad) | Interfaz de terminal que lanza varios agentes en tmux, cada uno en su worktree de git | macOS, Linux |
+| [Conductor](https://conductor.build) | Aplicación de escritorio que lanza varios agentes de Claude Code en worktrees en paralelo | macOS |
+| [cmux](https://github.com/manaflow-ai/cmux) | Terminal sobre Ghostty, con pestañas verticales y avisos de los agentes | macOS |
+| **Arusty** | Terminal y panel de sesiones en una sola ventana | Linux (Wayland), Windows |
+
+Lo que añade Arusty, hasta donde sabemos (diciembre de 2026; abre un issue si algo no es correcto):
+
+- **Sesiones abiertas en cualquier sitio.** Las sesiones de VS Code, de otra terminal o de un script salen con su
+  estado en vivo, porque el estado llega por los hooks de Claude Code y no del proceso que lanza Arusty.
+- **Chat sin consola, con skins.** Cuatro skins que pintan el chat, la barra lateral y las pestañas.
+- **Lo que gasta cada sesión.** Estado de la caché de prompts de cada sesión, uso del plan y tokens por proyecto con
+  `arusty-stats`.
+- **Tus propios paneles.** Los módulos convierten cualquier comando en cifras, barras, tablas y botones en vivo.
+
 En Windows todavía no están Codex, los módulos, las recetas, las tareas en worktree, los entornos, la integración con
 la shell ni el puente del móvil.
 
 ### Instalar
 
-**Windows 10 y 11.** Descarga `arusty-windows-x86_64.zip` de la [última release](https://github.com/Rovias10/arusty/releases/latest), descomprímelo y abre
-`arusty.exe`. `arusty.exe instalar` lo copia a tu carpeta de programas, activa las notificaciones y añade los hooks del
-estado en vivo de Claude Code; `arusty.exe desinstalar` quita los hooks.
+**Windows 10 y 11.** Descarga `arusty-windows-x86_64.zip` de la [última release](https://github.com/Rovias10/arusty/releases/latest), descomprímelo y
+haz doble clic en `instalar.cmd`. Copia Arusty a tu carpeta de programas, lo añade al menú Inicio, activa las
+notificaciones y añade los hooks del estado en vivo de Claude Code. Para quitarlo: `arusty.exe desinstalar | Out-Host`
+en PowerShell.
 
 **Linux (Wayland), sin compilar.** Necesita Vulkan y `wl-clipboard`. Descarga `arusty-linux-x86_64.tar.gz` de la
 [última release](https://github.com/Rovias10/arusty/releases/latest) y ejecuta:
