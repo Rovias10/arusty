@@ -5050,8 +5050,8 @@ fn save_ppm(device: &wgpu::Device, queue: &wgpu::Queue, tex: &wgpu::Texture, for
 
 /// API local (`ctl.rs`): el socket de control y las respuestas del hilo principal.
 impl App {
-    /// Crea `arusty-ctl.sock` y pasa cada petición al bucle principal. Solo lo llama la instancia que creó el socket
-    /// de hooks.
+    /// Crea `arusty-ctl.sock` (en Windows, su named pipe) y pasa cada petición al bucle principal. Solo lo llama la
+    /// instancia que creó el socket de hooks.
     fn listen_ctl(&self) {
         let path = crate::live::ctl_socket_path();
         let proxy = Mutex::new(self.proxy.clone());

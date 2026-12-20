@@ -1,14 +1,16 @@
 //! Named pipe local: el canal que en Unix es un socket. Solo el usuario que lo creó puede abrirlo (DACL con su SID),
 //! nunca desde otra máquina (`PIPE_REJECT_REMOTE_CLIENTS`), y la primera instancia es única
-//! (`FILE_FLAG_FIRST_PIPE_INSTANCE`): una segunda Arusty no puede escuchar con el mismo nombre.
+//! (`FILE_FLAG_FIRST_PIPE_INSTANCE`): una segunda Arusty no puede escuchar con el mismo nombre. `serve`/`send` llevan
+//! los eventos de los hooks en un sentido; `serve_duplex`/`request`, la API local (`ctl.rs`): una línea y su respuesta.
 
 use std::fs::File;
-use std::io::{self, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::ptr::{null, null_mut};
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
+use std::time::Duration;
 use windows_sys::Win32::Foundation::{
-    ERROR_FILE_NOT_FOUND, ERROR_NO_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, ERROR_SUCCESS, GENERIC_WRITE, INVALID_HANDLE_VALUE, LocalFree,
+    ERROR_FILE_NOT_FOUND, ERROR_NO_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, ERROR_SUCCESS, GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE, LocalFree,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1,
@@ -18,11 +20,11 @@ use windows_sys::Win32::Security::{
     GetTokenInformation, OWNER_SECURITY_INFORMATION, PSID, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, OPEN_EXISTING, PIPE_ACCESS_INBOUND, READ_CONTROL, SECURITY_IDENTIFICATION,
+    CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, PIPE_ACCESS_INBOUND, READ_CONTROL, SECURITY_IDENTIFICATION,
     SECURITY_SQOS_PRESENT,
 };
 use windows_sys::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
+    ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeClientProcessId, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
     PIPE_UNLIMITED_INSTANCES, PIPE_WAIT, WaitNamedPipeW,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
@@ -33,6 +35,22 @@ const BUFFER: u32 = 64 << 10;
 /// Escucha `name` en un hilo y llama a `on_conn` en un hilo propio por cada cliente, con la conexión para leerla
 /// hasta que el cliente la cierra. Falla si la tubería ya existe (otra Arusty escucha).
 pub fn serve(name: &str, on_conn: impl Fn(File) + Send + Sync + 'static) -> io::Result<()> {
+    listen(name, PIPE_ACCESS_INBOUND, on_conn)
+}
+
+/// Como `serve`, pero la conexión es de ida y vuelta y `on_conn` recibe también el PID del cliente. Una conexión cuyo
+/// PID no se puede leer se cierra sin llamar a `on_conn`.
+pub fn serve_duplex(name: &str, on_conn: impl Fn(File, u32) + Send + Sync + 'static) -> io::Result<()> {
+    listen(name, PIPE_ACCESS_DUPLEX, move |conn| {
+        let mut pid = 0;
+        // SAFETY: `conn` es el extremo de servidor de una tubería con un cliente conectado.
+        if unsafe { GetNamedPipeClientProcessId(conn.as_raw_handle(), &mut pid) } != 0 {
+            on_conn(conn, pid);
+        }
+    })
+}
+
+fn listen(name: &str, access: u32, on_conn: impl Fn(File) + Send + Sync + 'static) -> io::Result<()> {
     let sid = user_sid()?;
     let sddl = format!("O:{sid}D:P(A;;GA;;;{sid})");
     let name = wide(name);
@@ -42,7 +60,7 @@ pub fn serve(name: &str, on_conn: impl Fn(File) + Send + Sync + 'static) -> io::
     if unsafe { WaitNamedPipeW(name.as_ptr(), 1) } != 0 || io::Error::last_os_error().raw_os_error() != Some(ERROR_FILE_NOT_FOUND as i32) {
         return Err(io::ErrorKind::AddrInUse.into());
     }
-    let mut next = create(&name, &sddl, true)?;
+    let mut next = create(&name, &sddl, access, true)?;
     let on_conn = Arc::new(on_conn);
     std::thread::Builder::new().name("arusty-pipe".into()).spawn(move || {
         loop {
@@ -52,7 +70,7 @@ pub fn serve(name: &str, on_conn: impl Fn(File) + Send + Sync + 'static) -> io::
                 || matches!(io::Error::last_os_error().raw_os_error(), Some(e) if e == ERROR_PIPE_CONNECTED as i32 || e == ERROR_NO_DATA as i32);
             // La instancia siguiente se crea antes de soltar esta: la tubería nunca se queda sin instancias, así que
             // otra Arusty no puede crearla de nuevo con `FILE_FLAG_FIRST_PIPE_INSTANCE`.
-            let new = match create(&name, &sddl, false) {
+            let new = match create(&name, &sddl, access, false) {
                 Ok(h) => h,
                 Err(e) => {
                     eprintln!("aviso: la tubería de Arusty deja de escuchar: {e}");
@@ -69,16 +87,37 @@ pub fn serve(name: &str, on_conn: impl Fn(File) + Send + Sync + 'static) -> io::
     Ok(())
 }
 
-/// Abre `name`, escribe `data` y cierra. Si nadie escucha, falla al momento; si todas las instancias están ocupadas,
-/// espera como mucho 50 ms. Solo escribe si la tubería es del usuario actual: otro usuario podría haber creado una con
-/// el mismo nombre para leer los eventos.
+/// Abre `name`, escribe `data` y cierra. Si nadie escucha, falla al momento (`open`).
 pub fn send(name: &str, data: &[u8]) -> io::Result<()> {
+    open(name, GENERIC_WRITE)?.write_all(data)
+}
+
+/// Escribe `line` en la tubería `name` y devuelve la línea de respuesta, con el salto de línea. Sin servidor falla con
+/// `NotFound`; sin respuesta en `timeout`, con `TimedOut`. Comprueba el dueño de la tubería como `send`.
+pub fn request(name: &str, line: &[u8], timeout: Duration) -> io::Result<Vec<u8>> {
+    let conn = open(name, GENERIC_READ | GENERIC_WRITE)?;
+    let line = line.to_vec();
+    let (tx, rx) = mpsc::channel();
+    // Un `File` de tubería no tiene `set_read_timeout`: la escritura y la lectura van en un hilo. Si se agota el tiempo,
+    // el hilo sigue hasta que Arusty conteste o cierre la tubería (la conexión de `ctl.rs` siempre contesta en
+    // `timeout_for`). `arusty ctl` sale justo después; `arusty mcp` sigue vivo y el hilo acaba cuando Arusty contesta.
+    std::thread::spawn(move || {
+        let mut out = vec![];
+        let r = (&conn).write_all(&line).and_then(|_| BufReader::new(&conn).read_until(b'\n', &mut out)).map(|_| out);
+        let _ = tx.send(r);
+    });
+    rx.recv_timeout(timeout).map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
+}
+
+/// Abre la tubería `name` con `access` y comprueba que es del usuario actual: otro usuario podría haber creado una con
+/// el mismo nombre para leer lo que se le manda. Si todas las instancias están ocupadas, espera como mucho 50 ms.
+fn open(name: &str, access: u32) -> io::Result<File> {
     let name = wide(name);
     // SAFETY: `name` acaba en 0. SECURITY_IDENTIFICATION impide que el servidor actúe en nombre de este proceso.
     let open = || unsafe {
         CreateFileW(
             name.as_ptr(),
-            GENERIC_WRITE | READ_CONTROL,
+            access | READ_CONTROL,
             0,
             null(),
             OPEN_EXISTING,
@@ -102,15 +141,15 @@ pub fn send(name: &str, data: &[u8]) -> io::Result<()> {
     if owner_sid(&h)? != user_sid()? {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
-    File::from(h).write_all(data)
+    Ok(File::from(h))
 }
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
 
-/// Una instancia de la tubería `name` (acabado en 0), de solo entrada, con la seguridad `sddl`.
-fn create(name: &[u16], sddl: &str, first: bool) -> io::Result<OwnedHandle> {
+/// Una instancia de la tubería `name` (acabado en 0), de solo entrada o dúplex (`access`), con la seguridad `sddl`.
+fn create(name: &[u16], sddl: &str, access: u32, first: bool) -> io::Result<OwnedHandle> {
     let sddl = wide(sddl);
     let mut sd = null_mut();
     // SAFETY: `sddl` acaba en 0; `sd` lo reserva Windows y se libera con LocalFree.
@@ -118,7 +157,7 @@ fn create(name: &[u16], sddl: &str, first: bool) -> io::Result<OwnedHandle> {
         return Err(io::Error::last_os_error());
     }
     let sa = SECURITY_ATTRIBUTES { nLength: size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: sd, bInheritHandle: 0 };
-    let mode = PIPE_ACCESS_INBOUND | if first { FILE_FLAG_FIRST_PIPE_INSTANCE } else { 0 };
+    let mode = access | if first { FILE_FLAG_FIRST_PIPE_INSTANCE } else { 0 };
     // SAFETY: `name` acaba en 0 y `sa` vive durante la llamada.
     let h = unsafe {
         CreateNamedPipeW(
@@ -126,7 +165,7 @@ fn create(name: &[u16], sddl: &str, first: bool) -> io::Result<OwnedHandle> {
             mode,
             PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
             PIPE_UNLIMITED_INSTANCES,
-            0,
+            if access == PIPE_ACCESS_DUPLEX { BUFFER } else { 0 },
             BUFFER,
             0,
             &sa,
@@ -199,5 +238,38 @@ mod tests {
         let name = format!(r"\\.\pipe\arusty-prueba-{}", std::process::id());
         serve(&name, drop).unwrap();
         assert!(serve(&name, drop).is_err());
+    }
+
+    #[test]
+    fn pregunta_y_respuesta_por_la_tuberia() {
+        use std::io::{BufRead, BufReader};
+        let name = format!(r"\\.\pipe\arusty-prueba-duplex-{}", std::process::id());
+        let pids = Arc::new(std::sync::Mutex::new(vec![]));
+        let seen = pids.clone();
+        serve_duplex(&name, move |conn, pid| {
+            seen.lock().unwrap().push(pid);
+            let mut line = String::new();
+            BufReader::new(&conn).read_line(&mut line).unwrap();
+            (&conn).write_all(line.to_uppercase().as_bytes()).unwrap();
+        })
+        .unwrap();
+        assert!(serve_duplex(&name, |_, _| ()).is_err(), "la segunda instancia no puede escuchar");
+        assert_eq!(request(&name, b"hola\n", Duration::from_secs(5)).unwrap(), b"HOLA\n");
+        assert_eq!(*pids.lock().unwrap(), [std::process::id()]);
+    }
+
+    #[test]
+    fn request_sin_servidor_da_not_found() {
+        let name = format!(r"\\.\pipe\arusty-prueba-nadie-{}", std::process::id());
+        assert_eq!(request(&name, b"x\n", Duration::from_secs(1)).unwrap_err().kind(), io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn request_sin_respuesta_da_timed_out() {
+        let name = format!(r"\\.\pipe\arusty-prueba-mudo-{}", std::process::id());
+        serve_duplex(&name, |_conn, _| std::thread::sleep(Duration::from_secs(3))).unwrap();
+        let t = std::time::Instant::now();
+        assert_eq!(request(&name, b"x\n", Duration::from_millis(200)).unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert!(t.elapsed() < Duration::from_secs(2));
     }
 }

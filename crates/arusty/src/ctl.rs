@@ -1,13 +1,11 @@
-//! API local: el socket de control `$XDG_RUNTIME_DIR/arusty-ctl.sock`, su protocolo y `arusty ctl`.
+//! API local: el socket de control `$XDG_RUNTIME_DIR/arusty-ctl.sock`, su protocolo y `arusty ctl`. En Windows, la
+//! named pipe de esa ruta (`live::pipe_name`, `plataforma::pipe::serve_duplex`).
 //!
 //! Una conexión lleva una petición en una línea JSON (`Request`) y recibe una respuesta en otra (`Reply`). Arusty lee
-//! el PID y el UID del que conecta con `SO_PEERCRED` (`peer_cred`) y cierra la conexión si el UID no es el suyo. Sin
+//! el PID y el UID del que conecta con `SO_PEERCRED` (`peer_cred`) y cierra la conexión si el UID no es el suyo; en
+//! Windows, la DACL de la tubería solo deja abrirla al usuario y el PID sale de `GetNamedPipeClientProcessId`. Sin
 //! egui: el hilo de cada conexión valida la petición (`parse_op`), resuelve el origen (`Peer`) y la pasa al hilo
 //! principal (`CtlCall`), que contesta las lecturas con `answer_read` sobre un `Snapshot`.
-
-// ponytail: en Windows la API local no tiene canal hasta la fase 3 (named pipe); lo que solo usa el socket queda
-// sin usar allí.
-#![cfg_attr(windows, allow(dead_code, unused_imports))]
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -17,7 +15,9 @@ use std::io::{BufRead, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+#[cfg(unix)]
+use std::sync::Arc;
+use std::sync::{Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 pub const VERSION: u32 = 1;
@@ -162,7 +162,8 @@ pub fn parse_op(req: &Request) -> Result<Op, String> {
         },
         "abrir_chat" => {
             let dir = required(a, "carpeta")?;
-            if !dir.starts_with('/') {
+            // Antes de tocar el disco (`dispatch` mira `is_dir` antes de la tarjeta): en Windows, sin rutas UNC.
+            if !crate::plataforma::is_local_absolute(&dir) {
                 return Err("`carpeta` tiene que ser una ruta absoluta".into());
             }
             let account = match a.get("cuenta") {
@@ -495,34 +496,58 @@ pub fn serve(listener: UnixListener, send: impl Fn(CtlCall) + Send + Sync + 'sta
     let reads = Arc::new(Throttle::default());
     let _ = std::thread::Builder::new().name("arusty-ctl".into()).spawn(move || {
         for mut stream in listener.incoming().flatten() {
-            if open.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
-                open.fetch_sub(1, Ordering::SeqCst);
-                let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
-                let _ = write_line(&mut stream, &Reply::bad("demasiadas conexiones abiertas con Arusty"));
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
+            if !admit(&open, &mut stream) {
                 continue;
             }
             let (send, open, reads) = (send.clone(), open.clone(), reads.clone());
             std::thread::spawn(move || {
-                connection(stream, &*send, &reads);
+                if let Ok((pid, uid)) = peer_cred(&stream)
+                    && uid == my_uid()
+                {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                    connection(&mut stream, pid, &*send, &reads);
+                }
                 open.fetch_sub(1, Ordering::SeqCst);
             });
         }
     });
 }
 
-#[cfg(unix)]
-fn connection(mut stream: UnixStream, send: &dyn Fn(CtlCall), reads: &Throttle) {
-    let Ok((pid, uid)) = peer_cred(&stream) else { return };
-    if uid != my_uid() {
-        return;
+/// Escucha la tubería de `path` (`live::pipe_name`) con un hilo por conexión, como mucho `MAX_CONNECTIONS` a la vez.
+/// Falla si otra Arusty ya la tiene.
+#[cfg(windows)]
+pub fn listen(path: &Path, send: impl Fn(CtlCall) + Send + Sync + 'static) -> std::io::Result<()> {
+    let open = AtomicUsize::new(0);
+    let reads = Throttle::default();
+    crate::plataforma::pipe::serve_duplex(&crate::live::pipe_name(path), move |mut conn, pid| {
+        if admit(&open, &mut conn) {
+            connection(&mut conn, pid, &send, &reads);
+            // Espera a que el cliente lea la respuesta antes de cerrar la tubería.
+            let _ = conn.sync_all();
+            open.fetch_sub(1, Ordering::SeqCst);
+        }
+    })
+}
+
+/// Cuenta una conexión en `open`. Si ya hay `MAX_CONNECTIONS`, contesta con un error y devuelve `false`.
+fn admit(open: &AtomicUsize, stream: &mut impl Write) -> bool {
+    if open.fetch_add(1, Ordering::SeqCst) < MAX_CONNECTIONS {
+        return true;
     }
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-    let reply = match read_line::<Request>(&mut stream) {
+    open.fetch_sub(1, Ordering::SeqCst);
+    let _ = write_line(stream, &Reply::bad("demasiadas conexiones abiertas con Arusty"));
+    false
+}
+
+/// Lee una petición de `stream`, la pasa al hilo principal con el origen `pid` y escribe la respuesta.
+fn connection(stream: &mut (impl Read + Write), pid: u32, send: &dyn Fn(CtlCall), reads: &Throttle) {
+    let reply = match read_line::<Request>(stream) {
         Err(e) => Reply::bad(e),
         Ok(req) => dispatch(req, || Peer::read(pid), false, send, reads),
     };
-    let _ = write_line(&mut stream, &reply);
+    let _ = write_line(stream, &reply);
 }
 
 /// Atiende en el hilo `arusty-movil` el extremo de Arusty del descriptor del puente del móvil (`phone.rs`): una petición
@@ -580,8 +605,7 @@ fn dispatch(req: Request, peer: impl FnOnce() -> Peer, phone: bool, send: &dyn F
     rx.recv_timeout(timeout_for(&req.op)).unwrap_or_else(|_| Reply::bad(if write { NO_ANSWER } else { "Arusty no contestó a tiempo" }))
 }
 
-#[cfg(unix)]
-fn read_line<T: for<'de> Deserialize<'de>>(stream: &mut UnixStream) -> Result<T, String> {
+fn read_line<T: for<'de> Deserialize<'de>>(stream: &mut impl Read) -> Result<T, String> {
     let mut line = String::new();
     std::io::BufReader::new(stream.take(MAX_LINE)).read_line(&mut line).map_err(|e| format!("no se pudo leer: {e}"))?;
     if !line.ends_with('\n') && line.len() as u64 >= MAX_LINE {
@@ -590,8 +614,7 @@ fn read_line<T: for<'de> Deserialize<'de>>(stream: &mut UnixStream) -> Result<T,
     serde_json::from_str(line.trim_end()).map_err(|e| format!("la línea no es JSON válido: {e}"))
 }
 
-#[cfg(unix)]
-fn write_line(stream: &mut UnixStream, v: &impl Serialize) -> std::io::Result<()> {
+fn write_line(stream: &mut impl Write, v: &impl Serialize) -> std::io::Result<()> {
     let mut text = serde_json::to_string(v).map_err(std::io::Error::other)?;
     text.push('\n');
     stream.write_all(text.as_bytes())
@@ -631,24 +654,30 @@ pub fn call(socket: &Path, req: &Request, timeout: Duration) -> Result<Reply, Ca
     s.set_read_timeout(Some(timeout)).map_err(io)?;
     s.set_write_timeout(Some(Duration::from_secs(5))).map_err(io)?;
     write_line(&mut s, req).map_err(io)?;
-    let mut line = String::new();
-    std::io::BufReader::new(s).read_line(&mut line).map_err(io)?;
+    let mut line = vec![];
+    std::io::BufReader::new(s).read_until(b'\n', &mut line).map_err(io)?;
+    parse_reply(&line)
+}
+
+/// Manda `req` a la Arusty que escucha en la tubería de `socket` (`live::pipe_name`) y espera su respuesta como mucho
+/// `timeout`.
+#[cfg(windows)]
+pub fn call(socket: &Path, req: &Request, timeout: Duration) -> Result<Reply, CallError> {
+    let mut line = serde_json::to_vec(req).map_err(|e| CallError::Io(e.to_string()))?;
+    line.push(b'\n');
+    let line = crate::plataforma::pipe::request(&crate::live::pipe_name(socket), &line, timeout).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => CallError::NotRunning,
+        std::io::ErrorKind::TimedOut => CallError::NoAnswer,
+        _ => CallError::Io(e.to_string()),
+    })?;
+    parse_reply(&line)
+}
+
+fn parse_reply(line: &[u8]) -> Result<Reply, CallError> {
     if line.is_empty() {
         return Err(CallError::Io("Arusty cerró la conexión sin contestar".into()));
     }
-    serde_json::from_str(line.trim_end()).map_err(|e| CallError::Io(format!("respuesta que no es JSON: {e}")))
-}
-
-/// Windows: sin canal hasta la fase 3.
-#[cfg(windows)]
-pub fn listen(_path: &Path, _send: impl Fn(CtlCall) + Send + Sync + 'static) -> std::io::Result<()> {
-    Err(std::io::ErrorKind::Unsupported.into())
-}
-
-/// Windows: sin canal hasta la fase 3, así que nunca hay una Arusty que conteste.
-#[cfg(windows)]
-pub fn call(_socket: &Path, _req: &Request, _timeout: Duration) -> Result<Reply, CallError> {
-    Err(CallError::NotRunning)
+    serde_json::from_slice(line.trim_ascii_end()).map_err(|e| CallError::Io(format!("respuesta que no es JSON: {e}")))
 }
 
 const USAGE: &str = "uso: arusty ctl <orden> [--json]
@@ -812,6 +841,10 @@ pub fn main(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+
+    /// Una carpeta absoluta en cada sistema (`abrir_chat` pide ruta absoluta).
+    const DIR: &str = if cfg!(windows) { r"C:\tmp" } else { "/tmp" };
 
     fn req(op: &str, args: Value) -> Request {
         Request { v: 1, op: op.into(), args }
@@ -838,12 +871,20 @@ mod tests {
             Ok(Op::Send { session: "4f1c2a9e".into(), text: "Revisa el último commit.".into() })
         );
         assert_eq!(
-            parse_op(&req("abrir_chat", json!({"carpeta": "/tmp", "cuenta": 2, "modelo": "claude-opus-5-5[1m]", "mensaje": "hola"}))),
-            Ok(Op::OpenChat { dir: "/tmp".into(), account: Some(2), model: Some("claude-opus-5-5[1m]".into()), message: Some("hola".into()) })
+            parse_op(&req("abrir_chat", json!({"carpeta": DIR, "cuenta": 2, "modelo": "claude-opus-5-5[1m]", "mensaje": "hola"}))),
+            Ok(Op::OpenChat { dir: DIR.into(), account: Some(2), model: Some("claude-opus-5-5[1m]".into()), message: Some("hola".into()) })
         );
         assert!(parse_op(&req("abrir_chat", json!({"carpeta": "tmp"}))).is_err());
-        assert!(parse_op(&req("abrir_chat", json!({"carpeta": "/tmp", "cuenta": "dos"}))).is_err());
-        assert!(parse_op(&req("abrir_chat", json!({"carpeta": "/tmp", "cuenta": -1}))).is_err());
+        if cfg!(windows) {
+            for bad in [r"\\host\share", "//host/share", r"\\?\UNC\h\s", "C:foo", "/tmp"] {
+                assert!(parse_op(&req("abrir_chat", json!({"carpeta": bad}))).is_err(), "{bad}");
+            }
+            assert!(parse_op(&req("abrir_chat", json!({"carpeta": r"C:\Users\José"}))).is_ok());
+        } else {
+            assert!(parse_op(&req("abrir_chat", json!({"carpeta": "/home/José"}))).is_ok());
+        }
+        assert!(parse_op(&req("abrir_chat", json!({"carpeta": DIR, "cuenta": "dos"}))).is_err());
+        assert!(parse_op(&req("abrir_chat", json!({"carpeta": DIR, "cuenta": -1}))).is_err());
         assert_eq!(parse_op(&req("notificar", json!({"texto": "verde sano"}))), Ok(Op::Notify { text: "verde sano".into(), session: None }));
         assert!(parse_op(&req("notificar", json!({}))).is_err());
         assert!(parse_op(&req("borrar", json!({}))).is_err());
@@ -920,13 +961,13 @@ mod tests {
     fn parse_op_rechaza_ordenes_y_textos_largos() {
         for t in ["/clear", "  !rm -rf /", "!ls"] {
             assert_eq!(parse_op(&req("enviar", json!({"sesion": "x", "texto": t}))), Err("la API no manda órdenes / ni !".into()));
-            assert!(parse_op(&req("abrir_chat", json!({"carpeta": "/tmp", "mensaje": t}))).is_err());
+            assert!(parse_op(&req("abrir_chat", json!({"carpeta": DIR, "mensaje": t}))).is_err());
         }
         let largo = "a".repeat(MAX_TEXT + 1);
         assert!(parse_op(&req("enviar", json!({"sesion": "x", "texto": largo}))).is_err());
         assert!(parse_op(&req("enviar", json!({"sesion": "x", "texto": "a".repeat(MAX_TEXT)}))).is_ok());
         for m in ["opus; rm", "op us", "ópus", &"a".repeat(65)] {
-            assert!(parse_op(&req("abrir_chat", json!({"carpeta": "/tmp", "modelo": m}))).is_err(), "{m}");
+            assert!(parse_op(&req("abrir_chat", json!({"carpeta": DIR, "modelo": m}))).is_err(), "{m}");
         }
         let Ok(Op::Notify { text, .. }) = parse_op(&req("notificar", json!({"texto": "ñ".repeat(500)}))) else { panic!() };
         assert_eq!(text.chars().count(), NOTIFY_MAX + 1); // 200 y el «…»
@@ -1067,6 +1108,37 @@ mod tests {
         drop(UnixListener::bind(dir.join("muerto.sock")).unwrap());
         assert_eq!(call(&dir.join("muerto.sock"), &req("sesiones", json!({})), Duration::from_secs(1)), Err(CallError::NotRunning));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn main_sin_tuberia_sale_con_3() {
+        // `call` con una tubería que nadie escucha: lo mismo que hace `main` sin Arusty.
+        let path = std::env::temp_dir().join(format!("arusty-ctl-vacio-{}.sock", std::process::id()));
+        assert_eq!(call(&path, &req("sesiones", json!({})), Duration::from_secs(1)), Err(CallError::NotRunning));
+    }
+
+    /// Servidor real sobre la tubería de prueba: el PID que ve `Peer::read` es el del test, la lectura vuelve con los
+    /// datos del `Snapshot` y una petición mala no llega al hilo principal.
+    #[cfg(windows)]
+    #[test]
+    fn sesiones_por_la_tuberia() {
+        let path = std::env::temp_dir().join(format!("arusty-ctl-prueba-{}.sock", std::process::id()));
+        let seen: Arc<Mutex<Vec<Peer>>> = Arc::default();
+        let seen2 = seen.clone();
+        listen(&path, move |c: CtlCall| {
+            seen2.lock().unwrap().push(c.peer.clone());
+            let snap = Snapshot { sessions: vec![info("4f1c2a9e-0000", "arusty", 1, true)], modules: vec![] };
+            let _ = c.reply.send(answer_read(&c.op, &snap));
+        })
+        .unwrap();
+        assert!(listen(&path, |_: CtlCall| ()).is_err(), "otra Arusty no puede escuchar en la misma tubería");
+        let r = call(&path, &req("sesiones", json!({})), Duration::from_secs(5)).unwrap();
+        assert!(r.ok, "{r:?}");
+        assert_eq!(r.datos.unwrap()[0]["id"], "4f1c2a9e-0000");
+        assert_eq!(seen.lock().unwrap()[0].pid, std::process::id());
+        let r = call(&path, &req("enviar", json!({"sesion": "4f1c2a9e", "texto": "/clear"})), Duration::from_secs(5)).unwrap();
+        assert!(!r.ok && seen.lock().unwrap().len() == 1, "una petición mala no llega al hilo principal");
     }
 
     /// Servidor real sobre un socket de prueba: `SO_PEERCRED` da nuestro PID y nuestro UID, la lectura vuelve con

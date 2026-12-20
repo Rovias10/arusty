@@ -98,6 +98,22 @@ pub(crate) fn descendants(pairs: &[(u32, u32)], root: u32) -> Vec<u32> {
     seen
 }
 
+/// Ruta absoluta del disco local. En Windows, solo con letra de unidad (`is_drive_path`): un `is_dir` sobre una ruta UNC
+/// (`\\servidor\x`, `//servidor/x`, `\\?\UNC\…`) abriría una conexión SMB y mandaría el hash NTLM del usuario.
+pub fn is_local_absolute(path: &str) -> bool {
+    #[cfg(windows)]
+    return is_drive_path(path);
+    #[cfg(unix)]
+    return path.starts_with('/');
+}
+
+/// `C:\…` o `C:/…`. No valen `C:foo` ni `\foo`, que dependen de la unidad o de la carpeta actual, ni las rutas UNC o de
+/// dispositivo (`\\?\`, `\\.\`). Se compila también en Unix para probarla.
+#[cfg(any(windows, test))]
+pub(crate) fn is_drive_path(path: &str) -> bool {
+    matches!(path.as_bytes(), [d, b':', b'\\' | b'/', ..] if d.is_ascii_alphabetic())
+}
+
 /// Nombre de un ejecutable de Windows tal como lo compara `live::is_agent`: en minúsculas y sin `.exe`.
 #[cfg(any(windows, test))]
 pub(crate) fn exe_stem(name: &str) -> String {
@@ -124,6 +140,16 @@ pub(crate) mod tests {
             assert!(b.chars().all(|c| c.is_ascii_alphanumeric() || "+/=".contains(c)), "solo base64 entre comillas: {b}");
             String::from_utf8(base64::engine::general_purpose::STANDARD.decode(b).unwrap()).unwrap()
         }).collect()
+    }
+
+    #[test]
+    fn solo_rutas_con_letra_de_unidad() {
+        for ok in [r"C:\Users\José Pérez", "c:/tmp", r"Z:\"] {
+            assert!(is_drive_path(ok), "{ok}");
+        }
+        for bad in [r"\\host\share", "//host/share", r"\\?\UNC\h\s", r"\\?\C:\x", r"\\.\pipe\x", "C:foo", r"\foo", "/tmp", "1:/x", ""] {
+            assert!(!is_drive_path(bad), "{bad}");
+        }
     }
 
     #[test]
