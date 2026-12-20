@@ -1,0 +1,119 @@
+ARUSTY 0.3.0 EN WINDOWS 11: INSTALAR Y PROBAR
+=============================================
+
+Instalar
+--------
+1. Descomprime el .zip en cualquier carpeta (por ejemplo, Descargas).
+2. Doble clic en instalar.cmd. Se abre una consola que debe decir:
+   - "Arusty instalado en C:\Users\<tú>\AppData\Local\Programs\Arusty\arusty.exe"
+   - "Notificaciones: AUMID ... registrado"
+   - "Menú Inicio: acceso directo en ..."
+   - "Claude Code: hooks de Arusty añadidos a ...\.claude\settings.json"
+   Pulsa una tecla para cerrarla. Si SmartScreen avisa, "Más información" -> "Ejecutar de todas formas".
+3. Reinicia las sesiones de Claude Code que tengas abiertas (cogen los hooks al arrancar).
+
+Qué probar (apunta el número de lo que falle)
+---------------------------------------------
+ 1. Menú Inicio: escribe "Arusty" y ábrelo. Se abre la ventana y NO se abre ninguna consola negra al lado.
+ 2. Terminal: la primera pestaña abre pwsh (o powershell). Escribe "dir" y "git status" en un repo.
+ 3. Ctrl+Shift+T (pestaña nueva), Ctrl+Shift+D / E (dividir), Ctrl+Shift+W (cerrar panel).
+ 4. Ctrl+Shift+C / V: copiar y pegar. Ctrl+=, Ctrl+-: tamaño de letra.
+ 5. Barra lateral (Ctrl+Shift+B): salen tus sesiones de Claude Code de C:\Users\<tú>\.claude.
+ 6. Clic en una sesión de Claude: se abre en modo chat. Escribe "hola" y debe contestar.
+    Mientras contesta NO debe aparecer ninguna ventana de consola.
+ 7. Ctrl+Shift+N: chat nuevo con Claude en la carpeta del panel. Manda un mensaje.
+ 8. Ctrl+Shift+J en un chat: pasa a consola (claude --resume) y vuelve.
+ 9. Cierra un chat con Ctrl+Shift+W. Abre el Administrador de tareas -> Detalles:
+    no debe quedar ningún node.exe de ese chat (antes quedaban sueltos).
+10. Estado en vivo: con "claude" corriendo en un panel, la fila de la barra cambia a
+    "Corriendo" mientras trabaja y a "Esperando" cuando acaba o pide permiso.
+11. Notificación: cuando una sesión pide permiso con Arusty minimizado, sale una
+    notificación a nombre de "Arusty"; el botón "Ir" lleva al panel.
+12. Ctrl+Shift+Espacio: salta a la siguiente sesión que espera.
+13. Ctrl+Shift+O (Conversación), Ctrl+Shift+G (Cambios), Ctrl+Shift+M (mapa de agentes)
+    sobre una sesión con historial.
+14. Ctrl+Shift+P: paleta de órdenes. Busca "Estadísticas de uso" y ábrela.
+15. Ctrl+K: buscador; con 3 letras busca dentro de las conversaciones.
+16. Si usas cswap: "Cuenta y uso" en la barra lista tus cuentas; abre un chat con otra cuenta.
+17. Cierra Arusty con varias pestañas y vuelve a abrirlo: restaura las pestañas.
+18. Ctrl+clic en una ruta de fichero de la terminal: la abre en el visor.
+19. Una terminal de pwsh: ejecuta
+      & "$env:LOCALAPPDATA\Programs\Arusty\arusty.exe" ctl sesiones | Out-Host
+    Debe imprimir la lista de sesiones (con Arusty abierto).
+
+Novedades de la 0.3.0 (apunta el número de lo que falle)
+--------------------------------------------------------
+20. Marcas de la shell: en una pestaña de pwsh ejecuta tres órdenes ("dir", "git status", "echo hola").
+    Ctrl+Shift+RePág salta al prompt anterior y Ctrl+Shift+AvPág al siguiente. Ctrl+Shift+S copia
+    la salida de la última orden: pégala y debe ser "hola". Si usas oh-my-posh o starship, el prompt
+    se ve igual que siempre.
+21. Directorio de la shell: en pwsh entra en una carpeta con espacios y acentos
+    (por ejemplo, "cd 'C:\Users\<tú>\Mis Documentos'"). Divide el panel (Ctrl+Shift+D): el panel
+    nuevo debe abrirse en esa carpeta.
+22. "!dir" en un chat de Claude: la lista del chat enseña la salida de "dir" y no se abre ninguna
+    consola negra. "!-dir" la envía también a Claude al acabar.
+23. Esc sobre un comando largo: en un chat escribe "!ping -t 127.0.0.1" y pulsa Esc. El comando se corta
+    y, en el Administrador de tareas -> Detalles, no queda ningún PING.EXE suelto.
+24. Módulos: crea "C:\Users\<tú>\.config\arusty\modulos\prueba.toml" con estas dos líneas:
+        nombre = "Prueba"
+        leer = ["pwsh", "-NoProfile", "-Command", "'{\"bloques\": [{\"tipo\": \"cifra\", \"titulo\": \"Hora\", \"valor\": \"' + (Get-Date -Format HH:mm) + '\"}]}'"]
+    Pulsa el botón "Módulos" de la barra de pestañas y abre "Prueba": enseña una cifra "Hora".
+25. Recetas: crea "C:\Users\<tú>\.config\arusty\recetas\prueba.md" con este texto exacto:
+        # Prueba
+
+        Primer paso (debe escribir hola):
+
+        ```pwsh confirmar
+        Write-Output hola
+        ```
+
+        Segundo paso (debe fallar):
+
+        ```pwsh
+        exit 1
+        ```
+    Ctrl+Shift+P, escribe "Receta: prueba" y Enter. La confirmación enseña la orden y un clic
+    ejecuta el primer paso ("hola"). El segundo se marca como fallido.
+26. RAM y CPU por panel: con la barra lateral abierta, las filas con un panel en marcha enseñan
+    una cifra como "120 MB · 3 %". Pasa el ratón por una pestaña: el tooltip enseña la misma cifra.
+    (La RAM es la memoria comprometida, no la residente: puede ser mayor que la del Administrador
+    de tareas.)
+27. API local: en una pestaña de pwsh, con Arusty abierto:
+      & "$env:LOCALAPPDATA\Programs\Arusty\arusty.exe" ctl modulos | Out-Host
+      & "$env:LOCALAPPDATA\Programs\Arusty\arusty.exe" ctl notificar "hola" | Out-Host
+    La primera lista los módulos y la segunda saca una notificación. Con Arusty cerrado,
+    cualquier "ctl" sale con código 3 ("$LASTEXITCODE").
+28. Servidor MCP: en una pestaña de pwsh, manda un "initialize" por la entrada estándar (no hace falta Arusty abierto):
+      '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' | & "$env:LOCALAPPDATA\Programs\Arusty\arusty.exe" mcp | Out-Host
+    Imprime una línea JSON con "serverInfo":{"name":"arusty",…} y "tools" en "capabilities", y el
+    comando acaba solo (el servidor sale cuando se cierra la entrada). Para probarlo con Claude Code:
+      claude mcp add arusty -- "$env:LOCALAPPDATA\Programs\Arusty\arusty.exe" mcp
+    y en una sesión nueva, "/mcp" lista "arusty" como conectado.
+29. Tareas en worktree: crea "C:\Users\<tú>\.config\arusty\proyectos\prueba.toml" con
+        repo = "C:\\Users\\<tú>\\<un repo git tuyo>"
+        base = "main"
+    Ctrl+Shift+P, "Nueva tarea en worktree": rellénala y pulsa "Crear". Se abre un chat en el
+    worktree nuevo. En la tarjeta de la tarea, "Ver diff" y "Archivar" funcionan.
+30. Entornos AWS (solo si usas AWS): clic derecho en una pestaña -> elige un entorno; los paneles
+    nuevos de esa pestaña llevan su perfil. En el mismo menú, el botón "aws sso login --profile
+    <perfil>" abre un panel con el login y, al acabar, espera un Enter.
+31. Guardia: "arusty.exe guardia" va en los hooks de Claude Code (matchers Bash y PowerShell). Con
+    una regla de "C:\Users\<tú>\.config\arusty\guardia.toml" (Ctrl+Shift+P, "Editar reglas de la guardia"), pide a Claude
+    que ejecute esa orden con la herramienta de PowerShell: Claude Code debe preguntarte antes.
+    También debe preguntar ante "pwsh -EncodedCommand ..." y ante "iex $x". No es un sandbox:
+    "& (gcm x)" o "Start-Process x -ArgumentList ..." no se ven.
+32. Codex (solo si lo tienes instalado): Ctrl+Shift+P, "Chat nuevo con Codex" abre un chat y
+    contesta a un saludo; sus sesiones salen en la barra lateral. Con Codex instalado,
+    "instalar.cmd" también añade los hooks a "%USERPROFILE%\.codex\hooks.json". Sin Codex, omite
+    esta prueba: el chat de Codex solo se ha probado con un agente falso.
+33. Lo único que aún no existe en Windows es el puente del móvil: Ctrl+Shift+P no ofrece
+    "Puente del móvil" ni hay botón "Móvil".
+
+Actualizar
+----------
+Descomprime el .zip nuevo y doble clic otra vez en instalar.cmd (con Arusty abierto vale).
+
+Desinstalar
+-----------
+pwsh:  & "$env:LOCALAPPDATA\Programs\Arusty\arusty.exe" desinstalar | Out-Host
+Quita hooks, notificaciones y acceso directo. Luego borra la carpeta que indica.

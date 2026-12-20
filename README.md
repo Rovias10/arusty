@@ -45,8 +45,7 @@ What Arusty adds, as far as we know (December 2026; open an issue if something h
 - **What each session costs.** Prompt cache state per session, plan usage, and token use per project with `arusty-stats`.
 - **Your own panels.** Modules turn any command into live numbers, bars, tables and buttons.
 
-On Windows, Codex, modules, recipes, worktree tasks, environments, shell integration and the phone bridge are not
-available yet.
+On Windows everything above works except the phone bridge, which is not available yet.
 
 ### Install
 
@@ -220,8 +219,7 @@ Lo que añade Arusty, hasta donde sabemos (diciembre de 2026; abre un issue si a
   `arusty-stats`.
 - **Tus propios paneles.** Los módulos convierten cualquier comando en cifras, barras, tablas y botones en vivo.
 
-En Windows todavía no están Codex, los módulos, las recetas, las tareas en worktree, los entornos, la integración con
-la shell ni el puente del móvil.
+En Windows funciona todo lo anterior salvo el puente del móvil, que todavía no está.
 
 ### Instalar
 
