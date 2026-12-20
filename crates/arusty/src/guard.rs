@@ -335,10 +335,21 @@ fn inners(piece: &str, esc: char) -> Option<Vec<(String, char)>> {
                 }
                 // `cmd /s /c orden`, `cmd /corden`.
                 "cmd" => {
-                    let is_c = |a: &&String| a.len() >= 2 && matches!(&a.as_bytes()[..2], [b'/', b'c' | b'C' | b'k' | b'K' | b'r' | b'R']);
-                    let Some(c) = rest.iter().take_while(|a| a.starts_with('/')).position(|a| is_c(&a)) else { continue };
+                    let Some(c) = rest.iter().take_while(|a| a.starts_with('/')).position(|a| cmd_switch(a)) else { continue };
                     let line = std::iter::once(&rest[c][2..]).chain(rest[c + 1..].iter().map(String::as_str)).collect::<Vec<_>>().join(" ");
-                    out.extend(cmd_split(&line)?.into_iter().map(|p| (p.to_string(), CMD)));
+                    out.extend(cmd_lines(&line)?.into_iter().map(|p| (p, CMD)));
+                    // Dentro de otro cmd, `words` ya quitó las comillas: al juntar, `"x&y"` partiría en el `&`. Se mira
+                    // también el texto tal cual tras el `/c`, que es lo que lee el cmd de dentro.
+                    if esc == CMD
+                        && let Some(raw) = cmd_line(piece)
+                    {
+                        out.extend(cmd_lines(raw)?.into_iter().map(|p| (p, CMD)));
+                    }
+                    // `cmd /c cmd /c "kubectl … "x&y" …"`: el cmd de fuera partiría la línea del de dentro en el `&`. Se
+                    // añaden también las órdenes del de dentro, leídas de su texto tal cual.
+                    if let Some(raw) = cmd_line(&line) {
+                        out.extend(cmd_lines(raw)?.into_iter().map(|p| (p, CMD)));
+                    }
                     break;
                 }
                 "iex" | "invoke-expression" => {
@@ -358,6 +369,46 @@ fn inners(piece: &str, esc: char) -> Option<Vec<(String, char)>> {
     out.sort_unstable();
     out.dedup();
     (out.len() <= MAX_FORMS && out.iter().map(|o| o.0.len()).sum::<usize>() <= MAX_BYTES).then_some(out)
+}
+
+/// `/c`, `/k` o `/r` (también pegado a la orden: `/corden`): el parámetro de `cmd` tras el que va la orden.
+fn cmd_switch(arg: &str) -> bool {
+    matches!(arg.as_bytes(), [b'/', b'c' | b'C' | b'k' | b'K' | b'r' | b'R', ..])
+}
+
+/// El texto tal cual, con sus comillas, tras el `/c` (`cmd_switch`) del primer `cmd` de `piece`, un trozo de cmd.
+/// Las palabras se separan por espacios fuera de comillas dobles, como en cmd. `None` si no hay `cmd` con `/c`.
+fn cmd_line(piece: &str) -> Option<&str> {
+    let (mut tokens, mut start, mut quote) = (vec![], None, false);
+    for (i, c) in piece.char_indices() {
+        quote ^= c == '"';
+        if c.is_whitespace() && !quote {
+            tokens.extend(start.take().map(|s| (s, &piece[s..i])));
+        } else if start.is_none() {
+            start = Some(i);
+        }
+    }
+    tokens.extend(start.map(|s| (s, &piece[s..])));
+    let is_cmd = |(_, t): &(usize, &str)| {
+        let t = t.replace('"', "");
+        crate::plataforma::exe_stem(t.rsplit(['/', '\\']).next().unwrap_or(&t)) == "cmd"
+    };
+    let k = tokens.iter().position(is_cmd)?;
+    let (at, _) = tokens[k + 1..].iter().take_while(|(_, t)| t.starts_with('/')).find(|(_, t)| cmd_switch(t))?;
+    Some(&piece[at + 2..])
+}
+
+/// Órdenes de la línea `line` de un `cmd /c` (`cmd_split`). Si empieza por `"`, también las de la línea sin su primera
+/// ni su última comilla: cmd las quita así cuando hay más de dos (`/c "kubectl … "x&y" …"`). `None` como `cmd_split`.
+fn cmd_lines(line: &str) -> Option<Vec<String>> {
+    let mut out: Vec<String> = cmd_split(line)?.into_iter().map(str::to_string).collect();
+    if let Some(rest) = line.trim_start().strip_prefix('"')
+        && let Some(end) = rest.rfind('"')
+    {
+        let stripped = format!("{}{}", &rest[..end], &rest[end + 1..]);
+        out.extend(cmd_split(&stripped)?.into_iter().map(str::to_string));
+    }
+    Some(out)
 }
 
 /// Órdenes de una línea de cmd (`cmd /c …`): la parte por `&`, `|` y saltos de línea fuera de comillas dobles (`&&` y
@@ -837,6 +888,36 @@ orden = '^terraform (apply|destroy)'
             assert!(matches!(answer.as_deref(), Some("Guardia: k" | UNCHECKED)), "{answer:?}");
         }
         assert!(start.elapsed() < std::time::Duration::from_secs(1), "{:?}", start.elapsed());
+    }
+
+    #[test]
+    fn cmd_dentro_de_cmd_conserva_las_comillas() {
+        // El `cmd /c` de dentro recibe `kubectl delete ns "x&y" --context prod`: el `&` va entre comillas y no parte.
+        for r in [K, K_SIN_ANCLA] {
+            for cmd in [
+                r#"cmd /c 'cmd /c kubectl delete ns "x&y" --context prod'"#,
+                r#"cmd /c 'a"' 'b & cmd /c kubectl delete ns "x&y" --context prod'"#,
+            ] {
+                assert_eq!(ask_ps(r, cmd).as_deref(), Some("Guardia: k"), "PowerShell: {cmd}");
+                assert_eq!(ask(r, cmd, None).as_deref(), Some("Guardia: k"), "Bash: {cmd}");
+            }
+        }
+    }
+
+    #[test]
+    fn cmd_quita_la_primera_y_la_ultima_comilla() {
+        // Con más de dos comillas, cmd quita la primera y la última de la línea de `/c "…"`: ejecuta
+        // `kubectl delete ns "x&y" --context prod`.
+        for r in [K, K_SIN_ANCLA] {
+            for cmd in [
+                r#"cmd /c '"kubectl delete ns "x&y" --context prod"'"#,
+                r#"cmd /c 'cmd /c "kubectl delete ns "x&y" --context prod"'"#,
+                r#"cmd /c 'cmd /c"kubectl delete ns "x&y" --context prod"'"#,
+            ] {
+                assert_eq!(ask_ps(r, cmd).as_deref(), Some("Guardia: k"), "PowerShell: {cmd}");
+                assert_eq!(ask(r, cmd, None).as_deref(), Some("Guardia: k"), "Bash: {cmd}");
+            }
+        }
     }
 
     #[test]
