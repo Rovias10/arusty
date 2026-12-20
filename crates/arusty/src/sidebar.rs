@@ -2528,9 +2528,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn el_lanzador_de_codex_no_sale_en_windows() {
+    fn los_lanzadores_llevan_codex_en_los_dos_sistemas() {
         let names: Vec<_> = launchers().map(|(n, _)| n).collect();
-        let expected: &[&str] = if cfg!(windows) { &["Claude", "PowerShell"] } else { &["Claude", "Codex", "fish"] };
+        let expected: &[&str] = if cfg!(windows) { &["Claude", "Codex", "PowerShell"] } else { &["Claude", "Codex", "fish"] };
         assert_eq!(names, expected);
     }
 

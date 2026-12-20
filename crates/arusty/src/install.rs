@@ -1,6 +1,7 @@
 //! `arusty instalar` y `arusty desinstalar`, solo en Windows: en Linux siguen `scripts/instalar.sh` y `scripts/hooks.py`.
 //! Instalar copia el `.exe` a `%LOCALAPPDATA%\Programs\Arusty`, registra el AUMID de las notificaciones y añade los
-//! hooks de Arusty en `%USERPROFILE%\.claude\settings.json`; desinstalar quita los hooks y el AUMID.
+//! hooks de Arusty en `%USERPROFILE%\.claude\settings.json` (y en `%USERPROFILE%\.codex\hooks.json` si existe
+//! `.codex`); desinstalar quita los hooks y el AUMID.
 
 #[cfg(any(windows, test))]
 use serde_json::{Map, Value, json};
@@ -67,24 +68,66 @@ fn group(exe: &str, args: &[&str], matcher: Option<&str>) -> Value {
 /// `remove`, quitados. Los demás hooks y el resto del JSON se conservan; las claves salen en orden alfabético
 /// (`serde_json` sin `preserve_order`, que cambiaría el tamaño de `Value` en todo el programa). Sin E/S.
 pub fn merge_hooks(text: &str, exe: &str, remove: bool) -> Result<String, String> {
+    let add = |event: &str| {
+        // Sin `matcher`: se aplica a todas las herramientas.
+        let mut groups = vec![group(exe, &["hook", "claude"], None)];
+        groups.extend(EXTRA.iter().filter(|e| e.0 == event).map(|&(_, matcher, sub)| group(exe, &[sub], matcher)));
+        groups
+    };
+    merge(text, "settings.json", &EVENTS, remove, &|g| is_ours(g, exe), &add)
+}
+
+#[cfg(any(windows, test))]
+/// Eventos de Codex con `arusty hook codex`: los mismos que `scripts/hooks.py`.
+const CODEX_EVENTS: [&str; 7] = ["SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "PermissionRequest", "Stop", "SessionEnd"];
+
+#[cfg(any(windows, test))]
+/// Como `merge_hooks`, para `hooks.json` de Codex. Cada hook es `"<exe>" hook codex` en una sola cadena, como en
+/// `scripts/hooks.py`; los suyos se reconocen con `is_codex_hook`.
+// ponytail: forma de los hooks de Codex en Windows sin comprobar (el campo commandWindows del diseño no está documentado); revisar cuando alguien con cuenta lo pruebe
+pub fn merge_codex_hooks(text: &str, exe: &str, remove: bool) -> Result<String, String> {
+    let ours = |g: &Value| g["hooks"].as_array().is_some_and(|hs| hs.iter().any(|h| h["command"].as_str().is_some_and(is_codex_hook)));
+    let add = |_: &str| vec![json!({"hooks": [{"type": "command", "command": format!("\"{exe}\" hook codex"), "timeout": 5}]})];
+    merge(text, "hooks.json", &CODEX_EVENTS, remove, &ours, &add)
+}
+
+#[cfg(any(windows, test))]
+/// `command` es `<ruta a arusty> hook codex` (con la ruta entre comillas o sin ellas), sea cual sea la carpeta del
+/// `.exe`: el nombre del fichero es `arusty` (o `oxido`, el nombre anterior), sin distinguir mayúsculas. Un
+/// `mi-herramienta hook codex-notify` ajeno no lo es.
+fn is_codex_hook(command: &str) -> bool {
+    let Some(exe) = command.trim().strip_suffix(" hook codex") else { return false };
+    let name = exe.trim_matches('"').rsplit(['\\', '/']).next().unwrap_or_default();
+    matches!(crate::plataforma::exe_stem(name).as_str(), "arusty" | "oxido")
+}
+
+#[cfg(any(windows, test))]
+/// Lo común de `merge_hooks` y `merge_codex_hooks`: en cada evento de `events` quita los grupos de Arusty (`ours`) y,
+/// salvo con `remove`, añade los que da `add(evento)` al final.
+fn merge(
+    text: &str,
+    file: &str,
+    events: &[&str],
+    remove: bool,
+    ours: &dyn Fn(&Value) -> bool,
+    add: &dyn Fn(&str) -> Vec<Value>,
+) -> Result<String, String> {
     let mut data: Value = if text.trim().is_empty() {
         json!({})
     } else {
-        serde_json::from_str(text).map_err(|e| format!("settings.json no es JSON válido ({e}); no se toca"))?
+        serde_json::from_str(text).map_err(|e| format!("{file} no es JSON válido ({e}); no se toca"))?
     };
-    let root = data.as_object_mut().ok_or("settings.json no es un objeto JSON; no se toca")?;
+    let root = data.as_object_mut().ok_or_else(|| format!("{file} no es un objeto JSON; no se toca"))?;
     let had_hooks = root.contains_key("hooks");
-    let hooks = root.entry("hooks").or_insert_with(|| json!({})).as_object_mut().ok_or("«hooks» de settings.json no es un objeto; no se toca")?;
-    for event in EVENTS {
+    let hooks = root.entry("hooks").or_insert_with(|| json!({})).as_object_mut().ok_or_else(|| format!("«hooks» de {file} no es un objeto; no se toca"))?;
+    for &event in events {
         let mut groups: Vec<Value> = match hooks.get(event) {
             None => Vec::new(),
-            Some(Value::Array(a)) => a.iter().filter(|g| !is_ours(g, exe)).cloned().collect(),
-            Some(_) => return Err(format!("«hooks.{event}» de settings.json no es una lista; no se toca")),
+            Some(Value::Array(a)) => a.iter().filter(|g| !ours(g)).cloned().collect(),
+            Some(_) => return Err(format!("«hooks.{event}» de {file} no es una lista; no se toca")),
         };
         if !remove {
-            // Sin `matcher`: se aplica a todas las herramientas.
-            groups.push(group(exe, &["hook", "claude"], None));
-            groups.extend(EXTRA.iter().filter(|e| e.0 == event).map(|&(_, matcher, sub)| group(exe, &[sub], matcher)));
+            groups.extend(add(event));
         }
         if groups.is_empty() {
             hooks.remove(event);
@@ -187,28 +230,35 @@ mod windows {
         }
     }
 
-    /// Añade o quita los hooks en `%USERPROFILE%\.claude\settings.json`. La primera vez guarda una copia
-    /// `settings.json.antes-de-arusty`, como `scripts/hooks.py`.
+    /// Añade o quita los hooks en `%USERPROFILE%\.claude\settings.json` y, si Codex está instalado, en
+    /// `%USERPROFILE%\.codex\hooks.json`.
     fn hooks(exe: &str, remove: bool) -> Result<(), String> {
-        let claude = std::env::home_dir().ok_or("no se encuentra la carpeta del usuario")?.join(".claude");
-        if !claude.is_dir() {
-            println!("Claude Code: no está instalado ({} no existe), se omite", claude.display());
+        let home = std::env::home_dir().ok_or("no se encuentra la carpeta del usuario")?;
+        update_hooks(&home.join(".claude"), "settings.json", "Claude Code", remove, |t| super::merge_hooks(t, exe, remove))?;
+        update_hooks(&home.join(".codex"), "hooks.json", "Codex", remove, |t| super::merge_codex_hooks(t, exe, remove))
+    }
+
+    /// Aplica `merge` a `dir\file` si `dir` existe. La primera vez guarda una copia `<file>.antes-de-arusty`, como
+    /// `scripts/hooks.py`, y escribe en un temporal que luego renombra.
+    fn update_hooks(dir: &Path, file: &str, label: &str, remove: bool, merge: impl FnOnce(&str) -> Result<String, String>) -> Result<(), String> {
+        if !dir.is_dir() {
+            println!("{label}: no está instalado ({} no existe), se omite", dir.display());
             return Ok(());
         }
-        let path = claude.join("settings.json");
+        let path = dir.join(file);
         let text = match std::fs::read_to_string(&path) {
             Ok(t) => t,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
             Err(e) => return Err(format!("no se pudo leer {}: {e}", path.display())),
         };
-        let new = super::merge_hooks(&text, exe, remove)?;
-        let backup = claude.join("settings.json.antes-de-arusty");
+        let new = merge(&text)?;
+        let backup = dir.join(format!("{file}.antes-de-arusty"));
         if path.exists() && !backup.exists() {
             std::fs::copy(&path, &backup).map_err(|e| format!("no se pudo copiar {}: {e}", path.display()))?;
         }
-        let tmp = claude.join("settings.json.arusty-tmp");
+        let tmp = dir.join(format!("{file}.arusty-tmp"));
         std::fs::write(&tmp, new).and_then(|()| std::fs::rename(&tmp, &path)).map_err(|e| format!("no se pudo escribir {}: {e}", path.display()))?;
-        println!("Claude Code: hooks de Arusty {} {}", if remove { "quitados de" } else { "añadidos a" }, path.display());
+        println!("{label}: hooks de Arusty {} {}", if remove { "quitados de" } else { "añadidos a" }, path.display());
         Ok(())
     }
 }
@@ -273,5 +323,36 @@ mod tests {
         assert!(merge_hooks("{ roto", EXE, false).is_err());
         assert!(merge_hooks("[1]", EXE, false).is_err());
         assert!(merge_hooks(r#"{"hooks": {"Stop": 3}}"#, EXE, false).is_err());
+    }
+
+    #[test]
+    fn hooks_de_codex_instala_y_quita() {
+        let cmd = format!("\"{EXE}\" hook codex");
+        for text in ["", "  \n", "{}"] {
+            let v = parse(&merge_codex_hooks(text, EXE, false).unwrap());
+            let hooks = v["hooks"].as_object().unwrap();
+            assert_eq!(hooks.len(), 7, "los 7 eventos de Codex de scripts/hooks.py");
+            assert!(!hooks.contains_key("PostToolUseFailure"), "eso es solo de Claude");
+            assert_eq!(v["hooks"]["Stop"], json!([{"hooks": [{"type": "command", "command": cmd, "timeout": 5}]}]), "sin matcher");
+        }
+        // Dos veces no duplica; Windows no distingue mayúsculas en la ruta del .exe, pero el comando es una cadena: la ruta
+        // nueva sustituye a la vieja por llevar `hook codex`.
+        let once = merge_codex_hooks("", EXE, false).unwrap();
+        assert_eq!(merge_codex_hooks(&once, EXE, false).unwrap(), once);
+        assert_eq!(merge_codex_hooks(&once, r"D:\otro\arusty.exe", false).unwrap().matches("\"Stop\"").count(), 1);
+        // Hooks ajenos parecidos: ni instalar ni quitar los tocan.
+        let foreign = r#"{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "mi-herramienta hook codex-notify"}]}, {"hooks": [{"type": "command", "command": "otro hook codex"}]}]}}"#;
+        let with = merge_codex_hooks(foreign, EXE, false).unwrap();
+        assert_eq!(parse(&with)["hooks"]["Stop"].as_array().unwrap().len(), 3);
+        assert_eq!(parse(&merge_codex_hooks(&with, EXE, true).unwrap()), parse(foreign));
+        // Quitar deja intacto el hook de otro y lo que no es de hooks.
+        let user = r#"{"model": "x", "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "otro-programa hook", "timeout": 9}]}]}}"#;
+        let installed = merge_codex_hooks(user, EXE, false).unwrap();
+        let stop = parse(&installed)["hooks"]["Stop"].clone();
+        assert_eq!(stop.as_array().unwrap().len(), 2);
+        assert_eq!(stop[0]["hooks"][0]["command"], "otro-programa hook", "el del usuario queda primero");
+        assert_eq!(parse(&merge_codex_hooks(&installed, EXE, true).unwrap()), parse(user));
+        assert_eq!(parse(&merge_codex_hooks("", EXE, true).unwrap()), json!({}));
+        assert!(merge_codex_hooks("{ roto", EXE, false).is_err());
     }
 }

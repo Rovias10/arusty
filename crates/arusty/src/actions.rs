@@ -150,9 +150,8 @@ pub const ACTIONS: &[Entry] = &[
 ];
 
 /// Acciones que en Windows todavía no funcionan: no salen en la paleta ni responden a su atajo (la tecla llega al
-/// programa). Es la única lista; los botones fuera de la tabla preguntan a `available`, `codex_available` o
+/// programa). Es la única lista; los botones fuera de la tabla preguntan a `available` o
 /// `envs_available`. Diseño: «Funciones escondidas en Windows».
-/// - `NewCodexChat`: Codex se queda escondido hasta que alguien con cuenta lo pruebe en Windows.
 /// - `EditGuard`: la guardia solo entiende la gramática de Bash; falta decidir qué hacer con PowerShell.
 /// - `PhoneBridge`: el puente del móvil hereda un descriptor de un `socketpair` de Unix.
 ///
@@ -161,7 +160,7 @@ pub const ACTIONS: &[Entry] = &[
 /// saltos entre órdenes y «Copiar la salida» (`marks::PWSH_PROMPT` da a pwsh las marcas OSC 133).
 pub fn hidden_on_windows(a: Action) -> bool {
     use Action::*;
-    matches!(a, NewCodexChat | EditGuard | PhoneBridge)
+    matches!(a, EditGuard | PhoneBridge)
 }
 
 /// La acción funciona en este sistema. En Linux, siempre.
@@ -169,7 +168,7 @@ pub fn available(a: Action) -> bool {
     !(cfg!(windows) && hidden_on_windows(a))
 }
 
-/// Codex (sesiones en la barra, lanzador «Codex», «Chat con Codex»): escondido en Windows, como `NewCodexChat`.
+/// Codex (sesiones en la barra, lanzador «Codex», «Chat con Codex»): funciona en los dos sistemas, como `NewCodexChat`.
 pub fn codex_available() -> bool {
     available(Action::NewCodexChat)
 }
@@ -373,7 +372,7 @@ mod tests {
     fn escondidas_en_windows() {
         use Action::*;
         let escondidas: Vec<_> = ACTIONS.iter().map(|e| e.action).filter(|a| hidden_on_windows(*a)).collect();
-        assert_eq!(escondidas, [NewCodexChat, EditGuard, PhoneBridge]);
+        assert_eq!(escondidas, [EditGuard, PhoneBridge]);
         assert!(available(NewTask), "las tareas en worktree funcionan en Windows");
         for a in [Modules, QuickCopy, EditRules, ToggleRules, NewChat, Stats, Copy, Paste, PrevPrompt, NextPrompt, CopyOutput] {
             assert!(!hidden_on_windows(a), "{a:?} funciona en Windows");
@@ -382,7 +381,7 @@ mod tests {
             assert_eq!(available(a), !cfg!(windows), "{a:?}");
             assert_eq!(filter("").iter().any(|e| e.action == a), !cfg!(windows), "{a:?} en la paleta");
         }
-        assert_eq!(codex_available(), !cfg!(windows));
+        assert!(codex_available(), "Codex funciona en Windows");
         assert!(envs_available(), "los entornos funcionan en Windows");
         let cs = Mods { ctrl: true, shift: true, alt: false };
         assert_eq!(from_key(&Key::Named(NamedKey::PageUp), cs), Some(PrevPrompt));

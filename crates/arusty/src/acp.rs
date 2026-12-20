@@ -712,6 +712,8 @@ fn flush(stdin: &Stdin, proto: &Mutex<AcpProtocol>) -> io::Result<()> {
 pub struct AcpChat {
     /// Siempre `Some` salvo dentro de `drop`.
     child: Option<Child>,
+    /// Windows: Job Object con el agente (`codex-acp.cmd` lanza `node`); al soltarlo muere el árbol entero.
+    job: Option<crate::plataforma::Job>,
     stdin: Stdin,
     proto: Arc<Mutex<AcpProtocol>>,
     pub rx: mpsc::Receiver<Event>,
@@ -734,7 +736,12 @@ impl AcpChat {
         session: Option<&str>,
         wake: impl Fn() + Send + 'static,
     ) -> io::Result<AcpChat> {
-        let mut child = Command::new(program)
+        // En Windows, `codex-acp` es `codex-acp.cmd` (npm): `Command::new` solo prueba `.exe`.
+        #[cfg(windows)]
+        let exe = crate::plataforma::find_program(program).unwrap_or_else(|| program.into());
+        #[cfg(unix)]
+        let exe = program;
+        let mut child = crate::plataforma::no_window(&mut Command::new(exe))
             .args(argv)
             .envs(vars.iter().map(|(k, v)| (k, v)))
             .current_dir(cwd)
@@ -748,6 +755,7 @@ impl AcpChat {
                 }
                 _ => e,
             })?;
+        let job = crate::plataforma::job_for(&child);
         let stdin: Stdin = Arc::new(Mutex::new(child.stdin.take()));
         let proto = Arc::new(Mutex::new(AcpProtocol::new(cwd, session.map(String::from))));
         let (stdout, stderr) = (child.stdout.take().expect("stdout con pipe"), child.stderr.take().expect("stderr con pipe"));
@@ -789,7 +797,7 @@ impl AcpChat {
             wake();
         });
         flush(&stdin, &proto)?;
-        Ok(AcpChat { child: Some(child), stdin, proto, rx })
+        Ok(AcpChat { child: Some(child), job, stdin, proto, rx })
     }
 
     pub fn pid(&self) -> u32 {
@@ -860,7 +868,7 @@ impl AcpChat {
     fn shutdown(&mut self) -> mpsc::Receiver<()> {
         let _ = self.interrupt();
         lock(&self.stdin).take();
-        crate::chat::shutdown_child(self.child.take(), None)
+        crate::chat::shutdown_child(self.child.take(), self.job.take())
     }
 }
 
@@ -1121,13 +1129,24 @@ mod tests {
 
     // Con el agente falso de verdad (`scripts/acp-falso.py`).
 
-    #[cfg(unix)]
     const FAKE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/acp-falso.py");
 
-    #[cfg(unix)]
-    fn fake(args: &[&str], session: Option<&str>) -> AcpChat {
-        let argv: Vec<String> = args.iter().map(|s| s.to_string()).collect();
-        AcpChat::spawn(FAKE, &argv, &std::env::temp_dir(), session, || {}).unwrap()
+    /// El agente falso. En Linux se ejecuta tal cual (`#!/usr/bin/env python3`); en Windows, como `python <script>`:
+    /// sin `python` (Wine no lo trae) devuelve `None` y el test se salta, salvo en el CI de GitHub, donde falla.
+    fn fake(args: &[&str], session: Option<&str>) -> Option<AcpChat> {
+        #[cfg(unix)]
+        let (program, mut argv) = (FAKE.to_string(), vec![]);
+        #[cfg(windows)]
+        let (program, mut argv) = {
+            let Some(python) = crate::plataforma::find_program("python") else {
+                assert!(std::env::var_os("GITHUB_ACTIONS").is_none(), "el CI de Windows no encuentra python");
+                eprintln!("sin python: no se prueba");
+                return None;
+            };
+            (python.to_string_lossy().into_owned(), vec![FAKE.to_string()])
+        };
+        argv.extend(args.iter().map(|s| s.to_string()));
+        Some(AcpChat::spawn(&program, &argv, &std::env::temp_dir(), session, || {}).unwrap())
     }
 
     /// Eventos hasta que `stop` diga basta (o 20 s).
@@ -1143,10 +1162,9 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     #[test]
     fn turno_con_el_agente_falso() {
-        let chat = fake(&["--trozos", "3", "--pausa", "0"], None);
+        let Some(chat) = fake(&["--trozos", "3", "--pausa", "0"], None) else { return };
         chat.send("hola, pide permiso").unwrap();
         let mut ev = until(&chat, |e| matches!(e, Event::Permission(_)));
         let Some(Event::Permission(p)) = ev.pop() else { panic!("{ev:?}") };
@@ -1167,13 +1185,12 @@ mod tests {
         assert!(ev.iter().any(|e| matches!(e, Event::Init { model, .. } if model == "falso-2")), "{ev:?}");
         let (pid, rx) = (chat.pid(), chat.close());
         rx.recv_timeout(Duration::from_secs(10)).unwrap();
-        assert!(!Path::new(&format!("/proc/{pid}")).exists());
+        assert!(!crate::plataforma::alive(pid));
     }
 
-    #[cfg(unix)]
     #[test]
     fn cancelar_con_el_agente_falso() {
-        let chat = fake(&["--trozos", "1000", "--pausa", "0.01"], None);
+        let Some(chat) = fake(&["--trozos", "1000", "--pausa", "0.01"], None) else { return };
         chat.send("largo").unwrap();
         until(&chat, |e| matches!(e, Event::Delta(_)));
         chat.interrupt().unwrap();
@@ -1182,10 +1199,9 @@ mod tests {
         assert_eq!(all_items(&ev).last(), Some(&Item::Interrupted));
     }
 
-    #[cfg(unix)]
     #[test]
     fn cargar_con_el_agente_falso() {
-        let chat = fake(&[], Some("vieja"));
+        let Some(chat) = fake(&[], Some("vieja")) else { return };
         let ev = until(&chat, |e| matches!(e, Event::Init { .. }));
         assert!(matches!(ev.last(), Some(Event::Init { session, .. }) if session == "vieja"));
         let items = all_items(&ev);

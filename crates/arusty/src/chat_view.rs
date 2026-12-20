@@ -199,12 +199,13 @@ fn next_choice(choices: &[acp::Choice], current: &str) -> Option<String> {
     choices.get(i).map(|c| c.id.clone())
 }
 
-/// `program` se puede ejecutar: una ruta a un fichero o un nombre que está en el `PATH`.
+/// `program` se puede ejecutar: una ruta a un fichero o un nombre que está en el `PATH` (en Windows, con las
+/// extensiones de `PATHEXT`: `codex-acp` es `codex-acp.cmd`).
 pub(crate) fn on_path(program: &str) -> bool {
-    if program.contains('/') {
+    if program.contains(['/', '\\']) {
         return std::path::Path::new(program).is_file();
     }
-    std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(program).is_file()))
+    crate::plataforma::find_program(program).is_some()
 }
 
 /// La opción de un permiso ACP que elige la tecla `digit` (1 es la primera, en el orden del agente).
@@ -2825,6 +2826,23 @@ fn working_verb(secs: u64) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    /// `PATHEXT` encuentra `cmd` (`cmd.exe`) y una ruta con `\` es un fichero, sin tocar el `PATH` del proceso (otro test
+    /// lo cambia).
+    #[cfg(windows)]
+    #[test]
+    fn on_path_usa_pathext() {
+        assert!(super::on_path("cmd"));
+        assert!(!super::on_path("codex-acp-que-no-existe"));
+        let dir = std::env::temp_dir().join(format!("arusty-onpath-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cmd = dir.join("codex-acp.cmd");
+        std::fs::write(&cmd, "").unwrap();
+        let ok = super::on_path(&cmd.to_string_lossy());
+        let missing = super::on_path(&dir.join("nada.cmd").to_string_lossy());
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(ok && !missing);
+    }
+
     #[test]
     fn medidor_de_contexto() {
         assert_eq!(super::ctx_meter(41, 5), "▓▓░░░ 41%");

@@ -28,6 +28,11 @@ answers = {}
 next_id = 0
 
 
+# UTF-8 como el `codex-acp` de node: en Windows, con una tubería, Python usaría la codificación de la consola (cp1252).
+sys.stdin.reconfigure(encoding="utf-8")
+sys.stdout.reconfigure(encoding="utf-8")
+
+
 def read_stdin():
     for line in sys.stdin:
         try:
