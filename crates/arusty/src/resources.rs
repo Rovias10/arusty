@@ -1,3 +1,4 @@
+#[cfg(unix)]
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -9,15 +10,18 @@ pub struct Usage {
 }
 
 /// Valor de la línea `anon <n>` de un `memory.stat` (cgroup v2). `anon_thp` no cuenta.
+#[cfg(unix)]
 pub fn parse_memory_stat(text: &str) -> Option<u64> {
     stat_value(text, "anon")
 }
 
 /// Valor de la línea `usage_usec <n>` de un `cpu.stat` (cgroup v2), en microsegundos.
+#[cfg(unix)]
 pub fn parse_cpu_stat(text: &str) -> Option<u64> {
     stat_value(text, "usage_usec")
 }
 
+#[cfg(unix)]
 fn stat_value(text: &str, key: &str) -> Option<u64> {
     text.lines().find_map(|line| {
         let (name, value) = line.split_once(' ')?;
@@ -47,17 +51,20 @@ pub fn format(u: &Usage) -> String {
 }
 
 /// Ruta de la línea `0::<ruta>` de un `/proc/<pid>/cgroup` (cgroup v2).
+#[cfg(unix)]
 fn cgroup_path(text: &str) -> Option<&str> {
     text.lines().find_map(|line| line.strip_prefix("0::"))
 }
 
 /// Ruta cgroup del panel, si es un `.scope` distinto del cgroup propio de Arusty (`own`).
+#[cfg(unix)]
 pub fn pane_cgroup(pane: &str, own: &str) -> Option<String> {
     let path = cgroup_path(pane)?;
     (path.ends_with(".scope") && Some(path) != cgroup_path(own)).then(|| path.to_string())
 }
 
 /// Lee `anon` de `dir/memory.stat` y `usage_usec` de `dir/cpu.stat`. `None` si falta cualquiera.
+#[cfg(unix)]
 pub fn read_usage(dir: &Path) -> Option<(u64, u64)> {
     let mem = parse_memory_stat(&std::fs::read_to_string(dir.join("memory.stat")).ok()?)?;
     let cpu = parse_cpu_stat(&std::fs::read_to_string(dir.join("cpu.stat")).ok()?)?;
@@ -90,6 +97,7 @@ pub fn scope_works(systemd_run: &str) -> bool {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     #[test]
     fn leer_memoria_y_cpu() {
         assert_eq!(parse_memory_stat("anon 1262579712\nfile 810106880\n"), Some(1262579712));
@@ -127,6 +135,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn cgroup_propio_del_panel() {
         let own = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-arusty@1.service\n";
@@ -139,6 +148,7 @@ mod tests {
         assert_eq!(pane_cgroup("", own), None);
     }
 
+    #[cfg(unix)]
     #[test]
     fn lectura_de_cgroup_que_no_existe() {
         assert_eq!(read_usage(Path::new("/sys/fs/cgroup/no-existe-arusty")), None);

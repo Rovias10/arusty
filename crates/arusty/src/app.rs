@@ -3893,8 +3893,10 @@ impl App {
         });
     }
 
-    /// Hilo que lee RAM y CPU del cgroup de cada panel. Si se acumulan listas, lee solo la última.
-    /// Cada ruta se calcula la primera vez que se ve el PID; hasta que el proceso pasa a su scope no hay ruta.
+    /// Hilo que lee RAM y CPU de cada panel: en Linux, de su cgroup; en Windows, sumando su árbol de procesos
+    /// (`plataforma::tree_usage`). Si se acumulan listas, lee solo la última.
+    /// En Linux, cada ruta se calcula la primera vez que se ve el PID; hasta que el proceso pasa a su scope no hay ruta.
+    #[cfg(unix)]
     fn spawn_resource_reader(&mut self) {
         let (tx, rx) = std::sync::mpsc::channel::<Vec<(PaneId, u32)>>();
         self.res_tx = Some(tx);
@@ -3919,6 +3921,34 @@ impl App {
                     }
                     let Some((anon, usec)) = dirs.get(&pid).and_then(|d| crate::resources::read_usage(d)) else { continue };
                     let now = Instant::now();
+                    let cpu = before.get(&pid).map_or(0.0, |(prev, at)| {
+                        crate::resources::cpu_percent(*prev, usec, now.duration_since(*at).as_millis() as u64)
+                    });
+                    before.insert(pid, (usec, now));
+                    out.push((id, crate::resources::Usage { anon, cpu }));
+                }
+                let _ = proxy.lock().map(|p| p.send_event(UserEvent::Resources(out)));
+            }
+        });
+    }
+
+    #[cfg(windows)]
+    fn spawn_resource_reader(&mut self) {
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<(PaneId, u32)>>();
+        self.res_tx = Some(tx);
+        let proxy = Mutex::new(self.proxy.clone());
+        std::thread::spawn(move || {
+            let mut before: HashMap<u32, (u64, Instant)> = HashMap::new();
+            while let Ok(mut list) = rx.recv() {
+                while let Ok(newer) = rx.try_recv() {
+                    list = newer;
+                }
+                before.retain(|pid, _| list.iter().any(|(_, p)| p == pid));
+                let pids: Vec<u32> = list.iter().map(|(_, p)| *p).collect();
+                let now = Instant::now();
+                let mut out = vec![];
+                for ((id, pid), usage) in list.into_iter().zip(crate::plataforma::tree_usage(&pids)) {
+                    let Some((anon, usec)) = usage else { continue };
                     let cpu = before.get(&pid).map_or(0.0, |(prev, at)| {
                         crate::resources::cpu_percent(*prev, usec, now.duration_since(*at).as_millis() as u64)
                     });
@@ -4418,7 +4448,8 @@ impl ApplicationHandler<UserEvent> for App {
         }
         // Si el gestor de usuario no contesta en 500 ms, los paneles arrancan sin scope.
         self.scope = self.scope_check.take().is_some_and(|rx| rx.recv_timeout(Duration::from_millis(500)).unwrap_or(false));
-        if self.scope {
+        // Windows no tiene cgroups: el lector suma el árbol de procesos de cada panel y no depende de `scope`.
+        if self.scope || cfg!(windows) {
             self.spawn_resource_reader();
         }
         self.live.load_dir(&crate::live::state_dir());

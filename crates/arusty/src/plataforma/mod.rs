@@ -80,6 +80,24 @@ fn powershell_with(head: &[&str], script: &str, args: &[String]) -> Vec<String> 
     head.iter().chain(&["-EncodedCommand"]).map(|s| s.to_string()).chain([b64.encode(utf16)]).collect()
 }
 
+/// `root` y todos sus descendientes, a partir de pares `(pid, padre)`. Windows no reasigna los huérfanos y reutiliza
+/// los PID: un ciclo (7 → 8 → 7) no cuelga porque cada PID se visita una vez. Se compila también en Unix para probarla.
+#[cfg(any(windows, test))]
+pub(crate) fn descendants(pairs: &[(u32, u32)], root: u32) -> Vec<u32> {
+    let mut seen = vec![root];
+    let mut i = 0;
+    while i < seen.len() {
+        let parent = seen[i];
+        for (pid, _) in pairs.iter().filter(|(_, p)| *p == parent) {
+            if !seen.contains(pid) {
+                seen.push(*pid);
+            }
+        }
+        i += 1;
+    }
+    seen
+}
+
 /// Nombre de un ejecutable de Windows tal como lo compara `live::is_agent`: en minúsculas y sin `.exe`.
 #[cfg(any(windows, test))]
 pub(crate) fn exe_stem(name: &str) -> String {
@@ -133,6 +151,43 @@ pub(crate) mod tests {
         assert_eq!(powershell_args(&script), args);
         // La shell interactiva de los paneles no cambia la codificación.
         assert!(!decode_powershell(powershell_argv("pwsh", "x", &[]).last().unwrap()).contains("OutputEncoding"));
+    }
+
+    #[test]
+    fn descendientes_de_un_arbol() {
+        // 1 → 2, 3; 2 → 4, 5; 5 → 6 (nieto); 7 ↔ 8 es un ciclo de PID reutilizados; 9 no tiene que ver.
+        let pairs = [(1, 0), (2, 1), (3, 1), (4, 2), (5, 2), (6, 5), (7, 8), (8, 7), (9, 0)];
+        let mut d = descendants(&pairs, 1);
+        d.sort();
+        assert_eq!(d, [1, 2, 3, 4, 5, 6]);
+        assert_eq!(descendants(&pairs, 5), [5, 6]);
+        assert_eq!(descendants(&pairs, 3), [3]);
+        let mut c = descendants(&pairs, 7);
+        c.sort();
+        assert_eq!(c, [7, 8]);
+        assert_eq!(descendants(&pairs, 99), [99]);
+    }
+
+    /// Mide un árbol vivo en Windows. Wine devuelve 0 en `PrivateUsage` de `K32GetProcessMemoryInfo`: ahí se salta la
+    /// comprobación de los bytes, salvo en el CI de GitHub (`GITHUB_ACTIONS`), donde falla.
+    #[cfg(windows)]
+    #[test]
+    fn uso_de_un_arbol_vivo() {
+        let mut child = no_window(std::process::Command::new("ping").args(["-n", "5", "127.0.0.1"]))
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let usage = tree_usage(&[pid, u32::MAX - 1]);
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(usage.len(), 2);
+        assert_eq!(usage[1], None, "un PID que no existe");
+        let Some((bytes, _)) = usage[0] else { panic!("la raíz existe: {usage:?}") };
+        if bytes == 0 {
+            assert!(std::env::var_os("GITHUB_ACTIONS").is_none(), "el CI de Windows no mide la memoria: {usage:?}");
+            eprintln!("sin bytes privados (Wine): no se comprueban");
+        }
     }
 
     #[test]

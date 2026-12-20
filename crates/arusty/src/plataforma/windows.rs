@@ -185,6 +185,67 @@ fn full_command_line(pid: u32) -> Option<String> {
     }
 }
 
+/// Pares `(pid, padre)` de todos los procesos, de una sola instantánea Toolhelp32.
+fn process_pairs() -> Option<Vec<(u32, u32)>> {
+    // SAFETY: como en `entry`: `dwSize` puesto y la instantánea se cierra una vez.
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let mut e = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+        let mut pairs = vec![];
+        let mut ok = Process32FirstW(snap, &mut e) != 0;
+        while ok {
+            pairs.push((e.th32ProcessID, e.th32ParentProcessID));
+            ok = Process32NextW(snap, &mut e) != 0;
+        }
+        CloseHandle(snap);
+        Some(pairs)
+    }
+}
+
+/// `(bytes privados, tiempo de CPU en µs)` de un proceso, o `None` si no se puede abrir o medir.
+fn process_usage(pid: u32) -> Option<(u64, u64)> {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
+    use windows_sys::Win32::System::Threading::GetProcessTimes;
+    // SAFETY: los punteros son datos locales válidos durante la llamada, `cb` lleva el tamaño de la estructura y el
+    // handle se cierra una vez.
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return None;
+        }
+        let mut mem: PROCESS_MEMORY_COUNTERS_EX = std::mem::zeroed();
+        mem.cb = size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+        let ft = || FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        let (mut created, mut exited, mut kernel, mut user) = (ft(), ft(), ft(), ft());
+        let ok = K32GetProcessMemoryInfo(h, (&raw mut mem).cast(), mem.cb) != 0
+            && GetProcessTimes(h, &mut created, &mut exited, &mut kernel, &mut user) != 0;
+        CloseHandle(h);
+        let t100ns = |f: FILETIME| (u64::from(f.dwHighDateTime) << 32) | u64::from(f.dwLowDateTime);
+        ok.then(|| (mem.PrivateUsage as u64, (t100ns(kernel) + t100ns(user)) / 10))
+    }
+}
+
+/// Por cada raíz de `roots`, `(bytes privados, tiempo de CPU en µs)` sumados sobre ella y todos sus descendientes
+/// (RAM y CPU de un panel: el cgroup de Linux). `None` si la raíz ya no existe. Una instantánea por llamada.
+// ponytail: el árbol sale de los PID padre; un proceso que se desengancha de él (el padre muere antes) deja de
+// contar. Un Job Object por panel lo cerraría, pero hay un lanzador de más y la medida no lo pide.
+pub fn tree_usage(roots: &[u32]) -> Vec<Option<(u64, u64)>> {
+    let Some(pairs) = process_pairs() else { return vec![None; roots.len()] };
+    roots
+        .iter()
+        .map(|&root| {
+            if !pairs.iter().any(|(pid, _)| *pid == root) {
+                return None;
+            }
+            Some(super::descendants(&pairs, root).into_iter().filter_map(process_usage).fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1)))
+        })
+        .collect()
+}
+
 /// `pid` sigue corriendo. Un proceso de otro usuario o elevado niega el acceso, pero existe: cuenta como vivo.
 pub fn alive(pid: u32) -> bool {
     // SAFETY: el handle se comprueba antes de usarlo y se cierra una vez.
