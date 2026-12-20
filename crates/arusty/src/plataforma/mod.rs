@@ -54,6 +54,19 @@ pub(crate) fn default_shell_with(pwsh: Option<PathBuf>) -> String {
 /// `-EncodedCommand` (UTF-16LE en base64): así las comillas del guion no pasan por las reglas de la CRT.
 #[cfg(any(windows, test))]
 pub(crate) fn powershell_argv(shell: &str, script: &str, args: &[String]) -> Vec<String> {
+    powershell_with(&[shell, "-NoLogo", "-NoExit"], script, args)
+}
+
+/// Como `powershell_argv`, pero la shell sale al acabar el guion: sin perfil (`-NoProfile`) y sin preguntar
+/// (`-NonInteractive`), para correr una orden y leer su salida.
+#[cfg(any(windows, test))]
+#[allow(dead_code)] // lo estrena la tarea 1 de la fase 3 (marcas de OSC 133 en pwsh)
+pub(crate) fn powershell_run_argv(shell: &str, script: &str, args: &[String]) -> Vec<String> {
+    powershell_with(&[shell, "-NoLogo", "-NoProfile", "-NonInteractive"], script, args)
+}
+
+#[cfg(any(windows, test))]
+fn powershell_with(head: &[&str], script: &str, args: &[String]) -> Vec<String> {
     use base64::Engine;
     let b64 = base64::engine::general_purpose::STANDARD;
     let list = args.iter().map(|a| format!("'{}'", b64.encode(a))).collect::<Vec<_>>().join(",");
@@ -61,7 +74,7 @@ pub(crate) fn powershell_argv(shell: &str, script: &str, args: &[String]) -> Vec
         "$argv = @(@({list}) | ForEach-Object {{ [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($_)) }})\n{script}"
     );
     let utf16: Vec<u8> = full.encode_utf16().flat_map(u16::to_le_bytes).collect();
-    [shell, "-NoLogo", "-NoExit", "-EncodedCommand"].into_iter().map(String::from).chain([b64.encode(utf16)]).collect()
+    head.iter().chain(&["-EncodedCommand"]).map(|s| s.to_string()).chain([b64.encode(utf16)]).collect()
 }
 
 /// Nombre de un ejecutable de Windows tal como lo compara `live::is_agent`: en minúsculas y sin `.exe`.
@@ -103,6 +116,17 @@ pub(crate) mod tests {
         assert!(!script.contains("calc") && !script.contains("José"), "{script}");
         assert_eq!(powershell_args(&script), args);
         assert!(powershell_args(&decode_powershell(&powershell_argv("pwsh", "", &[])[4])).is_empty());
+    }
+
+    #[test]
+    fn powershell_run_argv_no_deja_la_shell_abierta() {
+        let args = ["a b".to_string(), "José".into()];
+        let argv = powershell_run_argv("pwsh", "& $argv[0]", &args);
+        assert!(argv.contains(&"-NoProfile".to_string()) && argv.contains(&"-NonInteractive".to_string()), "{argv:?}");
+        assert!(!argv.contains(&"-NoExit".to_string()), "{argv:?}");
+        let script = decode_powershell(argv.last().unwrap());
+        assert!(script.ends_with("\n& $argv[0]"), "{script}");
+        assert_eq!(powershell_args(&script), args);
     }
 
     #[test]

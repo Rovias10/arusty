@@ -172,8 +172,11 @@ fn command(argv: &[String], scope: bool) -> (String, String, Vec<String>) {
     if scope {
         (program, args) = crate::resources::scoped(&program, &args);
     }
+    // `claude` es `claude.cmd`: `CreateProcess` no prueba `PATHEXT`, así que se resuelve antes.
     #[cfg(windows)]
-    let program = crate::plataforma::quote_program(&program);
+    let program = crate::plataforma::quote_program(
+        &crate::plataforma::find_program(&program).map_or(program, |p| p.to_string_lossy().into_owned()),
+    );
     (label, program, args)
 }
 
@@ -433,8 +436,27 @@ mod tests {
         assert_eq!(label, "claude");
         assert_eq!(program, "systemd-run");
         assert_eq!(args.last().map(String::as_str), Some("s1"));
-        let (_, program, _) = command(&["claude".into()], false);
-        assert_eq!(program, "claude");
+        let (_, program, _) = command(&["programa-que-no-existe".into()], false);
+        assert_eq!(program, "programa-que-no-existe");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn el_programa_se_busca_con_pathext() {
+        let dir = std::env::temp_dir().join(format!("arusty-pathext-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("falso.cmd"), "").unwrap();
+        // Al final del `PATH`: otros tests que lo lean en paralelo no notan la carpeta de más.
+        let old = std::env::var_os("PATH").unwrap_or_default();
+        let mut paths: Vec<_> = std::env::split_paths(&old).collect();
+        paths.push(dir.clone());
+        // SAFETY: el único test que cambia el entorno; el valor nuevo solo añade una carpeta.
+        unsafe { std::env::set_var("PATH", std::env::join_paths(paths).unwrap()) };
+        let (_, program, _) = command(&["falso".into()], false);
+        unsafe { std::env::set_var("PATH", old) };
+        std::fs::remove_dir_all(&dir).unwrap();
+        // `PATHEXT` de Windows va en mayúsculas: encuentra `falso.CMD`.
+        assert!(program.trim_matches('"').to_lowercase().ends_with("falso.cmd"), "{program}");
     }
 
     #[cfg(unix)]

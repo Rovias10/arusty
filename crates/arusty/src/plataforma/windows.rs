@@ -24,10 +24,11 @@ pub fn os_string_from_bytes(b: Vec<u8>) -> OsString {
     String::from_utf8_lossy(&b).into_owned().into()
 }
 
-/// Lanza `c` en su propio grupo de procesos (`CREATE_NEW_PROCESS_GROUP`).
+/// Lanza `c` en su propio grupo de procesos y sin ventana de consola (`CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW`).
+/// `creation_flags` sustituye las banderas anteriores: no se encadena con `no_window`.
 pub fn new_group(c: &mut std::process::Command) -> &mut std::process::Command {
     use std::os::windows::process::CommandExt;
-    c.creation_flags(0x0000_0200)
+    c.creation_flags(0x0800_0200)
 }
 
 /// Lanza `c` sin ventana de consola (`CREATE_NO_WINDOW`). Arusty usa el subsistema «windows»: sin esto, cada
@@ -84,17 +85,12 @@ pub fn attach_parent_console() {
     }
 }
 
-/// Corta `pid` y sus descendientes con `taskkill /T` (`/F` con `hard`). Sin `/F`, Windows pide cerrar solo a los
-/// programas con ventana.
-// ponytail: taskkill mata el árbol por PID padre; Job Object cuando la fase 3 ofrezca !comando en Windows.
-pub fn kill_group(pid: u32, hard: bool) {
-    let pid = pid.to_string();
-    let mut args = vec!["/T", "/PID", pid.as_str()];
-    if hard {
-        args.insert(0, "/F");
-    }
+/// Corta `pid` y sus descendientes con `taskkill /F /T`. Sin `/F`, Windows pide cerrar solo a los programas con
+/// ventana y un programa de consola (`ping -t`) sigue vivo; por eso `hard` no cuenta aquí.
+// ponytail: taskkill mata el árbol por PID padre; Job Object si un nieto se escapa de él.
+pub fn kill_group(pid: u32, _hard: bool) {
     let _ = no_window(&mut std::process::Command::new("taskkill"))
-        .args(args)
+        .args(["/F", "/T", "/PID", &pid.to_string()])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status();

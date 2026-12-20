@@ -73,6 +73,9 @@ pub fn spawn_argv_env(argv: &[String], cwd: &Path, vars: &[(String, String)], wa
     use std::process::{Command, Stdio};
     let (program, args) = argv.split_first().ok_or_else(|| std::io::Error::other("orden vacía"))?;
     // Su propio grupo: `kill` corta también lo que lance el comando.
+    // En Windows `Command` tampoco prueba `PATHEXT` para `claude.cmd` o `codex.cmd`.
+    #[cfg(windows)]
+    let program = &crate::plataforma::find_program(program).map_or_else(|| program.clone(), |p| p.to_string_lossy().into_owned());
     let mut child = crate::plataforma::new_group(&mut Command::new(program))
         .args(args)
         .current_dir(cwd)
