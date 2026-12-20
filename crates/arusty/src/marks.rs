@@ -11,19 +11,13 @@
 //! una orden (`exits`) sale del prompt que la sigue. Al acabar una orden (`133;D` tras `133;C`) el lector avisa con
 //! un `Finished` (orden, código y duración) para el aviso de orden larga.
 
-// ponytail: en Windows el PTY va sin envolver hasta la fase 3 (marcas con un `prompt` propio de pwsh); el lector de
-// marcas queda sin usar allí.
-#![cfg_attr(windows, allow(dead_code, unused_imports))]
-
 use alacritty_terminal::event::{OnResize, WindowSize};
 use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Line, Point};
 use alacritty_terminal::term::Term;
 use alacritty_terminal::term::cell::Cell;
 use alacritty_terminal::tty;
-#[cfg(unix)]
 use alacritty_terminal::tty::{ChildEvent, EventedPty, EventedReadWrite};
-#[cfg(unix)]
 use polling::{Event, PollMode, Poller};
 #[cfg(unix)]
 use std::fs::File;
@@ -37,6 +31,45 @@ pub const PROMPT: &str = "arusty:prompt";
 pub const CMD: &str = "arusty:cmd";
 pub const END: &str = "arusty:end";
 pub const SCHEME: &str = "arusty:";
+
+/// Guion que da a PowerShell (`pwsh` y `powershell.exe` 5.1) las marcas que fish manda de serie. Corre tras el perfil
+/// del usuario (`pane::command`) y envuelve su `prompt` (también el de oh-my-posh o starship): antes de su texto
+/// escribe `133;D;<código>` (desde la segunda orden), OSC 7 y `133;A`; tras él, `133;B`. El `prompt` del usuario ve
+/// el `$?` de la orden (`Write-Error` lo vuelve a poner en falso, como la integración de VS Code). Con PSReadLine,
+/// `PSConsoleHostReadLine` escribe `133;C` con la orden (`cmdline_url`) al aceptar la línea: se envuelve esa función
+/// y no la tecla Enter, para no pisar los manejadores de Enter del perfil.
+#[cfg(windows)]
+pub const PWSH_PROMPT: &str = r#"$global:__arusty_prompt = $function:prompt
+$global:__arusty_started = $false
+function global:prompt {
+    $ok = $global:?
+    $e = [char]27; $a = [char]7
+    $out = ''
+    if ($global:__arusty_started) {
+        $c = $global:LASTEXITCODE
+        $code = if ($ok) { 0 } elseif ($c -is [int] -and $c -gt 0 -and $c -le 255) { $c } else { 1 }
+        $out += "$e]133;D;$code$a"
+    }
+    $global:__arusty_started = $true
+    if ($PWD.Provider.Name -eq 'FileSystem') {
+        $path = ($PWD.ProviderPath -replace '\\', '/').Split('/') | ForEach-Object { [Uri]::EscapeDataString($_) }
+        $out += "$e]7;file://$env:COMPUTERNAME/$($path -join '/')$a"
+    }
+    [Console]::Write("$out$e]133;A$a")
+    if (-not $ok) { Write-Error 'arusty' -ErrorAction Ignore }
+    $text = (& $global:__arusty_prompt) -join ''
+    if (-not $text) { $text = 'PS> ' }
+    "$text$e]133;B$a"
+}
+if ($function:PSConsoleHostReadLine) {
+    $global:__arusty_readline = $function:PSConsoleHostReadLine
+    function global:PSConsoleHostReadLine {
+        $line = & $global:__arusty_readline
+        [Console]::Write("$([char]27)]133;C;cmdline_url=$([Uri]::EscapeDataString("$line"))$([char]7)")
+        $line
+    }
+}
+"#;
 
 /// Directorio que la shell anuncia con OSC 7. `None` si no lo ha anunciado nunca.
 pub type ShellCwd = Arc<Mutex<Option<PathBuf>>>;
@@ -115,20 +148,34 @@ pub struct Finished {
 }
 
 /// Ruta de un OSC 7 (`file://host/ruta`, sin el `7;`), con los `%XX` decodificados. `None` si el host no es este
-/// equipo (una shell remota por ssh), si no es una ruta absoluta o si lleva un byte nulo.
+/// equipo (una shell remota por ssh), si no es una ruta absoluta o si lleva un byte nulo. En Windows, solo rutas con
+/// letra de unidad.
 pub fn parse_osc7(uri: &[u8], host: &str) -> Option<PathBuf> {
     let rest = uri.strip_prefix(b"file://")?;
     let (h, path) = rest.split_at(rest.iter().position(|&b| b == b'/')?);
     if !(h.is_empty() || h == b"localhost" || h.eq_ignore_ascii_case(host.as_bytes())) {
         return None;
     }
-    let out = percent_decode(path);
+    let mut out = percent_decode(path);
+    // Windows: solo `/C:/Users/x`, que es `C:\Users\x`. Una ruta UNC (`//servidor/x`, `\\?\`, `\\.\`) se descarta antes
+    // de tocar el disco: el `is_dir` de `is_shell_cwd` abriría una conexión SMB y mandaría el hash NTLM del usuario.
+    if cfg!(windows) {
+        if !matches!(out.as_slice(), [b'/', d, b':', b'/', ..] if d.is_ascii_alphabetic()) {
+            return None;
+        }
+        out.remove(0);
+        out.iter_mut().filter(|b| **b == b'/').for_each(|b| *b = b'\\');
+    }
     (!out.contains(&0)).then(|| PathBuf::from(crate::plataforma::os_string_from_bytes(out)))
 }
 
 fn hostname() -> &'static str {
     static HOST: OnceLock<String> = OnceLock::new();
-    HOST.get_or_init(|| std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default().trim().to_string())
+    #[cfg(unix)]
+    let host = || std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
+    #[cfg(windows)]
+    let host = || std::env::var("COMPUTERNAME").unwrap_or_default();
+    HOST.get_or_init(|| host().trim().to_string())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -244,10 +291,10 @@ impl Scanner {
     }
 }
 
-/// Lector del PTY que pasa los bytes por un `Scanner`.
-#[cfg(unix)]
-pub struct MarkReader {
-    file: File,
+/// Lector del PTY que pasa los bytes por un `Scanner`. `R` es lo que lee: en Unix, un duplicado del descriptor del
+/// PTY; en Windows, el `Pty` entero (`PtyReader`), porque su lector de ConPTY no se puede duplicar.
+pub struct MarkReader<R> {
+    src: R,
     scanner: Scanner,
     /// Recibe cada orden acabada (`Scanner::finished`).
     done: Box<dyn Fn(Finished) + Send>,
@@ -259,12 +306,19 @@ pub struct MarkReader {
 /// Si `cwd` es el directorio real de la shell (`/proc/<pid>/cwd`). Cualquier programa puede escribir un OSC 7 (un
 /// `cat` de un fichero, un trabajo en segundo plano): solo se cree el que coincide, como el que manda fish antes de
 /// cada prompt. Si no, el siguiente panel o chat se abriría donde dijera ese programa.
+#[cfg(unix)]
 fn is_shell_cwd(pid: u32, cwd: &std::path::Path) -> bool {
     std::fs::read_link(format!("/proc/{pid}/cwd")).is_ok_and(|real| real == cwd)
 }
 
-#[cfg(unix)]
-impl Read for MarkReader {
+/// Windows no tiene `/proc`: vale cualquier carpeta que exista.
+// ponytail: un OSC 7 de otro programa con una carpeta real se cree; leer el cwd de la shell pide el PEB de otro proceso.
+#[cfg(windows)]
+fn is_shell_cwd(_pid: u32, cwd: &std::path::Path) -> bool {
+    cwd.is_dir()
+}
+
+impl<R: Read> Read for MarkReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         // Cada marca insertada sale de un OSC de al menos 8 bytes (`ESC ]133;A BEL`) y ocupa como mucho
         // `MAX_INSERT` (23 bytes, menos de 3 × 8): leyendo un cuarto del hueco, el texto reescrito siempre cabe en `buf`.
@@ -273,7 +327,7 @@ impl Read for MarkReader {
         if max == 0 {
             return Err(io::ErrorKind::WouldBlock.into());
         }
-        let n = self.file.read(&mut buf[..max])?;
+        let n = self.src.read(&mut buf[..max])?;
         let out = self.scanner.feed(&buf[..n]);
         if let Some(f) = self.scanner.finished.take() {
             (self.done)(f);
@@ -298,71 +352,97 @@ impl Read for MarkReader {
 #[cfg(unix)]
 pub struct MarkedPty {
     // Antes que `pty`: el duplicado del descriptor se cierra antes de que `Pty::drop` espere al hijo.
-    reader: MarkReader,
+    reader: MarkReader<File>,
     pty: tty::Pty,
-}
-
-/// Envuelve el PTY del panel para leer sus marcas.
-#[cfg(unix)]
-pub fn wrap(pty: tty::Pty, cwd: ShellCwd, done: impl Fn(Finished) + Send + 'static) -> io::Result<MarkedPty> {
-    MarkedPty::new(pty, cwd, done)
-}
-
-/// Windows: el PTY va tal cual, sin marcas, hasta la fase 3.
-#[cfg(windows)]
-pub type MarkedPty = tty::Pty;
-
-#[cfg(windows)]
-pub fn wrap(pty: tty::Pty, _cwd: ShellCwd, _done: impl Fn(Finished) + Send + 'static) -> io::Result<MarkedPty> {
-    Ok(pty)
 }
 
 #[cfg(unix)]
 impl MarkedPty {
     fn new(pty: tty::Pty, cwd: ShellCwd, done: impl Fn(Finished) + Send + 'static) -> io::Result<MarkedPty> {
-        let file = pty.file().try_clone()?;
+        let src = pty.file().try_clone()?;
         let shell = pty.child().id();
-        Ok(MarkedPty { reader: MarkReader { file, scanner: Scanner::new(), done: Box::new(done), cwd, shell }, pty })
+        Ok(MarkedPty { reader: MarkReader { src, scanner: Scanner::new(), done: Box::new(done), cwd, shell }, pty })
+    }
+
+    fn pty(&mut self) -> &mut tty::Pty {
+        &mut self.pty
     }
 }
 
+/// El `Pty` de Windows como lector: lee de su tubería de ConPTY, que no bloquea (0 bytes = nada todavía).
+#[cfg(windows)]
+pub struct PtyReader(tty::Pty);
+
+#[cfg(windows)]
+impl Read for PtyReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.0.reader().read(buf)
+    }
+}
+
+/// El PTY de alacritty con `MarkReader` como lector; en Windows el lector lleva el PTY dentro.
+#[cfg(windows)]
+pub struct MarkedPty {
+    reader: MarkReader<PtyReader>,
+}
+
+#[cfg(windows)]
+impl MarkedPty {
+    fn new(pty: tty::Pty, cwd: ShellCwd, done: impl Fn(Finished) + Send + 'static) -> io::Result<MarkedPty> {
+        let shell = pty.child_watcher().pid().map_or(0, std::num::NonZeroU32::get);
+        let reader = MarkReader { src: PtyReader(pty), scanner: Scanner::new(), done: Box::new(done), cwd, shell };
+        Ok(MarkedPty { reader })
+    }
+
+    fn pty(&mut self) -> &mut tty::Pty {
+        &mut self.reader.src.0
+    }
+}
+
+/// Envuelve el PTY del panel para leer sus marcas.
+pub fn wrap(pty: tty::Pty, cwd: ShellCwd, done: impl Fn(Finished) + Send + 'static) -> io::Result<MarkedPty> {
+    MarkedPty::new(pty, cwd, done)
+}
+
 #[cfg(unix)]
+type Source = File;
+#[cfg(windows)]
+type Source = PtyReader;
+
 impl EventedReadWrite for MarkedPty {
-    type Reader = MarkReader;
-    type Writer = File;
+    type Reader = MarkReader<Source>;
+    type Writer = <tty::Pty as EventedReadWrite>::Writer;
 
     unsafe fn register(&mut self, poll: &Arc<Poller>, interest: Event, mode: PollMode) -> io::Result<()> {
-        unsafe { self.pty.register(poll, interest, mode) }
+        unsafe { self.pty().register(poll, interest, mode) }
     }
 
     fn reregister(&mut self, poll: &Arc<Poller>, interest: Event, mode: PollMode) -> io::Result<()> {
-        self.pty.reregister(poll, interest, mode)
+        self.pty().reregister(poll, interest, mode)
     }
 
     fn deregister(&mut self, poll: &Arc<Poller>) -> io::Result<()> {
-        self.pty.deregister(poll)
+        self.pty().deregister(poll)
     }
 
-    fn reader(&mut self) -> &mut MarkReader {
+    fn reader(&mut self) -> &mut Self::Reader {
         &mut self.reader
     }
 
-    fn writer(&mut self) -> &mut File {
-        self.pty.writer()
+    fn writer(&mut self) -> &mut Self::Writer {
+        self.pty().writer()
     }
 }
 
-#[cfg(unix)]
 impl EventedPty for MarkedPty {
     fn next_child_event(&mut self) -> Option<ChildEvent> {
-        self.pty.next_child_event()
+        self.pty().next_child_event()
     }
 }
 
-#[cfg(unix)]
 impl OnResize for MarkedPty {
     fn on_resize(&mut self, size: WindowSize) {
-        self.pty.on_resize(size)
+        self.pty().on_resize(size)
     }
 }
 
@@ -568,14 +648,14 @@ mod tests {
 
     #[test]
     fn secuencias_partidas_entre_lecturas() {
-        let whole: &[u8] = b"a\x1b[1mb\x1b]133;A\x1b\\c\x1b]7;file:///tmp/a%20b\x07d\x1b]133;B\x07e";
+        let whole: &[u8] = b"a\x1b[1mb\x1b]133;A\x1b\\c\x1b]7;file:///C:/a%20b\x07d\x1b]133;B\x07e";
         let mut reference = Scanner::new();
         let want = scan(&mut reference, &[whole]);
         // Todos los cortes en dos y byte a byte dan lo mismo que el texto entero.
         for cut in 0..=whole.len() {
             let mut s = Scanner::new();
             assert_eq!(scan(&mut s, &[&whole[..cut], &whole[cut..]]), want, "corte en {cut}");
-            assert_eq!(s.cwd, Some(PathBuf::from("/tmp/a b")), "corte en {cut}");
+            assert_eq!(s.cwd, Some(PathBuf::from(if cfg!(windows) { r"C:\a b" } else { "/C:/a b" })), "corte en {cut}");
         }
         let mut s = Scanner::new();
         let bytes: Vec<&[u8]> = whole.chunks(1).collect();
@@ -598,18 +678,48 @@ mod tests {
         assert!(Scanner::new().feed(b"\x1b]0;x\x1b]133;A\x07").is_some());
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn osc7_de_windows_con_espacios_y_acentos() {
+        let p = parse_osc7(b"file://PC/C:/Users/Jos%C3%A9%20P%C3%A9rez", "pc").unwrap();
+        assert_eq!(p.to_str(), Some(r"C:\Users\José Pérez"));
+        // Lo que manda `PWSH_PROMPT`: cada trozo con `EscapeDataString`, también el `:` de la unidad.
+        let p = parse_osc7(b"file://PC/C%3A/Program%20Files", "PC").unwrap();
+        assert_eq!(p.to_str(), Some(r"C:\Program Files"));
+        assert_eq!(parse_osc7(b"file:///C:/", "x").unwrap().to_str(), Some(r"C:\"));
+        assert_eq!(parse_osc7(b"file://otro/C:/x", "PC"), None, "otro equipo");
+        // Rutas UNC y de dispositivo: `is_dir` abriría SMB con el hash NTLM del usuario.
+        for uri in [
+            &b"file://PC//servidor/compartida"[..],
+            b"file://PC///servidor/compartida",
+            b"file://PC/%5C%5Cservidor%5Ccompartida",
+            b"file://PC/%2F%2Fservidor/compartida",
+            b"file://PC//?/C:/x",
+            b"file://PC/%5C%5C%3F%5CC:%5Cx",
+            b"file://PC//./C:/x",
+            b"file://PC/%5C%5C.%5CC:%5Cx",
+            b"file://PC/C:x",
+            b"file://PC/C:",
+            b"file://PC/x/C:/y",
+            b"file://PC/tmp",
+        ] {
+            assert_eq!(parse_osc7(uri, "PC"), None, "{}", String::from_utf8_lossy(uri));
+        }
+    }
+
     #[test]
     fn osc7_decodifica_y_filtra_el_host() {
-        assert_eq!(parse_osc7(b"file://PORTATIL/home/yo/a%20b%C3%B1", "portatil"), Some(PathBuf::from("/home/yo/a bñ")));
-        assert_eq!(parse_osc7(b"file:///tmp", "x"), Some(PathBuf::from("/tmp")));
-        assert_eq!(parse_osc7(b"file://localhost/tmp", "x"), Some(PathBuf::from("/tmp")));
         assert_eq!(parse_osc7(b"file://otro/tmp", "x"), None, "una shell remota no da el cwd local");
         assert_eq!(parse_osc7(b"file://x", "x"), None, "sin ruta");
         assert_eq!(parse_osc7(b"kitty-shell-cwd://x/tmp", "x"), None);
         assert_eq!(parse_osc7(b"file:///a%00b", "x"), None, "byte nulo");
-        assert_eq!(parse_osc7(b"file:///100%", "x"), Some(PathBuf::from("/100%")), "un % suelto se queda");
+        assert_eq!(parse_osc7(b"file:///C:/a%00b", "x"), None, "byte nulo");
         #[cfg(unix)]
         {
+            assert_eq!(parse_osc7(b"file://PORTATIL/home/yo/a%20b%C3%B1", "portatil"), Some(PathBuf::from("/home/yo/a bñ")));
+            assert_eq!(parse_osc7(b"file:///tmp", "x"), Some(PathBuf::from("/tmp")));
+            assert_eq!(parse_osc7(b"file://localhost/tmp", "x"), Some(PathBuf::from("/tmp")));
+            assert_eq!(parse_osc7(b"file:///100%", "x"), Some(PathBuf::from("/100%")), "un % suelto se queda");
             use std::os::unix::ffi::OsStringExt;
             assert_eq!(parse_osc7(b"file:///%FF", "x").map(|p| p.into_os_string().into_vec()), Some(b"/\xff".to_vec()));
         }
@@ -621,8 +731,8 @@ mod tests {
         let long = format!("\x1b]7;file:///{}\x07", "a".repeat(MAX_PAYLOAD));
         assert_eq!(s.feed(long.as_bytes()), None);
         assert_eq!(s.cwd, None);
-        s.feed(b"\x1b]7;file:///tmp\x07");
-        assert_eq!(s.cwd, Some(PathBuf::from("/tmp")));
+        s.feed(b"\x1b]7;file:///C:/tmp\x07");
+        assert_eq!(s.cwd, Some(PathBuf::from(if cfg!(windows) { r"C:\tmp" } else { "/C:/tmp" })));
     }
 
     struct Size(usize, usize);

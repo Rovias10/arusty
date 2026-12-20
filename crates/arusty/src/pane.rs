@@ -159,16 +159,32 @@ fn window_size(cols: u16, rows: u16, cell_px: (f32, f32)) -> WindowSize {
     WindowSize { num_cols: cols, num_lines: rows, cell_width: cell_px.0 as u16, cell_height: cell_px.1 as u16 }
 }
 
+/// La shell de un panel sin orden: `$SHELL` en Unix. En Windows, PowerShell (`default_shell` no da otra) con el
+/// `prompt` de Arusty (`marks::PWSH_PROMPT`) cargado tras el perfil del usuario.
+fn shell() -> (String, Vec<String>) {
+    let shell = crate::plataforma::default_shell();
+    #[cfg(windows)]
+    {
+        let mut argv = crate::plataforma::powershell_argv(&shell, crate::marks::PWSH_PROMPT, &[]);
+        let program = argv.remove(0);
+        (program, argv)
+    }
+    #[cfg(unix)]
+    (shell, vec![])
+}
+
 /// Etiqueta, programa y argumentos de un panel. La etiqueta sale del programa original; con `scope`,
 /// el programa que se ejecuta es `systemd-run`, que lo lanza en su propio scope.
 fn command(argv: &[String], scope: bool) -> (String, String, Vec<String>) {
     let (mut program, mut args) = match argv.split_first() {
         Some((program, args)) => (program.clone(), args.to_vec()),
-        None => (crate::plataforma::default_shell(), vec![]),
+        None => shell(),
     };
-    // `file_name` entiende `\` en Windows; sin `.exe` para que la pestaña diga `pwsh`.
-    let name = std::path::Path::new(&program).file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-    let label = name.strip_suffix(".exe").unwrap_or(&name).to_string();
+    // `file_name` entiende `\` en Windows; sin `.exe` para que la pestaña diga `pwsh`. `find_program` lo deja con la
+    // mayúscula de `PATHEXT` (`pwsh.EXE`).
+    let path = std::path::Path::new(&program);
+    let exe = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe"));
+    let label = if exe { path.file_stem() } else { path.file_name() }.map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     if scope {
         (program, args) = crate::resources::scoped(&program, &args);
     }
@@ -181,7 +197,7 @@ fn command(argv: &[String], scope: bool) -> (String, String, Vec<String>) {
 }
 
 impl Pane {
-    /// Lanza `argv` en `cwd` dentro de un PTY. Con `argv` vacío lanza `$SHELL` o, si no está, `fish`. `vars`: variables
+    /// Lanza `argv` en `cwd` dentro de un PTY. Con `argv` vacío lanza la shell (`shell`). `vars`: variables
     /// del entorno del panel (`envs::Env::process_vars`), además de las de Arusty.
     #[allow(clippy::too_many_arguments)]
     pub fn spawn(
@@ -438,6 +454,10 @@ mod tests {
         assert_eq!(args.last().map(String::as_str), Some("s1"));
         let (_, program, _) = command(&["programa-que-no-existe".into()], false);
         assert_eq!(program, "programa-que-no-existe");
+        // `find_program` de Windows devuelve la extensión con la mayúscula de `PATHEXT`.
+        assert_eq!(command(&["herramienta.EXE".into()], false).0, "herramienta");
+        assert_eq!(command(&["herramienta.exe".into()], false).0, "herramienta");
+        assert_eq!(command(&["herramienta.cmd".into()], false).0, "herramienta.cmd");
     }
 
     #[cfg(windows)]
@@ -457,6 +477,138 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
         // `PATHEXT` de Windows va en mayúsculas: encuentra `falso.CMD`.
         assert!(program.trim_matches('"').to_lowercase().ends_with("falso.cmd"), "{program}");
+    }
+
+    /// `pwsh` para los tests que lo lanzan, o `None` para saltarlos (Wine no lo trae). En el CI de GitHub
+    /// (`GITHUB_ACTIONS`) no se salta: falla.
+    #[cfg(windows)]
+    fn pwsh() -> Option<String> {
+        let found = crate::plataforma::find_program("pwsh").map(|p| p.to_string_lossy().into_owned());
+        if found.is_none() {
+            assert!(std::env::var_os("GITHUB_ACTIONS").is_none(), "el CI de Windows no encuentra pwsh");
+            eprintln!("sin pwsh: no se prueba");
+        }
+        found
+    }
+
+    /// Argv de un panel de pwsh con el `prompt` de Arusty, como el de `command`, pero sin el perfil del usuario.
+    /// `before` va antes del guion de Arusty, como un perfil.
+    #[cfg(windows)]
+    fn pwsh_marcado(pwsh: &str, before: &str) -> Vec<String> {
+        let mut argv = crate::plataforma::powershell_argv(pwsh, &format!("{before}\n{}", crate::marks::PWSH_PROMPT), &[]);
+        argv.insert(1, "-NoProfile".into());
+        argv
+    }
+
+    /// Espera hasta 30 s a que `ok` se cumpla; si no, falla con la pantalla. pwsh tarda en arrancar en el CI.
+    #[cfg(windows)]
+    fn esperar(term: &TermPane, what: &str, ok: &dyn Fn() -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while !ok() {
+            assert!(std::time::Instant::now() < deadline, "{what}: {:?}", term.visible_text());
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn con_argv_vacio_lanza_powershell_con_el_prompt() {
+        let (label, program, args) = command(&[], false);
+        assert!(["pwsh", "powershell"].contains(&label.to_lowercase().as_str()), "etiqueta {label:?} de {program:?}");
+        assert!(program.to_lowercase().contains(&label.to_lowercase()), "{program}");
+        assert!(args.contains(&"-NoExit".to_string()), "{args:?}");
+        assert!(!args.contains(&"-NoProfile".to_string()), "el perfil del usuario se carga: {args:?}");
+        let script = crate::plataforma::tests::decode_powershell(args.last().unwrap());
+        assert!(script.ends_with(crate::marks::PWSH_PROMPT), "{script}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn el_prompt_envuelve_el_del_usuario() {
+        let Some(pwsh) = pwsh() else { return };
+        let profile = std::env::temp_dir().join(format!("arusty-perfil-{}.ps1", std::process::id()));
+        std::fs::write(&profile, "function prompt { 'MIO> ' }").unwrap();
+        let argv = pwsh_marcado(&pwsh, &format!(". '{}'", profile.display()));
+        let (p, _rx) = spawn(&argv.iter().map(String::as_str).collect::<Vec<_>>());
+        let term = t(&p);
+        esperar(term, "primer prompt", &|| crate::marks::prompt_lines(&term.term.lock()).len() == 1);
+        esperar(term, "texto del prompt", &|| term.visible_text().lines().any(|l| l == "MIO>"));
+        drop(p);
+        let _ = std::fs::remove_file(&profile);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pwsh_deja_marcas_y_cwd() {
+        let Some(pwsh) = pwsh() else { return };
+        let argv = pwsh_marcado(&pwsh, "");
+        let (p, rx) = spawn(&argv.iter().map(String::as_str).collect::<Vec<_>>());
+        let term = t(&p);
+        let prompts = || crate::marks::prompt_lines(&term.term.lock()).len();
+        esperar(term, "primer prompt", &|| prompts() == 1);
+        for (i, cmd) in ["cd C:\\Windows\r", "echo uno; echo dos\r"].iter().enumerate() {
+            term.write(cmd.as_bytes().to_vec());
+            esperar(term, cmd, &|| prompts() == i + 2);
+        }
+        assert_eq!(p.shell_cwd().as_deref().and_then(|c| c.to_str()), Some(r"C:\Windows"));
+        assert_eq!(crate::marks::last_output(&term.term.lock()).as_deref(), Some("uno\ndos"), "{:?}", term.visible_text());
+        let done: Vec<_> = rx.try_iter().filter_map(|e| if let PaneEvent::Finished(_, f) = e { Some(f) } else { None }).collect();
+        assert!(
+            done.iter().any(|f| f.cmd.as_deref() == Some("echo uno; echo dos") && f.code == Some(0)),
+            "133;C y 133;D de cada orden: {done:?}"
+        );
+    }
+
+    /// Puerta de la fase 3: ConPTY deja pasar el OSC 133 que escribe pwsh. Lee el PTY sin `marks::wrap` (`wrap`
+    /// ya envuelve en Windows; aquí solo se prueba lo que deja pasar ConPTY) y pasa lo leído por un `Scanner`, como haría
+    /// `MarkReader`. Sin `pwsh` (Wine) no se prueba,
+    /// salvo en el CI de GitHub (`GITHUB_ACTIONS`), donde falla.
+    #[cfg(windows)]
+    #[test]
+    fn conpty_deja_pasar_osc_133() {
+        use alacritty_terminal::event::VoidListener;
+        use alacritty_terminal::term::test::TermSize;
+        use alacritty_terminal::tty::EventedReadWrite;
+        use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
+        use std::io::Read;
+
+        if pwsh().is_none() {
+            return;
+        }
+        let script = "[Console]::Write([char]27 + ']133;A' + [char]7 + 'PS> '); Start-Sleep 5";
+        let argv: Vec<String> = ["pwsh", "-NoProfile", "-NoLogo", "-Command", script].map(String::from).to_vec();
+        let (_, program, args) = command(&argv, false);
+        let options = tty::Options {
+            shell: Some(tty::Shell::new(program, args)),
+            working_directory: Some(std::env::temp_dir()),
+            drain_on_exit: true,
+            env: HashMap::new(),
+            escape_args: true,
+        };
+        let mut pty = tty::new(&options, window_size(40, 5, (8.0, 16.0)), 7).unwrap();
+        let mut raw = vec![];
+        let mut buf = [0u8; 4096];
+        // Lee hasta ver el texto del prompt y un segundo más: ConPTY puede reordenar las secuencias que deja pasar.
+        let mut deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let mut seen = false;
+        while std::time::Instant::now() < deadline {
+            if !seen && raw.windows(3).any(|w| w == b"PS>") {
+                seen = true;
+                deadline = std::time::Instant::now() + Duration::from_secs(1);
+            }
+            // El lector de ConPTY no bloquea: 0 bytes = nada todavía.
+            match pty.reader().read(&mut buf) {
+                Ok(0) => std::thread::sleep(Duration::from_millis(50)),
+                Ok(n) => raw.extend_from_slice(&buf[..n]),
+                Err(e) => panic!("leer el PTY: {e}; leído: {:?}", String::from_utf8_lossy(&raw)),
+            }
+        }
+        // Lo que llegó, con los ESC y BEL visibles: el log del CI dice si ConPTY quitó la secuencia o falló otra cosa.
+        eprintln!("leído del PTY: {:?}", String::from_utf8_lossy(&raw));
+        let mut term = Term::new(Config::default(), &TermSize::new(40, 5), VoidListener);
+        let bytes = crate::marks::Scanner::new().feed(&raw).unwrap_or(raw);
+        Processor::<StdSyncHandler>::new().advance(&mut term, &bytes);
+        assert_eq!(crate::marks::prompt_lines(&term).len(), 1, "sin marca de prompt en lo leído del PTY");
     }
 
     #[cfg(unix)]

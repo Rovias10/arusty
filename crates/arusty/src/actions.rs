@@ -153,16 +153,16 @@ pub const ACTIONS: &[Entry] = &[
 /// programa). Es la única lista; los botones fuera de la tabla preguntan a `available`, `codex_available` o
 /// `envs_available`. Diseño: «Funciones escondidas en Windows».
 /// - `NewCodexChat`: Codex se queda escondido hasta que alguien con cuenta lo pruebe en Windows.
-/// - `PrevPrompt`, `NextPrompt`, `CopyOutput`: necesitan las marcas OSC 133, y `pwsh` aún no las manda.
 /// - `NewTask`: las tareas en worktree lanzan sus comprobaciones con `sh`.
 /// - `EditGuard`: la guardia solo entiende la gramática de Bash; falta decidir qué hacer con PowerShell.
 /// - `Modules`: módulos y recetas ejecutan sus comandos con `sh`.
 /// - `PhoneBridge`: el puente del móvil hereda un descriptor de un `socketpair` de Unix.
 ///
-/// Se quedan: «Copiar rápido» (`arboard`), las reglas (solo notifican o proponen mensajes) y todo lo de Claude.
+/// Se quedan: «Copiar rápido» (`arboard`), las reglas (solo notifican o proponen mensajes), todo lo de Claude y los
+/// saltos entre órdenes y «Copiar la salida» (`marks::PWSH_PROMPT` da a pwsh las marcas OSC 133).
 pub fn hidden_on_windows(a: Action) -> bool {
     use Action::*;
-    matches!(a, NewCodexChat | PrevPrompt | NextPrompt | CopyOutput | NewTask | EditGuard | Modules | PhoneBridge)
+    matches!(a, NewCodexChat | NewTask | EditGuard | Modules | PhoneBridge)
 }
 
 /// La acción funciona en este sistema. En Linux, siempre.
@@ -374,8 +374,8 @@ mod tests {
     fn escondidas_en_windows() {
         use Action::*;
         let escondidas: Vec<_> = ACTIONS.iter().map(|e| e.action).filter(|a| hidden_on_windows(*a)).collect();
-        assert_eq!(escondidas, [NewCodexChat, PrevPrompt, NextPrompt, CopyOutput, NewTask, EditGuard, Modules, PhoneBridge]);
-        for a in [QuickCopy, EditRules, ToggleRules, NewChat, Stats, Copy, Paste] {
+        assert_eq!(escondidas, [NewCodexChat, NewTask, EditGuard, Modules, PhoneBridge]);
+        for a in [QuickCopy, EditRules, ToggleRules, NewChat, Stats, Copy, Paste, PrevPrompt, NextPrompt, CopyOutput] {
             assert!(!hidden_on_windows(a), "{a:?} funciona en Windows");
         }
         for a in escondidas {
@@ -385,9 +385,8 @@ mod tests {
         assert_eq!(codex_available(), !cfg!(windows));
         assert_eq!(envs_available(), !cfg!(windows));
         let cs = Mods { ctrl: true, shift: true, alt: false };
-        let esperado = if cfg!(windows) { None } else { Some(PrevPrompt) };
-        assert_eq!(from_key(&Key::Named(NamedKey::PageUp), cs), esperado, "en Windows la tecla llega al programa");
-        assert_eq!(from_key(&ch("S"), cs), if cfg!(windows) { None } else { Some(CopyOutput) });
+        assert_eq!(from_key(&Key::Named(NamedKey::PageUp), cs), Some(PrevPrompt));
+        assert_eq!(from_key(&ch("S"), cs), Some(CopyOutput));
         assert_eq!(from_key(&ch("Y"), cs), Some(QuickCopy));
     }
 
