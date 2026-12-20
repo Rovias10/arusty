@@ -1,4 +1,4 @@
-//! Comandos con `!` en el chat: `!comando` lo ejecuta fish en la carpeta de la sesión y Claude no lo ve; `!-comando`
+//! Comandos con `!` en el chat: `!comando` lo ejecuta fish (en Windows, PowerShell) en la carpeta de la sesión y Claude no lo ve; `!-comando`
 //! igual, pero al acabar se le envían el comando y su salida como hace el `!` de la consola (`blocks`).
 
 use serde_json::{Value, json};
@@ -49,13 +49,18 @@ pub struct Run {
     term_sent: std::sync::atomic::AtomicBool,
 }
 
-/// Lanza `fish -c cmd` (o `sh -c` sin fish) en `cwd`, sin entrada y con las variables `vars` (el entorno del panel,
+/// Lanza `fish -c cmd` (o `sh -c` sin fish; en Windows, `cmd` como guion de PowerShell sin perfil) en `cwd`, sin entrada y con las variables `vars` (el entorno del panel,
 /// `envs::Env::process_vars`), y lee su salida en hilos. `wake` avisa a la interfaz con cada trozo y al acabar.
 pub fn spawn(cmd: &str, shared: bool, cwd: &Path, vars: &[(String, String)], wake: impl Fn() + Send + Sync + Clone + 'static) -> std::io::Result<Run> {
-    let start = |shell: &str| spawn_argv_env(&[shell.to_string(), "-c".into(), cmd.to_string()], cwd, vars, wake.clone());
-    let mut run = match start("fish") {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => start("sh")?,
-        other => other?,
+    #[cfg(windows)]
+    let mut run = spawn_argv_env(&crate::plataforma::powershell_run_argv(&crate::plataforma::default_shell(), cmd, &[]), cwd, vars, wake)?;
+    #[cfg(not(windows))]
+    let mut run = {
+        let start = |shell: &str| spawn_argv_env(&[shell.to_string(), "-c".into(), cmd.to_string()], cwd, vars, wake.clone());
+        match start("fish") {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => start("sh")?,
+            other => other?,
+        }
     };
     (run.cmd, run.shared) = (cmd.to_string(), shared);
     Ok(run)
@@ -195,10 +200,8 @@ pub fn blocks(cmd: &str, out: &str, err: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(unix)]
     use std::time::{Duration, Instant};
 
-    #[cfg(unix)]
     fn wait(run: &Run) {
         let deadline = Instant::now() + Duration::from_secs(10);
         while !run.done() && Instant::now() < deadline {
@@ -231,6 +234,58 @@ mod tests {
         wait(&run);
         let s = run.state.lock().unwrap();
         assert_eq!((s.out.as_str(), s.err.as_str(), s.code), ("hola", "mal", Some(0)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ejecuta_y_recoge_la_salida_en_pwsh() {
+        if crate::pane::tests::pwsh().is_none() {
+            return;
+        }
+        let run = spawn("Write-Output hola; [Console]::Error.Write('mal')", false, &std::env::temp_dir(), &[], || {}).unwrap();
+        wait(&run);
+        let s = run.state.lock().unwrap();
+        assert_eq!((s.out.trim_end(), s.err.as_str(), s.code), ("hola", "mal", Some(0)));
+    }
+
+    /// Con la salida redirigida, PowerShell escribe en la página de códigos OEM si no se le dice otra cosa.
+    #[cfg(windows)]
+    #[test]
+    fn la_salida_de_pwsh_en_utf8() {
+        if crate::pane::tests::pwsh().is_none() {
+            return;
+        }
+        let run = spawn("Write-Output 'José Pérez ñ'", false, &std::env::temp_dir(), &[], || {}).unwrap();
+        wait(&run);
+        assert_eq!(run.state.lock().unwrap().out.trim_end(), "José Pérez ñ");
+    }
+
+    /// `Esc` mata el árbol: `ping -t` no acaba solo y es nieto de la shell del comando.
+    #[cfg(windows)]
+    #[test]
+    fn esc_corta_un_comando_de_windows() {
+        if crate::pane::tests::pwsh().is_none() {
+            return;
+        }
+        let script = "$p = Start-Process ping -ArgumentList '-t','127.0.0.1' -NoNewWindow -PassThru; $p.Id; $p.WaitForExit()";
+        let run = spawn(script, false, &std::env::temp_dir(), &[], || {}).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let child = loop {
+            let pid = run.state.lock().unwrap().out.lines().find_map(|l| l.trim().parse::<u32>().ok());
+            if let Some(pid) = pid {
+                break pid;
+            }
+            assert!(Instant::now() < deadline, "el comando no dijo el pid de ping: {:?}", run.state.lock().unwrap());
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        assert!(crate::plataforma::alive(child) && !run.done());
+        run.kill();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while (crate::plataforma::alive(run.pid) || crate::plataforma::alive(child)) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(!crate::plataforma::alive(run.pid), "la shell sigue viva");
+        assert!(!crate::plataforma::alive(child), "ping sigue vivo");
     }
 
     #[cfg(unix)]

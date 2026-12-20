@@ -155,14 +155,14 @@ pub const ACTIONS: &[Entry] = &[
 /// - `NewCodexChat`: Codex se queda escondido hasta que alguien con cuenta lo pruebe en Windows.
 /// - `NewTask`: las tareas en worktree lanzan sus comprobaciones con `sh`.
 /// - `EditGuard`: la guardia solo entiende la gramática de Bash; falta decidir qué hacer con PowerShell.
-/// - `Modules`: módulos y recetas ejecutan sus comandos con `sh`.
 /// - `PhoneBridge`: el puente del móvil hereda un descriptor de un `socketpair` de Unix.
 ///
-/// Se quedan: «Copiar rápido» (`arboard`), las reglas (solo notifican o proponen mensajes), todo lo de Claude y los
+/// Se quedan: los módulos y las recetas (sus comandos van por `spawn_argv_env`; los bloques `pwsh` de una receta corren en
+/// PowerShell), «Copiar rápido» (`arboard`), las reglas (solo notifican o proponen mensajes), todo lo de Claude y los
 /// saltos entre órdenes y «Copiar la salida» (`marks::PWSH_PROMPT` da a pwsh las marcas OSC 133).
 pub fn hidden_on_windows(a: Action) -> bool {
     use Action::*;
-    matches!(a, NewCodexChat | NewTask | EditGuard | Modules | PhoneBridge)
+    matches!(a, NewCodexChat | NewTask | EditGuard | PhoneBridge)
 }
 
 /// La acción funciona en este sistema. En Linux, siempre.
@@ -374,8 +374,8 @@ mod tests {
     fn escondidas_en_windows() {
         use Action::*;
         let escondidas: Vec<_> = ACTIONS.iter().map(|e| e.action).filter(|a| hidden_on_windows(*a)).collect();
-        assert_eq!(escondidas, [NewCodexChat, NewTask, EditGuard, Modules, PhoneBridge]);
-        for a in [QuickCopy, EditRules, ToggleRules, NewChat, Stats, Copy, Paste, PrevPrompt, NextPrompt, CopyOutput] {
+        assert_eq!(escondidas, [NewCodexChat, NewTask, EditGuard, PhoneBridge]);
+        for a in [Modules, QuickCopy, EditRules, ToggleRules, NewChat, Stats, Copy, Paste, PrevPrompt, NextPrompt, CopyOutput] {
             assert!(!hidden_on_windows(a), "{a:?} funciona en Windows");
         }
         for a in escondidas {

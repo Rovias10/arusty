@@ -59,13 +59,16 @@ pub(crate) fn powershell_argv(shell: &str, script: &str, args: &[String]) -> Vec
 
 /// Como `powershell_argv`, pero la shell sale al acabar el guion: sin perfil (`-NoProfile`) y sin preguntar
 /// (`-NonInteractive`), para correr una orden y leer su salida.
-#[cfg(any(windows, test))]
-#[allow(dead_code)] // lo estrena la tarea 1 de la fase 3 (marcas de OSC 133 en pwsh)
+///
+/// Se compila también en Linux: los bloques `pwsh` de las recetas la usan con `pwsh` del `PATH`.
 pub(crate) fn powershell_run_argv(shell: &str, script: &str, args: &[String]) -> Vec<String> {
-    powershell_with(&[shell, "-NoLogo", "-NoProfile", "-NonInteractive"], script, args)
+    powershell_with(&[shell, "-NoLogo", "-NoProfile", "-NonInteractive"], &format!("{RUN_PREFIX}\n{script}"), args)
 }
 
-#[cfg(any(windows, test))]
+/// Delante del guion de `powershell_run_argv`: con la salida redirigida, PowerShell escribe con la página de códigos de
+/// la consola (OEM) y quien la lee espera UTF-8. Sin BOM: con él, la primera línea saldría con un carácter de más.
+const RUN_PREFIX: &str = "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)";
+
 fn powershell_with(head: &[&str], script: &str, args: &[String]) -> Vec<String> {
     use base64::Engine;
     let b64 = base64::engine::general_purpose::STANDARD;
@@ -126,7 +129,10 @@ pub(crate) mod tests {
         assert!(!argv.contains(&"-NoExit".to_string()), "{argv:?}");
         let script = decode_powershell(argv.last().unwrap());
         assert!(script.ends_with("\n& $argv[0]"), "{script}");
+        assert!(script.contains("\n[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)\n"), "salida en UTF-8: {script}");
         assert_eq!(powershell_args(&script), args);
+        // La shell interactiva de los paneles no cambia la codificación.
+        assert!(!decode_powershell(powershell_argv("pwsh", "x", &[]).last().unwrap()).contains("OutputEncoding"));
     }
 
     #[test]

@@ -1030,6 +1030,22 @@ mod tests {
         path
     }
 
+    /// Un módulo cuyo `leer` es PowerShell (sin `sh`) pinta su bloque.
+    #[cfg(windows)]
+    #[test]
+    fn modulo_lee_en_windows() {
+        if crate::pane::tests::pwsh().is_none() {
+            return;
+        }
+        let path = carpeta("lee-windows").join("modulo.toml");
+        let json = "@{bloques=@(@{tipo='cifra';valor='3'})} | ConvertTo-Json -Depth 5 -Compress";
+        std::fs::write(&path, format!("cada = 1\nleer = [\"pwsh\", \"-NoProfile\", \"-Command\", \"{json}\"]\n")).unwrap();
+        let pane = ModulePane::new(path, || {});
+        espera(|| !pane.shared().blocks.is_empty() || pane.shared().error.is_some(), Duration::from_secs(30));
+        assert!(pane.shared().error.is_none(), "{:?}", pane.shared().error);
+        assert_eq!(pane.shared().blocks.len(), 1);
+    }
+
     #[cfg(unix)]
     #[test]
     fn lee_y_pinta_los_bloques() {

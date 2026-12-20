@@ -392,7 +392,7 @@ impl Drop for TermPane {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::config::Theme;
     use std::sync::mpsc;
@@ -482,7 +482,7 @@ mod tests {
     /// `pwsh` para los tests que lo lanzan, o `None` para saltarlos (Wine no lo trae). En el CI de GitHub
     /// (`GITHUB_ACTIONS`) no se salta: falla.
     #[cfg(windows)]
-    fn pwsh() -> Option<String> {
+    pub(crate) fn pwsh() -> Option<String> {
         let found = crate::plataforma::find_program("pwsh").map(|p| p.to_string_lossy().into_owned());
         if found.is_none() {
             assert!(std::env::var_os("GITHUB_ACTIONS").is_none(), "el CI de Windows no encuentra pwsh");

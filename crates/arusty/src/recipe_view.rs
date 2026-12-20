@@ -45,10 +45,24 @@ struct Confirm {
     title: String,
     key: String,
     argv: Vec<String>,
+    /// Lo que enseña la ventana (`recipes::shown_argv`).
+    seen: Vec<String>,
     dir: PathBuf,
     vars: Vec<(String, String)>,
     shell: Shell,
     shown: Instant,
+}
+
+/// Aviso de la confirmación cuando la shell del bloque no para tras una orden que falla. `argv[0]` es el programa que
+/// se lanza (`recipes::argv`): Windows PowerShell 5.1 (`powershell.exe`) ignora `$PSNativeCommandUseErrorActionPreference`.
+fn warning(shell: Shell, argv: &[String]) -> Option<&'static str> {
+    match shell {
+        Shell::Fish => Some("fish no para tras una orden que falla"),
+        Shell::Pwsh if argv.first().is_some_and(|p| p.to_lowercase().ends_with("powershell.exe")) => {
+            Some("PowerShell 5.1 no para tras un programa que falla (instala pwsh 7)")
+        }
+        _ => None,
+    }
 }
 
 pub struct RecipePane {
@@ -139,16 +153,17 @@ impl RecipePane {
             };
             (step, r.dir.clone(), vars)
         };
-        let argv = crate::recipes::argv(&step);
+        let (argv, seen) = (crate::recipes::argv(&step), crate::recipes::shown_argv(&step));
         if step.confirm {
-            self.form = Some(Confirm { title: step.title, key: step.code, argv, dir, vars, shell: step.shell, shown: Instant::now() });
+            self.form = Some(Confirm { title: step.title, key: step.code, argv, seen, dir, vars, shell: step.shell, shown: Instant::now() });
             return Ok(());
         }
-        self.launch(step.title, step.code, argv, dir, vars)
+        self.launch(step.title, step.code, (argv, seen), dir, vars)
     }
 
     /// Ejecuta `argv` en `dir` con `vars` si la receta no tiene otro paso en marcha. Fija los valores de la ejecución.
-    fn launch(&mut self, title: String, key: String, argv: Vec<String>, dir: PathBuf, vars: Vec<(String, String)>) -> Result<(), String> {
+    /// `argv` es lo que se lanza y `seen`, lo que se enseña y se apunta en el registro (`recipes::shown_argv`).
+    fn launch(&mut self, title: String, key: String, (argv, seen): (Vec<String>, Vec<String>), dir: PathBuf, vars: Vec<(String, String)>) -> Result<(), String> {
         if !crate::modules::claim(&self.path, &title) {
             return Err(format!("«{}» ya está en marcha", crate::modules::running(&self.path).unwrap_or_default()));
         }
@@ -159,7 +174,7 @@ impl RecipePane {
                 self.frozen.get_or_insert_with(|| vars.clone());
                 self.error = None;
                 self.held = Some(key.clone());
-                self.outputs.insert(key, Out { title, argv, dir, vars, run, open: true, tails: [(0, 0); 2] });
+                self.outputs.insert(key, Out { title, argv: seen, dir, vars, run, open: true, tails: [(0, 0); 2] });
                 Ok(())
             }
             Err(e) => {
@@ -172,7 +187,7 @@ impl RecipePane {
     /// «Ejecutar» de la confirmación: lanza lo que enseñó.
     fn confirm(&mut self) {
         if let Some(c) = self.form.take()
-            && let Err(e) = self.launch(c.title, c.key.clone(), c.argv, c.dir, c.vars)
+            && let Err(e) = self.launch(c.title, c.key.clone(), (c.argv, c.seen), c.dir, c.vars)
         {
             self.error = Some((c.key, e));
         }
@@ -399,7 +414,7 @@ impl RecipePane {
                 style(ui, look, chrome);
                 title_ui(ui, look, &format!("Confirmar: {}", c.title), border);
                 ui.add_space(S1);
-                for a in &c.argv {
+                for a in &c.seen {
                     ui.label(RichText::new(a).monospace().color(rgb(look.fg)));
                 }
                 ui.add_space(S1);
@@ -407,8 +422,8 @@ impl RecipePane {
                 for (k, v) in &c.vars {
                     ui.label(RichText::new(format!("{k}={v}")).monospace().color(rgb(look.weak)));
                 }
-                if c.shell == Shell::Fish {
-                    ui.label(RichText::new(caption(look, "fish no para tras una orden que falla")).color(rgb(chrome_warn(chrome))));
+                if let Some(w) = warning(c.shell, &c.argv) {
+                    ui.label(RichText::new(caption(look, w)).color(rgb(chrome_warn(chrome))));
                 }
                 ui.add_space(S2);
                 ui.horizontal(|ui| {
@@ -633,6 +648,17 @@ mod tests {
             assert!(t.elapsed() < Duration::from_secs(5), "no se cumplió en 5 s");
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    #[test]
+    fn el_aviso_de_shell_que_no_para() {
+        let v = |p: &str| vec![p.to_string(), "-NoProfile".into()];
+        assert!(warning(Shell::Fish, &v("fish")).is_some());
+        assert!(warning(Shell::Pwsh, &v("powershell.exe")).is_some());
+        assert!(warning(Shell::Pwsh, &v(r"C:\WINDOWS\System32\WindowsPowerShell\v1.0\POWERSHELL.EXE")).is_some());
+        assert!(warning(Shell::Pwsh, &v("pwsh")).is_none());
+        assert!(warning(Shell::Pwsh, &v(r"C:\Program Files\PowerShell\7\pwsh.exe")).is_none());
+        assert!(warning(Shell::Sh, &v("sh")).is_none());
     }
 
     const RECETA: &str = "+++\n[[campo]]\nid = \"d\"\netiqueta = \"D\"\ntipo = \"lista\"\nopciones = [\"azul\", \"verde\"]\n+++\n\

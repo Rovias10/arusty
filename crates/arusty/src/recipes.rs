@@ -42,6 +42,8 @@ pub enum Shell {
     Sh,
     Bash,
     Fish,
+    /// Bloques `pwsh`, `powershell` y `ps1`: PowerShell (en Windows la shell por defecto; en Linux, `pwsh` del `PATH`).
+    Pwsh,
 }
 
 #[derive(Deserialize)]
@@ -154,6 +156,7 @@ fn parts(body: &str, line: impl Fn(usize) -> usize) -> Result<Vec<Part>, String>
                     Some("sh") => Shell::Sh,
                     Some("bash") => Shell::Bash,
                     Some("fish") => Shell::Fish,
+                    Some("pwsh" | "powershell" | "ps1") => Shell::Pwsh,
                     _ => continue,
                 };
                 let mut confirm = false;
@@ -198,14 +201,41 @@ fn parts(body: &str, line: impl Fn(usize) -> usize) -> Result<Vec<Part>, String>
     Ok(out)
 }
 
-/// Argv fijo de un paso: no depende de ningún valor. `sh` y `bash` paran en la primera orden que falla.
+/// Argv fijo de un paso: no depende de ningún valor. `sh` y `bash` paran en la primera orden que falla; `pwsh`, también
+/// (`$ErrorActionPreference = 'Stop'`). El guion de `pwsh` va en base64: para mostrarlo, `shown_argv`.
 pub fn argv(step: &Step) -> Vec<String> {
+    match step.shell {
+        Shell::Pwsh => crate::plataforma::powershell_run_argv(&pwsh_program(), &pwsh_script(&step.code), &[]),
+        _ => shown_argv(step),
+    }
+}
+
+/// Lo que se enseña de `argv` (la confirmación y el registro): igual, salvo en `pwsh`, donde el guion va en claro.
+pub fn shown_argv(step: &Step) -> Vec<String> {
     let head: &[&str] = match step.shell {
         Shell::Sh => &["sh", "-e", "-c"],
         Shell::Bash => &["bash", "-e", "-o", "pipefail", "-c"],
         Shell::Fish => &["fish", "-c"],
+        Shell::Pwsh => return vec![pwsh_program(), "-NoProfile".into(), "-Command".into(), pwsh_script(&step.code)],
     };
     head.iter().map(|s| s.to_string()).chain([step.code.clone()]).collect()
+}
+
+/// `$ErrorActionPreference = 'Stop'` para los errores de PowerShell y `$PSNativeCommandUseErrorActionPreference` para los
+/// programas (`git`, `aws`) que salen con código distinto de 0 (la 7.3 o posterior; la 5.1 la ignora).
+fn pwsh_script(code: &str) -> String {
+    format!("$ErrorActionPreference = 'Stop'\n$PSNativeCommandUseErrorActionPreference = $true\n{code}")
+}
+
+#[cfg(windows)]
+fn pwsh_program() -> String {
+    crate::plataforma::default_shell()
+}
+
+/// En Linux, `$SHELL` no sirve (es fish o zsh): un bloque `pwsh` quiere `pwsh`.
+#[cfg(not(windows))]
+fn pwsh_program() -> String {
+    "pwsh".into()
 }
 
 /// Variables de entorno de los campos (`id=valor`), en el orden de los campos, tras validar cada valor como
@@ -406,6 +436,48 @@ mod tests {
         let e = receta("texto\n\n```bash confirmr\nx\n```\n").unwrap_err();
         assert!(e.contains("línea 3") && e.contains("confirmr"), "{e}");
         assert!(pasos(&receta("```bash confirmar\nx\n```\n").unwrap())[0].confirm);
+    }
+
+    #[test]
+    fn bloque_pwsh_se_reconoce() {
+        let r = receta("```pwsh\na\n```\n```powershell\nb\n```\n```ps1 confirmar\nc\n```\n").unwrap();
+        let s = pasos(&r);
+        assert_eq!(s.iter().map(|s| s.shell).collect::<Vec<_>>(), [Shell::Pwsh; 3]);
+        assert!(s[2].confirm);
+    }
+
+    #[test]
+    fn argv_de_pwsh_para_en_el_primer_error_y_se_ve_en_claro() {
+        let paso = Step { title: String::new(), note: vec![], shell: Shell::Pwsh, code: "Write-Output 'é'\n".into(), confirm: false };
+        let a = argv(&paso);
+        // En Windows el programa es `pwsh` (o `powershell.exe`) con su ruta; en Linux, `pwsh` del `PATH`.
+        assert_eq!(a[1..5], ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand"].map(String::from));
+        assert_eq!(a[0] == "pwsh", cfg!(unix));
+        let script = crate::plataforma::tests::decode_powershell(&a[5]);
+        assert!(script.ends_with("\n$ErrorActionPreference = 'Stop'\n$PSNativeCommandUseErrorActionPreference = $true\nWrite-Output 'é'\n"), "{script}");
+        // Lo que ve la confirmación y el registro es el guion, no su base64.
+        let v = shown_argv(&paso);
+        assert_eq!(v[0], a[0]);
+        assert_eq!(v[1..], ["-NoProfile", "-Command", "$ErrorActionPreference = 'Stop'\n$PSNativeCommandUseErrorActionPreference = $true\nWrite-Output 'é'\n"].map(String::from));
+        assert_eq!(shown_argv(&Step { shell: Shell::Sh, ..paso }), ["sh", "-e", "-c", "Write-Output 'é'\n"]);
+    }
+
+    /// Un programa que sale con 3 para el bloque: lo siguiente no se ejecuta. Solo con `pwsh` real (CI de Windows).
+    #[cfg(windows)]
+    #[test]
+    fn un_programa_que_falla_para_el_bloque_pwsh() {
+        if crate::pane::tests::pwsh().is_none() {
+            return;
+        }
+        let paso = Step { title: String::new(), note: vec![], shell: Shell::Pwsh, code: "cmd /c exit 3\nWrite-Output despues\n".into(), confirm: false };
+        let run = crate::bang::spawn_argv_env(&argv(&paso), &std::env::temp_dir(), &[], || {}).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !run.done() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let s = run.state.lock().unwrap();
+        assert!(s.code.is_some_and(|c| c != 0), "debe fallar: {s:?}");
+        assert!(!s.out.contains("despues"), "siguió tras el fallo: {s:?}");
     }
 
     #[test]
