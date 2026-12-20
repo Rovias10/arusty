@@ -34,13 +34,16 @@ pub const SCHEME: &str = "arusty:";
 
 /// Guion que da a PowerShell (`pwsh` y `powershell.exe` 5.1) las marcas que fish manda de serie. Corre tras el perfil
 /// del usuario (`pane::command`) y envuelve su `prompt` (también el de oh-my-posh o starship): antes de su texto
-/// escribe `133;D;<código>` (desde la segunda orden), OSC 7 y `133;A`; tras él, `133;B`. El `prompt` del usuario ve
+/// escribe `133;D;<código>` (desde la segunda orden), OSC 7 y `133;A`; tras él, `133;B`. El OSC 7 lleva la marca
+/// secreta del panel, que llega en `$argv[0]` (`pane::shell`); el guion la guarda y borra `$argv`. El `prompt` del usuario ve
 /// el `$?` de la orden (`Write-Error` lo vuelve a poner en falso, como la integración de VS Code). Con PSReadLine,
 /// `PSConsoleHostReadLine` escribe `133;C` con la orden (`cmdline_url`) al aceptar la línea: se envuelve esa función
 /// y no la tecla Enter, para no pisar los manejadores de Enter del perfil.
 #[cfg(windows)]
 pub const PWSH_PROMPT: &str = r#"$global:__arusty_prompt = $function:prompt
 $global:__arusty_started = $false
+$global:__arusty_mark = $argv[0]
+Remove-Variable argv -ErrorAction Ignore
 function global:prompt {
     $ok = $global:?
     $e = [char]27; $a = [char]7
@@ -53,7 +56,7 @@ function global:prompt {
     $global:__arusty_started = $true
     if ($PWD.Provider.Name -eq 'FileSystem') {
         $path = ($PWD.ProviderPath -replace '\\', '/').Split('/') | ForEach-Object { [Uri]::EscapeDataString($_) }
-        $out += "$e]7;file://$env:COMPUTERNAME/$($path -join '/')$a"
+        $out += "$e]7;file://$env:COMPUTERNAME/$($path -join '/')?arusty=$global:__arusty_mark$a"
     }
     [Console]::Write("$out$e]133;A$a")
     if (-not $ok) { Write-Error 'arusty' -ErrorAction Ignore }
@@ -203,11 +206,16 @@ pub struct Scanner {
     running: Option<(Instant, Option<String>)>,
     /// Última orden acabada aún no recogida.
     pub finished: Option<Finished>,
+    /// Zona donde `PWSH_PROMPT` manda el OSC 7: antes del primer prompt o tras `133;D`, hasta `133;A` o `133;C`. En
+    /// Windows, un OSC 7 fuera de ella no cuenta (ver `is_shell_cwd`).
+    prompt_zone: bool,
+    /// Marca secreta del panel (`pane::shell` la pasa a `PWSH_PROMPT`). En Windows, un OSC 7 sin ella no cuenta; sin marca, ninguno.
+    mark: Option<String>,
 }
 
 impl Scanner {
     pub fn new() -> Scanner {
-        Scanner { state: State::Ground, payload: Vec::new(), overflow: false, cwd: None, code: None, running: None, finished: None }
+        Scanner { state: State::Ground, payload: Vec::new(), overflow: false, cwd: None, code: None, running: None, finished: None, prompt_zone: true, mark: None }
     }
 
     /// Los bytes con las marcas insertadas, o `None` si no hay que insertar nada en este trozo.
@@ -268,11 +276,14 @@ impl Scanner {
         self.state = State::Ground;
         if let Some((kind, rest)) = osc133(&self.payload) {
             match kind {
+                b'A' => self.prompt_zone = false,
                 b'C' => {
+                    self.prompt_zone = false;
                     self.code = None;
                     self.running = Some((Instant::now(), cmdline(rest)));
                 }
                 b'D' => {
+                    self.prompt_zone = true;
                     self.code = exit_code(rest);
                     if let Some((at, cmd)) = self.running.take() {
                         self.finished = Some(Finished { cmd, code: self.code, took: at.elapsed() });
@@ -284,10 +295,24 @@ impl Scanner {
                 inserts.push((at, ins));
             }
         } else if let Some(uri) = self.payload.strip_prefix(b"7;").filter(|_| !self.overflow)
+            && let Some(uri) = self.signed(uri)
             && let Some(cwd) = parse_osc7(uri, hostname())
         {
             self.cwd = Some(cwd);
         }
+    }
+}
+
+impl Scanner {
+    /// En Windows, la URI de un OSC 7 sin la marca del panel (`?arusty=<marca>` al final, la pone `PWSH_PROMPT`), solo
+    /// si la lleva y llega en la zona del prompt (`prompt_zone`). `PWSH_PROMPT` escribe cada trozo de la ruta con `%XX`:
+    /// un `?` de la ruta llega como `%3F`. En Unix, la URI tal cual: la filtra `is_shell_cwd`.
+    fn signed<'a>(&self, uri: &'a [u8]) -> Option<&'a [u8]> {
+        if cfg!(unix) {
+            return Some(uri);
+        }
+        let mark = self.mark.as_deref().filter(|_| self.prompt_zone)?;
+        uri.strip_suffix(format!("?arusty={mark}").as_bytes())
     }
 }
 
@@ -311,8 +336,8 @@ fn is_shell_cwd(pid: u32, cwd: &std::path::Path) -> bool {
     std::fs::read_link(format!("/proc/{pid}/cwd")).is_ok_and(|real| real == cwd)
 }
 
-/// Windows no tiene `/proc`: vale cualquier carpeta que exista.
-// ponytail: un OSC 7 de otro programa con una carpeta real se cree; leer el cwd de la shell pide el PEB de otro proceso.
+/// Windows no tiene `/proc`: el `Scanner` solo deja pasar el OSC 7 con la marca del panel y en la zona del prompt
+/// (`Scanner::signed`), y aquí basta con que la carpeta exista.
 #[cfg(windows)]
 fn is_shell_cwd(_pid: u32, cwd: &std::path::Path) -> bool {
     cwd.is_dir()
@@ -358,10 +383,10 @@ pub struct MarkedPty {
 
 #[cfg(unix)]
 impl MarkedPty {
-    fn new(pty: tty::Pty, cwd: ShellCwd, done: impl Fn(Finished) + Send + 'static) -> io::Result<MarkedPty> {
+    fn new(pty: tty::Pty, cwd: ShellCwd, mark: Option<String>, done: impl Fn(Finished) + Send + 'static) -> io::Result<MarkedPty> {
         let src = pty.file().try_clone()?;
         let shell = pty.child().id();
-        Ok(MarkedPty { reader: MarkReader { src, scanner: Scanner::new(), done: Box::new(done), cwd, shell }, pty })
+        Ok(MarkedPty { reader: MarkReader { src, scanner: Scanner { mark, ..Scanner::new() }, done: Box::new(done), cwd, shell }, pty })
     }
 
     fn pty(&mut self) -> &mut tty::Pty {
@@ -388,9 +413,9 @@ pub struct MarkedPty {
 
 #[cfg(windows)]
 impl MarkedPty {
-    fn new(pty: tty::Pty, cwd: ShellCwd, done: impl Fn(Finished) + Send + 'static) -> io::Result<MarkedPty> {
+    fn new(pty: tty::Pty, cwd: ShellCwd, mark: Option<String>, done: impl Fn(Finished) + Send + 'static) -> io::Result<MarkedPty> {
         let shell = pty.child_watcher().pid().map_or(0, std::num::NonZeroU32::get);
-        let reader = MarkReader { src: PtyReader(pty), scanner: Scanner::new(), done: Box::new(done), cwd, shell };
+        let reader = MarkReader { src: PtyReader(pty), scanner: Scanner { mark, ..Scanner::new() }, done: Box::new(done), cwd, shell };
         Ok(MarkedPty { reader })
     }
 
@@ -399,9 +424,9 @@ impl MarkedPty {
     }
 }
 
-/// Envuelve el PTY del panel para leer sus marcas.
-pub fn wrap(pty: tty::Pty, cwd: ShellCwd, done: impl Fn(Finished) + Send + 'static) -> io::Result<MarkedPty> {
-    MarkedPty::new(pty, cwd, done)
+/// Envuelve el PTY del panel para leer sus marcas. `mark`: la marca secreta de su OSC 7 (en Unix, `None`).
+pub fn wrap(pty: tty::Pty, cwd: ShellCwd, mark: Option<String>, done: impl Fn(Finished) + Send + 'static) -> io::Result<MarkedPty> {
+    MarkedPty::new(pty, cwd, mark, done)
 }
 
 #[cfg(unix)]
@@ -648,20 +673,74 @@ mod tests {
 
     #[test]
     fn secuencias_partidas_entre_lecturas() {
-        let whole: &[u8] = b"a\x1b[1mb\x1b]133;A\x1b\\c\x1b]7;file:///C:/a%20b\x07d\x1b]133;B\x07e";
-        let mut reference = Scanner::new();
+        // En el orden de `PWSH_PROMPT`: OSC 7 (en Windows, con la marca del panel) antes de `133;A`.
+        let mark = if cfg!(windows) { "?arusty=m1" } else { "" };
+        let whole = format!("a\x1b[1mb\x1b]7;file:///C:/a%20b{mark}\x07c\x1b]133;A\x1b\\d\x1b]133;B\x07e");
+        let whole = whole.as_bytes();
+        let mut reference = marked();
         let want = scan(&mut reference, &[whole]);
         // Todos los cortes en dos y byte a byte dan lo mismo que el texto entero.
         for cut in 0..=whole.len() {
-            let mut s = Scanner::new();
+            let mut s = marked();
             assert_eq!(scan(&mut s, &[&whole[..cut], &whole[cut..]]), want, "corte en {cut}");
             assert_eq!(s.cwd, Some(PathBuf::from(if cfg!(windows) { r"C:\a b" } else { "/C:/a b" })), "corte en {cut}");
         }
-        let mut s = Scanner::new();
+        let mut s = marked();
         let bytes: Vec<&[u8]> = whole.chunks(1).collect();
         assert_eq!(scan(&mut s, &bytes), want);
         assert_eq!(want.windows(OPEN_PROMPT.len()).filter(|w| *w == OPEN_PROMPT).count(), 1);
         assert_eq!(want.windows(OPEN_CMD.len()).filter(|w| *w == OPEN_CMD).count(), 1);
+    }
+
+    /// En Windows, `is_shell_cwd` no puede leer la carpeta de la shell: solo cuenta el OSC 7 que llega donde lo manda
+    /// `PWSH_PROMPT` (tras `133;D` o antes del primer prompt, y antes de `133;A`). El OSC 7 que escribe una orden en
+    /// marcha (entre `133;C` y `133;D`) no cambia la carpeta del panel.
+    #[cfg(windows)]
+    #[test]
+    fn en_windows_solo_cuenta_el_osc7_del_prompt() {
+        let osc7 = |dir: &str| format!("\x1b]7;file:///C:/{dir}?arusty=m1\x07");
+        let mut s = marked();
+        scan(&mut s, &[osc7("uno").as_bytes(), b"\x1b]133;A\x07PS> \x1b]133;B\x07"]);
+        assert_eq!(s.cwd.take(), Some(PathBuf::from(r"C:\uno")), "primer prompt");
+        scan(&mut s, &[b"ls\r\n\x1b]133;C;cmdline_url=ls\x07", osc7("malo").as_bytes(), b"salida\r\n"]);
+        assert_eq!(s.cwd.take(), None, "entre 133;C y 133;D");
+        scan(&mut s, &[b"\x1b]133;D;0\x07", osc7("dos").as_bytes(), b"\x1b]133;A\x07"]);
+        assert_eq!(s.cwd.take(), Some(PathBuf::from(r"C:\dos")), "tras 133;D y antes de 133;A");
+        scan(&mut s, &[osc7("tres").as_bytes(), b"PS> \x1b]133;B\x07", osc7("cuatro").as_bytes()]);
+        assert_eq!(s.cwd.take(), None, "en el texto del prompt o mientras se escribe la orden");
+    }
+
+    /// En Windows, solo cuenta el OSC 7 con la marca secreta del panel (la pone `PWSH_PROMPT`): un fichero
+    /// que se lee con `type` puede traer `133;D` y un OSC 7, pero no la marca. Un panel sin marca (lanzado con una
+    /// orden, sin `PWSH_PROMPT`) no acepta ninguno.
+    #[cfg(windows)]
+    #[test]
+    fn en_windows_el_osc7_lleva_la_marca_del_panel() {
+        let prompt = |uri: &str| format!("\x1b]133;D;0\x07\x1b]7;{uri}\x07\x1b]133;A\x07");
+        let mut s = marked();
+        for uri in ["file:///C:/x", "file:///C:/x?arusty=otra", "file:///C:/x?arusty=m1x", "file:///C:/x?arusty=", "file:///C:/x%3Farusty=m1"] {
+            scan(&mut s, &[prompt(uri).as_bytes()]);
+            assert_eq!(s.cwd.take(), None, "{uri}");
+        }
+        scan(&mut s, &[prompt("file:///C:/a%20b?arusty=m1").as_bytes()]);
+        assert_eq!(s.cwd.take(), Some(PathBuf::from(r"C:\a b")), "con la marca");
+        let mut sin = Scanner::new();
+        scan(&mut sin, &[prompt("file:///C:/x?arusty=m1").as_bytes(), prompt("file:///C:/x?arusty=").as_bytes()]);
+        assert_eq!(sin.cwd, None, "un panel sin marca no acepta ningún OSC 7");
+    }
+
+    /// Un `Scanner` con la marca `m1`, como el de un panel con `PWSH_PROMPT`.
+    fn marked() -> Scanner {
+        Scanner { mark: Some("m1".into()), ..Scanner::new() }
+    }
+
+    /// En Unix, el OSC 7 de una orden en marcha (fish lo manda al hacer `cd`) sigue llegando: lo filtra `is_shell_cwd`.
+    #[cfg(unix)]
+    #[test]
+    fn en_unix_el_osc7_de_una_orden_llega_a_is_shell_cwd() {
+        let mut s = Scanner::new();
+        scan(&mut s, &[b"\x1b]133;A\x07$ \x1b]133;B\x07\x1b]133;C;cmdline_url=cd\x07\x1b]7;file:///tmp/x\x07"]);
+        assert_eq!(s.cwd, Some(PathBuf::from("/tmp/x")));
     }
 
     #[test]
@@ -727,11 +806,12 @@ mod tests {
 
     #[test]
     fn osc7_demasiado_largo_no_se_usa() {
-        let mut s = Scanner::new();
-        let long = format!("\x1b]7;file:///{}\x07", "a".repeat(MAX_PAYLOAD));
+        let mut s = marked();
+        let mark = if cfg!(windows) { "?arusty=m1" } else { "" };
+        let long = format!("\x1b]7;file:///{}{mark}\x07", "a".repeat(MAX_PAYLOAD));
         assert_eq!(s.feed(long.as_bytes()), None);
         assert_eq!(s.cwd, None);
-        s.feed(b"\x1b]7;file:///C:/tmp\x07");
+        s.feed(format!("\x1b]7;file:///C:/tmp{mark}\x07").as_bytes());
         assert_eq!(s.cwd, Some(PathBuf::from(if cfg!(windows) { r"C:\tmp" } else { "/C:/tmp" })));
     }
 

@@ -160,25 +160,29 @@ fn window_size(cols: u16, rows: u16, cell_px: (f32, f32)) -> WindowSize {
 }
 
 /// La shell de un panel sin orden: `$SHELL` en Unix. En Windows, PowerShell (`default_shell` no da otra) con el
-/// `prompt` de Arusty (`marks::PWSH_PROMPT`) cargado tras el perfil del usuario.
-fn shell() -> (String, Vec<String>) {
+/// `prompt` de Arusty (`marks::PWSH_PROMPT`) cargado tras el perfil del usuario. `mark`, la marca secreta del OSC 7, va
+/// dentro del guion codificado (`$argv[0]`), no en el entorno: así no la hereda lo que lance el perfil.
+fn shell(mark: Option<&str>) -> (String, Vec<String>) {
     let shell = crate::plataforma::default_shell();
     #[cfg(windows)]
     {
-        let mut argv = crate::plataforma::powershell_argv(&shell, crate::marks::PWSH_PROMPT, &[]);
+        let mut argv = crate::plataforma::powershell_argv(&shell, crate::marks::PWSH_PROMPT, &mark.into_iter().map(String::from).collect::<Vec<_>>());
         let program = argv.remove(0);
         (program, argv)
     }
     #[cfg(unix)]
-    (shell, vec![])
+    {
+        let _ = mark;
+        (shell, vec![])
+    }
 }
 
 /// Etiqueta, programa y argumentos de un panel. La etiqueta sale del programa original; con `scope`,
-/// el programa que se ejecuta es `systemd-run`, que lo lanza en su propio scope.
-fn command(argv: &[String], scope: bool) -> (String, String, Vec<String>) {
+/// el programa que se ejecuta es `systemd-run`, que lo lanza en su propio scope. `mark`: ver `shell`.
+fn command(argv: &[String], scope: bool, mark: Option<&str>) -> (String, String, Vec<String>) {
     let (mut program, mut args) = match argv.split_first() {
         Some((program, args)) => (program.clone(), args.to_vec()),
-        None => shell(),
+        None => shell(mark),
     };
     // `file_name` entiende `\` en Windows; sin `.exe` para que la pestaña diga `pwsh`. `find_program` lo deja con la
     // mayúscula de `PATHEXT` (`pwsh.EXE`).
@@ -225,7 +229,13 @@ impl Pane {
             listener.clone(),
         )));
 
-        let (label, program, args) = command(argv, scope);
+        // Windows: la shell de Arusty (`argv` vacío) firma su OSC 7 con una marca secreta del panel; un panel con una
+        // orden no tiene marca y no acepta ninguno (`marks::Scanner::signed`).
+        #[cfg(windows)]
+        let mark = argv.is_empty().then(crate::sidebar::new_session_id);
+        #[cfg(unix)]
+        let mark = None;
+        let (label, program, args) = command(argv, scope, mark.as_deref());
         let shell = tty::Shell::new(program, args);
         let mut env = HashMap::from([("TERM".into(), "xterm-256color".into()), ("COLORTERM".into(), "truecolor".into())]);
         env.extend(vars.iter().cloned());
@@ -241,7 +251,7 @@ impl Pane {
         let child_pid = pty.child_watcher().pid().map_or(0, std::num::NonZeroU32::get);
         let shell_cwd = crate::marks::ShellCwd::default();
         let notify = listener.notify.clone();
-        let pty = crate::marks::wrap(pty, shell_cwd.clone(), move |f| notify(PaneEvent::Finished(id, f)))?;
+        let pty = crate::marks::wrap(pty, shell_cwd.clone(), mark, move |f| notify(PaneEvent::Finished(id, f)))?;
         let event_loop = EventLoop::new(term.clone(), listener.clone(), pty, true, false)?;
         let tx = event_loop.channel();
         let _ = listener.pty.set(tx.clone());
@@ -403,10 +413,15 @@ pub(crate) mod tests {
     }
 
     fn spawn(argv: &[&str]) -> (Pane, mpsc::Receiver<PaneEvent>) {
+        spawn_sized(argv, (40, 5))
+    }
+
+    /// `spawn` con `size` columnas y filas.
+    fn spawn_sized(argv: &[&str], size: (u16, u16)) -> (Pane, mpsc::Receiver<PaneEvent>) {
         let (tx, rx) = mpsc::channel();
         let tx = std::sync::Mutex::new(tx);
         let argv: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
-        let p = Pane::spawn(7, &std::env::temp_dir(), &argv, (40, 5), (8.0, 16.0), 100, &Theme::default(), false, &[], move |e| {
+        let p = Pane::spawn(7, &std::env::temp_dir(), &argv, size, (8.0, 16.0), 100, &Theme::default(), false, &[], move |e| {
             let _ = tx.lock().unwrap().send(e);
         })
         .unwrap();
@@ -448,16 +463,16 @@ pub(crate) mod tests {
 
     #[test]
     fn etiqueta_sin_envoltorio() {
-        let (label, program, args) = command(&["/usr/bin/claude".into(), "--resume".into(), "s1".into()], true);
+        let (label, program, args) = command(&["/usr/bin/claude".into(), "--resume".into(), "s1".into()], true, None);
         assert_eq!(label, "claude");
         assert_eq!(program, "systemd-run");
         assert_eq!(args.last().map(String::as_str), Some("s1"));
-        let (_, program, _) = command(&["programa-que-no-existe".into()], false);
+        let (_, program, _) = command(&["programa-que-no-existe".into()], false, None);
         assert_eq!(program, "programa-que-no-existe");
         // `find_program` de Windows devuelve la extensión con la mayúscula de `PATHEXT`.
-        assert_eq!(command(&["herramienta.EXE".into()], false).0, "herramienta");
-        assert_eq!(command(&["herramienta.exe".into()], false).0, "herramienta");
-        assert_eq!(command(&["herramienta.cmd".into()], false).0, "herramienta.cmd");
+        assert_eq!(command(&["herramienta.EXE".into()], false, None).0, "herramienta");
+        assert_eq!(command(&["herramienta.exe".into()], false, None).0, "herramienta");
+        assert_eq!(command(&["herramienta.cmd".into()], false, None).0, "herramienta.cmd");
     }
 
     #[cfg(windows)]
@@ -472,7 +487,7 @@ pub(crate) mod tests {
         paths.push(dir.clone());
         // SAFETY: el único test que cambia el entorno; el valor nuevo solo añade una carpeta.
         unsafe { std::env::set_var("PATH", std::env::join_paths(paths).unwrap()) };
-        let (_, program, _) = command(&["falso".into()], false);
+        let (_, program, _) = command(&["falso".into()], false, None);
         unsafe { std::env::set_var("PATH", old) };
         std::fs::remove_dir_all(&dir).unwrap();
         // `PATHEXT` de Windows va en mayúsculas: encuentra `falso.CMD`.
@@ -513,13 +528,16 @@ pub(crate) mod tests {
     #[cfg(windows)]
     #[test]
     fn con_argv_vacio_lanza_powershell_con_el_prompt() {
-        let (label, program, args) = command(&[], false);
+        let (label, program, args) = command(&[], false, Some("marca-secreta"));
         assert!(["pwsh", "powershell"].contains(&label.to_lowercase().as_str()), "etiqueta {label:?} de {program:?}");
         assert!(program.to_lowercase().contains(&label.to_lowercase()), "{program}");
         assert!(args.contains(&"-NoExit".to_string()), "{args:?}");
         assert!(!args.contains(&"-NoProfile".to_string()), "el perfil del usuario se carga: {args:?}");
         let script = crate::plataforma::tests::decode_powershell(args.last().unwrap());
         assert!(script.ends_with(crate::marks::PWSH_PROMPT), "{script}");
+        // La marca va dentro del guion, en `$argv`, y no a la vista en los argumentos.
+        assert_eq!(crate::plataforma::tests::powershell_args(&script), ["marca-secreta"]);
+        assert!(!args.iter().any(|a| a.contains("marca-secreta")), "{args:?}");
     }
 
     #[cfg(windows)]
@@ -533,6 +551,8 @@ pub(crate) mod tests {
         let term = t(&p);
         esperar(term, "primer prompt", &|| crate::marks::prompt_lines(&term.term.lock()).len() == 1);
         esperar(term, "texto del prompt", &|| term.visible_text().lines().any(|l| l == "MIO>"));
+        // Con una orden explícita no hay marca secreta: el OSC 7 del prompt no cuenta.
+        assert_eq!(p.shell_cwd(), None);
         drop(p);
         let _ = std::fs::remove_file(&profile);
     }
@@ -540,9 +560,12 @@ pub(crate) mod tests {
     #[cfg(windows)]
     #[test]
     fn pwsh_deja_marcas_y_cwd() {
-        let Some(pwsh) = pwsh() else { return };
-        let argv = pwsh_marcado(&pwsh, "");
-        let (p, rx) = spawn(&argv.iter().map(String::as_str).collect::<Vec<_>>());
+        if pwsh().is_none() {
+            return;
+        }
+        // La shell de Arusty, como un panel nuevo: con la marca secreta en su OSC 7. Ancho para que ninguna orden parta
+        // en varias filas: ConPTY repinta entonces la pantalla y borra los hipervínculos de los prompts.
+        let (p, rx) = spawn_sized(&[], (200, 12));
         let term = t(&p);
         let prompts = || crate::marks::prompt_lines(&term.term.lock()).len();
         esperar(term, "primer prompt", &|| prompts() == 1);
@@ -557,6 +580,27 @@ pub(crate) mod tests {
             done.iter().any(|f| f.cmd.as_deref() == Some("echo uno; echo dos") && f.code == Some(0)),
             "133;C y 133;D de cada orden: {done:?}"
         );
+        // Desde aquí se espera a una línea de salida y al prompt debajo, sin contar prompts: no depende de que ConPTY
+        // conserve los hipervínculos. Las salidas se arman al ejecutar (`'lis'+'to'`) para no confundirlas con la orden.
+        let shown = |out: &str| {
+            let text = term.visible_text();
+            let mut lines = text.lines().skip_while(|l| *l != out);
+            lines.next().is_some() && lines.any(|l| l.starts_with("PS C:\\Windows>"))
+        };
+        term.write(b"$o = \"$([char]27)]7;file://$env:COMPUTERNAME/C:/Users\"; 'defi'+'nida'\r".to_vec());
+        esperar(term, "variable definida", &|| shown("definida"));
+        // Una orden que escribe `133;D` y después un OSC 7 sin marca y otro con una marca falsa (como un `type` de un
+        // fichero preparado) no cambia la carpeta. Mientras duerme no hay prompt nuevo. Si `Scanner::signed` aceptase el
+        // OSC 7 sin marca, `shell_cwd` sería `C:\Users`. El de marca falsa no llegaría a cambiarla aunque pasase el
+        // filtro: `parse_osc7` no quita `?arusty=x` y `C:\Users?arusty=x` no es una carpeta.
+        term.write(b"Write-Host \"$([char]27)]133;D;0$([char]7)$o$([char]7)${o}?arusty=x$([char]7)lis$('to')\"; Start-Sleep 5\r".to_vec());
+        esperar(term, "salida de la orden", &|| term.visible_text().lines().any(|l| l == "listo"));
+        assert_eq!(p.shell_cwd().as_deref().and_then(|c| c.to_str()), Some(r"C:\Windows"));
+        esperar(term, "prompt tras la orden", &|| shown("listo"));
+        // La marca no queda en el entorno ni en `$argv`: no la ven las órdenes.
+        term.write(b"Write-Host \"[$env:ARUSTY_MARCA|$argv]\"\r".to_vec());
+        esperar(term, "sin marca a la vista", &|| shown("[|]"));
+        assert_eq!(p.shell_cwd().as_deref().and_then(|c| c.to_str()), Some(r"C:\Windows"));
     }
 
     /// Puerta de la fase 3: ConPTY deja pasar el OSC 133 que escribe pwsh. Lee el PTY sin `marks::wrap` (`wrap`
@@ -577,7 +621,7 @@ pub(crate) mod tests {
         }
         let script = "[Console]::Write([char]27 + ']133;A' + [char]7 + 'PS> '); Start-Sleep 5";
         let argv: Vec<String> = ["pwsh", "-NoProfile", "-NoLogo", "-Command", script].map(String::from).to_vec();
-        let (_, program, args) = command(&argv, false);
+        let (_, program, args) = command(&argv, false, None);
         let options = tty::Options {
             shell: Some(tty::Shell::new(program, args)),
             working_directory: Some(std::env::temp_dir()),
