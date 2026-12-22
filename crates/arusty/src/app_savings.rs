@@ -32,7 +32,62 @@ pub(super) fn changed_files(turns: &[crate::changes::Turn], cwd: &Path) -> Vec<S
     out
 }
 
+/// Clave de una sesión base: la caché es de cada carpeta y cuenta.
+pub(super) fn base_key(cwd: &Path, account: Option<u32>) -> String {
+    format!("{}|{}", account.map_or_else(String::new, |n| n.to_string()), cwd.display())
+}
+
+/// Contexto de la sesión base si un relevo puede leer su caché: viva y del modelo `model`.
+/// ponytail: `last_request` no cuenta las copias, que también renuevan la caché; peca de darla por caducada.
+pub(super) fn base_context(base: &CacheInfo, model: &str, now: SystemTime) -> Option<u64> {
+    (base.model == model && base.remaining(now).is_some()).then_some(base.context)
+}
+
+/// Avisar de que la caché caduca: queda menos de `COLD_WARN` y reescribirla cuesta (`COLD_CONTEXT`). Con el TTL de 5 min
+/// no se avisa: siempre quedaría menos.
+pub(super) fn cache_expiring(c: &CacheInfo, now: SystemTime) -> bool {
+    c.ttl > sidebar::COLD_WARN && c.context >= sidebar::COLD_CONTEXT && c.remaining(now).is_some_and(|d| d < sidebar::COLD_WARN)
+}
+
 impl App {
+    /// La sesión pasa a ser la base de su carpeta y cuenta; si ya lo era, deja de serlo.
+    pub(super) fn toggle_base(&mut self, session: &str, cwd: &Path) {
+        let account = self.panes.values().find(|p| p.session_id.as_deref() == Some(session)).map_or_else(|| self.default_account(), |p| p.account_number);
+        let key = base_key(cwd, account);
+        let on = self.bases.get(&key).map(String::as_str) != Some(session);
+        if on {
+            self.bases.insert(key, session.to_string());
+        } else {
+            self.bases.remove(&key);
+        }
+        self.save_setting("bases", &serde_json::to_string(&self.bases).unwrap_or_default());
+        self.show_viewer().show_notice(if on { "Sesión base puesta: el relevo partirá de una copia suya mientras su caché siga viva" } else { "Esta sesión ya no es la sesión base" });
+        self.redraw();
+    }
+
+    /// Con `[ahorro] aviso_caducidad`, notifica una vez por cada petición que a una sesión con panel y en «tu turno» le
+    /// caduca la caché.
+    pub(super) fn check_cache(&mut self) {
+        use crate::live::{Status, WaitReason};
+        if !self.config.cache_notice {
+            return;
+        }
+        let now = SystemTime::now();
+        let mut due = vec![];
+        for id in self.panes.values().filter_map(|p| p.session_id.as_deref()) {
+            let Some(c) = self.sidebar.as_ref().and_then(|sb| sb.session(id)?.cache.as_ref()) else { continue };
+            if cache_expiring(c, now) && self.cache_warned.get(id) != Some(&c.last_request) && matches!(self.live.status(id, now, now), Status::Waiting(WaitReason::YourTurn)) {
+                let after = crate::savings::price(&c.model).map(|p| format!(" Después, seguir cuesta {}.", crate::savings::approx(crate::savings::rewrite_cost(c.context, c.ttl, p))));
+                let left = c.remaining(now).unwrap_or_default().as_secs().div_ceil(60);
+                due.push((id.to_string(), c.last_request, format!("La caché caduca en {left} min.{} Puedes seguir o pulsar «relevo».", after.unwrap_or_default())));
+            }
+        }
+        for (id, at, body) in due {
+            self.notify(&id, body);
+            self.cache_warned.insert(id, at);
+        }
+    }
+
     /// Abre «Carga inicial» sobre `cwd`. `Action::Inventory` y `ARUSTY_INVENTARIO`.
     pub(super) fn open_inventory(&mut self, cwd: PathBuf) {
         let proxy = Mutex::new(self.proxy.clone());
@@ -125,6 +180,20 @@ mod tests {
     fn cache(ago: u64, ttl: u64, context: u64) -> CacheInfo {
         let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
         CacheInfo { last_request: now - Duration::from_secs(ago), ttl: Duration::from_secs(ttl), context, model: "claude-opus-5-5".into() }
+    }
+
+    #[test]
+    fn aviso_de_cache_y_base_solo_con_cache_viva() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        assert!(cache_expiring(&cache(3100, 3600, 269_000), now), "quedan 500 s");
+        assert!(!cache_expiring(&cache(60, 3600, 269_000), now), "queda casi una hora");
+        assert!(!cache_expiring(&cache(3700, 3600, 269_000), now), "ya caducó");
+        assert!(!cache_expiring(&cache(3100, 3600, 20_000), now), "contexto pequeño");
+        assert!(!cache_expiring(&cache(60, 300, 269_000), now), "TTL de 5 min");
+        assert_eq!(base_context(&cache(60, 3600, 90_000), "claude-opus-5-5", now), Some(90_000));
+        assert_eq!(base_context(&cache(60, 3600, 90_000), "claude-opus-5-6", now), None, "otro modelo");
+        assert_eq!(base_context(&cache(7200, 3600, 90_000), "claude-opus-5-5", now), None, "caducada");
+        assert_ne!(base_key(Path::new("/r"), Some(1)), base_key(Path::new("/r"), Some(2)));
     }
 
     #[test]

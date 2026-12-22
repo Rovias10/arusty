@@ -93,6 +93,8 @@ pub enum SidebarAction {
     Conversation(Session),
     /// Copia la sesión de Claude en una nueva (`--fork-session`) en un panel que divide el suyo.
     Fork(Session),
+    /// La sesión pasa a ser la sesión base de su carpeta y cuenta (`App::set_base`), o deja de serlo.
+    Base(Session),
     /// Modo Conversación de la sesión `session`, en su ítem `item` (búsqueda global).
     Found { session: String, item: usize },
     /// Ocultar la barra lateral (la tecla `⇧^B` del pie de «Clásico»).
@@ -1388,6 +1390,12 @@ impl Sidebar {
             }
             if s.agent == Agent::Claude && ui.button("Bifurcar en un panel nuevo").clicked() {
                 action = Some(SidebarAction::Fork(s.clone()));
+                ui.close();
+            }
+            if s.agent == Agent::Claude
+                && ui.button("Usar o quitar como sesión base").on_hover_text("El relevo parte de una copia de la sesión base de la carpeta mientras su caché siga viva").clicked()
+            {
+                action = Some(SidebarAction::Base(s.clone()));
                 ui.close();
             }
             if ui.button("Mapa de agentes").clicked() {

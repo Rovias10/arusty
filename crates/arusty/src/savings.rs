@@ -78,6 +78,22 @@ pub fn turn_cost(totals: &Totals, ttl: Duration, price: &Price) -> f64 {
         + usd(totals.output, price.salida)
 }
 
+/// Contexto con que arranca una sesión limpia en un proyecto grande (mediana medida el 2026-12-22).
+/// ponytail: fijo; medirlo por proyecto si se desvía.
+const NEW_SESSION: u64 = 100_000;
+
+/// Peticiones en que un relevo se paga solo: lo que cuesta escribirlo y abrir la sesión nueva, entre lo que deja de
+/// leer cada petición. `base`: contexto de la sesión base, que se lee de caché; sin ella, la sesión nueva se escribe
+/// entera. `warm`: la caché de la sesión actual sigue viva. `None` si la sesión nueva no sería más pequeña.
+pub fn relay_payback(context: u64, base: Option<u64>, warm: bool, price: &Price) -> Option<u64> {
+    let start = base.unwrap_or(NEW_SESSION);
+    let gain = usd(context.checked_sub(start)?, price.cache_leida);
+    let read = if warm { read_cost(context, price) } else { usd(context, price.entrada) };
+    let open = if base.is_some() { read_cost(start, price) } else { usd(start, price.write_1h()) };
+    // El margen quita el error de coma flotante: 16,0000001 peticiones son 16.
+    (gain > 0.0).then(|| ((read + usd(SUMMARY_TOKENS, price.salida) + open) / gain - 1e-6).ceil() as u64)
+}
+
 /// «≈2,15 $»: dos decimales con coma.
 pub fn approx(usd: f64) -> String {
     format!("≈{usd:.2} $").replace('.', ",")
@@ -108,6 +124,17 @@ mod tests {
         // Resumen 0,08 $ y contexto nuevo 0,32 $; caliente lee 0,0538 $, caducada 1,076 $.
         assert!((c.warm - (0.0538 + 0.08 + 0.32)).abs() < 1e-9);
         assert!((c.cold - (1.076 + 0.08 + 0.32)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn el_relevo_se_paga_antes_desde_una_base() {
+        let p = opus();
+        // Limpia: (0,08 + 0,08 + 0,80) / 0,06 por petición. Desde la base: (0,08 + 0,08 + 0,02) / 0,06.
+        assert_eq!(relay_payback(400_000, None, true, &p), Some(16));
+        assert_eq!(relay_payback(400_000, Some(100_000), true, &p), Some(3));
+        assert!(relay_payback(400_000, None, false, &p) > Some(16), "con la caché caducada cuesta más");
+        assert_eq!(relay_payback(80_000, None, true, &p), None, "la sesión nueva no sería más pequeña");
+        assert_eq!(relay_payback(100_000, None, true, &p), None);
     }
 
     #[test]

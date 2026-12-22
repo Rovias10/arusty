@@ -29,6 +29,9 @@ pub struct Config {
     /// Segundos a partir de los que una orden de la shell avisa al acabar si su panel no tiene el foco
     /// (`long_command`). 0 desactiva el aviso.
     pub long_command: u64,
+    /// Notificar cuando a una sesión que te espera le quedan menos de `sidebar::COLD_WARN` de caché
+    /// (`[ahorro] aviso_caducidad`). Apagado por defecto.
+    pub cache_notice: bool,
     /// Dónde escucha el puente del móvil (`[movil] escuchar`, «ip:puerto»). Lo valida `arusty-movil` al arrancar.
     pub movil_listen: String,
 }
@@ -87,6 +90,7 @@ impl Default for Config {
             restore: true,
             stuck_tool_minutes: 10.0,
             long_command: 10,
+            cache_notice: false,
             movil_listen: "127.0.0.1:8765".into(),
         }
     }
@@ -106,6 +110,14 @@ struct Raw {
     theme: HashMap<String, String>,
     #[serde(default)]
     movil: RawMovil,
+    #[serde(default)]
+    ahorro: RawAhorro,
+}
+
+#[derive(Deserialize, Default)]
+struct RawAhorro {
+    #[serde(default)]
+    aviso_caducidad: bool,
 }
 
 #[derive(Deserialize, Default)]
@@ -161,6 +173,7 @@ impl Config {
         if let Some(s) = raw.long_command {
             c.long_command = s;
         }
+        c.cache_notice = raw.ahorro.aviso_caducidad;
         if let Some(a) = raw.movil.escuchar.filter(|a| !a.trim().is_empty()) {
             c.movil_listen = a.trim().to_string();
         }
@@ -254,6 +267,12 @@ mod tests {
         assert_eq!(c.editor.as_deref(), Some("nvim +{line} {path}"));
         assert_eq!(c.theme.ansi[1], [1, 2, 3]);
         assert_eq!(c.theme.ansi[2], [0x50, 0xfa, 0x7b]);
+    }
+
+    #[test]
+    fn aviso_de_cache_apagado_por_defecto() {
+        assert!(!Config::default().cache_notice);
+        assert!(Config::load(&temp_file("ahorro", "[ahorro]\naviso_caducidad = true\n")).cache_notice);
     }
 
     #[test]

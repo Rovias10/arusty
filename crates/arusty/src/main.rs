@@ -42,6 +42,7 @@ mod pane;
 #[cfg(unix)]
 mod phone;
 mod recipes;
+mod relay;
 mod recipe_view;
 mod pixel_font;
 #[cfg(unix)]

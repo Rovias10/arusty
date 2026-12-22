@@ -113,6 +113,8 @@ impl Pricing {
         Pricing {
             precio: vec![
                 p("claude-fable-5-2", 8.0, 40.0, 0.20, 10.0, Some(16.0)),
+                p("claude-opus-5-6", 4.0, 20.0, 0.20, 5.0, Some(8.0)),
+                p("claude-sonnet-5-6", 2.0, 10.0, 0.10, 2.5, Some(4.0)),
                 p("claude-opus-5-5", 4.0, 20.0, 0.20, 5.0, Some(8.0)),
                 p("claude-sonnet-5-5", 2.0, 10.0, 0.10, 2.5, Some(4.0)),
                 p("claude-haiku-5-5", 0.10, 0.50, 0.01, 0.125, Some(0.20)),

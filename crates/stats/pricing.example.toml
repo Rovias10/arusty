@@ -24,11 +24,25 @@ cache_leida = 0.20
 cache_escrita = 16.0
 
 [[precio]]
+modelo = "claude-opus-5-6"
+entrada = 4.0
+salida = 20.0
+cache_leida = 0.20
+cache_escrita = 8.0
+
+[[precio]]
 modelo = "claude-opus-5-5"
 entrada = 4.0
 salida = 20.0
 cache_leida = 0.20
 cache_escrita = 8.0
+
+[[precio]]
+modelo = "claude-sonnet-5-6"
+entrada = 2.0
+salida = 10.0
+cache_leida = 0.10
+cache_escrita = 4.0
 
 [[precio]]
 modelo = "claude-sonnet-5-5"

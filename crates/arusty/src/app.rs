@@ -317,6 +317,10 @@ pub struct App {
     tail_tx: Option<std::sync::mpsc::Sender<Vec<(String, PathBuf, u64)>>>,
     /// Última notificación de cada sesión, para no mandar más de una cada 30 s.
     notified: HashMap<String, Instant>,
+    /// Sesiones base (`app_savings::base_key` → id de sesión), del ajuste `bases`.
+    bases: HashMap<String, String>,
+    /// Última petición de cada sesión de la que ya se avisó que su caché caduca (`check_cache`).
+    cache_warned: HashMap<String, SystemTime>,
     /// Colores de la interfaz derivados del tema (incluye las claves `[theme]`). Se recalcula en `set_theme`.
     palette: themes::Palette,
     /// Tiempos de la barra lateral, de los paneles y del mapa de agentes en el frame en curso, para el perfil.
@@ -585,6 +589,8 @@ pub fn run(mut config: Config, first_command: Vec<String>, db: PathBuf) -> Resul
         next_live_check: Instant::now(),
         tail_tx: None,
         notified: HashMap::new(),
+        bases: settings.as_ref().and_then(|s| serde_json::from_str(&s.get_setting("bases")?).ok()).unwrap_or_default(),
+        cache_warned: HashMap::new(),
         palette,
         stage_ms: [0.0; 3],
         settings,
@@ -2349,6 +2355,7 @@ impl App {
             SidebarAction::Changes(s) => self.open_changes(s.id),
             SidebarAction::Conversation(s) => self.open_conversation(s.id),
             SidebarAction::Fork(s) => self.fork_session(&s.id),
+            SidebarAction::Base(s) => self.toggle_base(&s.id, &s.cwd),
             SidebarAction::Found { session, item } => {
                 self.open_conversation(session);
                 if let Some(c) = self.viewer.as_mut().and_then(|v| v.conversation_mut()) {
@@ -3275,6 +3282,14 @@ impl App {
                 let (theme, pal) = (&self.config.theme, &self.palette);
                 let cache = pane.session_id.as_deref().and_then(|s| self.sidebar.as_ref()?.session(s)?.cache.as_ref());
                 let (context, model) = (cache.map(|c| c.context), cache.map_or("", |c| c.model.as_str()));
+                let now = SystemTime::now();
+                let warm = cache.is_some_and(|c| c.remaining(now).is_some());
+                let base = self
+                    .bases
+                    .get(&app_savings::base_key(pane.session_cwd.as_deref().unwrap_or(&pane.cwd), pane.account_number))
+                    .filter(|b| pane.session_id.as_deref() != Some(b.as_str()))
+                    .and_then(|b| self.sidebar.as_ref()?.session(b))
+                    .and_then(|s| Some((s.id.as_str(), app_savings::base_context(s.cache.as_ref()?, model, now)?)));
                 let copied = self.quick_copied.is_some_and(|t| t.elapsed() < COPIED_FOR);
                 // El mensaje propuesto a este panel cuenta su medio segundo desde que se pinta por primera vez.
                 let count = self.proposals.count_for(Some(*id));
@@ -3282,7 +3297,7 @@ impl App {
                     p.shown_at.get_or_insert_with(Instant::now);
                     (&*p, count)
                 });
-                let info = crate::chat_view::ChatInfo { account: pane.account.as_deref(), context, copied, proposal, model };
+                let info = crate::chat_view::ChatInfo { account: pane.account.as_deref(), context, copied, proposal, base, warm, model };
                 let look = crate::skins::look(self.chat_skin, theme, pal);
                 let actions = ui.scope_builder(egui::UiBuilder::new().id_salt(("chat", *id)).max_rect(outer), |ui| chat.ui(ui, *id, theme, &look, *id == focus, &info)).inner;
                 chat_actions.push((*id, actions));
@@ -3865,6 +3880,7 @@ impl App {
                 self.notify(&session, text);
             }
         }
+        self.check_cache();
         self.rules_on_check();
         let watched = self.live.watched();
         if !watched.is_empty()

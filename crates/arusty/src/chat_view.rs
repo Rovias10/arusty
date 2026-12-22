@@ -168,6 +168,20 @@ pub fn cold_text(model: &str, tokens: u64) -> String {
     }
 }
 
+/// Primera línea del relevo en el cuadro de escribir.
+const RELAY_HEAD: &str = "Relevo de una sesión anterior:";
+
+/// Ayuda de la pastilla «relevo»: de dónde parte la sesión nueva y en cuántas peticiones se paga. Solo informa.
+fn relay_tip(model: &str, info: &ChatInfo) -> String {
+    let from = if info.base.is_some() { "una copia de la sesión base" } else { "una sesión limpia" };
+    let head = format!("Seguir en {from} con un prompt que escribe Claude y revisas tú");
+    let pays = info.context.and_then(|c| crate::savings::price(model).and_then(|p| crate::savings::relay_payback(c, info.base.map(|b| b.1), info.warm, p)));
+    match pays {
+        Some(n) => format!("{head}. Se paga en ≈{n} peticiones"),
+        None => head,
+    }
+}
+
 /// Rótulo del valor actual de «Autocompactar».
 fn autocompact_label(s: &Savings) -> &'static str {
     AUTOCOMPACT.iter().find(|o| o.1 == s.autocompact).map_or("?", |o| o.0)
@@ -342,6 +356,12 @@ pub struct ChatPane {
     compact_form: Option<String>,
     /// Tarjeta de sesión fría (`set_cold`): contexto en tokens, último texto de Claude y ficheros cambiados (relevo).
     cold: Option<(u64, String, Vec<String>)>,
+    /// Relevo que Claude está escribiendo en una copia de la sesión (`relay::write`).
+    relay: Option<crate::relay::Writing>,
+    /// Por qué falló el último relevo; se quita al pedir otro o al cerrar la tarjeta.
+    relay_error: Option<String>,
+    /// Sesión base que había al pintar el último frame (`ChatInfo::base`).
+    base: Option<String>,
 }
 
 /// Lo que el panel enseña bajo el cuadro de escribir y no sale de `claude`: la cuenta (`Pane.account`) y el contexto de
@@ -354,6 +374,11 @@ pub struct ChatInfo<'a> {
     pub copied: bool,
     /// Mensaje propuesto que se enseña sobre el cuadro de escribir (el más antiguo del panel) y cuántos hay.
     pub proposal: Option<(&'a crate::proposal::Proposal, usize)>,
+    /// Sesión base con la caché viva, del mismo modelo, cuenta y carpeta, y su contexto (`App::base_for`): el relevo
+    /// parte de una copia suya.
+    pub base: Option<(&'a str, u64)>,
+    /// La caché de esta sesión sigue viva.
+    pub warm: bool,
     /// Modelo de la última petición (`CacheInfo.model`): da el precio de los costes mientras `claude` no ha dicho el suyo.
     pub model: &'a str,
 }
@@ -733,6 +758,9 @@ impl ChatPane {
             savings: Savings::default(),
             compact_form: None,
             cold: None,
+            relay: None,
+            relay_error: None,
+            base: None,
         }
     }
 
@@ -756,17 +784,60 @@ impl ChatPane {
     /// «Sesión nueva con relevo»: el panel pasa a una sesión nueva (`--session-id`) y deja en el cuadro de escribir el
     /// borrador del relevo (`chat_state::relay_draft`) para editarlo y enviarlo. No llama al modelo.
     fn relay(&mut self, last_reply: &str, files: &[String], out: &mut Vec<ChatAction>) {
-        let draft = chat_state::relay_draft(last_reply, files);
+        self.relay_to(chat_state::relay_draft(last_reply, files), None, out);
+    }
+
+    /// El relevo se puede pedir: un chat de Claude con sesión, sin turno en marcha y sin otro relevo a medias.
+    fn can_relay(&self) -> bool {
+        !self.acp() && self.session_exists() && !self.state.busy && self.state.queue.is_empty() && self.history.is_none() && self.relay.is_none()
+    }
+
+    /// Pastilla «relevo»: Claude escribe el prompt en una copia de la sesión (`relay::write`). Al acabar, `poll` abre la
+    /// sesión nueva con él en el cuadro de escribir. No envía nada.
+    fn start_relay(&mut self, model: &str) {
+        if !self.can_relay() {
+            return;
+        }
+        self.relay_error = None;
+        let copy = Launch { fork: Some(self.state.session.clone()), ..self.launch.clone() };
+        let Some((program, mut argv)) = launch_argv(&copy, &crate::sidebar::new_session_id(), false, self.effort_set.as_deref(), &self.savings) else {
+            self.relay_error = Some("La sesión no tiene un id válido".into());
+            return;
+        };
+        argv.extend(crate::relay::extra_args(model));
+        let w = self.wake.clone();
+        self.relay = Some(crate::relay::write(program, argv, self.launch.env.clone(), self.launch.cwd.clone(), move || w()));
+    }
+
+    /// El panel pasa a una sesión nueva con `draft` en el cuadro de escribir, delante de lo que hubiera escrito. Con
+    /// `base`, la sesión nueva es una copia de esa sesión.
+    fn relay_to(&mut self, draft: String, base: Option<String>, out: &mut Vec<ChatAction>) {
         let id = crate::sidebar::new_session_id();
+        if id.is_empty() {
+            self.relay_error = Some("Sin id para la sesión nueva".into());
+            return;
+        }
         self.engine = None;
+        // La caché de la base es de su modelo, que es el de esta sesión.
+        let model = std::mem::take(&mut self.state.model);
+        // El modo también se conserva. Sin saberlo (sesión reabierta en la que aún no se ha escrito), el que pide permiso:
+        // ni la sesión nueva ni la copia de la base pasan solas a uno con más permisos.
+        let mode = Some(std::mem::take(&mut self.state.mode)).filter(|m| !m.is_empty()).unwrap_or_else(|| "default".to_string());
         self.state = ChatState::new(id.clone());
+        self.set_mode(&mode);
+        if !model.is_empty() {
+            self.set_model(&model);
+        }
         self.view.clear();
         self.view.set_session(id.clone());
         self.reader = None;
-        self.launch.fork = None;
+        self.started = false;
         let w = self.wake.clone();
-        self.history = Some(chat::load_history(id.clone(), move || w()));
-        self.input = draft;
+        self.history = Some(chat::load_history(base.clone().unwrap_or_else(|| id.clone()), move || w()));
+        self.launch.fork = base;
+        // El texto lo escribe el modelo: con una frase fija delante nunca empieza por `!` ni `/`, que ejecutan órdenes.
+        let draft = format!("{RELAY_HEAD}\n\n{draft}");
+        self.input = if self.input.trim().is_empty() { draft } else { format!("{draft}\n\n{}", self.input) };
         out.push(ChatAction::Linked(id));
     }
 
@@ -815,6 +886,20 @@ impl ChatPane {
                     Pick::Relay => self.relay(&last_reply, &files, out),
                     Pick::Resume => {}
                 }
+            }
+            ui.add_space(S1);
+        }
+        if self.relay.is_some() || self.relay_error.is_some() {
+            let close = card(ui, (theme, pal, look), color, |ui| {
+                ui.set_min_width(ui.available_width());
+                card_title(ui, look, "Relevo", color);
+                let text = self.relay_error.as_deref().unwrap_or("Claude escribe el relevo en una copia de la sesión. Después lo revisas en una sesión nueva: no se envía nada.");
+                ui.add(Label::new(RichText::new(text).size(SMALL).color(pal.weak)).wrap());
+                ui.add_space(S1);
+                button(ui, look, if self.relay.is_some() { "Cancelar" } else { "Cerrar" }, true).clicked()
+            });
+            if close {
+                (self.relay, self.relay_error) = (None, None);
             }
             ui.add_space(S1);
         }
@@ -988,6 +1073,19 @@ impl ChatPane {
                 self.start(&mut out);
             }
         }
+        // Con un turno en marcha el relevo espera: abrir la sesión nueva lo cortaría.
+        if !self.state.busy
+            && let Some(r) = self.relay.as_ref().and_then(|w| w.rx.try_recv().ok())
+        {
+            self.relay = None;
+            match r {
+                Ok(text) => {
+                    let base = self.base.clone();
+                    self.relay_to(text, base, &mut out);
+                }
+                Err(e) => self.relay_error = Some(e),
+            }
+        }
         let (mut effects, mut ended) = (vec![], false);
         while let Some(e) = self.engine.as_ref().and_then(Engine::try_recv) {
             if matches!(e, Event::Exited { .. }) {
@@ -1077,6 +1175,8 @@ impl ChatPane {
     }
 
     fn deliver(&mut self, o: Outgoing, out: &mut Vec<ChatAction>) {
+        // La conversación sigue aquí: un relevo a medias ya no la contaría entera.
+        self.relay = None;
         let Some(engine) = &self.engine else {
             self.outbox.push(o);
             self.start(out);
@@ -1698,6 +1798,7 @@ impl ChatPane {
     /// Pinta el panel. `focused`: es el panel con foco (el cuadro de escribir toma el teclado).
     /// Pinta el panel con la skin `look`. `focused`: es el panel con foco (el cuadro de escribir toma el teclado).
     pub fn ui(&mut self, ui: &mut egui::Ui, pane: PaneId, theme: &Theme, look: &crate::skins::Look, focused: bool, info: &ChatInfo) -> Vec<ChatAction> {
+        self.base = info.base.map(|b| b.0.to_string());
         let mut out = vec![];
         // Con Codex no salen la cuenta de `cswap` ni el contexto de Claude.
         let codex_info;
@@ -2163,7 +2264,7 @@ impl ChatPane {
                     ui.label(RichText::new(text).size(SMALL).color(if high { pal.wait } else { pal.weak }));
                 }
                 sep(ui);
-                self.savings_pills(ui, pal.weak, |t, c| RichText::new(t).size(SMALL).color(c));
+                self.savings_pills(ui, info, pal.weak, |t, c| RichText::new(t).size(SMALL).color(c));
             }
             if self.history.is_some() {
                 ui.label(small("cargando…"));
@@ -2178,7 +2279,13 @@ impl ChatPane {
 
     /// «Compactar…» y «Autocompactar» de «Clásico», «Terminal» y «Retro». `item` da el rótulo en el estilo
     /// de la skin. «Autocompactar» vale para el siguiente arranque de `claude` y enseña siempre su valor.
-    fn savings_pills(&mut self, ui: &mut egui::Ui, dim: egui::Color32, item: impl Fn(String, egui::Color32) -> RichText) {
+    fn savings_pills(&mut self, ui: &mut egui::Ui, info: &ChatInfo, dim: egui::Color32, item: impl Fn(String, egui::Color32) -> RichText) {
+        let ready = self.can_relay();
+        let r = ui.add(Label::new(item("relevo".into(), if ready { dim } else { dim.gamma_multiply(0.5) })).sense(egui::Sense::click()).selectable(false));
+        let r = if ready { r.on_hover_cursor(egui::CursorIcon::PointingHand) } else { r };
+        if r.on_hover_text(relay_tip(&self.cost_model(info), info)).clicked() {
+            self.start_relay(&self.cost_model(info));
+        }
         let r = ui.add(Label::new(item("compactar…".into(), dim)).sense(egui::Sense::click()).selectable(false));
         if r.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Compactar con instrucciones (/compact)").clicked() {
             self.open_compact();
@@ -2201,9 +2308,13 @@ impl ChatPane {
     }
 
     /// Las mismas pastillas en «Píxel», en su letra y con su menú.
-    fn pixel_savings_pills(&mut self, ui: &mut egui::Ui, pal: &Palette) {
+    fn pixel_savings_pills(&mut self, ui: &mut egui::Ui, info: &ChatInfo, pal: &Palette) {
         use crate::conversation_view::pix;
         let pill = |ui: &mut egui::Ui, t: &str| pixel_pill(ui, t, pix::TOOL_BORDER, pal.weak, pix::TOOL_BG);
+        let fg = if self.can_relay() { pal.weak } else { pal.weak.gamma_multiply(0.5) };
+        if pixel_pill_box(ui, "RELEVO", pix::TOOL_BORDER, fg, pix::TOOL_BG).on_hover_text(relay_tip(&self.cost_model(info), info)).clicked() {
+            self.start_relay(&self.cost_model(info));
+        }
         if pill(ui, "COMPACTAR…").on_hover_text("Compactar con instrucciones (/compact)").clicked() {
             self.open_compact();
         }
@@ -2279,7 +2390,7 @@ impl ChatPane {
                 _ => (meter, dim),
             };
             ui.add(Label::new(item(format!("CTX {meter}"), color)).selectable(false));
-            self.savings_pills(ui, dim, item);
+            self.savings_pills(ui, info, dim, item);
         }
         let r = ui.add(Label::new(item("[ ]".into(), dim)).sense(egui::Sense::click()).selectable(false));
         paint_copy_icon(ui.painter(), r.rect.center(), info.copied, dim);
@@ -2430,7 +2541,7 @@ impl ChatPane {
                 let border = if high { pal.wait } else { pix::TOOL_BORDER };
                 pixel_pill(ui, &text.to_uppercase(), border, pal.weak, pix::TOOL_BG);
             }
-            self.pixel_savings_pills(ui, pal);
+            self.pixel_savings_pills(ui, info, pal);
         }
         let busy = self.state.busy;
         let (text, fill) = if busy { ("PARAR", pix::RED) } else { ("ENVIAR", pix::GREEN) };
@@ -3145,6 +3256,49 @@ mod tests {
         assert_ne!(id, "s1");
         assert_eq!(pane.state.session, *id);
         assert!(pane.input.contains("Hecho.") && pane.input.contains("- src/a.rs"));
+    }
+
+    #[test]
+    fn el_relevo_escrito_abre_una_copia_de_la_base_sin_enviar_nada() {
+        let (mut pane, _tx) = pane_with_history(vec![]);
+        pane.history = None;
+        pane.input = "y mira esto".into();
+        pane.state.model = "claude-opus-5-6".into();
+        let mut out = vec![];
+        pane.relay_to("Objetivo: x".into(), Some("base-1".into()), &mut out);
+        assert_eq!(pane.input, format!("{RELAY_HEAD}\n\nObjetivo: x\n\ny mira esto"), "no pierde lo que había escrito");
+        assert_eq!(pane.launch.fork.as_deref(), Some("base-1"));
+        assert_eq!(pane.pending_model.as_deref(), Some("claude-opus-5-6"), "conserva el modelo");
+        assert!(pane.engine.is_none() && pane.outbox.is_empty() && !pane.session_exists());
+        let (_, a) = launch_argv(&pane.launch, &pane.state.session, pane.fresh, None, &Savings::default()).unwrap();
+        assert!(a.windows(2).any(|w| w == ["--resume", "base-1"]) && a.iter().any(|x| x == "--fork-session"));
+    }
+
+    #[test]
+    fn el_relevo_conserva_el_modo_y_no_ejecuta_ordenes() {
+        for base in [None, Some("base-1".to_string())] {
+            for (mode, want) in [("plan", "plan"), ("default", "default"), ("", "default")] {
+                let (mut pane, _tx) = pane_with_history(vec![]);
+                pane.state.mode = mode.into();
+                pane.relay_to("!rm -rf x".into(), base.clone(), &mut vec![]);
+                assert_eq!(pane.pending_mode.as_deref(), Some(want));
+                assert!(bang::parse(&pane.input).is_none() && !pane.input.starts_with('/'));
+            }
+        }
+    }
+
+    #[test]
+    fn sin_sesion_o_con_un_turno_no_hay_relevo() {
+        let (mut pane, _tx) = pane_with_history(vec![]);
+        assert!(!pane.can_relay(), "historial sin leer");
+        pane.history = None;
+        assert!(pane.can_relay());
+        pane.state.busy = true;
+        pane.start_relay("");
+        assert!(pane.relay.is_none());
+        pane.state.busy = false;
+        pane.fresh = true;
+        assert!(!pane.can_relay(), "sesión nueva sin mensajes");
     }
 
     #[test]

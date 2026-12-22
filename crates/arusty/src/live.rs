@@ -359,6 +359,10 @@ pub fn listen(socket: &Path, f: impl Fn(HookEvent) + Send + Sync + 'static) -> i
 /// `arusty hook <claude|codex>`: lo ejecutan los hooks del agente. Siempre sale con 0 y sin escribir nada en
 /// la salida estándar, aunque algo falle: un hook de Arusty nunca puede cambiar lo que hace el agente.
 pub fn run_hook(agent: Agent) -> ! {
+    // La copia que escribe un relevo no es una sesión del usuario: sin estado ni notificaciones.
+    if std::env::var_os(crate::relay::COPY_VAR).is_some() {
+        std::process::exit(0);
+    }
     let _ = std::panic::catch_unwind(|| {
         let mut input = String::new();
         let _ = io::stdin().take(1 << 20).read_to_string(&mut input);
