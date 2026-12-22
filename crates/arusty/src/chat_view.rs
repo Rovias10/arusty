@@ -806,7 +806,7 @@ impl ChatPane {
         };
         argv.extend(crate::relay::extra_args(model));
         let w = self.wake.clone();
-        self.relay = Some(crate::relay::write(program, argv, self.launch.env.clone(), self.launch.cwd.clone(), move || w()));
+        self.relay = Some(crate::relay::write(program, argv, self.launch.env.clone(), self.launch.cwd.clone(), crate::relay::log_path(), move || w()));
     }
 
     /// El panel pasa a una sesión nueva con `draft` en el cuadro de escribir, delante de lo que hubiera escrito. Con

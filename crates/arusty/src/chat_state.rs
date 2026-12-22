@@ -510,7 +510,7 @@ jev: npx -y jev-mcp - ✘ Failed to connect\n";
     }
 
     fn turn_end(error: bool) -> Event {
-        Event::TurnEnd { error, reason: if error { "aborted_streaming".into() } else { "completed".into() }, cost_usd: 0.0 }
+        Event::TurnEnd { error, reason: if error { "aborted_streaming".into() } else { "completed".into() }, usage: serde_json::Value::Null }
     }
 
     fn perm() -> Permission {
@@ -822,7 +822,7 @@ jev: npx -y jev-mcp - ✘ Failed to connect\n";
         for o in ["/config", "/usage", "/mcp", "/hooks", "/model gpt-5", "/plan", "/compact"] {
             assert_eq!(s.slash_of(o), Some(Slash::Claude), "{o}");
             assert_eq!(s.submit(o), Some(Effect::Send(Outgoing::Text(o.into()))), "{o}");
-            s.on_event(Event::TurnEnd { error: false, reason: "end_turn".into(), cost_usd: 0.0 });
+            s.on_event(Event::TurnEnd { error: false, reason: "end_turn".into(), usage: serde_json::Value::Null });
         }
         assert_eq!(s.slash_of("hola"), None);
         let claude = ChatState::new("s".into());

@@ -122,8 +122,9 @@ pub enum Event {
     Permission(Permission),
     /// Respuesta a una petición nuestra (`interrupt`, `set_model`…); `error` si falló.
     Control { id: String, error: Option<String> },
-    /// Fin del turno (`result`). `error` es falso si acabó bien; `reason` es `terminal_reason`.
-    TurnEnd { error: bool, reason: String, cost_usd: f64 },
+    /// Fin del turno (`result`). `error` es falso si acabó bien; `reason` es `terminal_reason`; `usage`, los tokens del
+    /// turno (nulo si no llegan). El `total_cost_usd` del `result` no se usa: en una copia suma el de la original.
+    TurnEnd { error: bool, reason: String, usage: Value },
     /// El turno se paró por un error de la API (`error` de un mensaje `assistant`): lleva el tipo y el texto del error,
     /// como el detalle del hook `StopFailure` («rate_limit: API Error: Rate limit reached»).
     Failed(String),
@@ -225,7 +226,7 @@ impl Protocol {
             "result" => Some(Event::TurnEnd {
                 error: v["subtype"] != "success" || v["is_error"].as_bool().unwrap_or(false),
                 reason: v["terminal_reason"].as_str().unwrap_or_default().to_string(),
-                cost_usd: v["total_cost_usd"].as_f64().unwrap_or(0.0),
+                usage: v["usage"].clone(),
             }),
             _ => None,
         }
@@ -497,7 +498,9 @@ mod tests {
         assert_eq!(p.feed(THINKING_DELTA), None, "el razonamiento llega vacío y no se enseña");
         assert_eq!(p.feed(DELTA), Some(Event::Delta("Hola.".into())));
         assert!(matches!(&items(p.feed(TEXT))[..], [Item::Note { text, .. }] if text == "Hola."));
-        assert_eq!(p.feed(RESULT_OK), Some(Event::TurnEnd { error: false, reason: "completed".into(), cost_usd: 0.005 }));
+        let end = p.feed(RESULT_OK);
+        let Some(Event::TurnEnd { error: false, reason, usage }) = end else { panic!("{end:?}") };
+        assert_eq!((reason.as_str(), usage), ("completed", serde_json::from_str::<Value>(RESULT_OK).unwrap()["usage"].clone()));
         assert_eq!(p.feed(r#"{"type":"rate_limit_event"}"#), None);
         assert_eq!(p.feed("no es json"), None);
     }

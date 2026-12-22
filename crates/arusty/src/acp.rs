@@ -292,7 +292,7 @@ impl AcpProtocol {
         }
         if !self.waiting.is_empty() {
             self.waiting.clear();
-            self.stash.push(Event::TurnEnd { error: false, reason: "cancelled".into(), cost_usd: 0.0 });
+            self.stash.push(Event::TurnEnd { error: false, reason: "cancelled".into(), usage: serde_json::Value::Null });
         }
     }
 
@@ -657,7 +657,7 @@ impl AcpProtocol {
                     self.close_note();
                 }
                 let error = !err.is_null() || !matches!(reason.as_str(), "end_turn" | "cancelled");
-                self.emit(ev, Event::TurnEnd { error, reason, cost_usd: 0.0 });
+                self.emit(ev, Event::TurnEnd { error, reason, usage: serde_json::Value::Null });
             }
             Req::SetMode(mode) => {
                 let error = (!err.is_null()).then(|| message.clone());
@@ -980,7 +980,7 @@ mod tests {
         ev.extend(p.feed(&update(r#"{"sessionUpdate":"tool_call_update","toolCallId":"t1","status":"completed","content":[{"type":"content","content":{"type":"text","text":"a.txt"}}]}"#)));
         ev.extend(p.feed(&update(r#"{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Hecho."}}"#)));
         ev.extend(p.feed(r#"{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}"#));
-        assert_eq!(ev.last(), Some(&Event::TurnEnd { error: false, reason: "end_turn".into(), cost_usd: 0.0 }));
+        assert_eq!(ev.last(), Some(&Event::TurnEnd { error: false, reason: "end_turn".into(), usage: serde_json::Value::Null }));
         let items = all_items(&ev);
         assert_eq!(items.len(), 5, "{items:?}");
         assert!(matches!(&items[1], Item::Thinking { text } if text == "Pienso"));
@@ -1038,7 +1038,7 @@ mod tests {
         assert_eq!(out[0]["result"]["outcome"]["outcome"], "cancelled");
         assert_eq!((out[1]["method"].as_str(), out[1].get("id")), (Some("session/cancel"), None));
         let ev = p.feed(r#"{"jsonrpc":"2.0","id":3,"result":{"stopReason":"cancelled"}}"#);
-        assert_eq!(ev.last(), Some(&Event::TurnEnd { error: false, reason: "cancelled".into(), cost_usd: 0.0 }));
+        assert_eq!(ev.last(), Some(&Event::TurnEnd { error: false, reason: "cancelled".into(), usage: serde_json::Value::Null }));
         assert_eq!(all_items(&ev).last(), Some(&Item::Interrupted));
     }
 
@@ -1172,7 +1172,7 @@ mod tests {
         assert_eq!(options(&p).len(), 3);
         chat.answer(&p.id, &Answer::Allow { input: p.input.clone(), permissions: None }).unwrap();
         ev.extend(until(&chat, |e| matches!(e, Event::TurnEnd { .. })));
-        assert_eq!(ev.last(), Some(&Event::TurnEnd { error: false, reason: "end_turn".into(), cost_usd: 0.0 }));
+        assert_eq!(ev.last(), Some(&Event::TurnEnd { error: false, reason: "end_turn".into(), usage: serde_json::Value::Null }));
         assert_eq!(ev.iter().filter(|e| matches!(e, Event::Delta(_))).count(), 3);
         let items = all_items(&ev);
         assert!(matches!(&items[0], Item::User { text, .. } if text == "hola, pide permiso"), "{items:?}");
@@ -1195,7 +1195,7 @@ mod tests {
         until(&chat, |e| matches!(e, Event::Delta(_)));
         chat.interrupt().unwrap();
         let ev = until(&chat, |e| matches!(e, Event::TurnEnd { .. }));
-        assert_eq!(ev.last(), Some(&Event::TurnEnd { error: false, reason: "cancelled".into(), cost_usd: 0.0 }));
+        assert_eq!(ev.last(), Some(&Event::TurnEnd { error: false, reason: "cancelled".into(), usage: serde_json::Value::Null }));
         assert_eq!(all_items(&ev).last(), Some(&Item::Interrupted));
     }
 
