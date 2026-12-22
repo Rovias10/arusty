@@ -19,6 +19,7 @@ one that needs you. It runs locally, with no network of its own and no telemetry
 | Sessions sidebar | Claude Code and Codex sessions by project, with live state (running, asking permission, your turn), prompt cache, RAM and CPU per pane |
 | Notifications | A notification when a session asks for permission or ends its turn; its «Ir» (Go) button takes you to it |
 | Chat mode | Claude Code without the console, with four skins that also paint the sidebar and the tabs |
+| Handoff | «relevo» in the chat: Claude writes the prompt that continues the work in a new, smaller session; you review it before sending. The new session can start from a copy of a base session whose prompt cache is still alive |
 | Viewers | Files, the changes of a session, its conversation, and a map of its subagents |
 | Modules | Your own panels: live numbers, bars and tables from a command, and buttons that run commands |
 | Terminal | Tabs and split panes, text rendered on the GPU, history search, command palette |
@@ -58,9 +59,10 @@ and adds the live-state hooks of Claude Code. To remove it: `arusty.exe desinsta
 
 ```sh
 tar -xzf arusty-linux-x86_64.tar.gz
-install -Dm755 -t ~/.local/bin arusty/arusty arusty/arusty-movil
-python3 -I arusty/hooks.py     # live-state hooks of Claude Code and Codex
+arusty/instalar.sh
 ```
+
+On Pop!_OS and Ubuntu, install first what it needs: `sudo apt install wl-clipboard mesa-vulkan-drivers`.
 
 **Linux, from source.** Needs also stable Rust.
 
@@ -68,7 +70,7 @@ python3 -I arusty/hooks.py     # live-state hooks of Claude Code and Codex
 scripts/instalar.sh
 ```
 
-It installs `~/.local/bin/arusty`, the icon and the launcher entry. It also adds the live-state hooks to
+Both install `~/.local/bin/arusty`, the icon and the launcher entry. They also add the live-state hooks to
 `~/.claude/settings.json` and `~/.codex/hooks.json`, backing them up the first time. To remove them:
 `python3 scripts/hooks.py --quitar`.
 
@@ -192,6 +194,7 @@ necesita. Funciona en local, sin red propia y sin telemetría.
 | Barra de sesiones | Sesiones de Claude Code y Codex por proyecto, con su estado en vivo (corriendo, pide permiso, tu turno), la caché de prompts y la RAM y CPU de cada panel |
 | Notificaciones | Avisa cuando una sesión pide permiso o acaba su turno; «Ir» lleva a ella |
 | Modo chat | Claude Code sin consola, con cuatro skins que pintan también la barra lateral y las pestañas |
+| Relevo | «relevo» en el chat: Claude escribe el prompt con que una sesión nueva y más pequeña sigue el trabajo, y lo revisas antes de enviarlo. La sesión nueva puede partir de una copia de una sesión base con la caché de prompts viva |
 | Visores | Ficheros, los cambios de una sesión, su conversación y el mapa de sus subagentes |
 | Módulos | Tus propios paneles: cifras, barras y tablas en vivo desde un comando, y botones que ejecutan comandos |
 | Terminal | Pestañas y paneles divididos, letra pintada en la GPU, búsqueda en el historial y paleta de órdenes |
@@ -233,9 +236,10 @@ en PowerShell.
 
 ```sh
 tar -xzf arusty-linux-x86_64.tar.gz
-install -Dm755 -t ~/.local/bin arusty/arusty arusty/arusty-movil
-python3 -I arusty/hooks.py     # hooks del estado en vivo de Claude Code y Codex
+arusty/instalar.sh
 ```
+
+En Pop!_OS y Ubuntu, instala antes lo que necesita: `sudo apt install wl-clipboard mesa-vulkan-drivers`.
 
 **Linux, desde el código.** Necesita además Rust estable.
 
@@ -243,7 +247,7 @@ python3 -I arusty/hooks.py     # hooks del estado en vivo de Claude Code y Codex
 scripts/instalar.sh
 ```
 
-Instala `~/.local/bin/arusty`, el icono y la entrada del lanzador. También añade los hooks del estado en vivo a
+Las dos formas instalan `~/.local/bin/arusty`, el icono y la entrada del lanzador. También añaden los hooks del estado en vivo a
 `~/.claude/settings.json` y `~/.codex/hooks.json`, con una copia de seguridad la primera vez. Para quitarlos:
 `python3 scripts/hooks.py --quitar`.
 

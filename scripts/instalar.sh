@@ -2,9 +2,16 @@
 # Instala Arusty para el usuario actual: binario en ~/.local/bin, icono y entrada del lanzador de KDE.
 # No necesita root. Para desinstalar, borra los cinco ficheros que imprime al final.
 set -e
-cd "$(dirname "$0")/.."
-export PATH="$HOME/.cargo/bin:$HOME/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin:$PATH"
-cargo build --release -p arusty -p movil
+cd "$(dirname "$0")"
+if [ -f arusty ]; then
+  # Paquete de la release: los binarios ya vienen compilados junto a este script.
+  FROM=. SVG=arusty.svg HOOKS=hooks.py
+else
+  cd ..
+  FROM=target/release SVG=assets/arusty.svg HOOKS=scripts/hooks.py
+  export PATH="$HOME/.cargo/bin:$HOME/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin:$PATH"
+  cargo build --release -p arusty -p movil
+fi
 
 BIN="$HOME/.local/bin/arusty"
 # Arusty solo lanza el puente del móvil si está junto a él.
@@ -13,10 +20,13 @@ ICONS="$HOME/.local/share/icons/hicolor"
 DESKTOP="$HOME/.local/share/applications/arusty.desktop"
 mkdir -p "$(dirname "$BIN")" "$ICONS/scalable/apps" "$ICONS/256x256/apps" "$(dirname "$DESKTOP")"
 
-install -m 755 target/release/arusty "$BIN"
-install -m 755 target/release/arusty-movil "$MOVIL"
-install -m 644 assets/arusty.svg "$ICONS/scalable/apps/arusty.svg"
-rsvg-convert -w 256 -h 256 assets/arusty.svg -o "$ICONS/256x256/apps/arusty.png"
+install -m 755 "$FROM/arusty" "$BIN"
+install -m 755 "$FROM/arusty-movil" "$MOVIL"
+install -m 644 "$SVG" "$ICONS/scalable/apps/arusty.svg"
+# El .png es para los lanzadores que no leen el .svg; sin rsvg-convert basta con el .svg.
+if command -v rsvg-convert >/dev/null; then
+  rsvg-convert -w 256 -h 256 "$SVG" -o "$ICONS/256x256/apps/arusty.png"
+fi
 
 cat > "$DESKTOP" <<DESK
 [Desktop Entry]
@@ -43,11 +53,11 @@ gtk-update-icon-cache -q "$ICONS" 2>/dev/null || true
 kbuildsycoca6 >/dev/null 2>&1 || true
 
 # Hooks de Claude Code y Codex para el estado en vivo (copia de seguridad la primera vez; no duplica).
-python3 -I scripts/hooks.py
+python3 -I "$HOOKS"
 
 echo "Instalado:"
 echo "  $BIN"
 echo "  $MOVIL"
 echo "  $ICONS/scalable/apps/arusty.svg"
-echo "  $ICONS/256x256/apps/arusty.png"
+if [ -f "$ICONS/256x256/apps/arusty.png" ]; then echo "  $ICONS/256x256/apps/arusty.png"; fi
 echo "  $DESKTOP"
