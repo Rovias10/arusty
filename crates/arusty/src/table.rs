@@ -689,6 +689,15 @@ mod tests {
             run(vec![button(b, false)]);
             let (_, copied) = run(vec![Event::Copy]);
             assert_eq!(copied.as_deref(), Some("Ninguno"), "{skin:?}");
+            // Los botones de copiar: pulsarlos bloqueaba Arusty.
+            for (label, start) in [("Copiar tabla", "Id\tQué cambia"), ("Copiar para Slack", "```")] {
+                let (texts, _) = run(vec![]);
+                let p = texts.iter().find(|t| t.0.to_lowercase().contains(&label.to_lowercase())).unwrap_or_else(|| panic!("{skin:?}: falta {label}")).1.center();
+                run(vec![Event::PointerMoved(p), button(p, true)]);
+                let (_, copied) = run(vec![button(p, false)]);
+                assert!(copied.as_deref().is_some_and(|c| c.starts_with(start)), "{skin:?}: {label}: {copied:?}");
+                assert!(run(vec![]).0.iter().any(|t| t.0.to_lowercase().contains("copiado")), "{skin:?}: {label} dice que se ha copiado");
+            }
         }
     }
 

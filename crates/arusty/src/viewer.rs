@@ -2271,7 +2271,9 @@ pub(crate) fn small_copy_button(ui: &mut egui::Ui, id: egui::Id, label: &str, te
     let copied = just_copied(ui, id);
     if small_button(ui, if copied { "Copiado" } else { label }, label, size, theme, skin, None, false).clicked() {
         ui.ctx().copy_text(text());
-        ui.ctx().data_mut(|d| d.insert_temp(id, ui.input(|i| i.time)));
+        // La hora se lee antes: dentro de `data_mut` egui ya tiene su cerrojo cogido, y pedirla ahí bloqueaba Arusty para siempre.
+        let now = ui.input(|i| i.time);
+        ui.ctx().data_mut(|d| d.insert_temp(id, now));
         ui.ctx().request_repaint();
     }
 }
