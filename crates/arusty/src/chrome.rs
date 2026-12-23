@@ -2286,6 +2286,38 @@ fn profile_dir(root: &Path) -> std::io::Result<(PathBuf, std::fs::File)> {
     Err(std::io::Error::other("hay demasiados Lienzos abiertos"))
 }
 
+/// Una dirección que no es la de ninguna web del usuario, con un puerto al que Chrome se niega a ir: lo que se le pide no sale.
+const NOBODY: &str = "http://127.0.0.2:1";
+/// Pruebas: el fichero donde Chrome apunta todo lo que hace en la red.
+#[cfg(test)]
+static NET_LOG: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+/// Apaga en las preferencias del perfil lo que Chrome consulta a Google por su cuenta y no tiene bandera.
+fn quiet(profile: &Path) -> std::io::Result<()> {
+    let file = profile.join("Default").join("Preferences");
+    let mut all: Value = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    let before = all.clone();
+    let object = |v: &mut Value| if !v.is_object() { *v = json!({}) };
+    for (group, key, value) in [
+        // Al entrar en una web, si esa contraseña se ha filtrado: manda su huella y la del usuario.
+        ("profile", "password_manager_leak_detection", json!(false)),
+        // Con una dirección que no existe o un certificado malo, si hay red.
+        ("alternate_error_pages", "enabled", json!(false)),
+        // El diccionario del corrector, que baja al escribir en un campo. Sin vaciar `dictionary`, elige otra vez el del idioma.
+        ("spellcheck", "dictionaries", json!([])),
+        ("spellcheck", "dictionary", json!("")),
+    ] {
+        object(&mut all);
+        object(&mut all[group]);
+        all[group][key] = value;
+    }
+    if all == before {
+        return Ok(());
+    }
+    std::fs::create_dir_all(profile.join("Default"))?;
+    std::fs::write(file, all.to_string())
+}
+
 fn launch(program: &Path, n: u64, tx: &Sender<Msg>) -> std::io::Result<Proc> {
     // Los tests no escriben en los datos del usuario.
     let root = if cfg!(test) { std::env::temp_dir().join("arusty-lienzo-test") } else { crate::data_dir().join("lienzo") };
@@ -2295,7 +2327,12 @@ fn launch(program: &Path, n: u64, tx: &Sender<Msg>) -> std::io::Result<Proc> {
     // Nada de lo que un navegador hace por su cuenta: ni sincronizar, ni buscar actualizaciones, ni mandar datos. Tampoco los
     // pagos, que abren un diálogo que nadie ve.
     cmd.args(["--disable-sync", "--disable-background-networking", "--disable-component-update", "--disable-breakpad", "--disable-domain-reliability", "--metrics-recording-only"]);
-    cmd.args(["--disable-extensions", "--disable-default-apps", "--disable-component-extensions-with-background-pages", "--disable-features=Translate,MediaRouter,OptimizationHints,WebPayments"]);
+    cmd.args(["--disable-extensions", "--disable-default-apps", "--disable-component-extensions-with-background-pages", "--disable-features=Translate,MediaRouter,OptimizationHints,WebPayments,AutofillServerCommunication,NetworkTimeServiceQuerying,PreconnectToSearch,SafeBrowsingHashPrefixRealTimeLookups,DnsOverHttpsUpgrade"]);
+    // Ni hablar con Google. Las cuentas y la búsqueda las pide a estas direcciones; una web que use Google va a Google, como siempre.
+    cmd.arg(format!("--gaia-url={NOBODY}")).arg(format!("--google-base-url={NOBODY}/"));
+    quiet(&profile)?;
+    #[cfg(test)]
+    cmd.args(NET_LOG.lock().unwrap().iter().map(|f| format!("--log-net-log={}", f.display())));
     // WebRTC no pasa por el proxy de una página sin internet: sin UDP directo, no sale por ahí ni desde un marco de otro sitio.
     // El nombre con `force-` es el de los Chrome de antes: el 159 no lo reconoce.
     cmd.args(["--webrtc-ip-handling-policy=disable_non_proxied_udp", "--force-webrtc-ip-handling-policy=disable_non_proxied_udp"]);
@@ -2505,6 +2542,51 @@ mod tests {
         assert!(profile_dir(&root).unwrap().0.ends_with("navegador-1"));
         t.join().unwrap();
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Chrome habla con Google por su cuenta: al arrancar, al escribir en un campo, al entrar con una contraseña y con una dirección que no
+    /// existe. Aquí no. Se mira en su registro de red, que apunta cada intento: vale sin internet.
+    #[cfg(unix)]
+    #[test]
+    fn el_navegador_no_llama_a_nadie_por_su_cuenta() {
+        let Some(_turn) = testable() else { return };
+        // Con un perfil nuevo, que es cuando más pide.
+        quit();
+        let (profile, lock) = profile_dir(&std::env::temp_dir().join("arusty-lienzo-test")).unwrap();
+        std::fs::remove_dir_all(&profile).unwrap();
+        drop(lock);
+        let file = std::env::temp_dir().join(format!("arusty-red-{}.json", std::process::id()));
+        *NET_LOG.lock().unwrap() = Some(file.clone());
+        let (port, _) = server(|_| "<title>casa</title><style>body{margin:0}input,button,textarea{display:block;height:40px;box-sizing:border-box}</style><script>if (location.pathname === '/') document.write('<form action=/dentro method=post><input name=usuario autocomplete=username><input name=clave type=password autocomplete=current-password><button>Entrar</button></form><textarea></textarea>')</script><p>hola".into());
+        let page = Page::open(&format!("http://localhost:{port}/"), View { w: 400, h: 300, density: 1.0, mobile: false }, false, || {});
+        page.show(true);
+        wait("la web", || { let s = page.state(); (s.title == "casa" && !s.loading && !s.document.is_empty()).then_some(()) });
+        for (y, text) in [(140.0, "una prueva"), (20.0, "ana"), (60.0, "secreto-1234")] {
+            click_at(&page, y, "left");
+            for c in text.chars().map(String::from) {
+                page.send("Input.dispatchKeyEvent", json!({ "type": "keyDown", "text": c, "key": c }));
+                page.send("Input.dispatchKeyEvent", json!({ "type": "keyUp", "key": c }));
+            }
+        }
+        std::thread::sleep(Duration::from_secs(2));
+        click_at(&page, 100.0, "left");
+        wait("entrar", || page.state().url.ends_with("/dentro").then_some(()));
+        std::thread::sleep(Duration::from_secs(2));
+        page.go("http://arusty-prueba.invalid/");
+        wait("que no existe", || page.state().error.clone());
+        std::thread::sleep(Duration::from_secs(3));
+        drop(page);
+        *NET_LOG.lock().unwrap() = None;
+        quit();
+        let log = wait("el registro entero", || std::fs::read_to_string(&file).ok().filter(|t| t.contains("\"polledData\":")));
+        // Los nombres que ha buscado y las direcciones que ha pedido.
+        let mut seen: Vec<&str> = ["\"host\":\"", "\"url\":\""].iter().flat_map(|k| log.split(k).skip(1)).filter_map(|t| t.split('"').next()).collect();
+        seen.sort_unstable();
+        seen.dedup();
+        assert!(seen.contains(&format!("http://localhost:{port}/dentro").as_str()) && seen.contains(&"http://arusty-prueba.invalid"), "el registro no dice lo que hace: {seen:#?}");
+        seen.retain(|t| !["localhost", "127.0.0.", "arusty-prueba.invalid"].iter().any(|k| t.split("://").last().unwrap_or_default().starts_with(k)));
+        assert!(seen.is_empty(), "Chrome ha llamado a {seen:#?}");
+        let _ = std::fs::remove_file(file);
     }
 
     #[test]
