@@ -741,7 +741,7 @@ impl Diagram {
         let ppp = ui.pixels_per_point();
         let origin = pos2((rect.min.x * ppp).round() / ppp, (rect.min.y * ppp).round() / ppp).to_vec2();
         let c = colors(theme, skin);
-        let pixel = skin == Some(Skin::Pixel);
+        let pixel = skin.is_some_and(crate::skins::Skin::is_pixel);
         let p = ui.painter();
         // Las que vuelven atrás, al final: si se cruzan con otra, su color queda encima.
         let mut order: Vec<usize> = (0..self.graph.edges.len()).collect();
@@ -803,8 +803,8 @@ fn colors(theme: &Theme, skin: Option<Skin>) -> Colors {
             let amber = rgb(crate::skins::chrome(Skin::Retro, theme, &crate::themes::palette(theme)).accent);
             Colors { border: rgb(fg), decision: rgb(fg), back: amber, back_text: amber, ..base }
         }
-        Some(Skin::Pixel) => {
-            let c = crate::skins::chrome(Skin::Pixel, theme, &crate::themes::palette(theme));
+        Some(skin @ (Skin::Pixel | Skin::Cosmic)) => {
+            let c = crate::skins::chrome(skin, theme, &crate::themes::palette(theme));
             Colors { fill: rgb(bg), border: pix::USER_BORDER, decision: rgb(c.wait), edge: rgb(c.weak), back: pix::RED, back_text: Color32::from_rgb(0xff, 0x8f, 0x9c), ..base }
         }
         _ => base,

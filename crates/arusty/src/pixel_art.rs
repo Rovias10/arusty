@@ -1,5 +1,5 @@
-//! Dibujo de la skin «Píxel»: rectángulos sin suavizar en una sola malla (`Canvas`), cajas con volumen, botones, iconos,
-//! retrato del muñeco y el escenario (cielo, colinas y suelo). Todo va en una rejilla de `P` puntos.
+//! Dibujo de «Píxel» y «Cosmic»: rectángulos sin suavizar en una sola malla (`Canvas`), cajas con volumen, botones, iconos y,
+//! solo de «Cosmic», el escenario (cielo, colinas y suelo). Todo va en una rejilla de `P` puntos.
 
 use egui::{Color32, Pos2, Rect, Vec2, pos2, vec2};
 
@@ -18,6 +18,12 @@ pub fn blend(a: Color32, b: Color32, t: f32) -> Color32 {
 pub fn ink(fill: Color32) -> Color32 {
     let c = |x: Color32| crate::themes::contrast([x.r(), x.g(), x.b()], [fill.r(), fill.g(), fill.b()]);
     if c(pix::INK) >= c(Color32::WHITE) { pix::INK } else { Color32::WHITE }
+}
+
+/// «Píxel» escribe en blanco sobre sus rellenos macizos («ENVIAR», «PERMITIR»), como en sus bocetos: la sombra de esas letras,
+/// que es lo que las separa del verde. `None` en «Cosmic», que las pone en `ink`.
+pub fn fill_shadow(fill: Color32) -> Option<Color32> {
+    (pix::skin() == crate::skins::Skin::Pixel).then(|| blend(fill, pix::INK, 0.75))
 }
 
 /// Rectángulos de color sin suavizado, en una sola malla: egui difumina los bordes de `rect_filled` y casi no pinta los de
@@ -71,7 +77,7 @@ pub fn snap(r: Rect) -> Rect {
 /// El borde de un píxel de grosor de `r` con las esquinas en escalera: `stairs` da cuántos píxeles se mete cada fila
 /// desde la esquina. Cada lado con su color (`None`: no se pinta); las esquinas de abajo a la izquierda y de arriba a la
 /// derecha llevan el de la izquierda y el de la derecha.
-fn ring(c: &mut Canvas, r: Rect, stairs: &[f32], [top, right, bottom, left]: [Option<Color32>; 4]) {
+pub fn ring(c: &mut Canvas, r: Rect, stairs: &[f32], [top, right, bottom, left]: [Option<Color32>; 4]) {
     let first = stairs.first().copied().unwrap_or(0.0) * P;
     let side = stairs.len().max(1) as f32 * P;
     for (color, y) in [(top, r.top()), (bottom, r.bottom() - P)] {
@@ -194,6 +200,8 @@ pub const GEAR: Sprite = &["...###...", ".#.###.#.", "..#####..", "###+++###", "
 pub const THOUGHT: Sprite = &["..#####..", ".#######.", "#########", "##+#+#+##", "#########", ".#######.", "..#####..", ".##......", "#........"];
 
 pub const CHECK: Sprite = &["......#", ".....##", "#...##.", "##.##..", ".###...", "..#...."];
+/// La ✓ de una casilla.
+pub const TICK: Sprite = &[".....#", "#...##", "##.##.", ".###..", "..#..."];
 pub const CROSS: Sprite = &["#....#", "##..##", ".####.", ".####.", "##..##", "#....#"];
 const SAND: [Sprite; 3] = [
     &["#######", ".#ooo#.", ".#ooo#.", "..#o#..", ".#...#.", ".#...#.", "#######"],
@@ -548,7 +556,7 @@ mod tests {
     #[test]
     fn cielo_legible() {
         let t = crate::config::Theme::default();
-        let c = crate::skins::chrome(crate::skins::Skin::Pixel, &t, &crate::themes::palette(&t));
+        let c = crate::skins::chrome(crate::skins::Skin::Cosmic, &t, &crate::themes::palette(&t));
         for time in TIMES {
             let s = sky(time);
             let hills = [blend(s[4], s[0], 0.35), blend(s[3], pix::INK, 0.45), Color32::from_rgb(0x2c, 0x24, 0x44)];
@@ -571,7 +579,7 @@ mod tests {
     /// Las filas de cada dibujo miden lo mismo: una de más o de menos lo descuadra.
     #[test]
     fn dibujos_rectangulares() {
-        for s in [TERMINAL, LENS, PENCIL, HEAD, GLOBE, PLUG, GEAR, THOUGHT, CHECK, CROSS, BOLT, SHIELD, HEART, ARROW, PRESS, LOOP, PERSON, WEIGHT, PLAY, STOP, CLIPBOARD, BOOK, SAND[0], SAND[1], SAND[2], RIGHT, DOWN] {
+        for s in [TERMINAL, LENS, PENCIL, HEAD, GLOBE, PLUG, GEAR, THOUGHT, CHECK, TICK, CROSS, BOLT, SHIELD, HEART, ARROW, PRESS, LOOP, PERSON, WEIGHT, PLAY, STOP, CLIPBOARD, BOOK, SAND[0], SAND[1], SAND[2], RIGHT, DOWN] {
             assert!(s.iter().all(|r| r.len() == s[0].len()), "{s:?}");
         }
     }

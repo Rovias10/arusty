@@ -2,9 +2,9 @@
 
 **[Download for Windows and Linux](https://github.com/Rovias10/arusty/releases/latest)** · [Descargar para Windows y Linux](https://github.com/Rovias10/arusty/releases/latest)
 
-![The four skins: Clásico, Terminal, Retro and Píxel](assets/skins.gif)
+![Four of the five skins: Clásico, Terminal, Retro and Píxel](assets/skins.gif)
 
-*The four skins: Clásico, Terminal, Retro and Píxel ([all four side by side](assets/skins.png))*
+*Four of the five skins: Clásico, Terminal, Retro and Píxel ([side by side](assets/skins.png)). The fifth, Cosmic, is Píxel under a starry sky*
 
 [English](#english) · [Español](#español)
 
@@ -18,7 +18,7 @@ one that needs you. It runs locally, with no network of its own and no telemetry
 |---|---|
 | Sessions sidebar | Claude Code and Codex sessions by project, with live state (running, asking permission, your turn), prompt cache, RAM and CPU per pane |
 | Notifications | A notification when a session asks for permission or ends its turn; its «Ir» (Go) button takes you to it |
-| Chat mode | Claude Code without the console, with four skins that also paint the sidebar and the tabs. What you write during a turn reaches Claude at its next step, without interrupting it. Tables, folded details and simple `mermaid` diagrams are drawn |
+| Chat mode | Claude Code without the console, with five skins that also paint the sidebar and the tabs. What you write during a turn reaches Claude at its next step, without interrupting it. Tables, folded details and simple `mermaid` diagrams are drawn |
 | Side questions | Select a piece of an answer and ask about it, or type `/btw`: the answer goes to a note and never enters the conversation |
 | Running strip | Every background agent and command of the session, with a stop button, and the GitHub checks after a push (read with your own `gh`) |
 | Context window | What fills the context of the session, and what each MCP server costs, with a button to switch it off in that project |
@@ -45,7 +45,7 @@ What Arusty adds, as far as we know (December 2026; open an issue if something h
 
 - **Sessions started anywhere.** Sessions from VS Code, another terminal or a script show up with their live state,
   because the state comes from Claude Code hooks, not from the process Arusty launched.
-- **Chat without the console, with skins.** Four skins that paint the chat, the sidebar and the tabs.
+- **Chat without the console, with skins.** Five skins (Clásico, Terminal, Retro, Píxel and Cosmic) that paint the chat, the sidebar and the tabs.
 - **What each session costs.** Prompt cache state per session, plan usage, and token use per project with `arusty-stats`.
 - **Your own panels.** Modules turn any command into live numbers, bars, tables and buttons.
 
@@ -196,7 +196,7 @@ necesita. Funciona en local, sin red propia y sin telemetría.
 |---|---|
 | Barra de sesiones | Sesiones de Claude Code y Codex por proyecto, con su estado en vivo (corriendo, pide permiso, tu turno), la caché de prompts y la RAM y CPU de cada panel |
 | Notificaciones | Avisa cuando una sesión pide permiso o acaba su turno; «Ir» lleva a ella |
-| Modo chat | Claude Code sin consola, con cuatro skins que pintan también la barra lateral y las pestañas. Lo que escribes durante un turno le llega a Claude en su siguiente paso, sin cortarlo. Las tablas, los detalles plegados y los diagramas `mermaid` sencillos salen dibujados |
+| Modo chat | Claude Code sin consola, con cinco skins que pintan también la barra lateral y las pestañas. Lo que escribes durante un turno le llega a Claude en su siguiente paso, sin cortarlo. Las tablas, los detalles plegados y los diagramas `mermaid` sencillos salen dibujados |
 | Al margen | Marca un trozo de una respuesta y pregunta por él, o escribe `/btw`: la contestación va a una nota y no entra en la conversación |
 | En marcha | Los agentes y comandos en segundo plano de la sesión, con un botón para pararlos, y las pruebas de GitHub tras un push (leídas con tu `gh`) |
 | Ventana de contexto | Qué ocupa el contexto de la sesión y cuánto cuesta cada servidor MCP, con un botón para apagarlo en ese proyecto |
@@ -223,7 +223,7 @@ Lo que añade Arusty, hasta donde sabemos (diciembre de 2026; abre un issue si a
 
 - **Sesiones abiertas en cualquier sitio.** Las sesiones de VS Code, de otra terminal o de un script salen con su
   estado en vivo, porque el estado llega por los hooks de Claude Code y no del proceso que lanza Arusty.
-- **Chat sin consola, con skins.** Cuatro skins que pintan el chat, la barra lateral y las pestañas.
+- **Chat sin consola, con skins.** Cinco skins (Clásico, Terminal, Retro, Píxel y Cosmic) que pintan el chat, la barra lateral y las pestañas.
 - **Lo que gasta cada sesión.** Estado de la caché de prompts de cada sesión, uso del plan y tokens por proyecto con
   `arusty-stats`.
 - **Tus propios paneles.** Los módulos convierten cualquier comando en cifras, barras, tablas y botones en vivo.
@@ -376,7 +376,7 @@ cuenta = "revisor"
 cargo test
 cargo clippy --all-targets
 scripts/probar.sh      # instancia aislada / isolated instance
-scripts/skins.sh       # capturas de las cuatro skins / screenshots of the four skins
+scripts/skins.sh       # capturas de las cinco skins / screenshots of the five skins
 ```
 
 ## Licencia / License

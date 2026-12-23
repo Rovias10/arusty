@@ -412,8 +412,8 @@ pub fn table_ui(ui: &mut egui::Ui, i: usize, header: &[Cell], rows: &[Vec<Cell>]
                 if r % 2 == 0 {
                     ui.painter().set(back, Shape::rect_filled(row, 0.0, rgb(theme.foreground).gamma_multiply(0.06)));
                 }
-                if skin == Some(Skin::Pixel) {
-                    ui.painter().hline(row.x_range(), row.bottom() - 1.0, Stroke::new(crate::skins::PIXEL_LINE, crate::conversation_view::pix::TOOL_BORDER));
+                if skin.is_some_and(crate::skins::Skin::is_pixel) {
+                    ui.painter().hline(row.x_range(), row.bottom() - 1.0, Stroke::new(crate::skins::PIXEL_LINE, crate::conversation_view::pix::tool_border()));
                 } else if r == rows.len() {
                     ui.painter().hline(row.x_range(), row.bottom(), Stroke::new(1.0, line));
                 }
@@ -540,7 +540,7 @@ mod tests {
         assert_eq!(lines[4], format!("y{}2", " ".repeat(MAX_PAD + 1)));
     }
 
-    /// Una tabla de cinco columnas con una ruta cabe en 420 puntos en las cuatro skins y en el visor, un clic en la cabecera
+    /// Una tabla de cinco columnas con una ruta cabe en 420 puntos en todas las skins y en el visor, un clic en la cabecera
     /// la ordena y el texto se sigue seleccionando con el ratón.
     #[test]
     fn cabe_ordena_y_se_selecciona() {
@@ -549,7 +549,7 @@ mod tests {
             "| Id | Qué cambia | Fichero | Riesgo | Min |\n|---|---|---|---|---|\n| A | Guardar el id de la petición avisada | `crates/arusty/src/app_savings.rs` | Ninguno | 10 |\n| B | Revisar menos | `crates/arusty/src/live.rs` | Llega tarde | 2 |\n",
         );
         let theme = Theme::default();
-        for skin in [None, Some(Skin::Clasico), Some(Skin::Terminal), Some(Skin::Retro), Some(Skin::Pixel)] {
+        for skin in [None, Some(Skin::Clasico), Some(Skin::Terminal), Some(Skin::Retro), Some(Skin::Pixel), Some(Skin::Cosmic)] {
             let ctx = egui::Context::default();
             let run = |events: Vec<Event>| {
                 let input = RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(420.0, 600.0))), events, ..Default::default() };

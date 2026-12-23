@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Capturas de las cuatro skins de Arusty (barra lateral, pestañas y un chat abierto) sobre una instancia aislada
+# Capturas de las cinco skins de Arusty (barra lateral, pestañas y un chat abierto) sobre una instancia aislada
 # (scripts/probar.sh), con el tema que haya en su base de datos. Sirve para comparar antes y después de un cambio.
 # No escribe en ~/.claude, ~/.codex ni ~/.local/share/arusty: Arusty usa los XDG_* de probar.sh y el chat el fixture
 # de CLAUDE_CONFIG_DIR. Pero la barra lateral de la instancia aislada sí lista las sesiones reales de ~/.claude.
@@ -32,7 +32,7 @@ DB=$BASE/data/arusty/arusty.db
 export WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-/run/user/$(id -u)/wayland-1}
 
 SKINS=("$@")
-[ ${#SKINS[@]} -gt 0 ] || SKINS=(clasico terminal retro pixel)
+[ ${#SKINS[@]} -gt 0 ] || SKINS=(clasico terminal retro pixel cosmic)
 OUT=/tmp/claude-1000/skins/$(date +%F-%H%M%S)${ETIQUETA:+-$ETIQUETA}
 mkdir -p "$OUT" "$BASE/cache" "$(dirname "$DB")" "$RT"
 

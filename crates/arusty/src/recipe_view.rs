@@ -264,11 +264,11 @@ impl RecipePane {
         ui.painter().rect_filled(rect, 0.0, rgb(look.bg));
         match look.skin {
             Skin::Retro => crate::skins::paint_scanlines(ui.painter(), rect),
-            Skin::Pixel => crate::skins::paint_dots(ui.ctx(), ui.painter(), rect),
+            Skin::Pixel | Skin::Cosmic => crate::skins::paint_dots(look.skin, ui.ctx(), ui.painter(), rect),
             _ => {}
         }
         let border = if focused { look.accent } else { look.weak };
-        let width = if look.skin == Skin::Pixel { crate::skins::PIXEL_BORDER } else { crate::themes::scale::LINE };
+        let width = if look.skin.is_pixel() { crate::skins::PIXEL_BORDER } else { crate::themes::scale::LINE };
         ui.painter().rect_stroke(rect.shrink(S1 / 2.0), look.radius, egui::Stroke::new(width, rgb(border)), egui::StrokeKind::Inside);
         style(ui, look, chrome);
         let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink(S2)));
@@ -403,7 +403,7 @@ impl RecipePane {
         }
         let border = match look.skin {
             Skin::Clasico => rgb(crate::skins::blue(theme)),
-            Skin::Pixel => rgb(look.error),
+            Skin::Pixel | Skin::Cosmic => rgb(look.error),
             _ => rgb(look.accent),
         };
         let mut answer = None;
@@ -499,12 +499,12 @@ fn step_ui(ui: &mut egui::Ui, n: usize, step: &Step, out: Option<&mut Out>, erro
     let border = match (look.skin, c.next, step.confirm) {
         (Skin::Clasico, true, _) => rgb(crate::skins::blue(c.theme)),
         (Skin::Retro, true, _) => rgb(look.fg),
-        (Skin::Pixel, true, _) => pix::USER_BORDER,
+        (Skin::Pixel | Skin::Cosmic, true, _) => pix::USER_BORDER,
         (_, true, _) => rgb(look.accent),
         (Skin::Retro, false, true) => rgb(look.accent),
         (Skin::Retro, false, false) => crate::skins::retro::RULE,
-        (Skin::Pixel, false, true) => rgb(look.error),
-        (Skin::Pixel, false, false) => pix::TOOL_BORDER,
+        (Skin::Pixel | Skin::Cosmic, false, true) => rgb(look.error),
+        (Skin::Pixel | Skin::Cosmic, false, false) => pix::tool_border(),
         _ => rgb(look.weak),
     };
     let mut click = None;
@@ -796,7 +796,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn pinta_en_las_cuatro_skins() {
+    fn pinta_en_todas_las_skins() {
         // La receta de ejemplo corre en `/tmp/claude-1000`, que en una máquina limpia (el CI) no existe.
         std::fs::create_dir_all("/tmp/claude-1000").unwrap();
         let mut pane = panel("pinta", include_str!("../../../scripts/receta-ejemplo.md"));

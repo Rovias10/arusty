@@ -456,7 +456,7 @@ fn send_label(comments: &[Comment]) -> String {
 /// Relleno y texto del botón principal.
 fn main_fill(look: &Look, theme: &Theme) -> (egui::Color32, egui::Color32) {
     match look.skin {
-        Skin::Pixel => (crate::conversation_view::pix::BUTTON, egui::Color32::WHITE),
+        Skin::Pixel | Skin::Cosmic => (crate::conversation_view::pix::BUTTON, egui::Color32::WHITE),
         _ => (rgb(look.accent), rgb(crate::skins::on_fill(look.accent, theme))),
     }
 }
@@ -466,7 +466,7 @@ fn severity_color((theme, pal, look): (&Theme, &Palette, &Look), s: Severity) ->
     match s {
         Severity::Critical => rgb(look.error),
         Severity::Warning => rgb(chrome.wait),
-        Severity::Suggestion if look.skin == Skin::Pixel => crate::conversation_view::pix::USER_BORDER,
+        Severity::Suggestion if look.skin.is_pixel() => crate::conversation_view::pix::USER_BORDER,
         Severity::Suggestion => rgb(chrome.weak),
     }
 }
@@ -526,7 +526,7 @@ pub fn finding_card(ui: &mut egui::Ui, skin: (&Theme, &Palette, &Look), f: &Find
 /// Fila de un grupo: número y título, qué hay que saber y, a la derecha, si ya se vio, sus avisos y sus líneas. Devuelve el clic.
 pub fn group_row(ui: &mut egui::Ui, (theme, pal, look): (&Theme, &Palette, &Look), n: usize, g: &View, selected: bool, seen: bool, (warned, lines): (usize, Option<(usize, usize)>)) -> egui::Response {
     let chrome = crate::skins::chrome(look.skin, theme, pal);
-    let pixel = look.skin == Skin::Pixel;
+    let pixel = look.skin.is_pixel();
     // «Retro» y «Píxel» llevan su propio fondo; en las otras el texto va sobre el del visor.
     let fixed = pixel || look.skin == Skin::Retro;
     let (fg, weak) = if fixed { (rgb(look.fg), rgb(chrome.weak)) } else { (ui.visuals().text_color(), pal.weak) };
@@ -541,7 +541,7 @@ pub fn group_row(ui: &mut egui::Ui, (theme, pal, look): (&Theme, &Palette, &Look
     if pixel {
         use crate::conversation_view::pix;
         let r = rect.shrink2(vec2(0.0, LINE));
-        let (fill, border) = if selected { (pix::CLAUDE_BG, pix::USER_BORDER) } else { (pix::TOOL_BG, if hovered { pix::INPUT_BORDER } else { pix::TOOL_BORDER }) };
+        let (fill, border) = if selected { (pix::CLAUDE_BG, pix::USER_BORDER) } else { (pix::TOOL_BG, if hovered { pix::INPUT_BORDER } else { pix::tool_border() }) };
         crate::skins::paint_pixel_box(&p, r, fill, border, false);
     } else {
         let fill = match (selected, fixed) {

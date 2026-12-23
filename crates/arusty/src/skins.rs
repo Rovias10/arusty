@@ -15,16 +15,26 @@ pub enum Skin {
     Terminal,
     /// Fósforo verde y ámbar, líneas de barrido y marco de monitor. Colores propios.
     Retro,
-    /// Pixel art: esquinas escalonadas y rótulos en letra de píxeles. Colores propios.
+    /// Pixel art: globos de cómic, esquinas escalonadas y rótulos en letra de píxeles sobre una trama de puntos. Colores
+    /// propios.
     Pixel,
+    /// «Píxel» con escenario: cielo con estrellas, colinas y suelo por el que anda el muñeco, retratos y un hilo de puntos
+    /// entre lo que hace Claude. Colores propios.
+    Cosmic,
 }
 
-/// Fondo de «Píxel» (barra, pestañas y chat) bajo el cielo de `pixel_art`.
+/// Fondo de «Píxel» y «Cosmic» (barra, pestañas y chat), bajo su trama o su cielo.
 const PIXEL_BG: Rgb = [0x1d, 0x1b, 0x2f];
 
-pub const ALL: [Skin; 4] = [Skin::Clasico, Skin::Terminal, Skin::Retro, Skin::Pixel];
+pub const ALL: [Skin; 5] = [Skin::Clasico, Skin::Terminal, Skin::Retro, Skin::Pixel, Skin::Cosmic];
 
 impl Skin {
+    /// «Píxel» o «Cosmic»: comparten la letra de píxeles, las cajas, los botones, los iconos y las pastillas. Lo que solo es de
+    /// una pregunta por ella.
+    pub fn is_pixel(self) -> bool {
+        matches!(self, Skin::Pixel | Skin::Cosmic)
+    }
+
     /// La skin guardada en `settings`; una desconocida (también `moderno`, el nombre antiguo) es «Clásico».
     pub fn from_setting(key: &str) -> Skin {
         ALL.into_iter().find(|s| s.key() == key).unwrap_or(Skin::Clasico)
@@ -36,6 +46,7 @@ impl Skin {
             Skin::Terminal => "terminal",
             Skin::Retro => "retro",
             Skin::Pixel => "pixel",
+            Skin::Cosmic => "cosmic",
         }
     }
 
@@ -45,6 +56,7 @@ impl Skin {
             Skin::Terminal => "Terminal de siempre",
             Skin::Retro => "Retro CRT",
             Skin::Pixel => "Píxel",
+            Skin::Cosmic => "Cosmic",
         }
     }
 }
@@ -203,13 +215,13 @@ pub fn chrome(skin: Skin, theme: &Theme, _pal: &Palette) -> Chrome {
             header_h: 30.0,
             env: [[0xff, 0x5f, 0x56], [0xff, 0xb3, 0x47], [0x8d, 0xff, 0xb0], [0x7f, 0xd4, 0xff]],
         },
-        Skin::Pixel => Chrome {
+        Skin::Pixel | Skin::Cosmic => Chrome {
             skin,
             side_bg: PIXEL_BG,
             fg: [0xe8, 0xe6, 0xff],
-            weak: [0xad, 0xa8, 0xda],
+            weak: pixel_weak(skin),
             band_bg: [0x24, 0x22, 0x3a],
-            band_fg: [0xb4, 0xa6, 0xff],
+            band_fg: if skin == Skin::Cosmic { [0xb4, 0xa6, 0xff] } else { [0xa5, 0x94, 0xff] },
             focus_bg: [0x2b, 0x29, 0x45],
             focus_fg: [0xe8, 0xe6, 0xff],
             accent: [0xe8, 0x83, 0x4a],
@@ -283,13 +295,13 @@ pub fn look(skin: Skin, theme: &Theme, pal: &Palette) -> Look {
             radius: 0.0,
             error: [0xff, 0x6b, 0x6b],
         },
-        Skin::Pixel => Look {
+        Skin::Pixel | Skin::Cosmic => Look {
             skin,
             bg: PIXEL_BG,
             fg: [0xe8, 0xe6, 0xff],
-            weak: [0xad, 0xa8, 0xda],
+            weak: pixel_weak(skin),
             accent: [0xe8, 0x83, 0x4a],
-            user_bg: [0x4b, 0x3a, 0xa8],
+            user_bg: if skin == Skin::Cosmic { [0x4b, 0x3a, 0xa8] } else { [0x5a, 0x45, 0xc4] },
             user_fg: [0xff, 0xff, 0xff],
             user_right: true,
             user_prefix: "",
@@ -298,6 +310,11 @@ pub fn look(skin: Skin, theme: &Theme, pal: &Palette) -> Look {
             error: [0xff, 0x6b, 0x6b],
         },
     }
+}
+
+/// Texto secundario de «Píxel»; en «Cosmic», más claro, porque va también sobre el cielo.
+fn pixel_weak(skin: Skin) -> Rgb {
+    if skin == Skin::Cosmic { [0xad, 0xa8, 0xda] } else { [0x9a, 0x95, 0xc8] }
 }
 
 /// Colores de «Retro CRT» que no salen de `Look` (los de su boceto).
@@ -361,9 +378,33 @@ pub fn line_height(ui: &egui::Ui, size: f32) -> Option<f32> {
     Some((h * size / crate::themes::scale::TEXT).round())
 }
 
-/// Pinta el fondo de «Píxel» en `rect`: el cielo de `pixel_art`, un solo rectángulo con una textura.
-pub fn paint_dots(ctx: &egui::Context, p: &egui::Painter, rect: egui::Rect) {
-    crate::pixel_art::paint_sky(ctx, p, rect);
+/// Lado de la baldosa de la trama de puntos de «Píxel».
+const DOT_TILE: usize = 12;
+
+/// La textura de la trama de puntos de «Píxel» (una baldosa que se repite). Se crea una vez por contexto y se guarda en su
+/// memoria: pedirla en cada frame no vuelve a subirla a la GPU.
+pub fn dots_texture(ctx: &egui::Context) -> egui::TextureHandle {
+    let id = egui::Id::NULL.with("puntos-pixel");
+    if let Some(tex) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(id)) {
+        return tex;
+    }
+    let (n, bg, dot) = (DOT_TILE, rgb(PIXEL_BG), crate::conversation_view::pix::DOT);
+    let pixels = (0..n * n).map(|k| if matches!((k % n, k / n), (5 | 6, 5 | 6)) { dot } else { bg }).collect();
+    let options = egui::TextureOptions { wrap_mode: egui::TextureWrapMode::Repeat, ..egui::TextureOptions::NEAREST };
+    let tex = ctx.load_texture("puntos-pixel", egui::ColorImage::new([n, n], pixels), options);
+    ctx.data_mut(|d| d.insert_temp(id, tex.clone()));
+    tex
+}
+
+/// Pinta el fondo de `skin` en `rect`, un solo rectángulo con una textura: la trama de puntos de «Píxel» o el cielo de
+/// «Cosmic».
+pub fn paint_dots(skin: Skin, ctx: &egui::Context, p: &egui::Painter, rect: egui::Rect) {
+    if skin == Skin::Cosmic {
+        return crate::pixel_art::paint_sky(ctx, p, rect);
+    }
+    let tile = DOT_TILE as f32;
+    let uv = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(rect.width() / tile, rect.height() / tile));
+    p.image(dots_texture(ctx).id(), rect, uv, egui::Color32::WHITE);
 }
 
 /// Líneas de barrido de «Retro CRT»: una cada `SCAN_STEP` px, verde casi transparente. Estáticas: no piden redibujar.
@@ -399,6 +440,7 @@ mod tests {
     fn skin_guardada() {
         assert_eq!(Skin::from_setting("retro"), Skin::Retro);
         assert_eq!(Skin::from_setting("x"), Skin::Clasico);
+        assert_eq!(Skin::from_setting("cosmic"), Skin::Cosmic);
         for s in ALL {
             assert_eq!(Skin::from_setting(s.key()), s);
         }
@@ -409,6 +451,12 @@ mod tests {
         assert_eq!(Skin::from_setting("moderno"), Skin::Clasico);
         assert_eq!(Skin::from_setting("x"), Skin::Clasico);
         assert_eq!(Skin::Clasico.key(), "clasico");
+    }
+
+    #[test]
+    fn la_trama_de_puntos_se_crea_una_vez() {
+        let ctx = egui::Context::default();
+        assert_eq!(dots_texture(&ctx).id(), dots_texture(&ctx).id());
     }
 
     #[test]
@@ -425,7 +473,7 @@ mod tests {
                     pairs.push((fg, c.focus_bg, what));
                 }
                 // Las cajas de «Píxel» (filas, usuario y pie) llevan `band_bg`.
-                if skin == Skin::Pixel {
+                if skin.is_pixel() {
                     for fg in [c.fg, c.weak, c.wait, c.run, c.accent, c.codex] {
                         pairs.push((fg, c.band_bg, "caja"));
                     }
@@ -438,7 +486,7 @@ mod tests {
     }
 
     #[test]
-    fn entornos_legibles_en_las_cuatro_skins() {
+    fn entornos_legibles_en_todas_las_skins() {
         use crate::envs::Color;
         for name in crate::themes::NAMES {
             let t = crate::themes::by_name(name).unwrap();

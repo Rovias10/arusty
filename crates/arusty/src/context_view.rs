@@ -6,7 +6,7 @@
 use crate::config::{Rgb, Theme};
 use crate::inventory::{AGENTS, BYTES_PER_TOKEN, Month, SKILLS, mcp_server};
 use crate::inventory_view::ago;
-use crate::module_view::{button, caption, title_ui};
+use crate::module_view::{button, caption, row_button, title_ui};
 use crate::savings::{approx, price, read_cost, rewrite_cost};
 use crate::skins::{Look, Skin};
 use crate::themes::Palette;
@@ -325,7 +325,7 @@ impl ContextWindow {
         let mut click = None;
         let border = match look.skin {
             Skin::Retro => rgb(look.accent),
-            Skin::Pixel => crate::conversation_view::pix::USER_BORDER,
+            Skin::Pixel | Skin::Cosmic => crate::conversation_view::pix::USER_BORDER,
             _ => pal.border,
         };
         crate::chat_view::card(ui, (theme, pal, look), border, |ui| {
@@ -343,12 +343,12 @@ impl ContextWindow {
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::TOP), |ui| {
                     let color = if look.skin == Skin::Retro { rgb(look.accent) } else { rgb(look.fg) };
                     // La letra de «Píxel» va en mayúsculas en los títulos, como sus pastillas.
-                    title_ui(ui, look, &if look.skin == Skin::Pixel { title.to_uppercase() } else { title }, color);
+                    title_ui(ui, look, &if look.skin.is_pixel() { title.to_uppercase() } else { title }, color);
                 });
             });
             ui.add_space(S1);
             // Con el fondo de la tarjeta: egui funde con él el borde del contenido que se puede desplazar.
-            let bg = if look.skin == Skin::Pixel { crate::conversation_view::pix::CLAUDE_BG } else { rgb(look.bg) };
+            let bg = if look.skin.is_pixel() { crate::conversation_view::pix::CLAUDE_BG } else { rgb(look.bg) };
             egui::Frame::NONE.fill(bg).show(ui, |ui| {
                 egui::ScrollArea::vertical().id_salt("contexto").max_height(max_h).min_scrolled_height(max_h).auto_shrink([false, true]).show(ui, |ui| {
                     // Hueco para la barra de desplazamiento, que egui pinta encima del contenido.
@@ -582,8 +582,12 @@ fn note(ui: &mut egui::Ui, look: &Look, text: &str) -> Option<Click> {
 /// Raya y título de una sección.
 fn section(ui: &mut egui::Ui, look: &Look, title: &str) {
     ui.add_space(S1);
-    ui.separator();
     if look.skin == Skin::Pixel {
+        crate::conversation_view::pixel_rule(ui);
+    } else {
+        ui.separator();
+    }
+    if look.skin.is_pixel() {
         title_ui(ui, look, &title.to_uppercase(), rgb(look.fg));
     } else {
         ui.label(RichText::new(caption(look, title)).size(TEXT).strong().color(rgb(if look.skin == Skin::Retro { look.accent } else { look.fg })));
@@ -596,10 +600,15 @@ fn fold(ui: &mut egui::Ui, look: &Look, id: &str, title: &str, add: impl FnOnce(
     let id = ui.scope_id().with(id);
     let mut open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
     let r = ui.horizontal_top(|ui| {
-        let (rect, arrow) = ui.allocate_exact_size(vec2(SWATCH, SMALL * 1.3), Sense::click());
-        let (c, h) = (rect.center(), SWATCH / 3.0);
-        let tips = if open { [vec2(-h, -h), vec2(h, -h), vec2(0.0, h)] } else { [vec2(-h, -h), vec2(h, 0.0), vec2(-h, h)] };
-        ui.painter().add(egui::Shape::convex_polygon(tips.map(|t| c + t).to_vec(), rgb(look.weak), egui::Stroke::NONE));
+        let arrow = if look.skin == Skin::Pixel {
+            crate::conversation_view::pixel_chevron(ui, open, SMALL, rgb(look.weak))
+        } else {
+            let (rect, arrow) = ui.allocate_exact_size(vec2(SWATCH, SMALL * 1.3), Sense::click());
+            let (c, h) = (rect.center(), SWATCH / 3.0);
+            let tips = if open { [vec2(-h, -h), vec2(h, -h), vec2(0.0, h)] } else { [vec2(-h, -h), vec2(h, 0.0), vec2(-h, h)] };
+            ui.painter().add(egui::Shape::convex_polygon(tips.map(|t| c + t).to_vec(), rgb(look.weak), egui::Stroke::NONE));
+            arrow
+        };
         arrow.union(ui.add(Label::new(RichText::new(caption(look, title)).size(SMALL).color(rgb(look.weak))).selectable(false).sense(Sense::click()).wrap()))
     });
     if r.inner.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
@@ -614,7 +623,7 @@ fn fold(ui: &mut egui::Ui, look: &Look, id: &str, title: &str, add: impl FnOnce(
 
 /// Una fila: nombre y datos, que se parten, y un botón a la derecha o, en menos de `NARROW`, debajo. `true` si se pulsa.
 fn row(ui: &mut egui::Ui, look: &Look, name: &str, text: &str, tip: &str, action: Option<(&str, bool)>) -> bool {
-    let press = |ui: &mut egui::Ui| action.is_some_and(|(label, enabled)| ui.push_id(name, |ui| button(ui, look, label, enabled)).inner.clicked() && enabled);
+    let press = |ui: &mut egui::Ui| action.is_some_and(|(label, enabled)| ui.push_id(name, |ui| row_button(ui, look, label, enabled, None)).inner.clicked() && enabled);
     let texts = |ui: &mut egui::Ui| {
         ui.spacing_mut().item_spacing.y = LINE;
         let r = ui.add(Label::new(RichText::new(name).size(TEXT).color(rgb(look.fg))).wrap());
@@ -652,7 +661,7 @@ fn colors(theme: &Theme, look: &Look) -> Vec<Color32> {
             hues.into_iter().chain(hues.map(half)).map(rgb).collect()
         }
         Skin::Retro => [1.0, 0.75, 0.55, 0.4, 0.28].iter().flat_map(|k| [look.accent, look.fg].map(|c| rgb(c.map(|v| (v as f32 * k) as u8)))).collect(),
-        Skin::Pixel => {
+        Skin::Pixel | Skin::Cosmic => {
             const PIXEL: [Rgb; 10] = [
                 [0xe8, 0x83, 0x4a], [0xa5, 0x94, 0xff], [0x7f, 0xe7, 0xff], [0x2f, 0xbf, 0x6a], [0xff, 0xd3, 0x4a],
                 [0xd9, 0x45, 0x5a], [0x4a, 0x7f, 0xe8], [0xff, 0x9f, 0xd0], [0x9a, 0xa0, 0xc8], [0x6d, 0x5a, 0x3a],
@@ -666,9 +675,9 @@ fn colors(theme: &Theme, look: &Look) -> Vec<Color32> {
 fn bar(ui: &mut egui::Ui, look: &Look, parts: &[(String, u64)], colors: &[Color32]) {
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), BAR_H), Sense::hover());
     let total = parts.iter().map(|p| p.1).sum::<u64>().max(1) as f32;
-    let round = if matches!(look.skin, Skin::Retro | Skin::Pixel) { 0.0 } else { RADIUS / 2.0 };
-    let inner = if look.skin == Skin::Pixel {
-        crate::skins::paint_pixel_box(ui.painter(), rect, rgb(look.bg), crate::conversation_view::pix::TOOL_BORDER, false);
+    let round = if matches!(look.skin, Skin::Retro | Skin::Pixel | Skin::Cosmic) { 0.0 } else { RADIUS / 2.0 };
+    let inner = if look.skin.is_pixel() {
+        crate::skins::paint_pixel_box(ui.painter(), rect, rgb(look.bg), crate::conversation_view::pix::tool_border(), false);
         rect.shrink(crate::skins::PIXEL_BORDER)
     } else {
         rect

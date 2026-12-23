@@ -264,7 +264,7 @@ impl StatsView {
                 // Como «Copiar rápido»: la tarjeta del chat en «Retro» y «Píxel»; un marco fino y recto en las demás.
                 match skin {
                     Skin::Retro => crate::chat_view::card(ui, (theme, pal, &look), rgb(look.accent), body),
-                    Skin::Pixel => crate::chat_view::card(ui, (theme, pal, &look), crate::conversation_view::pix::USER_BORDER, body),
+                    Skin::Pixel | Skin::Cosmic => crate::chat_view::card(ui, (theme, pal, &look), crate::conversation_view::pix::USER_BORDER, body),
                     Skin::Clasico | Skin::Terminal => {
                         let border = if skin == Skin::Clasico { rgb(crate::skins::blue(theme)) } else { pal.border };
                         egui::Frame::NONE
@@ -407,8 +407,8 @@ fn heat_colors(look: &Look, theme: &Theme) -> (Rgb, Rgb) {
         Skin::Clasico => (empty, crate::skins::blue(theme)),
         Skin::Retro => (empty, look.fg),
         Skin::Terminal => (empty, look.accent),
-        Skin::Pixel => {
-            let c = crate::conversation_view::pix::TOOL_BORDER;
+        Skin::Pixel | Skin::Cosmic => {
+            let c = crate::conversation_view::pix::tool_border();
             ([c.r(), c.g(), c.b()], look.accent)
         }
     }
