@@ -117,12 +117,12 @@ fn tip(text: &str, cost: Option<f64>) -> String {
 /// Botón de la barra y de «reescribir»: el de la skin y, en «Píxel», el pequeño de los mensajes (la letra de píxeles pesaría
 /// más que la respuesta).
 fn bar_button(ui: &mut egui::Ui, theme: &Theme, look: &Look, label: &str) -> egui::Response {
-    if look.skin == Skin::Pixel { crate::viewer::small_button(ui, label, label, SMALL, theme, Some(Skin::Pixel), None, false) } else { button(ui, look, label, true) }
+    if look.skin.is_pixel() { crate::viewer::small_button(ui, label, label, SMALL, theme, Some(look.skin), None, false) } else { button(ui, look, label, true) }
 }
 
 /// «Más corto», «Para tontos» y «Para Slack» bajo la respuesta `text` (el ítem `i`).
 pub fn rewrite_ui(ui: &mut egui::Ui, parts: Parts, margin: &mut Aside, i: usize, text: &str) {
-    let pixel = parts.2.skin == Skin::Pixel;
+    let pixel = parts.2.skin.is_pixel();
     if pixel {
         // La sombra de la burbuja y aire.
         ui.add_space(crate::skins::PIXEL_SHADOW + S2);
@@ -147,11 +147,11 @@ pub fn notes_ui(ui: &mut egui::Ui, parts: Parts, margin: &mut Aside, list: Rect,
     let (mut link, mut close, mut follow) = (None, None, None);
     let offered = margin.offered();
     for n in margin.notes.iter_mut().filter(|n| at(n.after)) {
-        if parts.2.skin == Skin::Pixel {
+        if parts.2.skin.is_pixel() {
             ui.add_space(S3);
         }
         let r = ui.push_id(("al-margen", n.id), |ui| note_ui(ui, parts, n, offered)).inner;
-        if parts.2.skin != Skin::Pixel {
+        if !parts.2.skin.is_pixel() {
             ui.add_space(S2);
         }
         n.seen |= r.rect.top() < list.bottom() - S3 && r.rect.bottom() > list.top() + S3;
@@ -190,8 +190,8 @@ struct Painted {
 
 /// Una nota: lo que se preguntó, la contestación, lo que cuesta, los botones y el campo para seguir preguntando.
 fn note_ui(ui: &mut egui::Ui, (theme, pal, look): Parts, n: &mut Note, offered: bool) -> Painted {
-    let pixel = look.skin == Skin::Pixel;
-    let amber = if matches!(look.skin, Skin::Retro | Skin::Pixel) { rgb(crate::skins::chrome(look.skin, theme, pal).wait) } else { pal.wait };
+    let pixel = look.skin.is_pixel();
+    let amber = if matches!(look.skin, Skin::Retro | Skin::Pixel | Skin::Cosmic) { rgb(crate::skins::chrome(look.skin, theme, pal).wait) } else { pal.wait };
     let (fill, fg) = if pixel { (PIXEL_NOTE_BG, PIXEL_NOTE_FG) } else { (mix(theme.background, [amber.r(), amber.g(), amber.b()], 0.12), theme.foreground) };
     // El Markdown mezcla sus colores con el fondo del tema: aquí, con el de la nota.
     let theme = &Theme { background: fill, foreground: fg, ..theme.clone() };
@@ -452,7 +452,7 @@ impl Bar {
                 });
             });
             let rect = r.response.rect;
-            let boxed = if look.skin == Skin::Pixel {
+            let boxed = if look.skin.is_pixel() {
                 crate::skins::pixel_box(rect, crate::conversation_view::pix::CLAUDE_BG, crate::conversation_view::pix::USER_BORDER, true)
             } else {
                 let line = if look.skin == Skin::Retro { rgb(look.accent) } else { pal.wait };

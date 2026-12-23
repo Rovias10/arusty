@@ -159,7 +159,7 @@ fn quick_copy_ui(
     use crate::skins::Skin;
     let mut out = QuickCopyClicks::default();
     let (name_id, value_id) = (egui::Id::unique("copiar-nombre"), egui::Id::unique("copiar-valor"));
-    let pixel = look.skin == Skin::Pixel;
+    let pixel = look.skin.is_pixel();
     // En «Píxel» los rótulos van en mayúsculas, como el resto de su letra de píxeles; en «Retro» los pone `caption`.
     let label = |t: &str| if pixel { t.to_uppercase() } else { t.to_string() };
     let red = crate::viewer::rgb(look.error);
@@ -222,7 +222,7 @@ fn quick_copy_ui(
     };
     match look.skin {
         Skin::Retro => crate::chat_view::card(ui, (theme, pal, look), crate::viewer::rgb(look.accent), body),
-        Skin::Pixel => crate::chat_view::card(ui, (theme, pal, look), pix::USER_BORDER, body),
+        Skin::Pixel | Skin::Cosmic => crate::chat_view::card(ui, (theme, pal, look), pix::USER_BORDER, body),
         Skin::Clasico | Skin::Terminal => {
             let border = if look.skin == Skin::Clasico { crate::viewer::rgb(crate::skins::blue(theme)) } else { pal.border };
             egui::Frame::NONE.fill(crate::viewer::rgb(look.bg)).stroke(Stroke::new(LINE, border)).inner_margin(egui::Margin::same(S1 as i8)).show(ui, |ui| {
@@ -2635,7 +2635,8 @@ impl App {
         // «Píxel»: cada pestaña, y también `«` y `+`, es una caja de borde grueso; la activa, con el borde claro.
         let terminal = chrome.skin == crate::skins::Skin::Terminal;
         let retro = chrome.skin == crate::skins::Skin::Retro;
-        let pixel = chrome.skin == crate::skins::Skin::Pixel;
+        let pixel = chrome.skin.is_pixel();
+        let cosmic = chrome.skin == crate::skins::Skin::Cosmic;
         let htop = chrome.skin == crate::skins::Skin::Clasico;
         let classic = htop || terminal || retro;
         let (band_bg, band_fg) = (color(chrome.band_bg), color(chrome.band_fg));
@@ -2662,12 +2663,12 @@ impl App {
             let slot = ui.painter().add(egui::Shape::Noop);
             let r = ui.add(b);
             if pixel {
-                behind(ui, slot, &r, pix::TOOL_BG, pix::TOOL_BORDER);
+                behind(ui, slot, &r, pix::TOOL_BG, pix::tool_border());
             }
             r
         };
         if pixel {
-            crate::skins::paint_dots(ui.ctx(), &ui.painter().with_clip_rect(ui.max_rect().expand(S2)), ui.max_rect().expand2(egui::vec2(S2, S1)));
+            crate::skins::paint_dots(chrome.skin, ui.ctx(), &ui.painter().with_clip_rect(ui.max_rect().expand(S2)), ui.max_rect().expand2(egui::vec2(S2, S1)));
         }
         ui.horizontal_centered(|ui| {
             if classic || pixel {
@@ -2706,7 +2707,7 @@ impl App {
                 let slot = ui.painter().add(egui::Shape::Noop);
                 let r = self.appearance_menu(ui);
                 if pixel {
-                    behind(ui, slot, &r, pix::TOOL_BG, pix::TOOL_BORDER);
+                    behind(ui, slot, &r, pix::TOOL_BG, pix::tool_border());
                 }
                 // Siempre a la vista: abre (o cierra) el modo «Módulos» del visor.
                 modules = actions::available(Action::Modules) && press(ui, plain("Módulos")).on_hover_text("Módulos y recetas").clicked();
@@ -2751,9 +2752,9 @@ impl App {
                             };
                             let (r, fg) = if pixel {
                                 let (bg, border, fg) = if i == self.active {
-                                    (pix::PIN_BG, pix::USER_BORDER, color(chrome.fg))
+                                    (if cosmic { pix::PIN_BG } else { color(chrome.focus_bg) }, pix::USER_BORDER, color(chrome.fg))
                                 } else {
-                                    (pix::INK, pix::TOOL_BORDER, color(chrome.weak))
+                                    (if cosmic { pix::INK } else { pix::TOOL_BG }, pix::tool_border(), color(chrome.weak))
                                 };
                                 let slot = ui.painter().add(egui::Shape::Noop);
                                 let text = egui::RichText::new(cut(&self.tab_title(tab), 28)).monospace().size(TEXT).color(fg);
@@ -2923,6 +2924,7 @@ impl App {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui) {
+        pix::set_skin(self.chat_skin);
         // La sesión del panel con foco, con la ventana activa, ya está a la vista: deja de estar «sin ver».
         let seen = self.focused_pane().and_then(|p| p.session_id.as_deref()).filter(|s| self.focused && self.live.is_unseen(s)).map(String::from);
         if let Some(s) = seen {
@@ -2987,7 +2989,7 @@ impl App {
         // la barra lateral y el visor llegan hasta arriba.
         let tabs_fill = match chrome.skin {
             crate::skins::Skin::Clasico | crate::skins::Skin::Terminal => color(chrome.band_bg),
-            crate::skins::Skin::Retro | crate::skins::Skin::Pixel => color(chrome.side_bg),
+            crate::skins::Skin::Retro | crate::skins::Skin::Pixel | crate::skins::Skin::Cosmic => color(chrome.side_bg),
         };
         egui::Panel::top("pestanas")
             .exact_size(TAB_BAR_H)
@@ -5524,7 +5526,7 @@ mod tests {
     }
 
     #[test]
-    fn copiar_rapido_en_las_cuatro_skins() {
+    fn copiar_rapido_en_todas_las_skins() {
         use crate::quick_copy::Item;
         let theme = crate::config::Theme::default();
         let pal = crate::themes::palette(&theme);

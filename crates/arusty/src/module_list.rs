@@ -184,7 +184,7 @@ impl ModuleList {
         ui.painter().rect_filled(rect, look.radius, rgb(look.bg));
         match look.skin {
             Skin::Retro => crate::skins::paint_scanlines(ui.painter(), rect),
-            Skin::Pixel => crate::skins::paint_dots(ui.ctx(), ui.painter(), rect),
+            Skin::Pixel | Skin::Cosmic => crate::skins::paint_dots(look.skin, ui.ctx(), ui.painter(), rect),
             _ => {}
         }
         let mut body = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink(S2)));
@@ -218,7 +218,7 @@ fn group_ui(ui: &mut egui::Ui, look: &Look, chrome: &Chrome, (title, list, dir):
     let mut pick = None;
     ui.horizontal(|ui| {
         let color = rgb(if look.skin == Skin::Retro { look.accent } else { look.fg });
-        if look.skin == Skin::Pixel {
+        if look.skin.is_pixel() {
             title_ui(ui, look, title, color);
         } else {
             ui.label(RichText::new(caption(look, title)).color(color).strong());
@@ -226,7 +226,7 @@ fn group_ui(ui: &mut egui::Ui, look: &Look, chrome: &Chrome, (title, list, dir):
         ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
             // Sobre el fondo fijo de «Retro» y «Píxel», el enlace va en su color de acento (el de egui sale del tema).
             let text = RichText::new(caption(look, "Abrir carpeta")).size(SMALL);
-            let text = if matches!(look.skin, Skin::Retro | Skin::Pixel) { text.color(rgb(look.accent)) } else { text };
+            let text = if matches!(look.skin, Skin::Retro | Skin::Pixel | Skin::Cosmic) { text.color(rgb(look.accent)) } else { text };
             if ui.link(text).on_hover_text(dir.display().to_string()).clicked() {
                 pick = Some(Pick::Folder(dir.to_path_buf()));
             }
@@ -254,7 +254,7 @@ fn row_ui(ui: &mut egui::Ui, look: &Look, chrome: &Chrome, e: &Entry) -> egui::R
             egui::Frame::NONE.inner_margin(egui::Margin::symmetric(S2 as i8, S1 as i8)).show(ui, |ui| {
                 ui.set_width(w - 2.0 * S2);
                 let fg = rgb(look.fg);
-                if look.skin == Skin::Pixel {
+                if look.skin.is_pixel() {
                     title_ui(ui, look, &e.name, fg);
                 } else {
                     ui.add(Label::new(RichText::new(caption(look, &e.name)).color(fg)).truncate().selectable(false));

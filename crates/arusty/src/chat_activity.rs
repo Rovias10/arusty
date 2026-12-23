@@ -95,7 +95,7 @@ impl ChatPane {
         if self.activity.tasks.is_empty() && self.activity.ci.as_ref().is_none_or(|w| w.report.is_none()) {
             return;
         }
-        let pixel = parts.2.skin == Skin::Pixel;
+        let pixel = parts.2.skin.is_pixel();
         if self.activity.ticking() {
             // El muñeco de un agente da dos pasos por segundo; los relojes, uno.
             let walks = pixel && !self.activity.folded && self.activity.tasks.iter().any(|t| t.running() && t.kind == Kind::Agent);
@@ -179,7 +179,7 @@ impl ChatPane {
                 if t.running() {
                     // En «Píxel», «Parar» es el botón rojo y la pregunta, ámbar; en las demás, el rojo sale al preguntar.
                     use crate::conversation_view::pix;
-                    let (text, fill) = match (a.confirming(&t.id), parts.2.skin == Skin::Pixel) {
+                    let (text, fill) = match (a.confirming(&t.id), parts.2.skin.is_pixel()) {
                         (true, false) => ("¿Seguro?", Some((red(parts), Color32::WHITE))),
                         (true, true) => ("¿Seguro?", Some((pix::AMBER, pix::INK))),
                         (false, true) => ("Parar", Some((pix::RED, Color32::WHITE))),
@@ -219,7 +219,7 @@ impl ChatPane {
 fn title_color((theme, _, look): Parts) -> Color32 {
     match look.skin {
         Skin::Clasico => rgb(crate::skins::blue(theme)),
-        Skin::Pixel => crate::conversation_view::pix::USER_BORDER,
+        Skin::Pixel | Skin::Cosmic => crate::conversation_view::pix::USER_BORDER,
         Skin::Terminal | Skin::Retro => rgb(look.accent),
     }
 }
@@ -228,7 +228,7 @@ fn title_color((theme, _, look): Parts) -> Color32 {
 fn accent((theme, pal, look): Parts) -> (Color32, Color32) {
     let c = crate::skins::chrome(look.skin, theme, pal);
     match look.skin {
-        Skin::Pixel => (crate::conversation_view::pix::BUTTON, Color32::WHITE),
+        Skin::Pixel | Skin::Cosmic => (crate::conversation_view::pix::BUTTON, Color32::WHITE),
         Skin::Retro => (rgb(look.accent), crate::skins::retro::ON_AMBER),
         _ => (rgb(c.focus_bg), rgb(c.focus_fg)),
     }
@@ -258,7 +258,7 @@ fn header(ui: &mut egui::Ui, parts: Parts, n: usize, folded: bool, act: &mut Opt
         let (c, d) = (rect.center(), S1);
         let tip = if folded { [vec2(-d * 0.6, -d), vec2(d, 0.0), vec2(-d * 0.6, d)] } else { [vec2(-d, -d * 0.6), vec2(d, -d * 0.6), vec2(0.0, d)] };
         ui.painter().add(egui::Shape::convex_polygon(tip.map(|v| c + v).to_vec(), color, Stroke::NONE));
-        card_title(ui, parts.2, &if parts.2.skin == Skin::Pixel { format!("EN MARCHA · {n}") } else { format!("En marcha · {n}") }, color);
+        card_title(ui, parts.2, &if parts.2.skin.is_pixel() { format!("EN MARCHA · {n}") } else { format!("En marcha · {n}") }, color);
     });
     let r = ui.interact(r.response.rect, ui.scope_id().with("en-marcha"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
     if r.clicked() {
@@ -271,7 +271,7 @@ fn header(ui: &mut egui::Ui, parts: Parts, n: usize, folded: bool, act: &mut Opt
 fn row_ui(ui: &mut egui::Ui, parts: Parts, row: &Row, buttons: impl FnOnce(&mut egui::Ui) -> Option<Act>, detail: Option<impl FnOnce(&mut egui::Ui) -> Option<Act>>, act: &mut Option<Act>) -> bool {
     use crate::conversation_view::pix;
     let look = parts.2;
-    let pixel = look.skin == Skin::Pixel;
+    let pixel = look.skin.is_pixel();
     let color = state_color(parts, row.state);
     let bg = ui.painter().add(egui::Shape::Noop);
     let margin = if pixel { Margin::symmetric(S2 as i8, S1 as i8) } else { Margin::symmetric(0, 1) };
@@ -309,7 +309,7 @@ fn row_ui(ui: &mut egui::Ui, parts: Parts, row: &Row, buttons: impl FnOnce(&mut 
         }
     });
     if pixel {
-        let border = if matches!(row.state, State::Done | State::Failed) { color } else { pix::TOOL_BORDER };
+        let border = if matches!(row.state, State::Done | State::Failed) { color } else { pix::tool_border() };
         ui.painter().set(bg, crate::skins::pixel_box(r.response.rect, pix::TOOL_BG, border, true));
         ui.add_space(S1);
     }
@@ -335,7 +335,7 @@ fn paint_icon(ui: &egui::Ui, at: Rect, icon: Icon, state: State, color: Color32)
         Icon::Github => {
             let mut canvas = crate::pixel_art::Canvas::default();
             let c = at.center().round();
-            canvas.rect(c.x - 1.0, c.y - 10.0, crate::skins::PIXEL_LINE, 20.0, pix::TOOL_BORDER);
+            canvas.rect(c.x - 1.0, c.y - 10.0, crate::skins::PIXEL_LINE, 20.0, pix::tool_border());
             for y in [-13.0, -3.0, 7.0] {
                 canvas.rect(c.x - 3.0, c.y + y, 6.0, 6.0, color);
             }
@@ -383,7 +383,7 @@ mod tests {
     }
 
     #[test]
-    fn la_franja_ensena_cuatro_y_deja_sitio_en_las_cuatro_skins() {
+    fn la_franja_ensena_cuatro_y_deja_sitio_en_todas_las_skins() {
         for skin in crate::skins::ALL {
             let (mut pane, _tx) = pane_with_history(vec![]);
             let ctx = egui::Context::default();

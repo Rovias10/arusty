@@ -54,6 +54,7 @@ mod recipes;
 mod relay;
 mod recipe_view;
 mod pixel_art;
+mod pixel_balloon;
 mod pixel_font;
 #[cfg(unix)]
 mod qr;

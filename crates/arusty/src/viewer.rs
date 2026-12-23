@@ -1463,16 +1463,16 @@ pub(crate) fn small_button(ui: &mut egui::Ui, label: &str, min: &str, size: f32,
     let width = |ui: &egui::Ui, t: &str| ui.fonts_mut(|f| f.layout_no_wrap(skin_label(t, skin), font.clone(), fg).size());
     let text = width(ui, label).max(width(ui, min));
     let brackets = matches!(skin, Some(Skin::Terminal | Skin::Retro));
-    let pad = if brackets { vec2(2.0, 2.0) } else if skin == Some(Skin::Pixel) { vec2(S2 + 2.0, S1 + 2.0) } else { vec2(S2, S1) };
+    let pad = if brackets { vec2(2.0, 2.0) } else if skin.is_some_and(crate::skins::Skin::is_pixel) { vec2(S2 + 2.0, S1 + 2.0) } else { vec2(S2, S1) };
     let size = text + pad * 2.0;
-    let (rect, r) = ui.allocate_exact_size(if skin == Some(Skin::Pixel) { size.round() } else { size }, Sense::click());
+    let (rect, r) = ui.allocate_exact_size(if skin.is_some_and(crate::skins::Skin::is_pixel) { size.round() } else { size }, Sense::click());
     let r = r.on_hover_cursor(egui::CursorIcon::PointingHand);
     let weak = rgb(mix(theme.background, theme.foreground, 0.75));
     let line = rgb(mix(theme.background, theme.foreground, 0.3));
     let p = ui.painter();
-    let color = if skin == Some(Skin::Pixel) {
+    let color = if skin.is_some_and(crate::skins::Skin::is_pixel) {
         use crate::conversation_view::pix;
-        let border = if on { Color32::WHITE } else { tint.map_or(pix::TOOL_BORDER, |t| crate::pixel_art::blend(t, Color32::WHITE, 0.3)) };
+        let border = if on { Color32::WHITE } else { tint.map_or(pix::tool_border(), |t| crate::pixel_art::blend(t, Color32::WHITE, 0.3)) };
         let fill = tint.unwrap_or(pix::BUTTON_DIM);
         let mut c = crate::pixel_art::Canvas::default();
         let face = crate::pixel_art::button_edge(&mut c, rect, fill, border, &r, true, 2.0);
@@ -1540,7 +1540,7 @@ fn copy_button(ui: &mut egui::Ui, id: egui::Id, text: &str, size: f32, color: Co
     let now = ui.input(|i| i.time);
     let at = ui.ctx().data(|d| d.get_temp::<f64>(id));
     let label = copy_label(at, now, skin);
-    let r = if skin == Some(Skin::Pixel) {
+    let r = if skin.is_some_and(crate::skins::Skin::is_pixel) {
         small_button(ui, label, "Copiado", size, theme, skin, None, false)
     } else {
         let t = RichText::new(label).size(size).color(color);
@@ -1602,12 +1602,12 @@ pub(crate) fn block_ui(ui: &mut egui::Ui, i: usize, block: &Block, code: Option<
         }
         Block::Code { lang, text } => {
             let id = ui.scope_id().with(("copiar-bloque", i));
-            let pixel = skin == Some(Skin::Pixel);
+            let pixel = skin.is_some_and(crate::skins::Skin::is_pixel);
             // «Píxel»: la caja de la skin, pintada detrás del código cuando se sabe su alto.
             let back = pixel.then(|| ui.painter().add(egui::Shape::Noop));
             let base = egui::Frame::NONE.inner_margin(S2 as i8);
             let (base, fill) = match skin {
-                Some(Skin::Pixel) => (base, crate::conversation_view::pix::INK),
+                Some(Skin::Pixel | Skin::Cosmic) => (base, crate::conversation_view::pix::INK),
                 Some(Skin::Clasico | Skin::Retro) => (base.stroke(Stroke::new(1.0, rgb(mix(bg, fg, 0.25)))), rgb(bg)),
                 _ => {
                     let fill = rgb(mix(bg, fg, 0.06));
@@ -1668,7 +1668,7 @@ pub(crate) fn block_ui(ui: &mut egui::Ui, i: usize, block: &Block, code: Option<
                 }
             });
             if let Some(back) = back {
-                ui.painter().set(back, crate::skins::pixel_box(r.response.rect, fill, crate::conversation_view::pix::TOOL_BORDER, false));
+                ui.painter().set(back, crate::skins::pixel_box(r.response.rect, fill, crate::conversation_view::pix::tool_border(), false));
             }
             None
         }
@@ -1902,7 +1902,7 @@ mod tests {
         assert_eq!(copy_label(Some(10.0), 10.5, Some(Skin::Pixel)), "Copiado");
     }
 
-    /// El botón de copiar de un bloque de código va en su fila, encima del código, en el visor y en las cuatro skins:
+    /// El botón de copiar de un bloque de código va en su fila, encima del código, en el visor y en todas las skins:
     /// una línea que ocupa todo el ancho (y una de varias líneas) no pasa por debajo de él.
     #[test]
     fn copiar_de_un_bloque_no_tapa_el_codigo() {
@@ -1910,7 +1910,7 @@ mod tests {
         let long = "npm run dev -- --port 5173 --host 0.0.0.0 --open --strictPort --clearScreen false --logLevel info";
         for text in [long.to_string(), "fn main() {\n    let total = 3;\n}".to_string()] {
             let block = Block::Code { lang: "sh".into(), text: text.clone() };
-            for skin in [None, Some(Skin::Clasico), Some(Skin::Terminal), Some(Skin::Retro), Some(Skin::Pixel)] {
+            for skin in [None, Some(Skin::Clasico), Some(Skin::Terminal), Some(Skin::Retro), Some(Skin::Pixel), Some(Skin::Cosmic)] {
                 let ctx = egui::Context::default();
                 let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(300.0, 300.0))), ..Default::default() };
                 let mut out = ctx.run_ui(input, |ui| {
@@ -1938,7 +1938,7 @@ mod tests {
     fn detalles_y_diagramas_con_un_clic() {
         let theme = Theme::default();
         let blocks = markdown::parse("<details><summary>Título</summary>\n\ndentro\n\n</details>\n\n```mermaid\ngraph LR\nA[uno] --> B[dos]\n```\n\n```mermaid\npie\n```\n");
-        for skin in [None, Some(Skin::Clasico), Some(Skin::Terminal), Some(Skin::Retro), Some(Skin::Pixel)] {
+        for skin in [None, Some(Skin::Clasico), Some(Skin::Terminal), Some(Skin::Retro), Some(Skin::Pixel), Some(Skin::Cosmic)] {
             let ctx = egui::Context::default();
             let run = |events: Vec<egui::Event>| {
                 let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(500.0, 600.0))), events, ..Default::default() };

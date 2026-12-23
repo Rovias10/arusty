@@ -14,6 +14,7 @@ use crate::config::Theme;
 use crate::chat_view::chat_margin;
 use crate::conversation::{self, Feed, Item, ToolKind, Update};
 use crate::markdown::{self, Block};
+use crate::pixel_balloon::{self, Balloon, FEET, TAIL_Y, Tail};
 use crate::themes::{Palette, mix, scale::{ACCENT, ICON, LINE, RADIUS, S1, S2, S3, SMALL, TEXT}};
 use crate::viewer::{block_ui, rgb};
 
@@ -482,8 +483,9 @@ impl ConversationView {
                 (true, false, false) => "Esta sesión aún no tiene transcript",
                 (true, true, false) => "Aún no hay mensajes en esta sesión",
             };
-            match self.look.filter(|l| self.bubbles && l.skin == crate::skins::Skin::Pixel) {
-                Some(l) => welcome(ui, &l, (&self.character.0, &self.character.1), text),
+            match self.look.filter(|l| self.bubbles && l.skin.is_pixel()) {
+                Some(l) if l.skin == crate::skins::Skin::Cosmic => welcome(ui, &l, (&self.character.0, &self.character.1), text),
+                Some(l) => greeting(ui, &l, (&self.character.0, &self.character.1), text),
                 None => {
                     ui.weak(text);
                 }
@@ -530,6 +532,7 @@ impl ConversationView {
         let open_reply = bubbles && !self.busy && pending.is_empty() && draft.is_empty();
         let ask = items.iter().rposition(|i| open_reply && matches!(i, Item::Reply { .. } | Item::User { .. })).filter(|&i| matches!(items[i], Item::Reply { .. })).map(|i| (i, self.given.as_slice()));
         let closed = !self.busy || !pending.is_empty();
+        let last = items.iter().rposition(|i| matches!(i, Item::Reply { .. }));
         // «Clásico» y «Retro CRT»: una línea tras el último ítem de cada turno acabado.
         let ends = if bubbles && look.is_some_and(|l| matches!(l.skin, crate::skins::Skin::Clasico | crate::skins::Skin::Retro)) { turn_ends(items, hidden, closed) } else { vec![] };
         // Las notas al margen solo salen en el chat, que siempre tiene skin.
@@ -551,12 +554,12 @@ impl ConversationView {
             ui.add_space(offsets[range.start]);
             for i in range.clone() {
                 let top = ui.cursor().min.y;
-                let ctx = Ctx { theme, pal, agent, bubbles, cwd, look, images, pose, character, time, ask };
+                let ctx = Ctx { theme, pal, agent, bubbles, cwd, look, images, pose, character, time, ask, last };
                 // Cada fila con un id fijo por ítem: egui guarda la selección de texto por el id de cada etiqueta, y
                 // los ids automáticos (también los de `push_id`) dependen de qué fila se pinta primero, que cambia al
                 // desplazar la lista. Con ellos, la selección saltaba de fila o se borraba al arrastrar.
                 let row = egui::UiBuilder::new().scope_id(ui.scope_id().with(("fila", i)));
-                let pixel = look.filter(|l| bubbles && l.skin == crate::skins::Skin::Pixel);
+                let pixel = look.filter(|l| bubbles && l.skin.is_pixel());
                 ui.scope_builder(row, |ui| {
                     // Los comandos `!` lanzados antes del ítem `i` van delante de él, dentro de su fila (y de su alto).
                     for run in runs.iter_mut().filter(|r| r.before == i) {
@@ -586,7 +589,7 @@ impl ConversationView {
                             Item::Steer { .. } => RowKind::Yours,
                             _ => RowKind::Text,
                         };
-                        claude_row(ui, kind, l, done, |ui| {
+                        claude_row(ui, &ctx, kind, l, done, |ui| {
                             if let Some(g) = head {
                                 let label = format!("{} lecturas y búsquedas", g.len());
                                 let busy = g.clone().any(|j| matches!(&items[j], Item::Tool { result: None, .. }));
@@ -638,7 +641,7 @@ impl ConversationView {
             } else if range.end == items.len() {
                 let before = *draft_h;
                 let top = ui.cursor().min.y;
-                let ctx = Ctx { theme, pal, agent, bubbles, cwd, look, images, pose, character, time, ask };
+                let ctx = Ctx { theme, pal, agent, bubbles, cwd, look, images, pose, character, time, ask, last };
                 for run in runs.iter_mut().filter(|r| r.before >= items.len()) {
                     paint_run(ui, &ctx, run);
                 }
@@ -730,7 +733,8 @@ impl ConversationView {
     /// `↑`/`↓` con el ratón encima: al anterior o al siguiente.
     fn pinned_line(&mut self, ui: &mut egui::Ui, list: egui::Rect, i: usize, pal: &Palette) {
         let Item::User { text, .. } = &self.items[i] else { return };
-        let pixel = self.look.is_some_and(|l| l.skin == crate::skins::Skin::Pixel);
+        let pixel = self.look.is_some_and(|l| l.skin.is_pixel());
+        let cosmic = self.look.is_some_and(|l| l.skin == crate::skins::Skin::Cosmic);
         let retro = self.look.filter(|l| l.skin == crate::skins::Skin::Retro);
         let first = crate::chat_state::plain(text).lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim().to_string();
         // «Retro CRT»: dónde quedaron `[↑]` y `[↓]` (el clic en ellos salta; en el resto de la línea, sube a este mensaje).
@@ -754,7 +758,7 @@ impl ConversationView {
                         ui.horizontal(|ui| {
                             let w = crate::pixel_font::width("TÚ", crate::skins::PIXEL_PX);
                             let (r, _) = ui.allocate_exact_size(vec2(w, SMALL + S1), Sense::hover());
-                            crate::pixel_art::text_in(ui.painter(), r, r.left(), "TÚ", pix::TITLE, None);
+                            crate::pixel_art::text_in(ui.painter(), r, r.left(), "TÚ", if cosmic { pix::TITLE } else { egui::Color32::WHITE }, None);
                             ui.add(Label::new(RichText::new(&first).monospace().size(SMALL).color(egui::Color32::WHITE)).truncate().selectable(false));
                         });
                         return;
@@ -834,6 +838,8 @@ struct Ctx<'a> {
     time: f64,
     /// La respuesta que lleva botones en sus preguntas numeradas y lo ya contestado.
     ask: Option<(usize, &'a [(u64, Answer)])>,
+    /// La última respuesta: en «Píxel», la única cuyo muñeco se mueve.
+    last: Option<usize>,
 }
 
 /// Una imagen leída en el hilo de `ImageCache`: su ruta, si es la ampliada y la imagen (`None` si no se pudo leer).
@@ -981,9 +987,14 @@ impl Ctx<'_> {
         self.bubbles && self.look.is_some_and(|l| l.skin == crate::skins::Skin::Retro)
     }
 
-    /// El `Look` del chat con la skin «Píxel».
+    /// El chat con la skin «Cosmic»: hilo de puntos, retratos y placas.
+    fn cosmic(&self) -> bool {
+        self.pixel().is_some_and(|l| l.skin == crate::skins::Skin::Cosmic)
+    }
+
+    /// El `Look` del chat con la skin «Píxel» o «Cosmic».
     fn pixel(&self) -> Option<crate::skins::Look> {
-        self.look.filter(|l| self.bubbles && l.skin == crate::skins::Skin::Pixel)
+        self.look.filter(|l| self.bubbles && l.skin.is_pixel())
     }
 
     /// Radio de los recuadros de la lista: recto en «Clásico», «Retro CRT» y «Píxel».
@@ -1083,7 +1094,7 @@ fn markdown_body(ui: &mut egui::Ui, ctx: &Ctx, i: usize, text: &str, row: &mut R
 /// «Sí», «No» y «Otra cosa» bajo una pregunta numerada, con lo ya elegido (`on`) marcado. Devuelve el pulsado.
 fn answer_buttons(ui: &mut egui::Ui, ctx: &Ctx, on: Option<Answer>) -> Option<Answer> {
     let skin = ctx.look.map(|l| l.skin);
-    let (ok, bad) = if skin == Some(crate::skins::Skin::Pixel) { (pix::YES, pix::NO) } else { ctx.marks() };
+    let (ok, bad) = if skin.is_some_and(crate::skins::Skin::is_pixel) { (pix::YES, pix::NO) } else { ctx.marks() };
     let mut out = None;
     ui.horizontal(|ui| {
         // Bajo el texto del punto, no bajo su número.
@@ -1099,17 +1110,19 @@ fn answer_buttons(ui: &mut egui::Ui, ctx: &Ctx, on: Option<Answer>) -> Option<An
     out
 }
 
-/// Un bloque de Markdown en «Píxel»: los títulos en su color y con una raya de puntos debajo (los dos primeros niveles), y
-/// las casillas de las tareas a la vista.
+/// Un bloque de Markdown en «Píxel» y «Cosmic»: los títulos (en «Cosmic», en su color y los dos primeros niveles con una raya de
+/// puntos debajo) y las casillas de las tareas a la vista.
 fn pixel_block(ui: &mut egui::Ui, ctx: &Ctx, id: usize, block: &Block) -> Option<String> {
     let arr = |c: egui::Color32| [c.r(), c.g(), c.b()];
-    let skin = Some(crate::skins::Skin::Pixel);
+    let skin = ctx.look.map(|l| l.skin);
     let mut theme = ctx.theme.clone();
     match block {
         Block::Heading(level, _) => {
-            theme.foreground = arr(pix::TITLE);
+            if ctx.cosmic() {
+                theme.foreground = arr(pix::TITLE);
+            }
             let link = block_ui(ui, id, block, None, TEXT, &theme, true, skin);
-            if *level <= 2 {
+            if *level <= 2 && ctx.cosmic() {
                 let y = (ui.min_rect().bottom() + S1).round();
                 let (left, right) = (ui.max_rect().left().round(), ui.min_rect().right());
                 ui.add_space(S1 + 2.0);
@@ -1124,10 +1137,10 @@ fn pixel_block(ui: &mut egui::Ui, ctx: &Ctx, id: usize, block: &Block) -> Option
             ui.scope(|ui| {
                 let v = ui.visuals_mut();
                 v.disabled_alpha = 1.0;
-                v.widgets.inactive.bg_fill = pix::TOOL_BORDER;
+                v.widgets.inactive.bg_fill = pix::tool_border();
                 v.widgets.inactive.corner_radius = egui::CornerRadius::ZERO;
                 v.widgets.inactive.fg_stroke = Stroke::new(crate::skins::PIXEL_BORDER, pix::GOOD);
-                v.widgets.noninteractive.bg_fill = pix::TOOL_BORDER;
+                v.widgets.noninteractive.bg_fill = pix::tool_border();
                 block_ui(ui, id, block, None, TEXT, &theme, true, skin)
             })
             .inner
@@ -1257,7 +1270,7 @@ pub struct RunRow {
 /// Recuadro de un comando `!`: una línea con el comando, si Claude lo verá y su estado; desplegado, la salida.
 fn paint_run(ui: &mut egui::Ui, ctx: &Ctx, run: &mut RunRow) {
     if ctx.pixel().is_some() {
-        claude_row(ui, RowKind::Step, Links::default(), None, |ui| run_ui(ui, ctx, run));
+        claude_row(ui, ctx, RowKind::Step, Links::default(), None, |ui| run_ui(ui, ctx, run));
     } else {
         run_ui(ui, ctx, run);
         ui.add_space(S2);
@@ -1316,9 +1329,14 @@ fn rows_in_view(offsets: &[f32], top: f32, bottom: f32) -> Range<usize> {
 /// «enviando…».
 fn paint_pending(ui: &mut egui::Ui, ctx: &Ctx, text: &str) {
     if let Some(l) = ctx.pixel() {
-        user_bubble(ui, ctx, &l, text, "enviando…", |ui, _| {
+        let add = |ui: &mut egui::Ui, _: &Theme| {
             ui.add(Label::new(RichText::new(text).size(TEXT).line_height(Some(LINE_H)).color(rgb(l.user_fg))).wrap());
-        });
+        };
+        if ctx.cosmic() {
+            user_bubble(ui, ctx, &l, text, "enviando…", add);
+        } else {
+            user_balloon(ui, ctx, &l, Balloon::Unread, text, "enviando…", add);
+        }
         return;
     }
     if ctx.retro() {
@@ -1366,10 +1384,15 @@ fn agent_tag(agent: Option<stats::Agent>) -> &'static str {
 /// `above`: el último ítem de la lista también es de Claude (en «Píxel», el hilo de puntos sigue).
 fn paint_draft(ui: &mut egui::Ui, ctx: &Ctx, text: &str, above: bool) {
     if ctx.pixel().is_some() {
-        claude_row(ui, RowKind::Text, Links { above, ..Default::default() }, None, |ui| {
-            claude_bubble(ui, ctx, 0, ctx.time, |ui| {
+        claude_row(ui, ctx, RowKind::Text, Links { above, ..Default::default() }, None, |ui| {
+            let add = |ui: &mut egui::Ui| {
                 ui.add(Label::new(RichText::new(text).size(TEXT).line_height(Some(LINE_H)).color(rgb(ctx.theme.foreground))).wrap());
-            });
+            };
+            if ctx.cosmic() {
+                claude_bubble(ui, ctx, 0, ctx.time, add);
+            } else {
+                claude_balloon(ui, ctx, 0, ctx.pose, add);
+            }
         });
         return;
     }
@@ -1425,7 +1448,14 @@ pub(crate) fn pixel_corners(ui: &egui::Ui, rect: egui::Rect, _bg: egui::Color32,
 
 /// Alto de línea del texto de lectura de «Píxel», también en `viewer::spans_ui` (`skins::line_height`).
 pub(crate) const LINE_H: f32 = 20.0;
-/// Columna del retrato y del hilo de puntos a la izquierda de lo que dice y hace Claude, y la que queda en un panel estrecho,
+/// En «Píxel»: la columna del muñeco y del pico de su globo, el ancho de la lista desde el que hay sitio para ella (con menos, el
+/// muñeco va dentro del globo) y el píxel del muñeco.
+pub(crate) const STAND_COLUMN: f32 = 70.0;
+const STAND_NARROW: f32 = 460.0;
+const STAND_PX: f32 = 2.0;
+/// Alto de la línea fija con tu mensaje (`pinned_line`), más aire.
+const PINNED_H: f32 = 40.0;
+/// En «Cosmic»: columna del retrato y del hilo de puntos a la izquierda de lo que dice y hace Claude, y la que queda en un panel estrecho,
 /// sin retrato. `THREAD`: el centro del hilo.
 const COLUMN: f32 = 56.0;
 const COLUMN_NARROW: f32 = 22.0;
@@ -1447,13 +1477,19 @@ enum RowKind {
     Yours,
 }
 
-/// Una fila de Claude en «Píxel»: el hilo de puntos en la columna de la izquierda, `add` a su derecha y, si el turno acaba
-/// ahí, su resumen.
-fn claude_row(ui: &mut egui::Ui, kind: RowKind, l: Links, done: Option<Done>, add: impl FnOnce(&mut egui::Ui)) {
+/// Una fila de Claude: a la izquierda, la columna del muñeco («Píxel») o del retrato y el hilo de puntos («Cosmic»); `add` a su
+/// derecha y, si el turno acaba ahí, su resumen.
+fn claude_row(ui: &mut egui::Ui, ctx: &Ctx, kind: RowKind, l: Links, done: Option<Done>, add: impl FnOnce(&mut egui::Ui)) {
     use crate::pixel_art::{Canvas, Level, boxed};
     let (left, top) = (ui.max_rect().left(), ui.cursor().min.y);
-    let narrow = ui.available_width() < NARROW;
-    let (column, x) = if narrow { (COLUMN_NARROW, left + 8.0) } else { (COLUMN, left + THREAD) };
+    let cosmic = ctx.cosmic();
+    let narrow = ui.available_width() < if cosmic { NARROW } else { STAND_NARROW };
+    let (column, x) = match (cosmic, narrow) {
+        (true, true) => (COLUMN_NARROW, left + 8.0),
+        (true, false) => (COLUMN, left + THREAD),
+        // Las herramientas, un poco más adentro que los globos.
+        (false, _) => (if narrow { 0.0 } else { STAND_COLUMN } + if kind == RowKind::Step { S3 } else { 0.0 }, left),
+    };
     let x = x.round();
     let (thread, panel) = (ui.painter().add(egui::Shape::Noop), ui.painter().add(egui::Shape::Noop));
     let (step, yours) = (kind == RowKind::Step, kind == RowKind::Yours);
@@ -1461,7 +1497,9 @@ fn claude_row(ui: &mut egui::Ui, kind: RowKind, l: Links, done: Option<Done>, ad
     let mut end = None;
     Frame::NONE.inner_margin(margin).show(ui, |ui| {
         if !yours {
-            ui.set_max_width(ui.available_width().min(READ_W));
+            // En «Píxel», el globo deja sitio al otro lado: así se ve de quién es.
+            let free = if cosmic || step || narrow { 0.0 } else { S3 * 2.0 };
+            ui.set_max_width((ui.available_width() - free).min(READ_W));
         }
         if step {
             let pad = |joined: bool| if joined { 0 } else { S1 as i8 };
@@ -1472,9 +1510,9 @@ fn claude_row(ui: &mut egui::Ui, kind: RowKind, l: Links, done: Option<Done>, ad
             let whole = egui::Rect::from_min_max(rect.min - vec2(0.0, up), rect.max + vec2(0.0, down));
             let clip = egui::Rect::from_min_max(rect.min - vec2(S2, if l.joined_above { 0.0 } else { S2 }), rect.max + vec2(S2, if l.joined_below { 0.0 } else { S2 }));
             let mut c = Canvas::default();
-            boxed(&mut c, whole, pix::TOOL_BG, pix::TOOL_BORDER, Level::Mid);
+            boxed(&mut c, whole, pix::TOOL_BG, pix::tool_border(), Level::Mid);
             if l.joined_above {
-                dots_h(&mut c, rect.left() + S3, rect.right() - S3, rect.top(), pix::TOOL_BORDER.gamma_multiply(0.7));
+                dots_h(&mut c, rect.left() + S3, rect.right() - S3, rect.top(), pix::tool_border().gamma_multiply(0.7));
             }
             ui.painter().with_clip_rect(ui.clip_rect().intersect(clip)).set(panel, c.shape());
         } else {
@@ -1482,12 +1520,15 @@ fn claude_row(ui: &mut egui::Ui, kind: RowKind, l: Links, done: Option<Done>, ad
         }
         if let Some(d) = done {
             ui.add_space(S3);
-            end = Some(done_line(ui, d));
+            end = Some(done_line(ui, d, cosmic));
         }
     });
     let bottom = ui.cursor().min.y;
     if !(l.joined_below || yours && done.is_none()) {
         ui.add_space(if done.is_some() { S3 * 1.5 } else { S3 });
+    }
+    if !cosmic {
+        return;
     }
     // El hilo: puntos a una altura fija del contenido, para que sigan de una fila a otra.
     let node = top + if step { S1 + STEP_H / 2.0 } else { S3 + S2 };
@@ -1524,15 +1565,15 @@ fn claude_row(ui: &mut egui::Ui, kind: RowKind, l: Links, done: Option<Done>, ad
     ui.painter().set(thread, c.shape());
 }
 
-/// El resumen de un turno acabado: una ✓, el tiempo, las herramientas y las líneas cambiadas, con una raya de puntos hasta el
-/// borde. Devuelve la altura de su centro.
-fn done_line(ui: &mut egui::Ui, d: Done) -> f32 {
+/// El resumen de un turno acabado: una ✓, el tiempo, las herramientas y las líneas cambiadas y, con `dots`, una raya de puntos
+/// hasta el borde. Devuelve la altura de su centro.
+fn done_line(ui: &mut egui::Ui, d: Done, dots: bool) -> f32 {
     use crate::pixel_art::{CHECK, Canvas, Level, boxed, icon};
     let mut job = LayoutJob::default();
     let mut part = |t: String, color| {
         if !t.is_empty() {
             let sep = if t.starts_with('−') && d.added > 0 { " " } else { " · " };
-            job.append(if job.text.is_empty() { "" } else { sep }, 0.0, egui::TextFormat::simple(FontId::monospace(SMALL), pix::DIM));
+            job.append(if job.text.is_empty() { "" } else { sep }, 0.0, egui::TextFormat::simple(FontId::monospace(SMALL), pix::dim()));
             job.append(&t, 0.0, egui::TextFormat::simple(FontId::monospace(SMALL), color));
         }
     };
@@ -1541,22 +1582,24 @@ fn done_line(ui: &mut egui::Ui, d: Done) -> f32 {
         0 => String::new(),
         1 => "1 herramienta".into(),
         n => format!("{n} herramientas"),
-    }, pix::DIM);
+    }, pix::dim());
     for (n, sign, color) in [(d.added, '+', pix::GOOD), (d.removed, '−', pix::BAD)].into_iter().filter(|c| c.0 > 0) {
         part(format!("{sign}{n}"), color);
     }
     if job.text.is_empty() {
-        job.append("hecho", 0.0, egui::TextFormat::simple(FontId::monospace(SMALL), pix::DIM));
+        job.append("hecho", 0.0, egui::TextFormat::simple(FontId::monospace(SMALL), pix::dim()));
     }
     let g = ui.painter().layout_job(job);
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), PLATE_H), Sense::hover());
     let plate = egui::Rect::from_min_size(rect.min.round(), vec2((g.size().x + 34.0).round(), PLATE_H));
     let mut c = Canvas::default();
-    boxed(&mut c, plate, pix::TOOL_BG, pix::TOOL_BORDER, Level::Mid);
+    boxed(&mut c, plate, pix::TOOL_BG, pix::tool_border(), Level::Mid);
     icon(&mut c, plate.left_center() + vec2(15.0, 0.0), CHECK, pix::GOOD);
-    dots_h(&mut c, plate.right() + S2, rect.right(), plate.center().y - 1.0, pix::THREAD);
+    if dots {
+        dots_h(&mut c, plate.right() + S2, rect.right(), plate.center().y - 1.0, pix::THREAD);
+    }
     c.paint(ui.painter());
-    ui.painter().galley(egui::pos2(plate.left() + 26.0, plate.center().y - g.size().y / 2.0), g, pix::DIM);
+    ui.painter().galley(egui::pos2(plate.left() + 26.0, plate.center().y - g.size().y / 2.0), g, pix::dim());
     plate.center().y
 }
 
@@ -1570,7 +1613,109 @@ fn took(secs: u64) -> String {
     }
 }
 
-/// Una burbuja de «Píxel»: caja alta con el pico hacia quien habla y la placa del nombre montada sobre el borde de arriba, con
+/// Un globo de «Píxel» alrededor de `add`. Devuelve lo que devuelve `add` y el rectángulo del globo.
+pub(crate) fn balloon<R>(ui: &mut egui::Ui, kind: Balloon, (fill, border): (egui::Color32, egui::Color32), tail: Tail, add: impl FnOnce(&mut egui::Ui) -> R) -> (R, egui::Rect) {
+    let bg = ui.painter().add(egui::Shape::Noop);
+    let r = Frame::NONE.inner_margin(kind.margin()).show(ui, |ui| {
+        // Con relleno propio, igual al del globo: egui difumina contra él los bordes de una tabla que se desplaza.
+        ui.vertical(|ui| Frame::NONE.fill(fill).show(ui, add).inner).inner
+    });
+    let mut c = crate::pixel_art::Canvas::default();
+    let rect = r.response.rect;
+    let tail = if let (Tail::Left(_), Balloon::Speech) = (tail, kind) { Tail::Left(stand_y(rect, ui.clip_rect())) } else { tail };
+    pixel_balloon::paint(&mut c, kind, rect, fill, border, tail, ui.clip_rect());
+    ui.painter().set(bg, c.shape());
+    (r.inner, r.response.rect)
+}
+
+/// A qué altura del globo `rect` van el pico y el muñeco: arriba o, si una respuesta larga ha subido y no se ve su principio, lo
+/// alto de `view`, bajo tu mensaje fijo. Así siempre se ve quién habla.
+fn stand_y(rect: egui::Rect, view: egui::Rect) -> f32 {
+    let low = (rect.height() - FEET * 2.0).max(TAIL_Y);
+    (view.top() + PINNED_H + TAIL_Y - rect.top()).clamp(TAIL_Y, low).round()
+}
+
+/// El globo de una respuesta de «Píxel» (o del texto a medias, `draft`): la cabecera «CLAUDE 03:11» en letra de píxeles y, a su
+/// izquierda, el muñeco de pie, al que apunta el pico. Sin sitio (`STAND_NARROW`), el muñeco va en la cabecera.
+fn claude_balloon<R>(ui: &mut egui::Ui, ctx: &Ctx, at_ms: u64, pose: crate::mascot::Pose, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    use crate::mascot;
+    use crate::skins::PIXEL_PX;
+    let accent = ctx.look.map_or(pix::ACCENT, |l| rgb(l.accent));
+    let t = if pose == mascot::Pose::Idle { 0.0 } else { ctx.time };
+    ui.with_layout(egui::Layout::left_to_right(egui::Align::Min), |ui| {
+        let gutter = ui.max_rect().left() - STAND_COLUMN;
+        // Lo que hay a la izquierda del globo queda fuera de la lista si `claude_row` no dejó la columna.
+        let stands = gutter >= ui.clip_rect().left() - 1.0;
+        let stand = |ui: &egui::Ui, feet: egui::Pos2| {
+            let mut c = crate::pixel_art::Canvas::default();
+            // Su sombra en el suelo.
+            c.rect(feet.x - 12.0, feet.y, 24.0, 2.0, pix::OUTLINE);
+            mascot::character(&mut c, feet, STAND_PX, false, ctx.character, pose, t);
+            c.paint(ui.painter());
+        };
+        let (out, rect) = balloon(ui, Balloon::Speech, (pix::CLAUDE_BG, accent), if stands { Tail::Left(TAIL_Y) } else { Tail::None }, |ui| {
+            let (name, at) = (agent_tag(ctx.agent), clock(at_ms));
+            let w = crate::pixel_font::width(name, PIXEL_PX);
+            let label = w + S2 + crate::pixel_font::width("00:00", PIXEL_PX);
+            let sprite = vec2(25.0 * STAND_PX + S2, mascot::height(ctx.character.0, ctx.character.1, STAND_PX));
+            // En un panel muy estrecho, ni en la cabecera: la ensancharía más que el panel.
+            let inside = !stands && ui.available_width() >= sprite.x + label;
+            let sprite = if inside { sprite } else { Vec2::ZERO };
+            let size = vec2(sprite.x + label, sprite.y.max(crate::pixel_font::height(PIXEL_PX)));
+            let (head, _) = ui.allocate_exact_size(size, Sense::hover());
+            if inside {
+                // El eje del cuerpo cae un punto a la derecha del centro de su hueco: a la izquierda sobresale más la pesa.
+                stand(ui, (head.left_bottom() + vec2(13.0 * STAND_PX, -2.0)).round());
+            }
+            let line = head.with_min_y(head.bottom() - crate::pixel_font::height(PIXEL_PX));
+            let x = line.left() + sprite.x;
+            crate::pixel_art::text_in(ui.painter(), line, x, name, accent, None);
+            crate::pixel_art::text_in(ui.painter(), line, x + w + S2, &at, pix::dim(), None);
+            ui.add_space(S1 + 2.0);
+            add(ui)
+        });
+        if stands {
+            stand(ui, egui::pos2(gutter + 13.0 * STAND_PX, rect.top() + stand_y(rect, ui.clip_rect()) + FEET).round());
+        }
+        out
+    })
+    .inner
+}
+
+/// Tu mensaje en «Píxel»: globo morado a la derecha con «TÚ 03:11» y el pico hacia abajo. `kind`: `Speech` o, si Claude aún no
+/// lo tiene, `Unread`. `add` recibe el tema con los colores del globo.
+fn user_balloon<R>(ui: &mut egui::Ui, ctx: &Ctx, l: &crate::skins::Look, kind: Balloon, text: &str, note: &str, add: impl FnOnce(&mut egui::Ui, &Theme) -> R) -> R {
+    use crate::pixel_font::{height, width};
+    use crate::skins::PIXEL_PX;
+    let margin = kind.margin().sum().x;
+    let sent = kind == Balloon::Speech;
+    let fill = if sent { rgb(l.user_bg) } else { crate::pixel_art::blend(rgb(l.user_bg), rgb(l.bg), 0.55) };
+    // `bubble_width` cuenta márgenes de 28 puntos.
+    let max = (bubble_width(ui, text, (ui.available_width() * 0.8).min(READ_W)) - 28.0 + margin).max(width(&format!("TÚ {note}"), PIXEL_PX) + margin + S1);
+    let mut theme = ctx.theme.clone();
+    (theme.background, theme.foreground) = ([fill.r(), fill.g(), fill.b()], l.user_fg);
+    let r = Frame::NONE.inner_margin(egui::Margin { right: pixel_balloon::SHADOW as i8 + 2, ..Default::default() }).show(ui, |ui| {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+            ui.set_max_width(max);
+            let tail = if sent { Tail::Down } else { Tail::None };
+            balloon(ui, kind, (fill, pix::USER_BORDER), tail, |ui| {
+                let (head, _) = ui.allocate_exact_size(vec2(width(&format!("TÚ {note}"), PIXEL_PX), height(PIXEL_PX)), Sense::hover());
+                let w = crate::pixel_art::text_in(ui.painter(), head, head.left(), "TÚ", rgb(l.user_fg), None);
+                let soft = crate::pixel_art::blend(rgb(l.user_fg), fill, 0.22);
+                crate::pixel_art::text_in(ui.painter(), head, head.left() + w + S2, note, soft, None);
+                ui.add_space(S1 + 2.0);
+                add(ui, &theme)
+            })
+            .0
+        })
+        .inner
+    });
+    // Lo que baja el pico.
+    ui.add_space(if sent { pixel_balloon::TAIL + S2 } else { S3 });
+    r.inner
+}
+
+/// Una burbuja de «Cosmic»: caja alta con el pico hacia quien habla y la placa del nombre montada sobre el borde de arriba, con
 /// `note` (el modelo y la hora) en pequeño al lado.
 struct Bubble<'a> {
     fill: egui::Color32,
@@ -1583,7 +1728,7 @@ struct Bubble<'a> {
 
 /// Ancho de la placa de `b` y de su nota.
 fn plate_w(ui: &egui::Ui, b: &Bubble) -> (f32, f32) {
-    let note = if b.note.is_empty() { 0.0 } else { ui.painter().layout_no_wrap(b.note.into(), FontId::monospace(SMALL), pix::DIM).size().x.round() + S2 * 2.0 };
+    let note = if b.note.is_empty() { 0.0 } else { ui.painter().layout_no_wrap(b.note.into(), FontId::monospace(SMALL), pix::dim()).size().x.round() + S2 * 2.0 };
     (crate::pixel_font::width(b.name, crate::skins::PIXEL_PX) + S2 * 2.0 + 2.0, note)
 }
 
@@ -1633,7 +1778,7 @@ fn bubble<R>(ui: &mut egui::Ui, b: &Bubble, add: impl FnOnce(&mut egui::Ui) -> R
         boxed(&mut c, note, pix::INK, crate::pixel_art::blend(b.border, pix::INK, 0.55), Level::Low);
         c.paint(ui.painter());
         c = Canvas::default();
-        ui.painter().text(note.center(), Align2::CENTER_CENTER, b.note, FontId::monospace(SMALL), pix::DIM);
+        ui.painter().text(note.center(), Align2::CENTER_CENTER, b.note, FontId::monospace(SMALL), pix::dim());
     }
     boxed(&mut c, plate, b.border, crate::pixel_art::blend(b.border, egui::Color32::WHITE, 0.35), Level::Mid);
     c.paint(ui.painter());
@@ -1641,7 +1786,7 @@ fn bubble<R>(ui: &mut egui::Ui, b: &Bubble, add: impl FnOnce(&mut egui::Ui) -> R
     (r.inner, rect)
 }
 
-/// La burbuja de una respuesta (o del texto a medias, con `t` distinto de 0: el retrato habla) y el retrato en su marco.
+/// En «Cosmic», la burbuja de una respuesta (o del texto a medias, con `t` distinto de 0: el retrato habla) y el retrato en su marco.
 fn claude_bubble<R>(ui: &mut egui::Ui, ctx: &Ctx, at_ms: u64, t: f64, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
     let accent = ctx.look.map_or(pix::ACCENT, |l| rgb(l.accent));
     let (model, at) = (if ctx.character.0.is_empty() { String::new() } else { crate::chat_state::model_label(ctx.character.0) }, clock(at_ms));
@@ -1663,7 +1808,7 @@ fn claude_bubble<R>(ui: &mut egui::Ui, ctx: &Ctx, at_ms: u64, t: f64, add: impl 
     .inner
 }
 
-/// Tu mensaje: burbuja a la derecha, tan ancha como su texto (como mucho, `READ_W` o el 85 %). `add` recibe el tema con los
+/// Tu mensaje en «Cosmic»: burbuja a la derecha, tan ancha como su texto (como mucho, `READ_W` o el 85 %). `add` recibe el tema con los
 /// colores de la burbuja.
 fn user_bubble<R>(ui: &mut egui::Ui, ctx: &Ctx, l: &crate::skins::Look, text: &str, note: &str, add: impl FnOnce(&mut egui::Ui, &Theme) -> R) -> R {
     let b = Bubble { fill: rgb(l.user_bg), border: pix::USER_BORDER, name: "TÚ", note, right: true };
@@ -1684,7 +1829,22 @@ fn user_bubble<R>(ui: &mut egui::Ui, ctx: &Ctx, l: &crate::skins::Look, text: &s
     r.inner
 }
 
-/// El chat sin mensajes: el retrato y `text` en un cuadro de diálogo, en el centro.
+/// El chat sin mensajes en «Píxel»: el muñeco y lo que dice, en el centro.
+fn greeting(ui: &mut egui::Ui, l: &crate::skins::Look, (model, effort): (&str, &str), text: &str) {
+    let g = ui.painter().layout(text.to_string(), FontId::monospace(TEXT), rgb(l.fg), (ui.available_width() - STAND_COLUMN - S3 * 4.0).max(80.0));
+    let m = Balloon::Speech.margin();
+    let size = g.size() + m.sum();
+    let rect = egui::Rect::from_center_size(ui.max_rect().center() + vec2(STAND_COLUMN / 2.0, 0.0), vec2(size.x, size.y.max(56.0)));
+    let mut c = crate::pixel_art::Canvas::default();
+    pixel_balloon::paint(&mut c, Balloon::Speech, rect, pix::CLAUDE_BG, rgb(l.accent), Tail::Left(TAIL_Y), ui.clip_rect());
+    let feet = egui::pos2(rect.left() - STAND_COLUMN + 13.0 * STAND_PX, rect.top().round() + TAIL_Y + FEET).round();
+    c.rect(feet.x - 12.0, feet.y, 24.0, 2.0, pix::OUTLINE);
+    crate::mascot::character(&mut c, feet, STAND_PX, false, (model, effort), crate::mascot::Pose::Idle, 0.0);
+    c.paint(ui.painter());
+    ui.painter().galley(egui::pos2(rect.left() + m.leftf(), rect.center().y - g.size().y / 2.0).round(), g, rgb(l.fg));
+}
+
+/// El chat sin mensajes en «Cosmic»: el retrato y `text` en un cuadro de diálogo, en el centro.
 fn welcome(ui: &mut egui::Ui, l: &crate::skins::Look, character: (&str, &str), text: &str) {
     use crate::pixel_art::{Canvas, Level, boxed};
     let g = ui.painter().layout(text.to_string(), FontId::monospace(TEXT), rgb(l.fg), (ui.available_width() - 100.0).max(80.0));
@@ -1700,19 +1860,44 @@ fn welcome(ui: &mut egui::Ui, l: &crate::skins::Look, character: (&str, &str), t
     ui.painter().galley(egui::pos2(frame.right() + S3, rect.center().y - g.size().y / 2.0), g, rgb(l.fg));
 }
 
-/// Colores de la skin «Píxel» que no salen del `Look` (los de los bocetos).
+/// Colores de «Píxel» y «Cosmic» que no salen del `Look` (los de los bocetos).
 pub(crate) mod pix {
+    use crate::skins::Skin;
     use egui::Color32;
+
+    thread_local! {
+        /// La skin que se pinta. Toda la ventana lleva la misma: `App::ui` la apunta al empezar cada frame.
+        static SKIN: std::cell::Cell<Skin> = const { std::cell::Cell::new(Skin::Pixel) };
+    }
+
+    /// Elige los tonos de `tool_border` y `dim`.
+    pub fn set_skin(skin: Skin) {
+        SKIN.set(skin);
+    }
+
+    /// «Cosmic» o, con cualquier otra skin apuntada, «Píxel».
+    pub fn skin() -> Skin {
+        if SKIN.get() == Skin::Cosmic { Skin::Cosmic } else { Skin::Pixel }
+    }
+
+    /// Borde de las cajas y los botones sin color propio; más claro en «Cosmic», que los pinta sobre su cielo.
+    pub fn tool_border() -> Color32 {
+        if skin() == Skin::Cosmic { Color32::from_rgb(0x4a, 0x46, 0x72) } else { Color32::from_rgb(0x3d, 0x3a, 0x5c) }
+    }
+
+    /// Texto atenuado sobre las cajas (`skins::Look::weak`).
+    pub fn dim() -> Color32 {
+        if skin() == Skin::Cosmic { Color32::from_rgb(0xad, 0xa8, 0xda) } else { Color32::from_rgb(0x9a, 0x95, 0xc8) }
+    }
+
     pub const USER_BORDER: Color32 = Color32::from_rgb(0xa5, 0x94, 0xff);
     pub const CLAUDE_BG: Color32 = Color32::from_rgb(0x2a, 0x27, 0x48);
-    /// Texto normal y atenuado sobre las cajas (los de `skins::look`).
+    /// Texto normal sobre las cajas (el de `skins::look`); el atenuado es `dim`.
     pub const TEXT: Color32 = Color32::from_rgb(0xe8, 0xe6, 0xff);
-    pub const DIM: Color32 = Color32::from_rgb(0xad, 0xa8, 0xda);
     /// Hilo de puntos que une lo que Claude hace en un turno.
     pub const THREAD: Color32 = Color32::from_rgb(0x6a, 0x62, 0xa0);
     pub const NOTE_BORDER: Color32 = Color32::from_rgb(0x8a, 0x5a, 0x43);
     pub const TOOL_BG: Color32 = Color32::from_rgb(0x24, 0x22, 0x3a);
-    pub const TOOL_BORDER: Color32 = Color32::from_rgb(0x4a, 0x46, 0x72);
     pub const PIN_BG: Color32 = Color32::from_rgb(0x3a, 0x2f, 0x7a);
     pub const INPUT_BORDER: Color32 = Color32::from_rgb(0x5e, 0x58, 0xa0);
     pub const GREEN: Color32 = Color32::from_rgb(0x2f, 0xbf, 0x6a);
@@ -1728,6 +1913,8 @@ pub(crate) mod pix {
     pub const INK: Color32 = Color32::from_rgb(0x17, 0x13, 0x2a);
     pub const OUTLINE: Color32 = Color32::from_rgb(0x0f, 0x0d, 0x1b);
     pub const EMPTY: Color32 = Color32::from_rgb(0x35, 0x31, 0x55);
+    /// Puntos de la trama de «Píxel».
+    pub const DOT: Color32 = Color32::from_rgb(0x2e, 0x2b, 0x4a);
     /// Sombra de las cajas de la barra y fondo del botón «Nueva sesión».
     pub const SHADOW: Color32 = Color32::from_rgb(0x0b, 0x0a, 0x14);
     pub const BUTTON: Color32 = Color32::from_rgb(0x5a, 0x45, 0xc4);
@@ -1828,7 +2015,8 @@ fn paint_row(ui: &mut egui::Ui, ctx: &Ctx, i: usize, item: &Item, head: bool, ro
         }
         Item::User { text, at_ms } if ctx.pixel().is_some() => {
             let l = ctx.pixel()?;
-            user_bubble(ui, ctx, &l, text, &clock(*at_ms), |ui, theme| markdown_body(ui, &Ctx { theme, ..*ctx }, i, text, row))
+            let (at, add) = (clock(*at_ms), |ui: &mut egui::Ui, theme: &Theme| markdown_body(ui, &Ctx { theme, ..*ctx }, i, text, row));
+            if ctx.cosmic() { user_bubble(ui, ctx, &l, text, &at, add) } else { user_balloon(ui, ctx, &l, Balloon::Speech, text, &at, add) }
         }
         Item::User { text, at_ms } if ctx.bubbles && !ctx.user_style().3 => {
             // Skins de consola: una línea a todo el ancho con el prefijo (`>`) y fondo propio.
@@ -1881,7 +2069,18 @@ fn paint_row(ui: &mut egui::Ui, ctx: &Ctx, i: usize, item: &Item, head: bool, ro
             });
             r.inner
         }
-        // «Píxel»: la respuesta en su burbuja con el retrato; el texto entre herramientas, en una caja plana del mismo hilo.
+        // «Píxel»: la respuesta en su globo, con el muñeco al lado; el texto entre herramientas, en uno pequeño y apagado.
+        Item::Reply { text, at_ms } if ctx.pixel().is_some() && !ctx.cosmic() => {
+            // Con el turno en marcha, el que se mueve es el del texto a medias o el que piensa sobre el cuadro de escribir.
+            let pose = if ctx.last == Some(i) && ctx.pose != crate::mascot::Pose::Thinking { ctx.pose } else { crate::mascot::Pose::Idle };
+            claude_balloon(ui, ctx, *at_ms, pose, |ui| markdown_body(ui, ctx, i, text, row))
+        }
+        Item::Note { text, author: None, .. } if ctx.pixel().is_some() && !ctx.cosmic() => {
+            let mut theme = ctx.theme.clone();
+            theme.foreground = mix(theme.foreground, [pix::dim().r(), pix::dim().g(), pix::dim().b()], 0.5);
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Min), |ui| balloon(ui, Balloon::Aside, (pix::TOOL_BG, pix::NOTE_BORDER), Tail::Left(14.0), |ui| markdown_body(ui, &Ctx { theme: &theme, ..*ctx }, i, text, row)).0).inner
+        }
+        // «Cosmic»: la respuesta en su burbuja con el retrato; el texto entre herramientas, en una caja plana del mismo hilo.
         Item::Reply { text, at_ms } if ctx.pixel().is_some() => claude_bubble(ui, ctx, *at_ms, 0.0, |ui| markdown_body(ui, ctx, i, text, row)),
         Item::Note { text, author: None, .. } if ctx.pixel().is_some() => {
             let bg = ui.painter().add(egui::Shape::Noop);
@@ -1942,7 +2141,15 @@ fn paint_row(ui: &mut egui::Ui, ctx: &Ctx, i: usize, item: &Item, head: bool, ro
             if can_open && clicked {
                 toggle(open, i);
             }
-            if shown && can_open {
+            if shown && can_open && ctx.pixel().is_some() && !ctx.cosmic() {
+                Frame::NONE.inner_margin(egui::Margin::symmetric(S2 as i8, S1 as i8)).show(ui, |ui| {
+                    balloon(ui, Balloon::Thought, (pix::CLAUDE_BG, pix::INPUT_BORDER), Tail::None, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.add(Label::new(RichText::new(text.as_str()).size(SMALL).line_height(Some(LINE_H - 2.0)).color(pal.weak)).wrap());
+                    });
+                });
+                ui.add_space(S1);
+            } else if shown && can_open {
                 ui.add(Label::new(RichText::new(text.as_str()).size(SMALL).italics().color(pal.weak)).wrap());
             }
             None
@@ -2075,7 +2282,7 @@ fn step_row(ui: &mut egui::Ui, ctx: &Ctx, (key, name, summary): (&str, &str, &st
     let mut right = r.right() - S2;
     let mut arrow_from = r.right();
     if let Some(open) = chevron {
-        art::chevron(&mut c, egui::pos2(right - 5.0, mid), open, pix::DIM);
+        art::chevron(&mut c, egui::pos2(right - 5.0, mid), open, pix::dim());
         right -= 10.0 + S2;
         arrow_from = right;
     }
@@ -2112,7 +2319,7 @@ fn step_row(ui: &mut egui::Ui, ctx: &Ctx, (key, name, summary): (&str, &str, &st
     let mut x = r.left() + S1 + art::SLOT + S2 + 2.0;
     x += put(cut(name, TEXT, pix::TEXT, right - x), x) + S2 + 2.0;
     if !summary.is_empty() && right - x > S3 {
-        put(cut(summary, SMALL, pix::DIM, right - x), x);
+        put(cut(summary, SMALL, pix::dim(), right - x), x);
     }
     let resp = if clickable { resp.on_hover_cursor(CursorIcon::PointingHand) } else { resp };
     if !hover.is_empty() {
@@ -2226,6 +2433,17 @@ mod tests {
     use super::*;
 
     /// La caché de imágenes no guarda más de `THUMBS_MAX` texturas: suelta las más antiguas.
+    /// El pico y el muñeco van arriba del globo; en uno largo que ha subido bajan con lo que se ve, sin salirse de él.
+    #[test]
+    fn el_muneco_sigue_a_la_vista_en_una_respuesta_larga() {
+        let view = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(600.0, 500.0));
+        let at = |top: f32, h: f32| stand_y(egui::Rect::from_min_size(egui::pos2(70.0, top), vec2(400.0, h)), view);
+        assert_eq!(at(100.0, 60.0), TAIL_Y);
+        assert_eq!(at(-300.0, 2000.0), 300.0 + PINNED_H + TAIL_Y);
+        assert_eq!(at(-1900.0, 2000.0), 2000.0 - FEET * 2.0);
+        assert_eq!(at(-50.0, 60.0), TAIL_Y);
+    }
+
     #[test]
     fn la_cache_de_imagenes_suelta_las_mas_antiguas() {
         let ctx = egui::Context::default();
@@ -2618,7 +2836,7 @@ mod tests {
                 ..Default::default()
             };
             let mut out = ctx.run_ui(input, |ui| {
-                let c = Ctx { theme: &theme, pal: &pal, agent: None, bubbles: true, cwd: Some(&repo), look: None, images: None, pose: crate::mascot::Pose::Idle, character: ("", ""), time: 0.0, ask: None };
+                let c = Ctx { theme: &theme, pal: &pal, agent: None, bubbles: true, cwd: Some(&repo), look: None, images: None, pose: crate::mascot::Pose::Idle, character: ("", ""), time: 0.0, ask: None, last: None };
                 if let Some(a) = markdown_body(ui, &c, 0, text, &mut row) {
                     action = Some(a);
                 }
