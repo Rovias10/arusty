@@ -78,7 +78,7 @@ pub fn read_request(r: &mut impl Read) -> Result<Request, Error> {
     let mut lines = head.split("\r\n");
     let start: Vec<&str> = lines.next().unwrap_or_default().split(' ').collect();
     let [method, target, version] = start[..] else { return Err(err(400, "línea de petición mal formada")) };
-    if method.is_empty() || !method.bytes().all(|b| b.is_ascii_uppercase()) || !target.starts_with('/') || !version.starts_with("HTTP/1.") {
+    if method.is_empty() || !method.bytes().all(|b| b.is_ascii_uppercase()) || !target.starts_with('/') || target.contains(char::is_control) || !version.starts_with("HTTP/1.") {
         return Err(err(400, "línea de petición mal formada"));
     }
     let mut headers = Vec::new();
@@ -150,7 +150,7 @@ fn decode(s: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Response {
     pub status: u16,
     pub content_type: &'static str,
@@ -164,7 +164,11 @@ impl Response {
     }
 
     pub fn html(status: u16, text: &str) -> Response {
-        Response { status, content_type: "text/html; charset=utf-8", headers: Vec::new(), body: text.as_bytes().to_vec() }
+        Response::text(status, "text/html; charset=utf-8", text)
+    }
+
+    pub fn text(status: u16, content_type: &'static str, text: &str) -> Response {
+        Response { status, content_type, headers: Vec::new(), body: text.as_bytes().to_vec() }
     }
 }
 
@@ -178,9 +182,11 @@ fn reason(status: u16) -> &'static str {
         404 => "Not Found",
         405 => "Method Not Allowed",
         408 => "Request Timeout",
+        409 => "Conflict",
         413 => "Payload Too Large",
         415 => "Unsupported Media Type",
         421 => "Misdirected Request",
+        429 => "Too Many Requests",
         431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
         501 => "Not Implemented",
@@ -191,18 +197,40 @@ fn reason(status: u16) -> &'static str {
     }
 }
 
-/// La página solo carga su propio HTML: sin recursos de fuera, sin marcos y sin `Referer` (la URL puede llevar el token).
-const SECURITY: &str = "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n\
-Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; \
-base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n";
+/// Cabeceras de toda respuesta. La página solo carga su HTML, su `/app.js` y su `/app.css`: nada en línea, nada de fuera, sin
+/// marcos y sin `Referer` (la URL puede llevar el token). `require-trusted-types-for` hace que el navegador rechace
+/// `innerHTML` y parecidos aunque un fallo de la página los llamara con texto de una conversación.
+pub const SECURITY: &str = "X-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n\
+X-Frame-Options: DENY\r\nCross-Origin-Resource-Policy: same-origin\r\nPermissions-Policy: camera=(), geolocation=(), microphone=()\r\n\
+Content-Security-Policy: default-src 'none'; style-src 'self'; script-src 'self'; connect-src 'self'; img-src 'self'; \
+base-uri 'none'; form-action 'none'; frame-ancestors 'none'; require-trusted-types-for 'script'; trusted-types 'none'\r\n";
+
+/// Cabeceras de una respuesta que no acaba (Server-Sent Events): los avisos van detrás con `write_event`.
+pub fn write_stream_head(w: &mut impl Write) -> io::Result<()> {
+    w.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nConnection: close\r\nCache-Control: no-store\r\n{SECURITY}\r\n").as_bytes())?;
+    w.flush()
+}
+
+/// Un aviso: `kind` vacío es el normal. `data` es JSON en una línea; `None`, un latido que la página ignora.
+pub fn write_event(w: &mut impl Write, kind: &str, data: Option<&serde_json::Value>) -> io::Result<()> {
+    let text = match data {
+        None => ":\n\n".to_string(),
+        Some(d) if kind.is_empty() => format!("data: {d}\n\n"),
+        Some(d) => format!("event: {kind}\ndata: {d}\n\n"),
+    };
+    w.write_all(text.as_bytes())?;
+    w.flush()
+}
 
 pub fn write_response(w: &mut impl Write, r: &Response) -> io::Result<()> {
     let mut head = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n{SECURITY}",
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: {}\r\n{SECURITY}",
         r.status,
         reason(r.status),
         r.content_type,
-        r.body.len()
+        r.body.len(),
+        // Los dibujos no llevan datos y se piden decenas de veces.
+        if r.status == 200 && r.content_type.starts_with("image/") { "private, max-age=86400" } else { "no-store" }
     );
     for (n, v) in &r.headers {
         head.push_str(&format!("{n}: {v}\r\n"));
@@ -260,6 +288,10 @@ mod tests {
             b"get / HTTP/1.1\r\n\r\n",
             b"GET sin-barra HTTP/1.1\r\n\r\n",
             b"GET / SPDY/3\r\n\r\n",
+            // La ruta sale en el stderr de Arusty: ni líneas nuevas ni órdenes para la terminal.
+            b"GET /\x1b[2J HTTP/1.1\r\n\r\n",
+            b"GET /\nfalso HTTP/1.1\r\n\r\n",
+            "GET /\u{9b}2J HTTP/1.1\r\n\r\n".as_bytes(),
             b"GET / HTTP/1.1\r\nsin dos puntos\r\n\r\n",
             b"GET / HTTP/1.1\r\nCon espacio: x\r\n\r\n",
             b"GET /?a=%zz HTTP/1.1\r\n\r\n",
@@ -309,5 +341,27 @@ mod tests {
         assert!(text.contains("Connection: close\r\n"));
         assert!(text.contains("Location: /\r\n"));
         assert!(text.ends_with("\r\n\r\n{\"ok\":true}"));
+        for h in ["X-Content-Type-Options: nosniff", "Referrer-Policy: no-referrer", "X-Frame-Options: DENY", "Cache-Control: no-store"] {
+            assert!(text.contains(&format!("\r\n{h}\r\n")), "{h}");
+        }
+    }
+
+    #[test]
+    fn un_aviso_va_en_una_linea_aunque_el_texto_lleve_saltos() {
+        let mut out = Vec::new();
+        write_event(&mut out, "", Some(&serde_json::json!({"t": "a\n\nevent: fin"}))).unwrap();
+        write_event(&mut out, "fin", Some(&serde_json::json!({}))).unwrap();
+        write_event(&mut out, "", None).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), "data: {\"t\":\"a\\n\\nevent: fin\"}\n\nevent: fin\ndata: {}\n\n:\n\n");
+    }
+
+    /// Ni `unsafe-inline` ni `unsafe-eval` ni otro origen: un `<script>` que llegara a la página no se ejecutaría.
+    #[test]
+    fn la_csp_solo_deja_lo_propio() {
+        let csp = SECURITY.lines().find_map(|l| l.strip_prefix("Content-Security-Policy: ")).unwrap();
+        assert!(csp.starts_with("default-src 'none';") && csp.contains("frame-ancestors 'none'") && csp.contains("require-trusted-types-for 'script'"), "{csp}");
+        for no in ["unsafe", "http:", "https:", "*", "data:"] {
+            assert!(!csp.contains(no), "{no}: {csp}");
+        }
     }
 }

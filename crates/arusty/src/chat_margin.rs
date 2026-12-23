@@ -3,8 +3,8 @@
 
 use super::*;
 use crate::conversation::Item;
+use crate::margin::{ABOUT, DRAW, Margin as Aside, Note, REWRITE};
 use crate::module_view::row_button;
-use crate::margin::{ABOUT, Margin as Aside, Note, REWRITE};
 use crate::themes::mix;
 use egui::{Pos2, Rect, Shape, pos2};
 
@@ -38,13 +38,7 @@ impl ChatPane {
     /// Lo que se pidió en las notas durante el frame: pasar una al cuadro de escribir y mandar la siguiente pregunta.
     pub(super) fn margin_after(&mut self, ui: &egui::Ui, pane: PaneId, out: &mut Vec<ChatAction>) {
         if let Some(text) = self.view.margin.to_input.take() {
-            self.input = join_input(&self.input, &text);
-            let id = input_id(pane);
-            let mut st = egui::text_edit::TextEditState::load(ui.ctx(), id).unwrap_or_default();
-            st.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(self.input.chars().count()))));
-            st.store(ui.ctx(), id);
-            ui.memory_mut(|m| m.request_focus(id));
-            ui.ctx().request_repaint();
+            self.write_input(ui, pane, join_input(&self.input, &text));
         }
         if !self.state.busy && self.history.is_none() {
             self.view.bar.start_probe(ui.ctx());
@@ -132,7 +126,7 @@ pub fn rewrite_ui(ui: &mut egui::Ui, parts: Parts, margin: &mut Aside, i: usize,
         dress(ui, parts);
         ui.spacing_mut().item_spacing = Vec2::splat(S2);
         for (k, (label, _)) in REWRITE.iter().enumerate() {
-            if bar_button(ui, parts.0, parts.2, label).on_hover_ui(|ui| drop(ui.label(tip("Reescribe esta respuesta en una nota", margin.cost)))).clicked() {
+            if bar_button(ui, parts.0, parts.2, label).on_hover_ui(|ui| drop(ui.label(tip(if k == DRAW { "Explica esta respuesta con un dibujo, en una nota" } else { "Reescribe esta respuesta en una nota" }, margin.cost)))).clicked() {
                 margin.rewrite(i, text, k);
             }
         }
@@ -354,6 +348,10 @@ pub struct Bar {
     /// Depuración (`ARUSTY_CHAT_MARGEN`): texto que hay que marcar, y si la barra que salga abre también la nota.
     probe: Option<String>,
     probing: bool,
+    /// La última pulsación quitó un texto marcado o cerró la barra: su clic no cita nada.
+    pub dismissed: bool,
+    /// Hay un texto marcado en la lista.
+    marked: bool,
 }
 
 impl Bar {
@@ -383,6 +381,8 @@ impl Bar {
             ui.ctx().add_plugin(Selected::default());
         }
         if let Some(p) = pos.filter(|p| pressed && !self.open.as_ref().is_some_and(|o| o.rect.contains(*p))) {
+            // Un clic suelto en un texto también deja una selección, vacía: esa no se quita, y el clic siguiente cita.
+            self.dismissed = self.open.is_some() || std::mem::take(&mut self.marked) && ui.ctx().with_plugin(|s: &mut egui::text_selection::LabelSelectionState| s.has_selection()).unwrap_or(false);
             self.open = None;
             ui.ctx().with_plugin(|s: &mut Selected| s.text = None);
             // egui 0.38 solo avisa de un texto marcado si antes no había otro: se quita el viejo, que la pulsación
@@ -394,9 +394,15 @@ impl Bar {
         }
         if let Some(p) = pos.filter(|_| released) {
             self.release = at(p);
+            // Un clic no marca nada, pero egui 0.38 lo cuenta como el texto entero: la barra taparía lo que se acaba de citar.
+            let again = ui.input(|i| i.pointer.button_double_clicked(egui::PointerButton::Primary) || i.pointer.button_triple_clicked(egui::PointerButton::Primary));
+            if !again && self.press.is_some_and(|(_, from)| from.distance(self.release) < 3.0) {
+                self.press = None;
+            }
         }
         let Some((row, from)) = self.press else { return };
         let Some(text) = ui.ctx().with_plugin(|s: &mut Selected| s.text.take()).flatten() else { return };
+        self.marked = true;
         // El texto marcado en un campo de escribir también llega aquí: no es una etiqueta.
         let label = ui.ctx().with_plugin(|s: &mut egui::text_selection::LabelSelectionState| s.has_selection()).unwrap_or(false);
         if !label || text.trim().is_empty() || !items.get(row).is_some_and(from_claude) {
@@ -594,6 +600,33 @@ mod tests {
 
     fn reply(t: &str) -> Item {
         Item::Reply { text: t.into(), at_ms: 0 }
+    }
+
+    /// Un clic en una celda la cita y no marca nada, y el siguiente también. Antes salía la barra encima de la tabla, y el clic
+    /// siguiente solo la quitaba.
+    #[test]
+    fn citar_una_celda_no_marca_texto() {
+        for skin in crate::figure::tests::SKINS.into_iter().flatten() {
+            let mut b = Bench::with_skin(vec![user("tabla"), reply("Antes\n\n| Servicio | Peticiones | Latencia |\n|---|---|---|\n| pasarela | 1.204 | 12 ms |\n| avisos | 84 | 80 ms |\n\nDespués")], skin);
+            for dy in [-9.0, -5.0, 0.0, 5.0, 9.0] {
+                b.pane.input.clear();
+                b.frame(vec![]);
+                let (from, to) = b.at("1.204");
+                let p = from + (to - from) / 2.0 + vec2(4.0, dy);
+                b.frame(vec![E::PointerMoved(p)]);
+                b.frame(vec![press(p, true)]);
+                b.frame(vec![press(p, false)]);
+                (0..3).for_each(|_| b.frame(vec![]));
+                assert_eq!(b.marked(), None, "{skin:?} {dy}: {:?}", b.pane.input);
+                assert!(b.pane.input.starts_with("sobre \""), "{skin:?} {dy}: {:?}", b.pane.input);
+            }
+            // Arrastrar por la tabla sí marca, y no cita.
+            b.pane.input.clear();
+            b.frame(vec![]);
+            let (from, to) = (b.at("1.204").0, b.at("12 ms").1);
+            b.drag(from + vec2(1.0, 0.0), to - vec2(1.0, 0.0));
+            assert!(b.marked().is_some_and(|t| t.contains("1.204") && t.contains("12 ms")) && b.pane.input.is_empty(), "{skin:?}: {:?} {:?}", b.marked(), b.pane.input);
+        }
     }
 
     fn chat() -> Bench {

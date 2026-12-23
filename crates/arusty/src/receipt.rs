@@ -135,7 +135,7 @@ fn evidence(name: &str, out: &str, same: usize) -> Option<bool> {
 }
 
 /// `cmd` sin el contenido de sus heredocs (`<<EOF … EOF`): es texto, no órdenes.
-fn without_heredocs(cmd: &str) -> String {
+pub(crate) fn without_heredocs(cmd: &str) -> String {
     let mut out = String::with_capacity(cmd.len());
     let mut end: Option<String> = None;
     for line in cmd.lines() {
@@ -160,7 +160,7 @@ fn temporary(path: &str) -> bool {
 }
 
 /// La orden sin lo que va delante de ella: `PREFIX`, variables y las opciones de `timeout` y los demás.
-fn bare(words: &[String]) -> &[String] {
+pub(crate) fn bare(words: &[String]) -> &[String] {
     let assign = |w: &str| w.split_once('=').is_some_and(|(k, _)| !k.is_empty() && k.chars().all(|c| c.is_alphanumeric() || c == '_'));
     let duration = |w: &str| w.trim_end_matches(['s', 'm', 'h']).parse::<f32>().is_ok();
     let mut w = words;
@@ -177,7 +177,7 @@ fn bare(words: &[String]) -> &[String] {
 }
 
 /// Los ficheros a los que `part` manda su salida (`> x`, `>> x`), sin contar los de unas comillas ni `2>&1`.
-fn redirects(part: &str) -> Vec<&str> {
+pub(crate) fn redirects(part: &str) -> Vec<&str> {
     let mut out = vec![];
     let (mut quote, mut skip) = (None, false);
     for (i, c) in part.char_indices() {
@@ -274,6 +274,11 @@ fn name_of(words: &[String]) -> Option<Named> {
     }
     let script = !WITH_COMMAND.contains(&base) && program.contains(['/', '.']);
     Some(Named { check: if script { script_checks(&name) } else { is_check(&name) }, name, temp: temporary(program) })
+}
+
+/// `cmd` ejecuta tests, según el nombre de sus órdenes.
+pub fn runs_tests(cmd: &str) -> bool {
+    pieces(cmd).iter().any(|p| p.check && is_test(&p.name))
 }
 
 /// Una orden de una llamada a Bash (`pieces`): los campos de `Run` del mismo nombre.

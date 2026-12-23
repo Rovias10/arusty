@@ -6,6 +6,7 @@ Instalar
 1. Descomprime el .zip en cualquier carpeta (por ejemplo, Descargas).
 2. Doble clic en instalar.cmd. Se abre una consola que debe decir:
    - "Arusty instalado en C:\Users\<tú>\AppData\Local\Programs\Arusty\arusty.exe"
+   - "Puente del móvil instalado en ...\Arusty\arusty-movil.exe"
    - "Notificaciones: AUMID ... registrado"
    - "Menú Inicio: acceso directo en ..."
    - "Claude Code: hooks de Arusty añadidos a ...\.claude\settings.json"
@@ -106,8 +107,48 @@ Novedades de la 0.3.0 (apunta el número de lo que falle)
     contesta a un saludo; sus sesiones salen en la barra lateral. Con Codex instalado,
     "instalar.cmd" también añade los hooks a "%USERPROFILE%\.codex\hooks.json". Sin Codex, omite
     esta prueba: el chat de Codex solo se ha probado con un agente falso.
-33. Lo único que aún no existe en Windows es el puente del móvil: Ctrl+Shift+P no ofrece
-    "Puente del móvil" ni hay botón "Móvil".
+
+Puente del móvil (apunta el número de lo que falle)
+---------------------------------------------------
+33. Pulsa "Móvil" en la barra de pestañas. Sale la tarjeta con la URL y el QR, el botón lleva un punto
+    verde y NO se abre ninguna consola. En el Administrador de tareas -> Detalles hay un
+    arusty-movil.exe.
+34. Copia la URL y ábrela en el navegador de este PC. Arusty pregunta "¿Dar acceso al móvil?". Pulsa
+    "Aceptar": el navegador enseña tus sesiones. Abre la misma URL en otra pestaña: dice que ya se usó.
+35. Abre una sesión en la página y deja a Claude trabajando en ella: los mensajes aparecen solos, sin
+    recargar. Escribe un mensaje desde la página: llega a la sesión.
+36. Pulsa "Móvil" -> "Parar". arusty-movil.exe desaparece de Detalles y la página dice que no hay conexión.
+37. Con el puente en marcha, mata arusty-movil.exe en Detalles: la tarjeta de Arusty dice que se paró.
+    Arráncalo otra vez y mata arusty.exe: arusty-movil.exe desaparece también.
+38. Procesos cerrados: con el puente en marcha, en una pestaña de pwsh SIN administrador:
+      (Get-Process arusty, arusty-movil).Modules
+    Debe dar un error de acceso denegado o no enseñar nada (con "(Get-Process -Id $PID).Modules" sí
+    sale una lista). Después comprueba que las pruebas 11
+    (notificación con "Ir") y 26 (RAM y CPU por panel) siguen bien: Arusty se cierra así al arrancar.
+39. Con el móvil, por Tailscale. Elige una de las dos formas:
+    a) En "C:\Users\<tú>\.config\arusty\config.toml" pon la IP de Tailscale de este PC y reinicia Arusty:
+           [movil]
+           escuchar = "100.x.y.z:8765"
+       La primera vez, Windows puede preguntar por arusty-movil.exe: permite el acceso. La tarjeta lo dice.
+    b) Con "tailscale serve" ya puesto hacia http://127.0.0.1:8765, la tarjeta cambia sola a una URL https://.
+    Escanea el QR con el móvil y repite las pruebas 34 y 35. Apunta si Windows preguntó y qué elegiste.
+
+Lienzo (apunta el número de lo que falle)
+-----------------------------------------
+40. (botón "Lienzo" del visor; usa el Chrome o el Edge instalado). Escribe el puerto de una web
+    tuya en marcha: se ve, se desplaza y "Señalar" manda lo señalado a Claude. Al cerrar Arusty, en el
+    Administrador de tareas no queda ningún chrome.exe o msedge.exe suyo.
+41. Enlaces a otros programas. LÍMITE CONOCIDO: en Linux el navegador del Lienzo no puede
+    abrir programas; en Windows los abre el sistema y no hay cómo impedírselo solo a él. En una
+    carpeta vacía crea "fuera.html" con
+        <a href="mailto:a@b.c">correo</a><br><iframe src="http://127.0.0.1:8001/dentro.html"></iframe>
+    y "dentro.html" con
+        <a href="mailto:a@b.c">correo dentro</a> <a href="ms-settings:about">ajustes dentro</a>
+    y ejecuta ahí "py -m http.server 8001". En el Lienzo abre http://localhost:8001/fuera.html:
+      a) "correo": debe salir el aviso "La página quería abrir otro programa (mailto)" y no abrirse nada.
+      b) "correo dentro" (iframe de otro sitio): apunta si se abre tu programa de correo.
+      c) "ajustes dentro": apunta si se abre Configuración y si después la página sigue
+         respondiendo al ratón. Si no responde, ciérrala abriendo Arusty otra vez.
 
 Actualizar
 ----------

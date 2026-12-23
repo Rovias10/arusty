@@ -17,7 +17,7 @@ use windows_sys::Win32::Security::Authorization::{
     SE_KERNEL_OBJECT,
 };
 use windows_sys::Win32::Security::{
-    GetTokenInformation, OWNER_SECURITY_INFORMATION, PSID, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser,
+    GetTokenInformation, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, PIPE_ACCESS_INBOUND, READ_CONTROL, SECURITY_IDENTIFICATION,
@@ -148,15 +148,32 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
 
+/// Descriptor de seguridad escrito en SDDL.
+pub(super) struct Descriptor(pub(super) PSECURITY_DESCRIPTOR);
+
+impl Descriptor {
+    pub(super) fn parse(sddl: &str) -> io::Result<Descriptor> {
+        let sddl = wide(sddl);
+        let mut sd = null_mut();
+        // SAFETY: `sddl` acaba en 0; `sd` lo reserva Windows y se libera en `drop`.
+        if unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), SDDL_REVISION_1, &mut sd, null_mut()) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Descriptor(sd))
+    }
+}
+
+impl Drop for Descriptor {
+    fn drop(&mut self) {
+        // SAFETY: lo reservó ConvertStringSecurityDescriptorToSecurityDescriptorW.
+        unsafe { LocalFree(self.0) };
+    }
+}
+
 /// Una instancia de la tubería `name` (acabado en 0), de solo entrada o dúplex (`access`), con la seguridad `sddl`.
 fn create(name: &[u16], sddl: &str, access: u32, first: bool) -> io::Result<OwnedHandle> {
-    let sddl = wide(sddl);
-    let mut sd = null_mut();
-    // SAFETY: `sddl` acaba en 0; `sd` lo reserva Windows y se libera con LocalFree.
-    if unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), SDDL_REVISION_1, &mut sd, null_mut()) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let sa = SECURITY_ATTRIBUTES { nLength: size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: sd, bInheritHandle: 0 };
+    let sd = Descriptor::parse(sddl)?;
+    let sa = SECURITY_ATTRIBUTES { nLength: size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: sd.0, bInheritHandle: 0 };
     let mode = access | if first { FILE_FLAG_FIRST_PIPE_INSTANCE } else { 0 };
     // SAFETY: `name` acaba en 0 y `sa` vive durante la llamada.
     let h = unsafe {
@@ -171,18 +188,15 @@ fn create(name: &[u16], sddl: &str, access: u32, first: bool) -> io::Result<Owne
             &sa,
         )
     };
-    let err = io::Error::last_os_error();
-    // SAFETY: `sd` lo reservó ConvertStringSecurityDescriptorToSecurityDescriptorW.
-    unsafe { LocalFree(sd) };
     if h == INVALID_HANDLE_VALUE {
-        return Err(err);
+        return Err(io::Error::last_os_error());
     }
     // SAFETY: `h` es un handle válido recién creado.
     Ok(unsafe { OwnedHandle::from_raw_handle(h) })
 }
 
 /// SID del usuario de este proceso (el de su token), como `S-1-5-21-…`.
-fn user_sid() -> io::Result<String> {
+pub(super) fn user_sid() -> io::Result<String> {
     let mut token = null_mut();
     // SAFETY: el pseudo-handle del proceso actual no se cierra; `token` se cierra con su `OwnedHandle`.
     if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {

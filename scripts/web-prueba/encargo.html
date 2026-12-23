@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Una cometa por encargo</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="estilo.css">
+  <script type="module" src="encargo.js"></script>
+</head>
+<body>
+  <header class="cabecera">
+    <a class="marca" href="index.html">
+      <svg style="--tela:#ffd23f;--tela-2:#fff;--tela-3:#e23a2e" aria-hidden="true"><use href="cometas.svg#gaviota"/></svg>
+      Cometas Levante
+    </a>
+    <nav class="menu" aria-label="Principal">
+      <a href="index.html">Catálogo</a>
+      <a href="encargo.html" aria-current="page">Por encargo</a>
+      <a href="pedidos.html">Pedidos</a>
+    </nav>
+    <medidor-viento></medidor-viento>
+    <button class="boton boton--limon abrir-cesta" type="button">Cesta</button>
+  </header>
+
+  <main>
+    <section class="seccion encargo">
+      <div>
+        <h1>Una cometa con tu nombre</h1>
+        <form class="formulario" id="encargo">
+          <label class="campo">Forma
+            <select name="forma"><option value="gaviota">Gaviota</option><option value="nandu">Ñandú</option><option value="ciguena">Cigüeña</option><option value="medusa">Medusa</option><option value="vencejo">Vencejo</option><option value="brisa">Brisa</option></select>
+          </label>
+          <label class="campo">Envergadura
+            <select name="talla"><option value="1,2 m">Pequeña, 1,2 m</option><option value="1,8 m" selected>Mediana, 1,8 m</option><option value="2,4 m">Grande, 2,4 m</option></select>
+          </label>
+          <fieldset class="telas">
+            <legend>Tela principal</legend>
+            <label class="tela" title="Rojo"><input type="radio" name="tela" value="#e23a2e" aria-label="Rojo" checked><span style="--color:#e23a2e"></span></label>
+            <label class="tela" title="Limón"><input type="radio" name="tela" value="#ffd23f" aria-label="Limón"><span style="--color:#ffd23f"></span></label>
+            <label class="tela" title="Menta"><input type="radio" name="tela" value="#1da888" aria-label="Menta"><span style="--color:#1da888"></span></label>
+            <label class="tela" title="Rosa"><input type="radio" name="tela" value="#ff8fa3" aria-label="Rosa"><span style="--color:#ff8fa3"></span></label>
+            <label class="tela" title="Blanco"><input type="radio" name="tela" value="#ffffff" aria-label="Blanco"><span style="--color:#ffffff;border:2px solid var(--linea)"></span></label>
+            <label class="tela" title="Tinta"><input type="radio" name="tela" value="#10284a" aria-label="Tinta"><span style="--color:#10284a"></span></label>
+          </fieldset>
+          <fieldset class="telas">
+            <legend>Segunda tela</legend>
+            <label class="tela" title="Rojo"><input type="radio" name="tela2" value="#e23a2e" aria-label="Rojo"><span style="--color:#e23a2e"></span></label>
+            <label class="tela" title="Limón"><input type="radio" name="tela2" value="#ffd23f" aria-label="Limón" checked><span style="--color:#ffd23f"></span></label>
+            <label class="tela" title="Menta"><input type="radio" name="tela2" value="#1da888" aria-label="Menta"><span style="--color:#1da888"></span></label>
+            <label class="tela" title="Rosa"><input type="radio" name="tela2" value="#ff8fa3" aria-label="Rosa"><span style="--color:#ff8fa3"></span></label>
+            <label class="tela" title="Blanco"><input type="radio" name="tela2" value="#ffffff" aria-label="Blanco"><span style="--color:#ffffff;border:2px solid var(--linea)"></span></label>
+            <label class="tela" title="Tinta"><input type="radio" name="tela2" value="#10284a" aria-label="Tinta"><span style="--color:#10284a"></span></label>
+          </fieldset>
+          <label class="campo ancho">Nombre bordado
+            <input name="bordado" maxlength="24" placeholder="Por ejemplo, Íñigo" autocomplete="off">
+            <small>Hasta 24 letras. Bordamos tildes, eñes y diéresis.</small>
+          </label>
+          <label class="campo">Tu nombre
+            <input name="nombre" required autocomplete="name" placeholder="Begoña Núñez">
+          </label>
+          <label class="campo">Correo
+            <input name="correo" type="email" required autocomplete="email" placeholder="begona@ejemplo.es">
+          </label>
+          <label class="campo ancho">¿Algo que debamos saber?
+            <textarea name="notas" rows="3" placeholder="Es para una niña de ocho años que ya vuela sola."></textarea>
+          </label>
+          <div class="ancho"><button class="boton" type="submit">Encargar la cometa</button></div>
+        </form>
+      </div>
+      <aside class="muestra" aria-live="polite">
+        <svg role="img" aria-label="Así quedará tu cometa"><use href="cometas.svg#gaviota"/></svg>
+        <p class="muestra__nombre"></p>
+        <p class="muestra__datos"></p>
+      </aside>
+    </section>
+
+    <section class="seccion visita" id="visita">
+      <div>
+        <h2>Ven a elegir la tela</h2>
+        <p>Estamos en la calle del Moral, a dos minutos de la playa de los Lances. Trae tu cometa rota y la miramos juntos.</p>
+      </div>
+      <iframe src="plano.html" title="Plano del taller"></iframe>
+    </section>
+  </main>
+
+  <dialog id="recibido" aria-labelledby="recibido-titulo">
+    <h2 id="recibido-titulo">Encargo recibido</h2>
+    <p></p>
+    <div class="dialogo__pie"><button class="boton cerrar" type="button">Entendido</button></div>
+  </dialog>
+
+  <footer class="pie">
+    <p>Cometas Levante cose cometas en Tarifa desde 1987. Abrimos de martes a sábado, si no hay buen viento.</p>
+  </footer>
+
+  <dialog id="cesta" aria-labelledby="cesta-titulo">
+    <h2 id="cesta-titulo">Tu cesta</h2>
+    <ul></ul>
+    <p></p>
+    <div class="dialogo__pie">
+      <button class="boton boton--claro vaciar" type="button">Vaciar</button>
+      <button class="boton cerrar" type="button" autofocus>Seguir mirando</button>
+    </div>
+  </dialog>
+</body>
+</html>

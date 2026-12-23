@@ -1,5 +1,5 @@
 //! `arusty instalar` y `arusty desinstalar`, solo en Windows: en Linux siguen `scripts/instalar.sh` y `scripts/hooks.py`.
-//! Instalar copia el `.exe` a `%LOCALAPPDATA%\Programs\Arusty`, registra el AUMID de las notificaciones y añade los
+//! Instalar copia `arusty.exe` y `arusty-movil.exe` a `%LOCALAPPDATA%\Programs\Arusty`, registra el AUMID de las notificaciones y añade los
 //! hooks de Arusty en `%USERPROFILE%\.claude\settings.json` (y en `%USERPROFILE%\.codex\hooks.json` si existe
 //! `.codex`); desinstalar quita los hooks y el AUMID.
 
@@ -151,34 +151,24 @@ mod windows {
         let dir = PathBuf::from(local).join("Programs").join("Arusty");
         let exe = dir.join("arusty.exe");
         if !remove {
-            copy_self(&dir, &exe)?;
+            let cur = std::env::current_exe().map_err(|e| format!("no se encuentra el .exe en uso: {e}"))?;
+            std::fs::create_dir_all(&dir).map_err(|e| format!("no se pudo crear {}: {e}", dir.display()))?;
+            super::copy_exe(&cur, &exe)?;
             println!("Arusty instalado en {}", exe.display());
+            // Arusty solo lanza el puente del móvil si está junto a él (`phone::program`).
+            let movil = cur.with_file_name(crate::phone::PROGRAM);
+            if movil.is_file() {
+                super::copy_exe(&movil, &dir.join(crate::phone::PROGRAM))?;
+                println!("Puente del móvil instalado en {}", dir.join(crate::phone::PROGRAM).display());
+            } else {
+                eprintln!("aviso: falta {}; el puente del móvil no se instala", movil.display());
+            }
         }
         aumid(remove);
         shortcut(&exe, remove);
         hooks(&exe.to_string_lossy(), remove)?;
         if remove {
             println!("Para quitar el programa, borra la carpeta {}", dir.display());
-        }
-        Ok(())
-    }
-
-    /// Copia el `.exe` en uso a `exe`. Windows deja renombrar un `.exe` abierto pero no sobrescribirlo: el instalado
-    /// pasa antes a `arusty.old.exe`, que el siguiente arranque borra (`clean_old`).
-    fn copy_self(dir: &Path, exe: &Path) -> Result<(), String> {
-        let cur = std::env::current_exe().map_err(|e| format!("no se encuentra el .exe en uso: {e}"))?;
-        if exe.canonicalize().is_ok_and(|p| cur.canonicalize().is_ok_and(|c| c == p)) {
-            return Ok(()); // se lanzó desde el instalado: solo se registra
-        }
-        std::fs::create_dir_all(dir).map_err(|e| format!("no se pudo crear {}: {e}", dir.display()))?;
-        let old = dir.join("arusty.old.exe");
-        if exe.exists() {
-            let _ = std::fs::remove_file(&old);
-            std::fs::rename(exe, &old).map_err(|e| format!("no se pudo apartar el Arusty instalado ({e}); ciérralo y repite"))?;
-        }
-        if let Err(e) = std::fs::copy(&cur, exe) {
-            let _ = std::fs::rename(&old, exe);
-            return Err(format!("no se pudo copiar Arusty a {}: {e}", exe.display()));
         }
         Ok(())
     }
@@ -263,17 +253,57 @@ mod windows {
     }
 }
 
-/// Borra el `arusty.old.exe` que deja `arusty instalar` al actualizar un Arusty que estaba abierto.
+/// Copia el programa `from` a `to`. Windows deja renombrar un `.exe` abierto pero no sobrescribirlo: el instalado pasa
+/// antes a `<nombre>.old.exe`, que el siguiente arranque borra (`clean_old`).
+#[cfg(any(windows, test))]
+fn copy_exe(from: &std::path::Path, to: &std::path::Path) -> Result<(), String> {
+    if to.canonicalize().is_ok_and(|t| from.canonicalize().is_ok_and(|f| f == t)) {
+        return Ok(()); // se lanzó desde el instalado: solo se registra
+    }
+    let old = to.with_extension("old.exe");
+    if to.exists() {
+        let _ = std::fs::remove_file(&old);
+        std::fs::rename(to, &old).map_err(|e| format!("no se pudo apartar {} ({e}); cierra Arusty y repite", to.display()))?;
+    }
+    if let Err(e) = std::fs::copy(from, to) {
+        let _ = std::fs::rename(&old, to);
+        return Err(format!("no se pudo copiar {}: {e}", to.display()));
+    }
+    Ok(())
+}
+
+/// Borra los `.old.exe` que deja `arusty instalar` al actualizar un Arusty que estaba abierto.
 #[cfg(windows)]
 pub fn clean_old() {
     if let Ok(exe) = std::env::current_exe() {
-        let _ = std::fs::remove_file(exe.with_file_name("arusty.old.exe"));
+        for name in ["arusty.old.exe", "arusty-movil.old.exe"] {
+            let _ = std::fs::remove_file(exe.with_file_name(name));
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copiar_un_programa_aparta_el_instalado() {
+        let dir = std::env::temp_dir().join(format!("arusty-copia-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("inst")).unwrap();
+        let (from, to) = (dir.join("arusty-movil.exe"), dir.join("inst").join("arusty-movil.exe"));
+        std::fs::write(&from, "uno").unwrap();
+        copy_exe(&from, &to).unwrap();
+        std::fs::write(&from, "dos").unwrap();
+        copy_exe(&from, &to).unwrap();
+        copy_exe(&to, &to).unwrap();
+        let read = |p: &std::path::Path| std::fs::read_to_string(p).unwrap();
+        assert_eq!((read(&to), read(&to.with_file_name("arusty-movil.old.exe"))), ("dos".into(), "uno".into()));
+        // Sin origen, el instalado vuelve a su sitio.
+        std::fs::remove_file(&from).unwrap();
+        assert!(copy_exe(&from, &to).is_err());
+        assert_eq!(read(&to), "dos");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     const EXE: &str = r"C:\Users\José\AppData\Local\Programs\Arusty\arusty.exe";
 

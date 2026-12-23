@@ -143,7 +143,6 @@ pub const CODEX: Rgb = [0x50, 0xfa, 0x7b];
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Palette {
     pub bar_bg: egui::Color32,
-    pub viewer_bg: egui::Color32,
     pub border: egui::Color32,
     pub selection: egui::Color32,
     pub weak: egui::Color32,
@@ -194,7 +193,6 @@ pub fn palette(t: &Theme) -> Palette {
     let text = |c: Rgb| c32(readable(c, &rows, toward, 4.5));
     Palette {
         bar_bg: c32(bar),
-        viewer_bg: c32(bg),
         border: c32(mix(bg, fg, 0.18)),
         selection: c32(t.selection_bg),
         weak: c32(readable(mix(bg, fg, 0.55), &rows, toward, 4.5)),

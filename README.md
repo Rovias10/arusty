@@ -26,7 +26,7 @@ one that needs you. It runs locally, with no network of its own and no telemetry
 | Viewers | Files, the changes of a session (also the ones made with shell commands, with review findings on their line and which tests ran after them), its conversation, and a map of its subagents |
 | Modules | Your own panels: live numbers, bars and tables from a command, and buttons that run commands |
 | Terminal | Tabs and split panes, text rendered on the GPU, history search, command palette |
-| Phone bridge | Follow and write to your sessions from your phone's browser; off until you turn it on, and the first access is accepted on the computer (Linux) |
+| Phone bridge | Follow and write to your sessions from your phone's browser; off until you turn it on, and the first access is accepted on the computer |
 | `arusty-stats` | Token usage of Claude Code and Codex from their local files |
 
 ### How it compares
@@ -49,7 +49,7 @@ What Arusty adds, as far as we know (December 2026; open an issue if something h
 - **What each session costs.** Prompt cache state per session, plan usage, and token use per project with `arusty-stats`.
 - **Your own panels.** Modules turn any command into live numbers, bars, tables and buttons.
 
-On Windows everything above works except the phone bridge, which is not available yet.
+Everything above works on Windows too.
 
 ### Install
 
@@ -204,7 +204,7 @@ necesita. Funciona en local, sin red propia y sin telemetría.
 | Visores | Ficheros, los cambios de una sesión (también los hechos con comandos, con los avisos de revisión sobre su línea y qué pruebas se ejecutaron después), su conversación y el mapa de sus subagentes |
 | Módulos | Tus propios paneles: cifras, barras y tablas en vivo desde un comando, y botones que ejecutan comandos |
 | Terminal | Pestañas y paneles divididos, letra pintada en la GPU, búsqueda en el historial y paleta de órdenes |
-| Puente del móvil | Seguir y escribir a tus sesiones desde el navegador del móvil; apagado hasta que lo enciendes, y el primer acceso se acepta en el ordenador (Linux) |
+| Puente del móvil | Seguir y escribir a tus sesiones desde el navegador del móvil; apagado hasta que lo enciendes, y el primer acceso se acepta en el ordenador |
 | `arusty-stats` | Uso de tokens de Claude Code y Codex desde sus ficheros locales |
 
 ### Comparación
@@ -228,7 +228,7 @@ Lo que añade Arusty, hasta donde sabemos (diciembre de 2026; abre un issue si a
   `arusty-stats`.
 - **Tus propios paneles.** Los módulos convierten cualquier comando en cifras, barras, tablas y botones en vivo.
 
-En Windows funciona todo lo anterior salvo el puente del móvil, que todavía no está.
+En Windows también funciona todo lo anterior.
 
 ### Instalar
 

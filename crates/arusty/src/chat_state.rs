@@ -390,7 +390,7 @@ impl ChatState {
                 self.clear_draft(&mut out);
             }
             Event::Failed(detail) => out.push(Effect::Failed(detail)),
-            Event::Control { .. } | Event::Unsupported(_) | Event::Task(_) | Event::Pushed(_) => {}
+            Event::Control { .. } | Event::Unsupported(_) | Event::Task(_) | Event::Pushed(_) | Event::Spent(_) | Event::ExtraUsage => {}
         }
         out
     }
@@ -426,7 +426,8 @@ impl ChatState {
             // Sin las imágenes (`![imagen](ruta)`): ↑ recupera lo que se escribió; un mensaje solo con imagen no se guarda.
             if let crate::conversation::Item::User { text, .. } | crate::conversation::Item::Steer { text, .. } = item {
                 let text = text.trim().split("\n\n").filter(|p| !p.starts_with("![imagen](")).collect::<Vec<_>>().join("\n\n");
-                if !text.is_empty() && self.history.last() != Some(&text) {
+                // Lo señalado en el Lienzo tampoco: no se escribió, y va atado a sus recortes.
+                if !text.is_empty() && crate::lienzo_marks::told(&text).is_none() && self.history.last() != Some(&text) {
                     self.history.push(text);
                 }
             }

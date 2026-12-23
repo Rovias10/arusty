@@ -32,8 +32,9 @@ two-face = { version = "0.5", default-features = false, features = ["syntect-fan
 pulldown-cmark = { version = "0.13", default-features = false }
 # Ya en el árbol (egui-winit): «Copiar rápido» copia con `exclude_from_history` para que Klipper no lo guarde.
 arboard = { version = "3.7", default-features = false, features = ["wayland-data-control"] }
-# Ya en el árbol (arboard y alacritty_terminal): PNG de las imágenes pegadas en el chat y su base64.
-image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+# Ya en el árbol (arboard y alacritty_terminal): las imágenes pegadas en el chat (con su base64) y las del visor. WebP y GIF
+# añaden `image-webp`, `gif` y `color_quant`.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
 base64 = "0.22"
 
 [target.'cfg(unix)'.dependencies]
@@ -57,6 +58,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Security_Authorization",
+    "Win32_Security_Cryptography",
     "Win32_Storage_FileSystem",
     "Win32_System_Console",
     "Win32_System_Diagnostics_ToolHelp",

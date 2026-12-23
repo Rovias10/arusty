@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Pedidos del taller</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="estilo.css">
+  <script type="module" src="pedidos.js"></script>
+</head>
+<body>
+  <header class="cabecera">
+    <a class="marca" href="index.html">
+      <svg style="--tela:#ffd23f;--tela-2:#fff;--tela-3:#e23a2e" aria-hidden="true"><use href="cometas.svg#gaviota"/></svg>
+      Cometas Levante
+    </a>
+    <nav class="menu" aria-label="Principal">
+      <a href="index.html">Catálogo</a>
+      <a href="encargo.html">Por encargo</a>
+      <a href="pedidos.html" aria-current="page">Pedidos</a>
+    </nav>
+    <medidor-viento></medidor-viento>
+    <button class="boton boton--limon abrir-cesta" type="button">Cesta</button>
+  </header>
+
+  <main class="seccion">
+    <div class="seccion__cabeza">
+      <h1>Pedidos del taller</h1>
+      <div class="herramientas">
+        <label class="campo">Estado
+          <select id="estado">
+            <option value="">Todos</option><option value="cosiendo">Cosiendo</option><option value="enviado">Enviado</option>
+            <option value="entregado">Entregado</option><option value="retrasado">Retrasado</option><option value="devuelto">Devuelto</option>
+          </select>
+        </label>
+        <button class="boton" id="portes" type="button">Calcular portes</button>
+      </div>
+    </div>
+    <div class="pedidos">
+      <div>
+        <table class="tabla">
+          <thead><tr><th>Pedido</th><th>Cliente</th><th>Cometa</th><th>Estado</th><th class="numero">Importe</th><th><span hidden>Acciones</span></th></tr></thead>
+          <tbody>
+            <tr data-estado="cosiendo">
+              <td>1048</td><td>Begoña Núñez</td><td>Medusa</td>
+              <td><span class="estado estado--cosiendo">Cosiendo</span></td>
+              <td class="numero">72 €</td>
+              <td class="accion"><button class="boton boton--claro ver" type="button" aria-label="Ver el pedido 1048">Ver</button></td>
+            </tr>
+            <tr data-estado="retrasado">
+              <td>1047</td><td>Íñigo Peña</td><td>Vencejo</td>
+              <td><span class="estado estado--retrasado">Retrasado</span></td>
+              <td class="numero">89 €</td>
+              <td class="accion"><button class="boton boton--claro ver" type="button" aria-label="Ver el pedido 1047">Ver</button></td>
+            </tr>
+            <tr data-estado="cosiendo">
+              <td>1046</td><td>Colegio La Cañada</td><td>12 Ñandú</td>
+              <td><span class="estado estado--cosiendo">Cosiendo</span></td>
+              <td class="numero">312 €</td>
+              <td class="accion"><button class="boton boton--claro ver" type="button" aria-label="Ver el pedido 1046">Ver</button></td>
+            </tr>
+            <tr data-estado="enviado">
+              <td>1045</td><td>Zoë Muñoz</td><td>Gaviota, bordada</td>
+              <td><span class="estado estado--enviado">Enviado</span></td>
+              <td class="numero">46 €</td>
+              <td class="accion"><button class="boton boton--claro ver" type="button" aria-label="Ver el pedido 1045">Ver</button></td>
+            </tr>
+            <tr data-estado="enviado">
+              <td>1044</td><td>Joaquín Ibáñez</td><td>Cigüeña</td>
+              <td><span class="estado estado--enviado">Enviado</span></td>
+              <td class="numero">58 €</td>
+              <td class="accion"><button class="boton boton--claro ver" type="button" aria-label="Ver el pedido 1044">Ver</button></td>
+            </tr>
+            <tr data-estado="entregado">
+              <td>1043</td><td>Lucía Güell</td><td>2 Brisa</td>
+              <td><span class="estado estado--entregado">Entregado</span></td>
+              <td class="numero">38 €</td>
+              <td class="accion"><button class="boton boton--claro ver" type="button" aria-label="Ver el pedido 1043">Ver</button></td>
+            </tr>
+            <tr data-estado="entregado">
+              <td>1042</td><td>Andrés Cañizares</td><td>Vencejo</td>
+              <td><span class="estado estado--entregado">Entregado</span></td>
+              <td class="numero">89 €</td>
+              <td class="accion"><button class="boton boton--claro ver" type="button" aria-label="Ver el pedido 1042">Ver</button></td>
+            </tr>
+            <tr data-estado="retrasado">
+              <td>1041</td><td>Nerea Etxeberria</td><td>Medusa</td>
+              <td><span class="estado estado--retrasado">Retrasado</span></td>
+              <td class="numero">72 €</td>
+              <td class="accion"><button class="boton boton--claro ver" type="button" aria-label="Ver el pedido 1041">Ver</button></td>
+            </tr>
+            <tr data-estado="entregado">
+              <td>1040</td><td>Tomás Argüelles</td><td>Gaviota</td>
+              <td><span class="estado estado--entregado">Entregado</span></td>
+              <td class="numero">34 €</td>
+              <td class="accion"><button class="boton boton--claro ver" type="button" aria-label="Ver el pedido 1040">Ver</button></td>
+            </tr>
+          </tbody>
+        </table>
+        <p class="vacio" hidden>No hay pedidos en ese estado. Elige otro para seguir.</p>
+      </div>
+      <section class="diario" aria-labelledby="diario-titulo">
+        <h2 id="diario-titulo">Diario</h2>
+        <ol tabindex="0"></ol>
+      </section>
+    </div>
+  </main>
+
+  <dialog id="pedido" aria-labelledby="pedido-titulo">
+    <h2 id="pedido-titulo"></h2>
+    <ul></ul>
+    <div class="dialogo__pie"><button class="boton cerrar" type="button">Cerrar</button></div>
+  </dialog>
+
+  <footer class="pie">
+    <p>Cometas Levante cose cometas en Tarifa desde 1987. Abrimos de martes a sábado, si no hay buen viento.</p>
+  </footer>
+
+  <dialog id="cesta" aria-labelledby="cesta-titulo">
+    <h2 id="cesta-titulo">Tu cesta</h2>
+    <ul></ul>
+    <p></p>
+    <div class="dialogo__pie">
+      <button class="boton boton--claro vaciar" type="button">Vaciar</button>
+      <button class="boton cerrar" type="button" autofocus>Seguir mirando</button>
+    </div>
+  </dialog>
+</body>
+</html>

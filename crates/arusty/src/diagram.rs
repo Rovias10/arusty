@@ -1,25 +1,26 @@
-//! Diagramas `mermaid` de los mensajes: `parse` entiende los `flowchart` sencillos, `layout` los coloca por capas con flechas
-//! en ángulo recto y `Diagram::paint` los dibuja con los colores de la skin. Si una línea no se entiende no hay diagrama y sale
-//! el código. Se coloca una vez por texto, ancho y letra (`cached`), no en cada frame.
+//! Diagramas `mermaid` de cajas y flechas: `parse` entiende los `flowchart` sencillos (los de estados, clases y tablas los lee
+//! `mermaid.rs`), `layout` los coloca por capas con flechas en ángulo recto y `Diagram::paint` los dibuja con los colores de la
+//! skin. Si una línea no se entiende no hay diagrama y sale el código. Se coloca una vez por texto, ancho y letra
+//! (`figure::cached`), no en cada frame.
 
 use std::collections::HashMap;
-use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use egui::{Color32, FontId, Pos2, Rect, Shape as Paint, Stroke, Vec2, pos2, vec2};
 
 use crate::config::Theme;
+use crate::figure::{Head, Hit, Ink, SMALLER, head_len};
 use crate::skins::Skin;
 use crate::themes::mix;
 use crate::viewer::rgb;
 
 /// Límites de un diagrama: por encima, sale el código. Colocarlo cuesta más que lineal.
 const MAX_BYTES: usize = 8 << 10;
-const MAX_NODES: usize = 60;
-const MAX_EDGES: usize = 90;
+pub(crate) const MAX_NODES: usize = 60;
+pub(crate) const MAX_EDGES: usize = 90;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Dir {
+pub(crate) enum Dir {
     Down,
     Up,
     Right,
@@ -27,7 +28,7 @@ enum Dir {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Shape {
+pub(crate) enum Shape {
     /// `[x]` y un nodo sin forma.
     Rect,
     /// `(x)`.
@@ -38,39 +39,54 @@ enum Shape {
     Circle,
     /// `{x}`.
     Rhomb,
+    /// El principio y el final de un diagrama de estados.
+    Start,
+    End,
+    /// Una nota: con una esquina doblada.
+    Note,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Line {
+pub(crate) enum Line {
     Solid,
     Dotted,
     Thick,
 }
 
 #[derive(Debug, PartialEq)]
-struct Node {
-    label: String,
-    shape: Shape,
+pub(crate) struct Node {
+    pub label: String,
+    pub shape: Shape,
+    /// Lo que va debajo del nombre, cada parte tras una raya: los campos y los métodos de una clase, las columnas de una tabla.
+    pub parts: Vec<String>,
+}
+
+impl Node {
+    pub fn new(label: impl Into<String>, shape: Shape) -> Node {
+        Node { label: label.into(), shape, parts: vec![] }
+    }
 }
 
 #[derive(Debug, PartialEq)]
-struct Edge {
-    from: usize,
-    to: usize,
-    label: String,
-    line: Line,
-    arrow: bool,
+pub(crate) struct Edge {
+    pub from: usize,
+    pub to: usize,
+    pub label: String,
+    pub line: Line,
+    /// La punta al llegar y la de la salida.
+    pub head: Head,
+    pub tail: Head,
 }
 
 #[derive(Debug, PartialEq)]
-struct Graph {
-    dir: Dir,
-    nodes: Vec<Node>,
-    edges: Vec<Edge>,
+pub(crate) struct Graph {
+    pub dir: Dir,
+    pub nodes: Vec<Node>,
+    pub edges: Vec<Edge>,
 }
 
 /// Rótulo sin comillas, con los `<br>` como saltos de línea y las entidades que usa mermaid.
-fn clean(label: &str) -> String {
+pub(crate) fn clean(label: &str) -> String {
     let t = label.trim();
     let t = t.strip_prefix('"').and_then(|t| t.strip_suffix('"')).unwrap_or(t);
     let t = t.strip_prefix('`').and_then(|t| t.strip_suffix('`')).unwrap_or(t);
@@ -82,7 +98,7 @@ fn clean(label: &str) -> String {
 }
 
 /// Parte `text` en órdenes: una por línea o por `;`, sin los comentarios `%%`. Lo que va entre comillas no se mira.
-fn statements(text: &str) -> Vec<String> {
+pub(crate) fn statements(text: &str) -> Vec<String> {
     let mut out = vec![];
     for line in text.lines() {
         let (mut quoted, mut cur) = (false, String::new());
@@ -107,7 +123,7 @@ fn statements(text: &str) -> Vec<String> {
 
 /// El identificador con el que empieza `s` y lo que sigue. Un `-` o un `.` solo cuentan entre dos letras: `a-b` es un
 /// nombre y `a-->b` y `a-.->b` son flechas.
-fn ident(s: &str) -> Option<(&str, &str)> {
+pub(crate) fn ident(s: &str) -> Option<(&str, &str)> {
     let chars: Vec<(usize, char)> = s.char_indices().collect();
     let word = |c: char| c.is_alphanumeric() || c == '_';
     let mut end = 0;
@@ -192,7 +208,7 @@ fn link(s: &str) -> Option<(Line, bool, String, &str)> {
 }
 
 /// El diagrama de `text`, o `None` si no es un `flowchart`, si alguna línea no se entiende o si pasa de los límites.
-fn parse(text: &str) -> Option<Graph> {
+pub(crate) fn parse(text: &str) -> Option<Graph> {
     if text.len() > MAX_BYTES {
         return None;
     }
@@ -244,11 +260,11 @@ fn parse(text: &str) -> Option<Graph> {
                 let (id, after) = ident(rest.trim_start())?;
                 let (form, after) = shape(after)?;
                 let n = *ids.entry(id.to_string()).or_insert_with(|| {
-                    g.nodes.push(Node { label: id.to_string(), shape: Shape::Rect });
+                    g.nodes.push(Node::new(id, Shape::Rect));
                     g.nodes.len() - 1
                 });
                 if let Some((shape, label)) = form {
-                    g.nodes[n] = Node { label: if label.is_empty() { id.to_string() } else { label }, shape };
+                    g.nodes[n] = Node::new(if label.is_empty() { id.to_string() } else { label }, shape);
                 }
                 side.push(n);
                 rest = after;
@@ -268,7 +284,7 @@ fn parse(text: &str) -> Option<Graph> {
                         if from == to {
                             return None;
                         }
-                        g.edges.push(Edge { from, to, label: label.clone(), line, arrow });
+                        g.edges.push(Edge { from, to, label: label.clone(), line, head: if arrow { Head::Arrow } else { Head::None }, tail: Head::None });
                     }
                 }
             }
@@ -366,7 +382,7 @@ fn edge_at(shape: Shape, dx: f32, half: f32) -> f32 {
     let t = (dx.abs() / half.max(1.0)).min(1.0);
     match shape {
         Shape::Rhomb => 1.0 - t,
-        Shape::Circle => (1.0 - t * t).sqrt(),
+        Shape::Circle | Shape::Start | Shape::End => (1.0 - t * t).sqrt(),
         _ => 1.0,
     }
 }
@@ -379,8 +395,11 @@ fn node_size(shape: Shape, text: Vec2, line: f32) -> Vec2 {
         Shape::Circle if text.x <= line * 4.0 => Vec2::splat(text.length() + 10.0),
         Shape::Circle => text * 1.42 + Vec2::splat(10.0),
         // El texto cabe en un rombo si su ancho y su alto, en proporción a los del rombo, suman 1.
-        Shape::Rhomb if text.y < line * 1.5 => vec2(text.x * 1.5 + 12.0, text.y * 3.0 + 8.0),
+        Shape::Rhomb if text.y < line * 1.5 => vec2(text.x * 1.5 + 24.0, text.y * 3.0 + 8.0),
         Shape::Rhomb => vec2(text.x * 1.8 + 12.0, text.y * 2.25 + 8.0),
+        Shape::Start => Vec2::splat(line),
+        Shape::End => Vec2::splat(line * 1.3),
+        Shape::Note => text + vec2(24.0, 12.0),
     };
     // Pares: la mitad es un número entero y el centro cae en un píxel.
     vec2((v.x / 2.0).ceil() * 2.0, (v.y / 2.0).ceil() * 2.0)
@@ -533,6 +552,8 @@ fn layout(g: &Graph, dir: Dir, sizes: &[Vec2], labels: &[Vec2]) -> Layout {
     }
     let low = vs.iter().map(|v| v.c - v.half.x).fold(f32::INFINITY, f32::min);
     vs.iter_mut().for_each(|v| v.c = (v.c - low).round());
+    // Una punta en la salida necesita su sitio.
+    let tails = g.edges.iter().any(|e| e.tail != Head::None);
     // Salidas y llegadas de cada nodo, repartidas en su lado en el orden de lo que tienen enfrente.
     for v in 0..g.nodes.len() {
         for out in [true, false] {
@@ -545,7 +566,9 @@ fn layout(g: &Graph, dir: Dir, sizes: &[Vec2], labels: &[Vec2]) -> Layout {
                 (Some(k), None) => k,
                 _ => (mine.len() as f32 - 1.0) / 2.0,
             };
-            let step = PORT.min(vs[v].half.x * 0.6 / mid.max(mine.len() as f32 - 1.0 - mid).max(1.0));
+            // Dos triángulos o dos rombos necesitan más sitio que dos trazos.
+            let port = if out && tails { PORT + 8.0 } else { PORT };
+            let step = port.min(vs[v].half.x * 0.6 / mid.max(mine.len() as f32 - 1.0 - mid).max(1.0));
             for (k, &s) in mine.iter().enumerate() {
                 let c = (vs[v].c + (k as f32 - mid) * step).round();
                 if out { segs[s].a = c } else { segs[s].b = c }
@@ -581,7 +604,7 @@ fn layout(g: &Graph, dir: Dir, sizes: &[Vec2], labels: &[Vec2]) -> Layout {
         at[l] = y + half;
         y += half * 2.0;
         // La punta de una flecha que vuelve cae al principio del hueco.
-        let lead = if by_layer[l].iter().any(|&s| segs[s].back) { HEAD } else { TRACK };
+        let lead = if tails || by_layer[l].iter().any(|&s| segs[s].back) { HEAD } else { TRACK };
         starts[l] = y + lead;
         let mut left: Vec<usize> = by_layer[l].iter().copied().filter(|&s| segs[s].a != segs[s].b).collect();
         // Si `p` sale por donde `q` llega, el carril de `p` va antes: si no, los dos trazos se montarían.
@@ -658,7 +681,13 @@ fn fit(g: &Graph, avail: f32, size: f32, measure: &mut dyn FnMut(&str, f32, bool
     for dir in [Some(g.dir), sideways.then_some(Dir::Down)].into_iter().flatten() {
         for wrap in [size * 14.0, size * 9.0, size * 6.0] {
             let line = size * 1.2;
-            let sizes: Vec<Vec2> = g.nodes.iter().map(|n| node_size(n.shape, measure(&n.label, wrap, false), line)).collect();
+            let sizes: Vec<Vec2> = g.nodes.iter().map(|n| {
+                let name = node_size(n.shape, measure(&n.label, wrap, false), line);
+                n.parts.iter().fold(name, |s, p| {
+                    let p = measure(p, wrap * PART_WRAP, true) + vec2(20.0, PART_PAD * 2.0);
+                    ((vec2(s.x.max(p.x), s.y + p.y)) / 2.0).ceil() * 2.0
+                })
+            }).collect();
             let labels: Vec<Vec2> = g.edges.iter().map(|e| if e.label.is_empty() { Vec2::ZERO } else { ((measure(&e.label, wrap, true) + vec2(6.0, 2.0)) / 2.0).ceil() * 2.0 }).collect();
             let l = layout(g, dir, &sizes, &labels);
             if l.size.x <= avail {
@@ -672,44 +701,19 @@ fn fit(g: &Graph, avail: f32, size: f32, measure: &mut dyn FnMut(&str, f32, bool
     best.expect("hay al menos una dirección")
 }
 
+/// Aire de cada parte de un nodo, y cuánto más ancha que un rótulo puede ser.
+const PART_PAD: f32 = 6.0;
+const PART_WRAP: f32 = 2.0;
+
 /// Un diagrama leído y colocado.
 pub struct Diagram {
     graph: Graph,
     layout: Layout,
+    hits: Vec<Hit>,
     /// Ancho con el que se parten los rótulos y tamaño de su letra.
     wrap: f32,
     size: f32,
 }
-
-/// Lo guardado en la memoria de egui: `None` si el texto no se entiende.
-#[derive(Clone)]
-struct Cached(u64, Option<Arc<Diagram>>);
-
-/// El ancho para el que se coloca un diagrama es un múltiplo de estos puntos.
-const WIDTH_STEP: f32 = 32.0;
-
-/// El diagrama de `text` colocado para el ancho de `ui`. Se calcula al cambiar el texto, el ancho o la letra.
-pub fn cached(ui: &egui::Ui, id: egui::Id, text: &str, size: f32) -> Option<Arc<Diagram>> {
-    // A tramos: al arrastrar el divisor de los paneles no se vuelve a colocar en cada frame.
-    let avail = (ui.available_width() / WIDTH_STEP).floor().max(1.0) * WIDTH_STEP;
-    let family = egui::TextStyle::Body.resolve(ui.style()).family;
-    let mut h = std::hash::DefaultHasher::new();
-    (text, avail.to_bits(), size.to_bits(), ui.pixels_per_point().to_bits(), family).hash(&mut h);
-    let key = h.finish();
-    if let Some(Cached(_, d)) = ui.data(|d| d.get_temp::<Cached>(id)).filter(|c| c.0 == key) {
-        return d;
-    }
-    let d = parse(text).map(|graph| {
-        let mut measure = |t: &str, wrap: f32, small: bool| label(ui, t, wrap, if small { size * SMALLER } else { size }, Color32::WHITE).size();
-        let (layout, wrap) = fit(&graph, avail, size, &mut measure);
-        Arc::new(Diagram { graph, layout, wrap, size })
-    });
-    ui.data_mut(|m| m.insert_temp(id, Cached(key, d.clone())));
-    d
-}
-
-/// Letra de los rótulos de las flechas frente a la de los nodos.
-const SMALLER: f32 = 0.88;
 
 /// El texto centrado y partido a `wrap`, sin partir palabras (ni los trozos de una ruta).
 fn label(ui: &egui::Ui, text: &str, wrap: f32, size: f32, color: Color32) -> Arc<egui::Galley> {
@@ -723,25 +727,52 @@ fn label(ui: &egui::Ui, text: &str, wrap: f32, size: f32, color: Color32) -> Arc
     ui.fonts_mut(|f| f.layout_job(job))
 }
 
+/// Una parte de un nodo: a la izquierda, cada línea entera si cabe.
+fn part(ui: &egui::Ui, text: &str, wrap: f32, size: f32, color: Color32) -> Arc<egui::Galley> {
+    crate::figure::left(ui, text, size, color, wrap * PART_WRAP)
+}
+
 impl Diagram {
-    /// Lo dibuja. `bg`: el fondo sobre el que va, para que un rótulo tape su flecha. Con una barra si no cabe.
-    pub fn show(&self, ui: &mut egui::Ui, id: egui::Id, theme: &Theme, skin: Option<Skin>, bg: Color32) {
+    /// Coloca `graph` para `avail` puntos de ancho.
+    pub(crate) fn new(ui: &egui::Ui, graph: Graph, avail: f32, size: f32) -> Diagram {
+        let parts: std::collections::HashSet<&str> = graph.nodes.iter().flat_map(|n| n.parts.iter().map(String::as_str)).collect();
+        let mut measure = |t: &str, wrap: f32, small: bool| {
+            if small && parts.contains(t) {
+                return part(ui, t, wrap / PART_WRAP, size * SMALLER, Color32::WHITE).size();
+            }
+            label(ui, t, wrap, if small { size * SMALLER } else { size }, Color32::WHITE).size()
+        };
+        let (layout, wrap) = fit(&graph, avail, size, &mut measure);
+        let name = |n: usize| graph.nodes[n].label.replace('\n', " ");
+        let mut hits: Vec<Hit> = layout.nodes.iter().enumerate().filter(|(n, _)| !graph.nodes[*n].label.is_empty()).map(|(n, r)| Hit::new(*r, name(n), "")).collect();
+        for (e, r) in graph.edges.iter().zip(&layout.labels) {
+            if let Some(r) = r {
+                let end = |n: usize| if graph.nodes[n].label.is_empty() { if graph.nodes[n].shape == Shape::End { "fin".to_string() } else { "inicio".to_string() } } else { name(n) };
+                hits.push(Hit::new(*r, format!("{} → {}: {}", end(e.from), end(e.to), e.label.replace('\n', " ")), ""));
+            }
+        }
+        Diagram { hits, graph, layout, wrap, size }
+    }
+
+    /// Lo dibuja y devuelve el nodo señalado. Con una barra si no cabe.
+    pub fn show(&self, ui: &mut egui::Ui, id: egui::Id, theme: &Theme, ink: &Ink) -> Option<String> {
         if self.layout.size.x > ui.available_width() {
-            crate::table::wide(ui, id, theme, |ui| self.paint(ui, theme, skin, bg));
+            crate::table::wide(ui, id, theme, |ui| self.paint(ui, theme, ink))
         } else {
-            self.paint(ui, theme, skin, bg);
+            self.paint(ui, theme, ink)
         }
     }
 
-    fn paint(&self, ui: &mut egui::Ui, theme: &Theme, skin: Option<Skin>, bg: Color32) {
-        let (rect, _) = ui.allocate_exact_size(self.layout.size, egui::Sense::hover());
+    fn paint(&self, ui: &mut egui::Ui, theme: &Theme, ink: &Ink) -> Option<String> {
+        let chat = ink.skin.is_some();
+        let (rect, r) = crate::figure::canvas(ui, self.layout.size, chat);
         if !ui.is_rect_visible(rect) {
-            return;
+            return None;
         }
-        let ppp = ui.pixels_per_point();
-        let origin = pos2((rect.min.x * ppp).round() / ppp, (rect.min.y * ppp).round() / ppp).to_vec2();
-        let c = colors(theme, skin);
-        let pixel = skin.is_some_and(crate::skins::Skin::is_pixel);
+        r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, format!("Diagrama. {}", self.graph.nodes.iter().map(|n| n.label.as_str()).collect::<Vec<_>>().join(", "))));
+        let origin = crate::figure::origin(ui, rect);
+        let c = colors(theme, ink.skin);
+        let pixel = ink.pixel;
         let p = ui.painter();
         // Las que vuelven atrás, al final: si se cruzan con otra, su color queda encima.
         let mut order: Vec<usize> = (0..self.graph.edges.len()).collect();
@@ -750,22 +781,50 @@ impl Diagram {
             let edge = &self.graph.edges[e];
             let color = if self.layout.back[e] { c.back } else { c.edge };
             let pts: Vec<Pos2> = self.layout.paths[e].iter().map(|&q| q + origin).collect();
-            paint_path(p, &pts, edge, color, pixel);
+            paint_path(p, ink, &pts, edge, color);
         }
         for (e, r) in self.layout.labels.iter().enumerate().filter_map(|(e, r)| Some((e, (*r)?))) {
             let r = r.translate(origin);
-            p.rect_filled(r, 0.0, bg);
+            p.rect_filled(r, 0.0, ink.bg);
             let color = if self.layout.back[e] { c.back_text } else { c.weak };
             let g = label(ui, &self.graph.edges[e].label, self.wrap, self.size * SMALLER, color);
             p.galley(pos2(r.center().x, r.center().y - g.size().y / 2.0), g, color);
         }
         for (n, r) in self.graph.nodes.iter().zip(&self.layout.nodes) {
             let r = r.translate(origin);
-            let border = if n.shape == Shape::Rhomb { c.decision } else { c.border };
+            let border = match n.shape {
+                Shape::Rhomb => c.decision,
+                Shape::Note => ink.warn,
+                Shape::Start | Shape::End => c.text,
+                _ => c.border,
+            };
             if pixel { paint_pixel_node(p, r, n.shape, c.fill, border) } else { paint_node(p, r, n.shape, c.fill, border) }
             let g = label(ui, &n.label, self.wrap, self.size, c.text);
-            p.galley(pos2(r.center().x, r.center().y - g.size().y / 2.0), g, c.text);
+            if n.parts.is_empty() {
+                p.galley(pos2(r.center().x, r.center().y - g.size().y / 2.0), g, c.text);
+                continue;
+            }
+            // El nombre arriba, sobre una franja del color del borde, y cada parte tras una raya.
+            let mut y = r.top() + 7.0;
+            let edge = if pixel { crate::skins::PIXEL_BORDER } else { 1.5 };
+            let head = Rect::from_min_max(r.min + Vec2::splat(edge), pos2(r.right() - edge, y + g.size().y + 7.0));
+            p.rect_filled(head, 0.0, border.gamma_multiply(0.22));
+            let h = g.size().y;
+            p.galley(pos2(r.center().x, y), g, c.text);
+            y += h + 7.0;
+            for t in &n.parts {
+                p.rect_filled(Rect::from_x_y_ranges(r.left() + edge..=r.right() - edge, y..=y + if pixel { 2.0 } else { 1.0 }), 0.0, border);
+                let g = part(ui, t, self.wrap, self.size * SMALLER, c.text);
+                let h = g.size().y;
+                p.galley(pos2(r.left() + 10.0, y + PART_PAD), g, c.text);
+                y += h + PART_PAD * 2.0;
+            }
         }
+        let over = crate::figure::under(&r, origin, &self.hits);
+        if let Some(k) = over {
+            crate::figure::halo(p, ink, self.hits[k].rect.translate(origin).expand(2.0));
+        }
+        crate::figure::point(r, over.map(|k| &self.hits[k]), chat)
     }
 }
 
@@ -811,24 +870,25 @@ fn colors(theme: &Theme, skin: Option<Skin>) -> Colors {
     }
 }
 
-/// Un trazo con tramos rectos (rectángulos: nítidos en cualquier escala) y su punta. Punteado o grueso según la flecha.
-fn paint_path(p: &egui::Painter, pts: &[Pos2], edge: &Edge, color: Color32, pixel: bool) {
-    let w = match (edge.line, pixel) {
+/// Un trazo con tramos rectos (rectángulos: nítidos en cualquier escala) y sus puntas. Punteado o grueso según la flecha.
+fn paint_path(p: &egui::Painter, ink: &Ink, pts: &[Pos2], edge: &Edge, color: Color32) {
+    let w = match (edge.line, ink.pixel) {
         (Line::Thick, true) => 5.0,
         (Line::Thick, false) => 4.0,
         (_, true) => 3.0,
         _ => 2.0,
     };
-    let Some(&[from, tip]) = pts.last_chunk::<2>() else { return };
-    let dir = (tip - from).normalized();
-    let head: f32 = if pixel { 12.0 } else { 9.0 };
+    let (Some(&[from, tip]), Some(&[start, next])) = (pts.last_chunk::<2>(), pts.first_chunk::<2>()) else { return };
+    let (dir, out) = ((tip - from).normalized(), (start - next).normalized());
+    let (head, tail) = (head_len(ink, edge.head), head_len(ink, edge.tail));
     for (k, s) in pts.windows(2).enumerate() {
-        // El último tramo acaba en la base de la punta.
-        let end = if k + 2 == pts.len() && edge.arrow { s[1] - dir * head.min((tip - from).length()) } else { s[1] };
+        // El primer y el último tramo acaban en la base de su punta.
+        let begin = if k == 0 { s[0] - out * tail.min((start - next).length()) } else { s[0] };
+        let end = if k + 2 == pts.len() { s[1] - dir * head.min((tip - from).length()) } else { s[1] };
         let along = (s[1] - s[0]).normalized();
-        let len = (end - s[0]).length();
+        let len = (end - begin).dot(along).max(0.0);
         let bar = |a: f32, b: f32, cap: f32| {
-            let r = Rect::from_two_pos(s[0] + along * (a - cap), s[0] + along * (b + cap)).expand2(vec2(along.y.abs(), along.x.abs()) * w / 2.0);
+            let r = Rect::from_two_pos(begin + along * (a - cap), begin + along * (b + cap)).expand2(vec2(along.y.abs(), along.x.abs()) * w / 2.0);
             let r = Rect::from_min_max((r.min + Vec2::splat(0.01)).floor(), (r.max + Vec2::splat(0.01)).floor());
             p.rect_filled(r, 0.0, color);
         };
@@ -844,20 +904,8 @@ fn paint_path(p: &egui::Painter, pts: &[Pos2], edge: &Edge, color: Color32, pixe
             bar(0.0, len, cap);
         }
     }
-    if !edge.arrow {
-        return;
-    }
-    let side = dir.rot90();
-    if pixel {
-        // Escalones de 3 píxeles: cuatro columnas, cada una más corta.
-        for (k, h) in [7.5, 5.5, 3.5, 1.5].into_iter().enumerate() {
-            let base = tip - dir * (head - 3.0 * k as f32);
-            let r = Rect::from_two_pos(base - side * h, base + dir * 3.0 + side * h);
-            p.rect_filled(Rect::from_min_max((r.min + Vec2::splat(0.01)).floor(), (r.max + Vec2::splat(0.01)).floor()), 0.0, color);
-        }
-    } else {
-        p.add(Paint::convex_polygon(vec![tip, tip - dir * head + side * 5.0, tip - dir * head - side * 5.0], color, Stroke::NONE));
-    }
+    crate::figure::head(p, ink, tip, dir, edge.head, color);
+    crate::figure::head(p, ink, start, out, edge.tail, color);
 }
 
 fn paint_node(p: &egui::Painter, r: Rect, shape: Shape, fill: Color32, border: Color32) {
@@ -871,6 +919,21 @@ fn paint_node(p: &egui::Painter, r: Rect, shape: Shape, fill: Color32, border: C
             p.add(Paint::Ellipse(egui::epaint::EllipseShape { center: r.center(), radius: r.size() / 2.0, fill, stroke, angle: 0.0 }));
             return;
         }
+        Shape::Start => {
+            p.circle_filled(r.center(), r.width() / 2.0, border);
+            return;
+        }
+        Shape::End => {
+            p.circle(r.center(), r.width() / 2.0 - 1.0, Color32::TRANSPARENT, stroke);
+            p.circle_filled(r.center(), r.width() * 0.28, border);
+            return;
+        }
+        Shape::Note => {
+            let fold = 9.0;
+            p.add(Paint::convex_polygon(vec![r.min, r.right_top() - vec2(fold, 0.0), r.right_top() + vec2(0.0, fold), r.max, r.left_bottom()], fill, stroke));
+            p.line(vec![r.right_top() - vec2(fold, 0.0), r.right_top() + vec2(-fold, fold), r.right_top() + vec2(0.0, fold)], stroke);
+            return;
+        }
         Shape::Rect => 0.0,
         Shape::Round => 6.0,
         Shape::Pill => r.height() / 2.0,
@@ -881,9 +944,23 @@ fn paint_node(p: &egui::Painter, r: Rect, shape: Shape, fill: Color32, border: C
 /// Nodo de «Píxel»: la caja escalonada de la skin o, si no es un rectángulo, la forma en franjas de 3 píxeles.
 fn paint_pixel_node(p: &egui::Painter, r: Rect, shape: Shape, fill: Color32, border: Color32) {
     const PX: f32 = 3.0;
-    if matches!(shape, Shape::Rect | Shape::Round) {
-        crate::skins::paint_pixel_box(p, r, fill, border, false);
-        return;
+    match shape {
+        Shape::Rect | Shape::Round => return crate::skins::paint_pixel_box(p, r, fill, border, false),
+        Shape::Start => return paint_pixel_node(p, r, Shape::Circle, border, border),
+        Shape::End => {
+            paint_pixel_node(p, r, Shape::Circle, fill, border);
+            return paint_pixel_node(p, r.shrink(5.0), Shape::Circle, border, border);
+        }
+        Shape::Note => {
+            crate::skins::paint_pixel_box(p, r, fill, border, false);
+            // La esquina doblada, en escalones.
+            for k in 0..4 {
+                let k = k as f32 * PX;
+                p.rect_filled(Rect::from_min_size(r.right_top() + vec2(-4.0 * PX + k, 0.0), vec2(4.0 * PX - k, PX)).translate(vec2(0.0, k)), 0.0, border);
+            }
+            return;
+        }
+        _ => {}
     }
     let half = r.size() / 2.0;
     // Media anchura de la forma a `y` del centro, en pasos enteros.
@@ -993,10 +1070,10 @@ mod tests {
         let g = parse(LOOP).unwrap();
         assert_eq!(g.dir, Dir::Right);
         assert_eq!(g.nodes.iter().map(|n| (n.label.as_str(), n.shape)).collect::<Vec<_>>(), [("check_live cada 2 s", Shape::Rect), ("caché < 10 min", Shape::Rhomb), ("notify_titled", Shape::Rect)]);
-        assert_eq!(g.edges[1], Edge { from: 1, to: 2, label: "sí".into(), line: Line::Solid, arrow: true });
+        assert_eq!(g.edges[1], Edge { from: 1, to: 2, label: "sí".into(), line: Line::Solid, head: Head::Arrow, tail: Head::None });
         let g = parse("graph TD; %% nota\n%%{init: {}}%%\nA(uno)-->B((dos))-.->C([tres])==>D --- E\nE -- con texto --> F\nF -. a veces .-> G\nG == fuerte ==> A & B\n").unwrap();
         assert_eq!(g.nodes.iter().map(|n| n.shape).collect::<Vec<_>>()[..4], [Shape::Round, Shape::Circle, Shape::Pill, Shape::Rect]);
-        let edges: Vec<_> = g.edges.iter().map(|e| (e.from, e.to, e.label.as_str(), e.line, e.arrow)).collect();
+        let edges: Vec<_> = g.edges.iter().map(|e| (e.from, e.to, e.label.as_str(), e.line, e.head == Head::Arrow)).collect();
         use Line::*;
         assert_eq!(edges, [(0, 1, "", Solid, true), (1, 2, "", Dotted, true), (2, 3, "", Thick, true), (3, 4, "", Solid, false), (4, 5, "con texto", Solid, true), (5, 6, "a veces", Dotted, true), (6, 0, "fuerte", Thick, true), (6, 1, "fuerte", Thick, true)]);
     }
@@ -1110,7 +1187,7 @@ mod tests {
             let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))), ..Default::default() };
             let mut out = ctx.run_ui(input, |ui| {
                 ui.set_max_width(width);
-                found = cached(ui, egui::Id::unique("d"), "graph LR\nA --> B", 13.0);
+                found = crate::figure::cached(ui, egui::Id::unique("d"), "mermaid", "graph LR\nA --> B", &[], 13.0);
             });
             out.textures_delta.clear();
             found.unwrap()

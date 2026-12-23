@@ -122,10 +122,7 @@ pub fn image_media(path: &std::path::Path) -> Option<&'static str> {
 pub fn load_image_file(path: &std::path::Path) -> Option<Pasted> {
     let media_type = image_media(path)?;
     // Una imagen de más de `IMAGE_FILE_MAX` no se carga: no cabría en un mensaje y ocuparía memoria.
-    if std::fs::metadata(path).ok()?.len() > IMAGE_FILE_MAX {
-        return None;
-    }
-    let data = std::fs::read(path).ok()?;
+    let data = crate::viewer::read_up_to(path, IMAGE_FILE_MAX).ok()?;
     let thumb = thumbnail(&image::load_from_memory(&data).ok()?.to_rgba8());
     Some(Pasted { data, media_type, thumb })
 }
@@ -362,6 +359,15 @@ mod tests {
         assert_eq!(img.data, std::fs::read(&p).unwrap(), "se envía el fichero tal cual");
         assert!(img.thumb.resolution()[1] as u32 <= THUMB_H);
         assert!(load_image_file(&dir.join("no-existe.png")).is_none());
+        // Una tubería (o `/dev/zero`) con nombre de imagen no se lee: no acabaría nunca.
+        #[cfg(unix)]
+        {
+            let pipe = dir.join("tuberia.png");
+            assert!(std::process::Command::new("mkfifo").arg(&pipe).status().unwrap().success());
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || tx.send(load_image_file(&pipe).is_none()));
+            assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(5)), Ok(true));
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

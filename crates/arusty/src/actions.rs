@@ -49,6 +49,9 @@ pub enum Action {
     Compact,
     Modules,
     PhoneBridge,
+    Files,
+    Lienzo,
+    Mission,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -147,24 +150,28 @@ pub const ACTIONS: &[Entry] = &[
     // Sin atajo: se usa poco. Arranca el puente del móvil y enseña su URL; con el puente en marcha, la tarjeta de la URL
     // (con «Parar»). La paleta cambia la etiqueta según si corre.
     e(Action::PhoneBridge, "Puente del móvil", &[]),
+    e(Action::Files, "Explorador de ficheros", &[cs(ch("x"))]),
+    e(Action::Lienzo, "Lienzo: ver la web y señalar", &[cs(ch("l"))]),
+    // Sin atajo, y solo con un chat de Claude con foco: es la misma tarjeta que abre la pastilla «sigue hasta que…».
+    e(Action::Mission, "Misión: sigue hasta que…", &[]),
 ];
 
 /// Acciones que en Windows todavía no funcionan: no salen en la paleta ni responden a su atajo (la tecla llega al
 /// programa). Es la única lista; los botones fuera de la tabla preguntan a `available` o
 /// `envs_available`. Diseño: «Funciones escondidas en Windows».
-/// - `PhoneBridge`: el puente del móvil hereda un descriptor de un `socketpair` de Unix.
+/// Hoy no hay ninguna: el puente del móvil, la última, funciona desde que hereda sus tuberías (`phone.rs`).
 ///
-/// Se quedan: la guardia (`EditGuard`: vigila las herramientas Bash y PowerShell de Claude Code), las tareas en worktree (`NewTask`: `git` sin ventana y las comprobaciones sin `nice`), los módulos y las
+/// Funcionan también: la guardia (`EditGuard`: vigila las herramientas Bash y PowerShell de Claude Code), las tareas en worktree (`NewTask`: `git` sin ventana y las comprobaciones sin `nice`), los módulos y las
 /// recetas (sus comandos van por `spawn_argv_env`; los bloques `pwsh` de una receta corren en PowerShell), «Copiar rápido» (`arboard`), las reglas (solo notifican o proponen mensajes), todo lo de Claude y los
 /// saltos entre órdenes y «Copiar la salida» (`marks::PWSH_PROMPT` da a pwsh las marcas OSC 133).
-pub fn hidden_on_windows(a: Action) -> bool {
-    use Action::*;
-    matches!(a, PhoneBridge)
+pub fn hidden_on_windows(_: Action) -> bool {
+    false
 }
 
 /// La acción funciona en este sistema. En Linux, siempre.
 pub fn available(a: Action) -> bool {
-    !(cfg!(windows) && hidden_on_windows(a))
+    // «Sigue hasta que…» espera a su revisión: escondida, pero compilada y con sus tests.
+    !(cfg!(windows) && hidden_on_windows(a)) && (a != Action::Mission || cfg!(test) || std::env::var_os("ARUSTY_MISION").is_some())
 }
 
 /// Codex (sesiones en la barra, lanzador «Codex», «Chat con Codex»): funciona en los dos sistemas, como `NewCodexChat`.
@@ -331,7 +338,7 @@ mod tests {
         let mut seen = std::collections::HashSet::new();
         for e in ACTIONS {
             assert!(!e.label.is_empty(), "{:?}", e.action);
-            assert!(!e.chords.is_empty() || matches!(e.action, Action::NewCodexChat | Action::Stats | Action::Fork | Action::FollowAgent | Action::NewTask | Action::EditGuard | Action::EditRules | Action::ToggleRules | Action::Inventory | Action::Compact | Action::Modules | Action::PhoneBridge), "{:?} sin atajo", e.action);
+            assert!(!e.chords.is_empty() || matches!(e.action, Action::NewCodexChat | Action::Stats | Action::Fork | Action::FollowAgent | Action::NewTask | Action::EditGuard | Action::EditRules | Action::ToggleRules | Action::Inventory | Action::Compact | Action::Modules | Action::PhoneBridge | Action::Mission), "{:?} sin atajo", e.action);
             for c in e.chords {
                 assert!(seen.insert(chord_text(c)), "atajo repetido: {}", chord_text(c));
             }
@@ -350,6 +357,7 @@ mod tests {
             Copy, Paste, ToggleSidebar, Changes, Conversation, AgentMap, SearchSessions, FontBigger, FontSmaller, FontReset, NextWaiting,
             Palette, SearchHistory, Maximize, NewChat, NewCodexChat, ToggleChat, Fork, QuickCopy, PrevPrompt, NextPrompt, CopyOutput, Stats,
             QuickSelect, FollowAgent, NewTask, EditGuard, EditRules, ToggleRules, Inventory, Compact, Modules, PhoneBridge,
+            Files, Lienzo, Mission,
         ];
         assert_eq!(ACTIONS.iter().map(|e| e.action).collect::<Vec<_>>(), todas);
     }
@@ -371,16 +379,13 @@ mod tests {
     fn escondidas_en_windows() {
         use Action::*;
         let escondidas: Vec<_> = ACTIONS.iter().map(|e| e.action).filter(|a| hidden_on_windows(*a)).collect();
-        assert_eq!(escondidas, [PhoneBridge]);
+        assert_eq!(escondidas, [], "en Windows funciona todo");
         assert!(available(EditGuard), "la guardia vigila Bash y PowerShell");
         assert!(available(NewTask), "las tareas en worktree funcionan en Windows");
-        for a in [Modules, QuickCopy, EditRules, ToggleRules, NewChat, Stats, Copy, Paste, PrevPrompt, NextPrompt, CopyOutput] {
+        for a in [PhoneBridge, Modules, QuickCopy, EditRules, ToggleRules, NewChat, Stats, Copy, Paste, PrevPrompt, NextPrompt, CopyOutput] {
             assert!(!hidden_on_windows(a), "{a:?} funciona en Windows");
         }
-        for a in escondidas {
-            assert_eq!(available(a), !cfg!(windows), "{a:?}");
-            assert_eq!(filter("").iter().any(|e| e.action == a), !cfg!(windows), "{a:?} en la paleta");
-        }
+        assert!(filter("").iter().any(|e| e.action == PhoneBridge), "el puente del móvil sale en la paleta");
         assert!(codex_available(), "Codex funciona en Windows");
         assert!(envs_available(), "los entornos funcionan en Windows");
         let cs = Mods { ctrl: true, shift: true, alt: false };

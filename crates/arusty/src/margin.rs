@@ -8,19 +8,23 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 /// Botones sobre el texto marcado: rótulo y encargo.
-pub const ABOUT: [(&str, &str); 3] = [
+pub const ABOUT: [(&str, &str); 4] = [
     ("¿Qué es esto?", "¿Qué es esto? Contesta en dos o tres frases y solo con lo que hace falta para entenderlo aquí."),
     ("Para tontos", "Explícamelo sin jerga, como a alguien que no programa, con un ejemplo cotidiano. Cuatro frases como mucho."),
     ("¿Seguro?", "¿Seguro? Separa lo que has comprobado de lo que estás suponiendo. En cada cosa comprobada, di el fichero o la orden que lo demuestra. Sé breve."),
+    ("Dibújalo", "Explícamelo con un dibujo: el bloque que mejor lo enseñe y, como mucho, dos frases sin jerga."),
 ];
 
 /// Botones bajo la última respuesta: rótulo y encargo. El último pide el formato de Slack (`SLACK`).
-pub const REWRITE: [(&str, &str); 3] = [
+pub const REWRITE: [(&str, &str); 4] = [
     ("Más corto", "Reescríbela en la mitad de texto o menos. Conserva las cifras, las rutas y lo que tengo que decidir."),
     ("Para tontos", "Reescríbela sin jerga, como a alguien que no programa, con un ejemplo cotidiano."),
     ("Para Slack", "Reescríbela como un mensaje corto de Slack para mi equipo. Formato de Slack: *negrita* con un solo asterisco, viñetas con • y `código` entre comillas invertidas. Sin tablas ni encabezados."),
+    ("Dibújalo", "Explica lo mismo con un dibujo: el bloque que mejor lo enseñe y, como mucho, dos frases sin jerga."),
 ];
 const SLACK: usize = 2;
+/// «Dibújalo» en `ABOUT` y en `REWRITE`: su encargo lleva detrás la lista de bloques, por si la sesión no la conoce.
+pub const DRAW: usize = 3;
 
 /// Caracteres del texto marcado que van en la pregunta: de uno más largo, el principio y el final.
 const QUOTE_MAX: usize = 2000;
@@ -125,6 +129,11 @@ fn short(text: &str, max: usize) -> String {
     if line.chars().count() <= max { line } else { format!("{}…", line.chars().take(max).collect::<String>().trim_end()) }
 }
 
+/// El encargo del botón `k`: «Dibújalo» lleva los bloques que se pueden usar.
+fn with_blocks(k: usize, order: &str) -> String {
+    if k == DRAW { format!("{order}\n{}\n", crate::context::VISUAL_TEXT) } else { order.to_string() }
+}
+
 /// El texto marcado entre `<cita>` y `</cita>`, con `QUOTE_MAX` caracteres como mucho.
 fn quoted(text: &str) -> String {
     let (text, n) = (text.trim(), text.trim().chars().count());
@@ -159,7 +168,7 @@ impl Margin {
     /// Pregunta sobre el texto marcado `quote`: el botón `k` de `ABOUT`.
     pub fn about(&mut self, after: usize, quote: &str, k: usize) {
         let (label, order) = ABOUT[k];
-        self.about_with(after, quote, label, order);
+        self.about_with(after, quote, label, &with_blocks(k, order));
     }
 
     /// Pregunta escrita en «Preguntar…» sobre el texto marcado.
@@ -175,7 +184,7 @@ impl Margin {
     /// Reescribe la respuesta `text` (el ítem `after`): el botón `k` de `REWRITE`.
     pub fn rewrite(&mut self, after: usize, text: &str, k: usize) {
         let (label, order) = REWRITE[k];
-        let prompt = format!("Coge tu respuesta que empieza por «{}». {order} Devuelve solo el texto.", short(text, 80));
+        let prompt = format!("Coge tu respuesta que empieza por «{}». {} Devuelve solo {}.", short(text, 80), with_blocks(k, order), if k == DRAW { "la explicación" } else { "el texto" });
         self.open(after, label.to_string(), prompt, k == SLACK);
     }
 
@@ -360,6 +369,21 @@ mod tests {
         assert!(q.chars().count() < QUOTE_MAX + 40);
         assert_eq!(short("dos  líneas\nseguidas", 40), "dos líneas seguidas");
         assert_eq!(short("La llama check_live cada 2 segundos", 28), "La llama check_live cada 2 s…");
+    }
+
+    #[test]
+    fn dibujalo_dice_que_bloques_hay_y_se_pinta() {
+        let (mut m, now) = (margin(), Instant::now());
+        assert!(ABOUT[DRAW].0 == "Dibújalo" && REWRITE[DRAW].0 == "Dibújalo");
+        m.rewrite(0, "El aviso sale dos veces.", DRAW);
+        m.about(0, "TTL", DRAW);
+        for _ in 0..2 {
+            let (id, req) = m.next(now).unwrap();
+            assert!(req["question"].as_str().unwrap().contains(crate::context::VISUAL_TEXT), "{req}");
+            m.answer(id, ok("Así:\n\n```pasos\n[x] uno\n```"), now);
+        }
+        assert!(m.notes.iter().all(|n| matches!(&n.turns[0].answer, Some(Ok(a)) if matches!(&a.blocks[1], Block::Code { lang, .. } if lang == "pasos"))));
+        assert_eq!(m.notes[0].cost(), Some(0.06), "con su precio, como los demás");
     }
 
     #[test]

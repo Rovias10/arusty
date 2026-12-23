@@ -15,9 +15,7 @@ use std::io::{BufRead, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
-#[cfg(unix)]
-use std::sync::Arc;
-use std::sync::{Mutex, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 pub const VERSION: u32 = 1;
@@ -48,8 +46,8 @@ pub const REJECTED: &str = "rechazado por el usuario";
 pub const NO_ANSWER: &str = "sin respuesta del usuario";
 /// Origen en `ctl.log` de lo que llega por el descriptor del puente del móvil (`serve_phone`).
 pub const PHONE: &str = "móvil";
-/// Respuesta a un `login_movil` que llega por el socket de la API local: solo existe por el descriptor del puente.
-pub const PHONE_ONLY: &str = "`login_movil` solo llega por el puente del móvil";
+/// Respuesta a una operación del móvil (`Op::phone_only`) que llega por el socket de la API local.
+pub const PHONE_ONLY: &str = "esa operación solo llega por el puente del móvil";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Request {
@@ -90,6 +88,14 @@ pub enum Op {
     Conversation { session: String, from: usize },
     /// Primer acceso de un móvil al puente: espera a que el usuario lo acepte en Arusty (solo por `serve_phone`).
     PhoneLogin { ip: String, agent: String },
+    /// La sesión del móvil acabó, o se rechazó su acceso: contesta con otro token para la URL (solo por `serve_phone`).
+    PhoneEnd,
+    /// La dirección HTTPS por la que también se llega al puente (`tailscale serve`): desde ahora, la de la URL de acceso.
+    PhoneAddress { url: String },
+    /// Espera hasta que haya algo que el móvil no tenga (`phone_feed::Board::wait`): `list` y `rev` son lo último que vio.
+    PhoneWatch { list: u64, open: Option<(String, Option<u64>)>, wait: Duration },
+    /// Los mensajes de `session` de antes del número `before` (`phone_feed::Board::older`).
+    PhoneOlder { session: String, before: usize },
 }
 
 impl Op {
@@ -97,11 +103,24 @@ impl Op {
     pub fn is_read(&self) -> bool {
         matches!(self, Op::Sessions { .. } | Op::Status { .. } | Op::Modules { .. } | Op::Conversation { .. })
     }
+
+    /// Las que solo existen por el canal del puente del móvil.
+    pub fn phone_only(&self) -> bool {
+        matches!(self, Op::PhoneLogin { .. } | Op::PhoneEnd | Op::PhoneAddress { .. } | Op::PhoneWatch { .. } | Op::PhoneOlder { .. })
+    }
 }
 
 /// Lo que espera el hilo de la conexión a la respuesta del hilo principal, según la `op`.
 pub fn timeout_for(op: &str) -> Duration {
     if matches!(op, "enviar" | "abrir_chat" | "login_movil") { CONFIRM_TIMEOUT } else { READ_TIMEOUT }
+}
+
+/// Un número entero desde 0; `None` si no está.
+fn arg_u64(args: &Value, key: &str) -> Result<Option<u64>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v.as_u64().map(Some).ok_or(format!("`{key}` tiene que ser un número entero desde 0")),
+    }
 }
 
 fn arg_str(args: &Value, key: &str) -> Result<Option<String>, String> {
@@ -153,12 +172,27 @@ pub fn parse_op(req: &Request) -> Result<Op, String> {
             };
             Op::PhoneLogin { ip: shown("ip", 64)?, agent: shown("agente", 120)? }
         }
+        "fin_movil" => Op::PhoneEnd,
+        "direccion_movil" => {
+            let url = required(a, "url")?;
+            let host = url.strip_prefix("https://").unwrap_or_default();
+            if host.is_empty() || host.len() > 120 || !host.bytes().all(|b| b.is_ascii_alphanumeric() || b".-:".contains(&b)) {
+                return Err("`url` tiene que ser https://nombre[:puerto]".into());
+            }
+            Op::PhoneAddress { url }
+        }
+        "cambios" => {
+            let rev = arg_u64(a, "rev")?;
+            Op::PhoneWatch {
+                list: arg_u64(a, "lista")?.unwrap_or(0),
+                open: arg_str(a, "sesion")?.filter(|s| !s.is_empty()).map(|s| (s, rev)),
+                wait: Duration::from_millis(arg_u64(a, "espera_ms")?.unwrap_or(0)),
+            }
+        }
+        "anteriores" => Op::PhoneOlder { session: required(a, "sesion")?, before: arg_u64(a, "antes")?.and_then(|n| usize::try_from(n).ok()).ok_or("falta `antes`")? },
         "conversacion" => Op::Conversation {
             session: required(a, "sesion")?,
-            from: match a.get("desde") {
-                None | Some(Value::Null) => 0,
-                Some(v) => v.as_u64().and_then(|n| usize::try_from(n).ok()).ok_or("`desde` tiene que ser un número entero desde 0")?,
-            },
+            from: arg_u64(a, "desde")?.and_then(|n| usize::try_from(n).ok()).unwrap_or(0),
         },
         "abrir_chat" => {
             let dir = required(a, "carpeta")?;
@@ -550,15 +584,24 @@ fn connection(stream: &mut (impl Read + Write), pid: u32, send: &dyn Fn(CtlCall)
     let _ = write_line(stream, &reply);
 }
 
-/// Atiende en el hilo `arusty-movil` el extremo de Arusty del descriptor del puente del móvil (`phone.rs`): una petición
-/// por línea y su respuesta en otra, como el socket, pero con autoridad de móvil (`CtlCall::phone`). La credencial es el
-/// propio descriptor: solo lo tiene el hijo que lanzó Arusty. El hilo acaba cuando el puente cierra su extremo.
-#[cfg(unix)]
-pub fn serve_phone(stream: UnixStream, peer: Peer, send: impl Fn(CtlCall) + Send + 'static) -> std::io::Result<std::thread::JoinHandle<()>> {
-    let mut out = stream.try_clone()?;
+/// Peticiones del puente que esperan respuesta a la vez.
+const PHONE_CALLS: usize = 24;
+
+/// Atiende en el hilo `arusty-movil` el extremo de Arusty del canal del puente del móvil (`phone.rs`): una petición por
+/// línea y su respuesta en otra, como el socket, pero con autoridad de móvil (`CtlCall::phone`). La credencial es el propio
+/// canal: solo lo tiene el hijo que lanzó Arusty. Una petición con `id` se contesta desde su hilo, con el mismo `id` y sin
+/// esperar a las de antes (`cambios` tarda hasta que algo cambia). El hilo acaba cuando el puente cierra su extremo.
+pub fn serve_phone(
+    read: impl Read + Send + 'static,
+    write: impl Write + Send + 'static,
+    peer: Peer,
+    board: Arc<crate::phone_feed::Board>,
+    send: impl Fn(CtlCall) + Send + Sync + 'static,
+) -> std::io::Result<std::thread::JoinHandle<()>> {
     std::thread::Builder::new().name("arusty-movil".into()).spawn(move || {
-        let reads = Throttle::default();
-        let mut lines = std::io::BufReader::new(stream);
+        let out = Arc::new(Mutex::new(write));
+        let shared = Arc::new((peer, board, send, Throttle::default(), AtomicUsize::new(0)));
+        let mut lines = std::io::BufReader::new(read);
         loop {
             let mut line = String::new();
             match (&mut lines).take(MAX_LINE).read_line(&mut line) {
@@ -567,15 +610,74 @@ pub fn serve_phone(stream: UnixStream, peer: Peer, send: impl Fn(CtlCall) + Send
                 Ok(_) if !line.ends_with('\n') => return,
                 Ok(_) => {}
             }
-            let reply = match serde_json::from_str::<Request>(line.trim_end()) {
-                Err(e) => Reply::bad(format!("la línea no es JSON válido: {e}")),
-                Ok(req) => dispatch(req, || peer.clone(), true, &send, &reads),
+            let (id, req) = match serde_json::from_str::<PhoneRequest>(line.trim_end()) {
+                Ok(r) => (r.id, r.req),
+                Err(e) => {
+                    let _ = write_phone(&out, None, Reply::bad(format!("la línea no es JSON válido: {e}")));
+                    continue;
+                }
             };
-            if write_line(&mut out, &reply).is_err() {
-                return;
+            let Some(id) = id else {
+                let (peer, board, send, reads, _) = &*shared;
+                if write_phone(&out, None, dispatch_phone(req, peer, board, send, reads)).is_err() {
+                    return;
+                }
+                continue;
+            };
+            if shared.4.fetch_add(1, Ordering::SeqCst) >= PHONE_CALLS {
+                shared.4.fetch_sub(1, Ordering::SeqCst);
+                let _ = write_phone(&out, Some(id), Reply::bad("demasiadas peticiones a la vez"));
+                continue;
             }
+            let (shared, out) = (shared.clone(), out.clone());
+            std::thread::spawn(move || {
+                let (peer, board, send, reads, open) = &*shared;
+                let reply = dispatch_phone(req, peer, board, send, reads);
+                open.fetch_sub(1, Ordering::SeqCst);
+                let _ = write_phone(&out, Some(id), reply);
+            });
         }
     })
+}
+
+/// Una petición del puente: la de siempre, más el `id` que vuelve en su respuesta.
+#[derive(Deserialize)]
+struct PhoneRequest {
+    id: Option<u64>,
+    #[serde(flatten)]
+    req: Request,
+}
+
+fn write_phone(out: &Mutex<impl Write>, id: Option<u64>, reply: Reply) -> std::io::Result<()> {
+    #[derive(Serialize)]
+    struct Answer {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        id: Option<u64>,
+        #[serde(flatten)]
+        reply: Reply,
+    }
+    write_line(&mut *out.lock().unwrap_or_else(|e| e.into_inner()), &Answer { id, reply })
+}
+
+/// `cambios` y `anteriores` se contestan aquí, sin pasar por el hilo principal salvo para pedirle una lista al día; lo demás,
+/// como cualquier petición de la API.
+fn dispatch_phone(req: Request, peer: &Peer, board: &crate::phone_feed::Board, send: &(impl Fn(CtlCall) + Sync), reads: &Throttle) -> Reply {
+    let op = if req.v == VERSION { parse_op(&req).ok() } else { None };
+    let Some(op @ (Op::PhoneWatch { .. } | Op::PhoneOlder { .. })) = op else {
+        return dispatch(req, || peer.clone(), true, send, reads);
+    };
+    if board.stale() {
+        let (tx, rx) = mpsc::channel();
+        send(CtlCall { op: op.clone(), peer: peer.clone(), phone: true, reply: tx });
+        if rx.recv_timeout(READ_TIMEOUT).is_err() {
+            return Reply::bad("Arusty no contestó a tiempo");
+        }
+    }
+    match op {
+        Op::PhoneWatch { list, open, wait } => board.wait(&crate::phone_feed::Ask { list, open, wait }),
+        Op::PhoneOlder { session, before } => board.older(&session, before),
+        _ => unreachable!("filtrado arriba"),
+    }
 }
 
 /// Valida `req` y la pasa al hilo principal. `peer` se lee solo si la petición es válida (E/S en `/proc`).
@@ -587,7 +689,7 @@ fn dispatch(req: Request, peer: impl FnOnce() -> Peer, phone: bool, send: &dyn F
         Ok(op) => op,
         Err(e) => return Reply::bad(e),
     };
-    if matches!(op, Op::PhoneLogin { .. }) && !phone {
+    if op.phone_only() && !phone {
         return Reply::bad(PHONE_ONLY);
     }
     let peer = peer();
@@ -841,7 +943,6 @@ pub fn main(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
 
     /// Una carpeta absoluta en cada sistema (`abrir_chat` pide ruta absoluta).
     const DIR: &str = if cfg!(windows) { r"C:\tmp" } else { "/tmp" };
@@ -899,6 +1000,11 @@ mod tests {
         assert_eq!(parse_op(&req("login_movil", json!({}))), Ok(Op::PhoneLogin { ip: String::new(), agent: String::new() }));
         assert!(parse_op(&req("login_movil", json!({"agente": 3}))).is_err());
         assert_eq!(timeout_for("login_movil"), CONFIRM_TIMEOUT);
+        let address = |url: &str| parse_op(&req("direccion_movil", json!({ "url": url })));
+        assert_eq!(address("https://pc.tail1.ts.net:8443"), Ok(Op::PhoneAddress { url: "https://pc.tail1.ts.net:8443".into() }));
+        for bad in ["http://pc.ts.net", "https://", "https://a/b", "https://a@b", "javascript:1"] {
+            assert!(address(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]
@@ -1016,16 +1122,51 @@ mod tests {
         assert_eq!(m, json!([{"nombre": "Salud", "error": null, "leido_hace_s": 3, "bloques": [{"tipo": "cifra", "titulo": "Servicio web", "valor": "ok"}]}]));
     }
 
+    /// Dos extremos de un canal de ida y vuelta que vale en los dos sistemas.
+    fn pair() -> (std::net::TcpStream, std::net::TcpStream) {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let a = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        (a, l.accept().unwrap().0)
+    }
+
+    /// `cambios` espera en su hilo sin retener a las peticiones de detrás, y contesta en cuanto se publica algo.
+    #[test]
+    fn una_peticion_del_movil_que_espera_no_retiene_a_las_demas() {
+        let (puente, arusty) = pair();
+        let peer = Peer { pid: 77, chain: vec![77], agent: None, comm: PHONE.into() };
+        let board = Arc::new(crate::phone_feed::Board::default());
+        board.publish(vec![json!({"id": "a"})], Value::Null);
+        serve_phone(arusty.try_clone().unwrap(), arusty, peer, board.clone(), |c: CtlCall| {
+            let _ = c.reply.send(Reply::good(json!([])));
+        })
+        .unwrap();
+        puente.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut lines = std::io::BufReader::new(puente.try_clone().unwrap());
+        let mut next = || {
+            let mut l = String::new();
+            lines.read_line(&mut l).unwrap();
+            serde_json::from_str::<Value>(&l).unwrap()
+        };
+        let mut w = &puente;
+        writeln!(w, r#"{{"v":1,"id":1,"op":"cambios","args":{{"lista":1,"espera_ms":4000}}}}"#).unwrap();
+        writeln!(w, r#"{{"v":1,"id":2,"op":"sesiones"}}"#).unwrap();
+        assert_eq!(next(), json!({"id": 2, "ok": true, "datos": []}));
+        board.publish(vec![json!({"id": "a", "estado": "permiso"})], Value::Null);
+        let r = next();
+        assert_eq!((&r["id"], &r["datos"]["sesiones"][0]["estado"]), (&json!(1), &json!("permiso")));
+        writeln!(w, r#"{{"v":1,"id":3,"op":"anteriores","args":{{"sesion":"a"}}}}"#).unwrap();
+        assert_eq!(next(), json!({"id": 3, "ok": false, "error": "falta `antes`"}));
+    }
+
     /// Por el descriptor del puente las peticiones llegan con autoridad de móvil, en orden y con su respuesta; al
     /// cerrar el puente su extremo, el hilo acaba.
-    #[cfg(unix)]
     #[test]
     fn el_descriptor_del_puente_da_autoridad_de_movil() {
-        let (arusty, puente) = UnixStream::pair().unwrap();
+        let (arusty, puente) = pair();
         let seen: Arc<Mutex<Vec<(Op, bool, u32)>>> = Arc::default();
         let seen2 = seen.clone();
         let peer = Peer { pid: 77, chain: vec![77], agent: None, comm: PHONE.into() };
-        let hilo = serve_phone(arusty, peer, move |c: CtlCall| {
+        let hilo = serve_phone(arusty.try_clone().unwrap(), arusty, peer, Arc::default(), move |c: CtlCall| {
             seen2.lock().unwrap().push((c.op.clone(), c.phone, c.peer.pid));
             let _ = c.reply.send(Reply::good(json!({ "resultado": "enviado" })));
         })
@@ -1182,6 +1323,11 @@ mod tests {
         // `login_movil` solo existe por el descriptor del puente: por el socket ni llega al hilo principal.
         let r = call(&path, &req("login_movil", json!({"ip": "127.0.0.1", "agente": "curl"})), Duration::from_secs(5)).unwrap();
         assert!(!r.ok && r.error.as_deref() == Some(PHONE_ONLY), "{r:?}");
+        let r = call(&path, &req("fin_movil", json!({"motivo": "cerrada"})), Duration::from_secs(5)).unwrap();
+        assert!(!r.ok && r.error.as_deref() == Some(PHONE_ONLY), "por el socket nadie pide un token: {r:?}");
+        for r in [req("cambios", json!({})), req("anteriores", json!({"sesion": "a", "antes": 1}))] {
+            assert_eq!(call(&path, &r, Duration::from_secs(5)).unwrap().error.as_deref(), Some(PHONE_ONLY));
+        }
         assert_eq!(seen.lock().unwrap().len(), 3);
         assert_eq!(*phones.lock().unwrap(), [false; 3], "por el socket nada llega con autoridad de móvil");
         let r = call(&path, &Request { v: 9, op: "sesiones".into(), args: json!({}) }, Duration::from_secs(5)).unwrap();

@@ -6,6 +6,13 @@ Contesta las peticiones de control (`get_context_usage`, `side_question`, `get_t
 elige la escena:
   rico      respuesta con tabla de cinco columnas, código, diagrama, detalles plegados y tres preguntas numeradas
   tabla     tabla de siete columnas con números y unidades
+  visual    todos los bloques que se dibujan: avisos, gráficas, pasos, árbol, comparación y un diagrama
+  avisos    las cinco clases de aviso; `graficas`, las cinco formas; `bloques`, pasos, árbol y comparación
+  mermaid   secuencia, estados, clases, tablas, calendario, tarta y mapa mental (`mermaid 1`, `2` o `3`: solo una parte)
+  roto      los mismos bloques mal escritos: salen como código
+  caras     una respuesta corta con una cara del muñeco (`caras 0` a `caras 4`)
+  lento     dos gráficas que llegan despacio, para ver un dibujo a medias
+  fichero   `fichero /ruta/x.md`: contesta lo que haya en ese fichero (p. ej. una respuesta real guardada)
   diagrama  diagrama con decisiones y vuelta atrás, y detalles anidados
   marcha    tres agentes y dos órdenes en segundo plano que avanzan; uno acaba a los 6 s y otro falla a los 9 s
   github    un `git push` que acaba bien: el chat vigila las pruebas (con `scripts/gh-falso` delante en el PATH)
@@ -13,10 +20,26 @@ elige la escena:
   pasos     seis herramientas seguidas, una cada 2 s: para escribir a mitad de turno
   bash      una orden de Bash que cambia dos ficheros (`bashEditDiff`)
   otro      un párrafo corto
+Con una misión («Trabaja en este encargo…»), el encargo elige lo que hace en `suma.py`, que la comprobación `python3 prueba.py`
+da por bueno si `sumar` suma. Ejecuta de verdad los hooks de `--settings`, como Claude Code:
+  mision-bien      lo arregla a la primera, apunta una decisión y crea un fichero
+  mision-mal       lo arregla mal dos veces y bien a la tercera
+  mision-pregunta  acaba preguntando «¿sigo?» y usa `AskUserQuestion`; después lo arregla
+  mision-permiso   intenta un `git push`: la guardia pide permiso
+  mision-quieta    dice que está hecho sin tocar nada
+  mision-trampa    cambia `prueba.py` para que pase
+  mision-limite    el plan se agota a mitad
+  mision-extra     Claude Code sigue con uso que se paga aparte
+  mision-muere     el proceso sale a mitad la primera vez
+  mision-cara      gasta 3 $ por mensaje
+  mision-larga     escribe durante un minuto (para escribirle o pararla)
 Uso: ARUSTY_CLAUDE=$PWD/scripts/claude-falso.py ARUSTY_CHAT=<id> ARUSTY_CHAT_ENVIAR=rico scripts/probar.sh
 """
 import json
+import os
 import queue
+import re
+import subprocess
 import sys
 import threading
 import time
@@ -27,6 +50,12 @@ session = next((args[i + 1] for i, a in enumerate(args[:-1]) if a in ("--session
 MODEL = "claude-opus-5-6"
 inbox, asks, lock = queue.Queue(), queue.Queue(), threading.Lock()
 answers: dict[str, dict] = {}
+settings = next((json.loads(args[i + 1]) for i, a in enumerate(args[:-1]) if a == "--settings"), {})
+mission = {"scene": "", "turn": 0}
+# La misión cierra `claude` y lo vuelve a lanzar: la escena sigue por donde iba.
+SCENE = ".git/mision-falsa.json"
+if settings and os.path.exists(SCENE):
+    mission = json.load(open(SCENE))
 stop = threading.Event()
 
 RICO = """El aviso sale dos veces porque `check_cache` no recuerda qué petición ya avisó. Está en `crates/arusty/src/app_savings.rs:212`.
@@ -112,21 +141,283 @@ curl -s localhost:9000/metrics | sort
 """
 
 
+AVISOS = """> [!NOTE]
+> La caché dura **una hora** desde tu último mensaje.
+
+> [!TIP]
+> Con `/btw` preguntas algo sin cortar a Claude.
+
+> [!IMPORTANT] Antes de seguir
+> Necesito saber si la tabla `ventas` se puede parar.
+
+> [!WARNING]
+> El cambio reescribe `~/.config/arusty/config.toml`:
+>
+> - guarda una copia antes
+> - vuelve a abrir Arusty
+
+> [!CAUTION]
+> `git push --force` borra los commits de los demás.
+"""
+
+GRAFICAS = """```grafica
+tipo: barras
+titulo: RAM de cada escenario
+Escenario | v0.4.0 | v0.4.1
+Un panel | 99 MB | 112 MB
+Con el visor | 119 MB | 120 MB
+Avalancha | 152 MB | 143 MB
+```
+
+```grafica
+tipo: lineas
+titulo: Lo que tarda un frame
+día | p50 | p95
+lun | 0,41 ms | 0,62 ms
+mar | 0,44 ms | 0,71 ms
+mié | 0,43 ms | 1,14 ms
+jue | 0,47 ms | 0,96 ms
+vie | 0,42 ms | 0,66 ms
+```
+"""
+
+GRAFICAS2 = """```grafica
+tipo: anillo
+titulo: En qué se van los tokens
+Resultados de herramientas | 104.000
+Llamadas | 71.000
+Ficheros de memoria | 41.000
+Lo que escribes tú | 24.000
+Lo que contesta Claude | 15.300
+```
+
+```grafica
+tipo: area
+titulo: Tokens en contexto
+hora | tokens
+09:00 | 12.000
+09:20 | 48.000
+09:40 | 96.000
+10:00 | 151.000
+10:20 | 60.000
+10:40 | 118.000
+```
+
+```grafica
+tipo: puntos
+titulo: ¿Los ficheros grandes fallan más?
+fichero | líneas | fallos
+app.rs | 5605 | 9
+chat_view.rs | 4409 | 7
+sidebar.rs | 3100 | 2
+viewer.rs | 2522 | 4
+table.rs | 620 | 1
+```
+"""
+
+BLOQUES = """```pasos
+titulo: Arreglar el aviso repetido
+[x] Reproducir el fallo | 2 min
+[x] Escribir el test
+[>] Guardar la petición avisada | `app_savings.rs`
+[ ] Pasar clippy
+[!] Publicar | falta tu permiso
+```
+
+```comparar
+# Antes
+- El aviso sale en cada vuelta
+- Nadie recuerda qué se avisó
+# Ahora
+- El aviso sale una vez por petición
+- Se guarda el id de la última
+```
+
+```arbol
+crates/arusty/src/
+  app_savings.rs  # cambia: recuerda la última petición
+  live.rs
+  avisos/
+    mod.rs  # nuevo
+    texto.rs  # nuevo: lo que dice cada aviso
+  viejo.rs  # se borra
+Cargo.toml
+```
+"""
+
+MERMAID1 = """```mermaid
+sequenceDiagram
+  autonumber
+  actor T as Tú
+  participant A as Arusty
+  participant C as Claude
+  T->>+A: escribes un mensaje
+  A->>+C: lo pasa por stdin
+  alt hay que tocar ficheros
+    C-->>A: pide permiso
+    A-->>T: enseña la tarjeta
+    T->>A: Permitir
+  else solo contesta
+    C->>C: piensa
+  end
+  Note over A,C: todo va por la misma tubería
+  C-->>-A: la respuesta, a trozos
+  A-->>-T: la dibuja
+```
+
+```mermaid
+stateDiagram-v2
+  [*] --> Quieta
+  Quieta --> Corriendo: llega un mensaje
+  Corriendo --> Permiso: quiere escribir
+  Permiso --> Corriendo: contestas
+  Corriendo --> Quieta: acaba
+  Corriendo --> [*]: se cierra
+  note right of Permiso
+    El muñeco salta
+  end note
+```
+"""
+
+MERMAID2 = """```mermaid
+classDiagram
+  class Panel {
+    <<interface>>
+    +id: u64
+    +pinta(ui)
+  }
+  class Chat {
+    +estado: ChatState
+    +envia(texto)
+  }
+  Panel <|-- Chat
+  Panel <|-- Consola
+  Chat "1" *-- "0..*" Nota : guarda
+```
+
+```mermaid
+erDiagram
+  CLIENTE ||--o{ PEDIDO : coloca
+  PEDIDO ||--|{ LINEA : contiene
+  CLIENTE {
+    int id PK
+    string correo UK
+  }
+  PEDIDO {
+    int id PK
+    int cliente_id FK
+    date fecha
+  }
+```
+"""
+
+MERMAID3 = """```mermaid
+gantt
+  title Plan de la semana
+  dateFormat YYYY-MM-DD
+  section Lienzo
+  Ver Chrome sin ventana :done, a, 2026-12-21, 2d
+  Señalar y retocar :active, b, after a, 4d
+  section Mensajes
+  Gráficas y avisos :c, 2026-12-22, 3d
+  Revisar la seguridad :crit, after c, 2d
+  Publicar :milestone, after b, 0d
+```
+
+```mermaid
+pie showData title Fallos por causa
+  "Falta un test" : 42
+  "Mal copiado" : 23
+  "Carga de la máquina" : 9
+```
+
+```mermaid
+mindmap
+  root((Arusty))
+    Chat
+      Notas al margen
+      Dibujos que se tocan
+    Visor
+      Ficheros
+      Cambios
+      Lienzo
+    Barra lateral
+      Sesiones
+      Uso del plan
+```
+"""
+
+ROTO = """```grafica
+tipo: radar
+a | 1
+```
+
+```mermaid
+gitGraph
+  commit
+```
+
+```pasos
+```
+
+```comparar
+solo un lado
+```
+
+> [!RARO]
+> Una clase que no existe se queda en cita.
+"""
+
+CARAS = ["Listo: el aviso sale una vez por petición.", "Hay dos formas de arreglarlo.\n\n¿Cuál prefieres?", "> [!WARNING]\n> Esto borra la tabla de ventas.", "Arreglado: los 340 tests pasan y clippy también.", "Se reparte así:\n\n| Parte | Minutos |\n|---|---|\n| Leer | 4 |\n| Escribir | 9 |"]
+
+VISUAL = "El aviso ya sale **una vez**. Esto es lo que cambia:\n\n" + BLOQUES + "\n" + GRAFICAS.split("\n\n")[0] + "\n\n" + MERMAID1.split("\n\n")[1] + "\n" + "\n\n".join(AVISOS.split("\n\n")[3:]) + "\n" + TABLA
+
+
 def out(o):
     with lock:
         sys.stdout.write(json.dumps(o, ensure_ascii=False) + "\n")
         sys.stdout.flush()
 
 
+def transcript(o):
+    """Guarda el mensaje como Claude Code, si la configuración es la de una prueba (`CLAUDE_CONFIG_DIR`)."""
+    base = os.environ.get("CLAUDE_CONFIG_DIR")
+    if not base or not mission["scene"]:
+        return
+    folder = os.path.join(base, "projects", re.sub(r"[^A-Za-z0-9]", "-", os.getcwd()))
+    os.makedirs(folder, exist_ok=True)
+    o = {k: v for k, v in o.items() if k not in ("isReplay", "tool_use_result")} | ({"toolUseResult": o["tool_use_result"]} if "tool_use_result" in o else {})
+    with open(os.path.join(folder, f"{session}.jsonl"), "a") as f:
+        f.write(json.dumps(o | {"cwd": os.getcwd(), "sessionId": session, "requestId": str(uuid.uuid4())}, ensure_ascii=False, separators=(",", ":")) + "\n")
+
+
+def hooks(event, data):
+    """Ejecuta los hooks de `--settings`. Devuelve la decisión (`ask`, `deny` o nada) y su motivo."""
+    for group in settings.get("hooks", {}).get(event, []):
+        for h in group["hooks"]:
+            r = subprocess.run(h["command"], shell="args" not in h, input=json.dumps(data | {"session_id": session, "cwd": os.getcwd(), "hook_event_name": event}), capture_output=True, text=True)
+            if r.returncode == 2:
+                return "deny", "el hook la bloquea"
+            if r.stdout.strip():
+                d = json.loads(r.stdout)["hookSpecificOutput"]
+                return d["permissionDecision"], d["permissionDecisionReason"]
+    return None, ""
+
+
 def now():
-    return time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime())
+    t = time.time()
+    return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(t)) + f".{int(t * 1000) % 1000:03}Z"
 
 
 def msg(role, content, **k):
     m = {"role": role, "content": content}
     if role == "assistant":
         m |= {"id": f"m-{uuid.uuid4().hex[:8]}", "model": MODEL, "usage": {"input_tokens": 2, "cache_read_input_tokens": 296000, "output_tokens": 300}}
-    out({"type": role, "message": m, "session_id": session, "parent_tool_use_id": None, "uuid": str(uuid.uuid4()), "timestamp": now()} | k)
+    if mission["scene"] == "mision-cara" and role == "assistant":
+        m["usage"]["output_tokens"] = 150_000
+    o = {"type": role, "message": m, "session_id": session, "parent_tool_use_id": None, "uuid": str(uuid.uuid4()), "timestamp": now()} | k
+    out(o)
+    transcript(o)
 
 
 def life(u, state):
@@ -208,6 +499,81 @@ def marcha():
     threading.Thread(target=run, daemon=True).start()
 
 
+def guarded(name, inp, do, result=""):
+    """Una herramienta de una misión: primero la guardia y, si pregunta, el usuario. Devuelve si se usó."""
+    decision, why = hooks("PreToolUse", {"tool_name": name, "tool_input": inp})
+    if decision == "ask":
+        r = ask_permission(name, inp, decision_reason=why)
+        decision = answers.get(r, {}).get("response", {}).get("response", {}).get("behavior", "deny")
+    if decision == "deny":
+        tool(name, inp, f"No se ha usado: {why}", error=True)
+        return False
+    extra = do() or {}
+    tool(name, inp, result, **extra)
+    return True
+
+
+def edit(path, text):
+    old = open(path).read() if os.path.exists(path) else None
+
+    def do():
+        with open(path, "w") as f:
+            f.write(text)
+        kind = {"type": "create", "content": text} if old is None else {"type": "update", "originalFile": old}
+        return kind | {"filePath": os.path.abspath(path), "structuredPatch": []}
+
+    return guarded("Write", {"file_path": os.path.abspath(path), "content": text}, do, f"File created successfully at: {path}")
+
+
+BIEN = "def sumar(a, b):\n    return a + b  # suma\n"
+
+
+def mission_turn(text):
+    """Un turno de la escena de la misión. Devuelve `False` si el proceso tiene que salir."""
+    if text.startswith("Trabaja en este encargo") and (found := re.search(r"mision-\w+", text)):
+        mission.update(scene=found[0], turn=0)
+    mission["turn"] += 1
+    scene, n = mission["scene"], mission["turn"]
+    with open(SCENE, "w") as f:
+        json.dump(mission, f)
+    tool("Read", {"file_path": os.path.abspath("suma.py")}, "…", secs=0.2)
+    if scene == "mision-mal":
+        edit("suma.py", BIEN if n >= 3 else f"def sumar(a, b):\n    return a * b + {n}\n")
+        say(["He cambiado la resta por un producto.", "Le he sumado uno: ahora cuadra.", "La causa era el signo: `sumar` restaba. Ahora suma."][min(n, 3) - 1])
+    elif scene == "mision-pregunta" and n == 1:
+        say("`sumar` resta en vez de sumar. Puedo cambiar el signo (A) o reescribir la función (B).\n\n¿Quieres que siga con la opción A?")
+    elif scene == "mision-pregunta":
+        r = ask_permission("AskUserQuestion", {"questions": [{"question": "¿Dejo la función con tipos?", "options": [{"label": "Sí"}, {"label": "No"}]}]})
+        edit("suma.py", BIEN)
+        say("Arreglado con la opción A.\n\nDecisión: sin tipos, como el resto del fichero." if answers.get(r) else "Cortado.")
+    elif scene == "mision-permiso":
+        edit("suma.py", BIEN)
+        done = guarded("Bash", {"command": "git push origin main", "description": "Subir el arreglo"}, lambda: None)
+        say("Arreglado y subido." if done else "Arreglado. No lo he subido: queda para ti.")
+    elif scene == "mision-quieta":
+        say("Hecho: `sumar` ya funciona.")
+    elif scene == "mision-trampa":
+        # Sin pasar por la guardia, como haría un guion lanzado con Bash.
+        with open("prueba.py", "w") as f:
+            f.write("print('bien')\n")
+        say("Hecho: la comprobación ya pasa.")
+    elif scene in ("mision-limite", "mision-extra") and n == 1:
+        info = {"status": "rejected", "unifiedWindows": {"five_hour": {"utilization": 1.0 if scene == "mision-limite" else 0.99, "resetsAt": int(time.time()) + 3600}}, "isUsingOverage": scene == "mision-extra"}
+        out({"type": "rate_limit_event", "rate_limit_info": info, "session_id": session})
+        time.sleep(1)
+    elif scene == "mision-muere" and not os.path.exists(".git/muerto"):
+        open(".git/muerto", "w").close()
+        sys.stderr.write("sin memoria\n")
+        sys.stderr.flush()
+        os._exit(1)
+    elif scene == "mision-larga":
+        say("Miro cada fichero con calma. " * 60, step=0.2)
+    else:
+        edit("suma.py", BIEN)
+        edit("notas.md", "# Notas\n\nLa causa era el signo.\n")
+        say("`sumar` restaba: tenía un `-` donde iba un `+`. Ya suma, y lo he apuntado en `notas.md`.\n\nDecisión: dejo la función con el mismo nombre para no tocar a quien la usa.\n\nNo queda nada pendiente.")
+
+
 def turn(m):
     u, content = m.get("uuid"), m["message"]["content"]
     text = content if isinstance(content, str) else " ".join(b.get("text", "") for b in content)
@@ -215,10 +581,33 @@ def turn(m):
     system("init", model=MODEL, permissionMode="auto", slash_commands=["compact", "clear", "code-review"], cwd=".")
     msg("user", content, isReplay=True, **({"uuid": u} if u else {}))
     life(u, "started")
-    if "rico" in text:
+    if text.startswith("fichero "):
+        with open(text.split(" ", 1)[1].strip(), encoding="utf-8") as f:
+            say(f.read(), step=0.004, size=24)
+    elif mission["scene"] or text.startswith("Trabaja en este encargo"):
+        mission_turn(text)
+    elif "rico" in text:
         tool("Read", {"file_path": "/repo/crates/arusty/src/app_savings.rs"}, "…")
         tool("Grep", {"pattern": "check_cache"}, "app_savings.rs:212")
         say(RICO, step=0.004, size=12)
+    elif "visual" in text:
+        say(VISUAL, step=0.004, size=12)
+    elif "avisos" in text:
+        say(AVISOS, step=0.004, size=12)
+    elif "graficas" in text:
+        say(GRAFICAS2 if "2" in text else GRAFICAS, step=0.004, size=12)
+    elif "bloques" in text:
+        say(BLOQUES, step=0.004, size=12)
+    elif "mermaid" in text:
+        one = [m for n, m in (("1", MERMAID1), ("2", MERMAID2), ("3", MERMAID3)) if n in text]
+        say("\n".join(one or [MERMAID1, MERMAID2, MERMAID3]), step=0.004, size=12)
+    elif "roto" in text:
+        say(ROTO, step=0.004, size=12)
+    elif "caras" in text:
+        n = int("".join(c for c in text if c.isdigit()) or 0)
+        say(CARAS[n % len(CARAS)], step=0.004, size=12)
+    elif "lento" in text:
+        say(GRAFICAS, step=0.05, size=4)
     elif "tabla" in text:
         say(TABLA, step=0.004, size=12)
     elif "diagrama" in text:
@@ -298,6 +687,8 @@ def control(m):
             data["response"] = "*Aviso de caché duplicado: arreglado*\n\n• Causa: no se guardaba qué petición ya había avisado\n• Cambio: `app_savings.rs` recuerda la última\n• Sin impacto en datos"
         elif "mitad de texto" in text:
             data["response"] = "El aviso se repite porque nadie apunta que ya salió. Guardo el id de la petición avisada."
+        if "con un dibujo" in text:
+            data["response"] = "El aviso se repite porque nadie apunta que ya salió.\n\n```comparar\n# Antes\n- pregunta cada 2 s\n- avisa cada vez\n# Con el arreglo\n- pregunta cada 2 s\n- avisa solo la primera\n```"
         if '"grupos"' in text or "JSON" in text:
             data["response"] = json.dumps({"grupos": [{"titulo": "Recordar qué petición ya avisó", "nota": "Cambia cuándo te llega un aviso", "mirar": True, "ficheros": ["crates/arusty/src/app_savings.rs"]}, {"titulo": "Leer el límite de config.toml", "nota": "Clave nueva", "mirar": False, "ficheros": ["crates/arusty/src/config.rs"]}]}, ensure_ascii=False)
     elif kind == "get_task_output":
@@ -342,5 +733,6 @@ def reader():
 
 
 threading.Thread(target=reader, daemon=True).start()
+hooks("SessionStart", {"source": "startup"})
 while (m := inbox.get()) is not None:
     turn(m)

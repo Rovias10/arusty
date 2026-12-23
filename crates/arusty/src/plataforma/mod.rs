@@ -16,6 +16,15 @@ use std::path::PathBuf;
 /// Lo que hace «Ir» en una notificación (`notify`). Recibe el token de xdg-activation si el sistema lo dio.
 pub type OnGo = Box<dyn FnOnce(Option<String>) + Send>;
 
+/// Un puerto local donde escucha un proceso (`listening`). En Windows no se sabe cuál: `pid` es 0 y no hay `name` ni `cwd`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Listening {
+    pub port: u16,
+    pub pid: u32,
+    pub name: String,
+    pub cwd: Option<PathBuf>,
+}
+
 /// Primer `name` con una de `exts` (`""` es el nombre tal cual) que es un fichero en alguna carpeta de `path` (con el
 /// formato de `PATH`). En Windows no se prueba el nombre sin extensión, como `cmd`: junto a `code.cmd`, VS Code deja un
 /// guion `code` para WSL que `CreateProcess` no puede lanzar.
@@ -311,16 +320,17 @@ pub(crate) mod tests {
         let pid = child.id();
         assert!(alive(pid));
         assert_eq!(parent(pid), Some(std::process::id()));
-        // Justo tras `spawn`, el hijo puede estar terminando el `exec` y su línea de órdenes leerse vacía un instante.
+        // Justo tras `spawn`, el hijo puede no haber llegado al `exec`: su línea de órdenes sale vacía o es la del padre.
+        let is_child = |cmd: &[String]| cmd.first().and_then(|c| std::path::Path::new(c).file_name()?.to_str()) == Some(name);
         let mut cmd = command_line(pid);
         for _ in 0..50 {
-            if cmd.first().is_some_and(|c| !c.is_empty()) {
+            if is_child(&cmd) {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
             cmd = command_line(pid);
         }
-        assert_eq!(std::path::Path::new(&cmd[0]).file_name().and_then(|n| n.to_str()), Some(name), "{cmd:?}");
+        assert!(is_child(&cmd), "{cmd:?}");
         child.wait().unwrap();
         assert!(!alive(pid));
         assert_eq!(parent(pid), None);

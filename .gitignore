@@ -4,3 +4,4 @@ dist/
 graphify-out/
 .claude/worktrees/
 .claude/settings.local.json
+__pycache__/

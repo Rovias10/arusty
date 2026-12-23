@@ -621,6 +621,128 @@ pub fn paint_sun(p: &egui::Painter, center: egui::Pos2, r: f32, pose: Pose, t: f
     }
 }
 
+/// Lo que dice la cara del muñeco al lado de una respuesta. Sale de la forma del mensaje (`mood`), sin preguntar a nadie, y no se
+/// mueve.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Mood {
+    #[default]
+    Plain,
+    /// Lleva un dibujo, una tabla o varios apartados.
+    Explains,
+    /// Acaba con una pregunta.
+    Doubts,
+    /// Empieza con un fallo o lleva un aviso.
+    Warns,
+    /// Cuenta que las pruebas pasan.
+    Cheers,
+}
+
+/// La cara para la respuesta `text`. Lo que pide atención manda: un aviso, después una pregunta y después lo demás.
+pub fn mood(text: &str) -> Mood {
+    // Lo de dentro de un bloque de código no lo dice Claude: un `// ¿por qué?` no es una duda.
+    let (mut code, mut drawn) = (false, false);
+    let mut said: Vec<&str> = vec![];
+    for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if let Some(lang) = line.strip_prefix("```") {
+            code = !code;
+            drawn |= code && crate::figure::kind(lang.split_whitespace().next().unwrap_or_default()).is_some();
+        } else if !code {
+            said.push(line);
+        }
+    }
+    let lower: Vec<String> = said.iter().map(|l| l.to_lowercase()).collect();
+    let warned = lower.iter().any(|l| ["> [!warning]", "> [!caution]", "> [!aviso]", "> [!peligro]"].iter().any(|w| l.starts_with(w)));
+    let failed = lower.first().is_some_and(|l| {
+        let l = l.trim_start_matches(['*', '#', ' ', '¡']);
+        ["error", "ojo", "cuidado", "atención", "no he podido", "no se ha podido", "no puedo", "ha fallado", "han fallado", "falla ", "fallan "].iter().any(|w| l.starts_with(w))
+    });
+    if warned || failed {
+        return Mood::Warns;
+    }
+    if said.last().is_some_and(|l| l.trim_end_matches(['*', '_', ')', '"', '»', ' ']).ends_with('?')) {
+        return Mood::Doubts;
+    }
+    let green = |s: &str| {
+        let tests = ["test", "prueba", "clippy", "suite"].iter().any(|w| s.contains(w));
+        let good = ["en verde", "pasan", " pasa ", "passed", "result: ok"].iter().any(|w| s.contains(w));
+        let words = || s.split(|c: char| !c.is_alphanumeric());
+        let but = words().any(|w| matches!(w, "no" | "si" | "cuando" | "hasta" | "sin" | "falta" | "rojo") || w.starts_with("fall")) || s.contains("failed") && !s.contains(" 0 failed");
+        tests && good && !but
+    };
+    if lower.iter().flat_map(|l| l.split(". ")).any(green) {
+        return Mood::Cheers;
+    }
+    let table = said.iter().any(|l| l.starts_with('|') && l.contains("--"));
+    if drawn || table || said.iter().filter(|l| l.starts_with('#')).count() > 1 { Mood::Explains } else { Mood::Plain }
+}
+
+/// La marca de `mood` sobre un muñeco ya pintado: el signo encima de `head` (el centro de su cabeza por arriba) y los ojos en `eyes`
+/// (la esquina de cada uno), con píxeles de `s`.
+fn mood_marks(c: &mut Canvas, mood: Mood, head: egui::Pos2, eyes: [egui::Pos2; 2], s: f32) {
+    const ASKS: &[&str] = &[".kkkk.", "k####k", "k#kk#k", ".kk##k", ".k##k.", ".kkkk.", ".k##k.", ".kkkk."];
+    const SHOUTS: &[&str] = &[".kkkk.", ".k##k.", ".k##k.", ".k##k.", ".k##k.", ".kkkk.", ".k##k.", ".kkkk."];
+    const BULB: &[&str] = &[".kkkk.", "k####k", "k#oo#k", "k####k", ".k##k.", ".kggk.", "..kk.."];
+    const STAR: &[&str] = &["..k..", ".k#k.", "k###k", ".k#k.", "..k.."];
+    let sprite = |c: &mut Canvas, at: egui::Pos2, rows: &[&str], color: egui::Color32| {
+        let size = egui::vec2(rows[0].len() as f32, rows.len() as f32) * s;
+        c.sprite(egui::pos2(at.x - size.x / 2.0, at.y - size.y).round(), s, rows, |b| match b {
+            b'#' => Some(color),
+            b'k' => Some(BLACK),
+            b'o' => Some(WHITE),
+            b'g' => Some(GRAY),
+            _ => None,
+        });
+    };
+    let mut px = |at: egui::Pos2, x: f32, y: f32, w: f32, h: f32, color| c.rect(at.x + x * s, at.y + y * s, w * s, h * s, color);
+    match mood {
+        Mood::Plain => {}
+        Mood::Explains => sprite(c, head, BULB, GOLD),
+        Mood::Doubts => {
+            // Una ceja levantada.
+            px(eyes[1], -1.0, -2.0, 3.0, 1.0, BLACK);
+            sprite(c, head, ASKS, BLUE);
+        }
+        Mood::Warns => {
+            // Los ojos, abiertos.
+            for e in eyes {
+                px(e, 0.0, -1.0, 1.0, 1.0, BLACK);
+            }
+            sprite(c, head, SHOUTS, hex(0xff7b5c));
+        }
+        Mood::Cheers => {
+            // Ojos de alegría: un arco.
+            for e in eyes {
+                px(e, 0.0, 0.0, 1.0, 1.0, BODY);
+                px(e, 0.0, -1.0, 1.0, 1.0, BLACK);
+                px(e, -1.0, 0.0, 1.0, 1.0, BLACK);
+                px(e, 1.0, 0.0, 1.0, 1.0, BLACK);
+            }
+            for x in [-7.0, 0.0, 7.0] {
+                sprite(c, head + egui::vec2(x * s, if x == 0.0 { -3.0 * s } else { 0.0 }), STAR, GOLD);
+            }
+        }
+    }
+}
+
+/// Píxeles que ocupa el signo de una cara por encima del muñeco.
+pub const SIGN: f32 = 9.0;
+
+/// La cara de `character` con los pies en `feet`. Quieta: no pide redibujar.
+pub fn character_mood(c: &mut Canvas, feet: egui::Pos2, s: f32, (model, effort): (&str, &str), mood: Mood) {
+    let o = egui::pos2(feet.x - 7.0 * s, feet.y - 9.0 * s);
+    let up = top(family(model), effort) - 1.0;
+    let eye = |x: f32| o + egui::vec2(x, 2.0) * s;
+    mood_marks(c, mood, o + egui::vec2(7.0, up) * s, [eye(4.0), eye(9.0)], s);
+}
+
+/// La cara de `portrait` con la esquina en `at`: el signo asoma por su esquina de arriba a la derecha.
+pub fn portrait_mood(c: &mut Canvas, at: egui::Pos2, mood: Mood) {
+    use crate::pixel_art::P;
+    let eye = |x: f32| at.round() + egui::vec2(x, 6.0) * P;
+    let corner = at.round() + egui::vec2(if mood == Mood::Cheers { 9.0 } else { 17.0 }, if mood == Mood::Cheers { 1.0 } else { 5.0 }) * P;
+    mood_marks(c, mood, corner, [eye(5.0), eye(11.0)], P);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -678,5 +800,27 @@ mod tests {
         assert_eq!(pose(false, false, Some(t - Duration::from_secs(1)), t), Pose::Done);
         assert_eq!(pose(false, false, Some(t - Duration::from_secs(2)), t), Pose::Idle);
         assert_eq!(pose(false, false, None, t), Pose::Idle);
+    }
+
+    #[test]
+    fn la_cara_sale_de_la_forma_del_mensaje() {
+        for (text, want) in [
+            ("Hecho. El aviso sale una vez.", Mood::Plain),
+            ("Hay dos formas.\n\n¿Cuál prefieres?", Mood::Doubts),
+            ("Listo. 340 tests en verde.\n\n**¿Lo subo?**", Mood::Doubts),
+            ("Error: no encuentro el fichero.", Mood::Warns),
+            ("Listo.\n\n> [!WARNING]\n> Borra la tabla.\n\n¿Sigo?", Mood::Warns),
+            ("Arreglado. Los 340 tests pasan y clippy también.", Mood::Cheers),
+            ("test result: ok. 340 passed; 0 failed", Mood::Cheers),
+            ("Los tests no pasan todavía.", Mood::Plain),
+            ("test result: FAILED. 338 passed; 2 failed", Mood::Plain),
+            ("Cuando los tests estén en verde, lo subo.", Mood::Plain),
+            ("Así va:\n\n```mermaid\ngraph LR\nA --> B\n```\n", Mood::Explains),
+            ("| a | b |\n|---|---|\n| 1 | 2 |", Mood::Explains),
+            ("Mira:\n\n```rust\n// ¿por qué?\n```", Mood::Plain),
+            ("", Mood::Plain),
+        ] {
+            assert_eq!(mood(text), want, "{text:?}");
+        }
     }
 }

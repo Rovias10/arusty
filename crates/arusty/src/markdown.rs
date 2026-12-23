@@ -24,17 +24,45 @@ pub enum Block {
     Quote(Vec<Span>),
     Code { lang: String, text: String },
     Table { header: Vec<Vec<Span>>, rows: Vec<Vec<Vec<Span>>> },
+    /// Un `arbol` con el enlace de cada fichero que existe (`blocks::tree_links`): lo pone el chat, que sabe la carpeta.
+    Tree { text: String, files: Vec<Option<String>> },
+    /// `> [!NOTE]` y los suyos: lo que sigue en su misma línea y lo de dentro.
+    Notice { kind: Notice, title: Vec<Span>, blocks: Vec<Block> },
     /// `<details>`: el título de su `<summary>` y lo de dentro, que se pinta plegado.
     Details { summary: Vec<Span>, blocks: Vec<Block> },
     Rule,
 }
 
-/// `<details>` unos dentro de otros. Los de más adentro no abren nivel: analizarlos, pintarlos y soltarlos es recursivo, y un
+/// Las cinco clases de aviso de GitHub.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Notice {
+    Note,
+    Tip,
+    Important,
+    Warning,
+    Caution,
+}
+
+/// La clase de `[!…]`, también en español y con los nombres que usan otros programas.
+fn notice(word: &str) -> Option<Notice> {
+    Some(match word.trim().to_lowercase().as_str() {
+        "note" | "nota" | "info" => Notice::Note,
+        "tip" | "consejo" | "truco" | "hint" | "success" => Notice::Tip,
+        "important" | "importante" => Notice::Important,
+        "warning" | "aviso" | "atención" | "atencion" | "cuidado" | "ojo" => Notice::Warning,
+        "caution" | "peligro" | "danger" | "error" => Notice::Caution,
+        _ => return None,
+    })
+}
+
+/// `<details>` y avisos unos dentro de otros. Los de más adentro no abren nivel: analizarlos, pintarlos y soltarlos es recursivo, y un
 /// texto con miles desbordaría la pila.
 const MAX_DETAILS: usize = 16;
 
-/// Lo que rodea a un `<details>` abierto: se repone al cerrarlo.
+/// Lo que rodea a un `<details>` o a un aviso abierto: se repone al cerrarlo.
 struct Outer {
+    /// Es un aviso: su clase y a qué profundidad de citas se abrió.
+    notice: Option<(Notice, u32)>,
     out: Vec<Block>,
     summary: Vec<Span>,
     lists: usize,
@@ -63,7 +91,9 @@ struct State {
     rows: Vec<Vec<Vec<Span>>>,
     row: Vec<Vec<Span>>,
     table: bool,
-    /// Los `<details>` abiertos, del de fuera al de dentro.
+    /// Se acaba de abrir una cita: su primera línea puede ser `[!NOTE]`.
+    quote_start: bool,
+    /// Los `<details>` y los avisos abiertos, del de fuera al de dentro.
     details: Vec<Outer>,
     /// Los abiertos por encima de `MAX_DETAILS`: sus cierres también se saltan.
     skipped: usize,
@@ -113,6 +143,54 @@ impl State {
         }
     }
 
+    /// Guarda lo de fuera y empieza un nivel.
+    fn open(&mut self, notice: Option<(Notice, u32)>, summary: Vec<Span>) {
+        self.details.push(Outer { notice, out: std::mem::take(&mut self.out), summary, lists: self.lists_out, quote: self.quote_out });
+        (self.lists_out, self.quote_out) = (self.lists.len(), self.quote);
+    }
+
+    /// Si la primera línea de la cita es `[!NOTE]` o parecida, abre el aviso con lo que lleve detrás como título.
+    fn notice_head(&mut self) {
+        if !std::mem::take(&mut self.quote_start) || self.details.len() >= MAX_DETAILS {
+            return;
+        }
+        let Some(first) = self.spans.first().filter(|s| !s.code && s.link.is_none()) else { return };
+        let Some((word, rest)) = first.text.strip_prefix("[!").and_then(|t| t.split_once(']')) else { return };
+        let Some(kind) = notice(word) else { return };
+        let rest = rest.trim_start_matches(['+', '-', ' ']).to_string();
+        let mut title = std::mem::take(&mut self.spans);
+        title[0].text = rest;
+        title.retain(|s| !s.text.is_empty());
+        self.open(Some((kind, self.quote)), title);
+    }
+
+    /// Acaba una cita: cierra su aviso, si lo tiene, y lo que quede abierto dentro.
+    fn end_quote(&mut self) {
+        self.quote_start = false;
+        if self.details.iter().any(|o| o.notice.is_some_and(|n| n.1 == self.quote)) {
+            self.flush_text();
+            while let Some(o) = self.details.last() {
+                if o.notice.is_none() {
+                    self.skipped = 0;
+                    self.tag(DetailsTag::Close);
+                    continue;
+                }
+                self.close_notice();
+                break;
+            }
+        }
+        self.quote = self.quote.saturating_sub(1);
+    }
+
+    fn close_notice(&mut self) {
+        let Some(o) = self.details.pop() else { return };
+        let blocks = std::mem::replace(&mut self.out, o.out);
+        (self.lists_out, self.quote_out) = (o.lists, o.quote);
+        if let Some((kind, _)) = o.notice {
+            self.out.push(Block::Notice { kind, title: o.summary, blocks });
+        }
+    }
+
     /// Una etiqueta de `<details>` o `<summary>`.
     fn tag(&mut self, tag: DetailsTag) {
         match tag {
@@ -128,13 +206,12 @@ impl State {
             DetailsTag::SummaryEnd if self.skipped > 0 => self.flush_text(),
             DetailsTag::Open => {
                 self.flush_text();
-                let outer = Outer { out: std::mem::take(&mut self.out), summary: vec![], lists: self.lists_out, quote: self.quote_out };
-                self.details.push(outer);
-                (self.lists_out, self.quote_out) = (self.lists.len(), self.quote);
+                self.open(None, vec![]);
             }
             DetailsTag::Close => {
                 self.flush_text();
-                let Some(o) = self.details.pop() else { return };
+                // Dentro de un aviso, un `</details>` suelto no cierra el aviso.
+                let Some(o) = self.details.pop_if(|o| o.notice.is_none()) else { return };
                 let blocks = std::mem::replace(&mut self.out, o.out);
                 (self.lists_out, self.quote_out) = (o.lists, o.quote);
                 let summary = if o.summary.is_empty() { vec![Span { text: "Detalles".into(), ..Default::default() }] } else { o.summary };
@@ -143,7 +220,7 @@ impl State {
             DetailsTag::Summary => self.flush_text(),
             DetailsTag::SummaryEnd => {
                 let spans = std::mem::take(&mut self.spans);
-                if let Some(o) = self.details.last_mut() {
+                if let Some(o) = self.details.last_mut().filter(|o| o.notice.is_none()) {
                     o.summary = spans;
                 }
             }
@@ -225,6 +302,11 @@ fn inline(text: &str) -> Vec<Span> {
     spans(&out)
 }
 
+/// El destino de un enlace sin el carácter que distingue una cita (`figure::cite`): un mensaje no puede escribir una.
+fn target(url: &str) -> String {
+    url.replace('\0', "\u{fffd}")
+}
+
 pub fn parse(text: &str) -> Vec<Block> {
     let opts = Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS | Options::ENABLE_STRIKETHROUGH;
     let mut st = State::default();
@@ -234,12 +316,15 @@ pub fn parse(text: &str) -> Vec<Block> {
                 Tag::Strong => st.bold += 1,
                 Tag::Emphasis => st.italic += 1,
                 Tag::Strikethrough => st.strike += 1,
-                Tag::Link { dest_url, .. } => st.link = Some(dest_url.to_string()),
+                Tag::Link { dest_url, .. } => st.link = Some(target(&dest_url)),
                 Tag::Image { dest_url, .. } => {
                     st.image = Some(String::new());
-                    st.image_url = Some(dest_url.to_string());
+                    st.image_url = Some(target(&dest_url));
                 }
-                Tag::BlockQuote(_) => st.quote += 1,
+                Tag::BlockQuote(_) => {
+                    st.quote += 1;
+                    st.quote_start = true;
+                }
                 Tag::List(n) => {
                     st.flush_text(); // un ítem con texto y una lista dentro emite primero su texto
                     st.lists.push(n);
@@ -256,7 +341,13 @@ pub fn parse(text: &str) -> Vec<Block> {
                 Tag::CodeBlock(kind) => {
                     st.flush_text(); // en un ítem ajustado, su texto sale antes que el código
                     let lang = match kind {
-                        CodeBlockKind::Fenced(info) => info.split_whitespace().next().unwrap_or("").to_string(),
+                        CodeBlockKind::Fenced(info) => {
+                            let (lang, rest) = info.trim().split_once(char::is_whitespace).unwrap_or((info.trim(), ""));
+                            // ```` ```grafica barras ````: el tipo, detrás del lenguaje en vez de en su línea.
+                            let chart = !rest.is_empty() && crate::figure::kind(lang) == Some("gráfica");
+                            st.code = Some((lang.to_string(), if chart { format!("tipo: {}\n", rest.trim_start_matches("tipo:").trim()) } else { String::new() }));
+                            continue;
+                        }
                         CodeBlockKind::Indented => String::new(),
                     };
                     st.code = Some((lang, String::new()));
@@ -281,11 +372,15 @@ pub fn parse(text: &str) -> Vec<Block> {
                     st.text(&format!("[{alt}]"), false);
                     st.link = outer;
                 }
-                TagEnd::BlockQuote(_) => st.quote = st.quote.saturating_sub(1),
+                TagEnd::BlockQuote(_) => st.end_quote(),
                 TagEnd::List(_) => {
                     st.lists.pop();
                 }
-                TagEnd::Paragraph | TagEnd::Item => st.flush_text(),
+                TagEnd::Paragraph => {
+                    st.notice_head();
+                    st.flush_text();
+                }
+                TagEnd::Item => st.flush_text(),
                 TagEnd::Heading(level) => {
                     let spans = std::mem::take(&mut st.spans);
                     st.out.push(Block::Heading(level as u8, spans));
@@ -318,8 +413,14 @@ pub fn parse(text: &str) -> Vec<Block> {
             },
             Event::Text(t) => st.text(&t, false),
             Event::Code(t) => st.text(&t, true),
-            Event::SoftBreak => st.text(" ", false),
-            Event::HardBreak => st.text("\n", false),
+            Event::SoftBreak | Event::HardBreak => {
+                let open = st.details.len();
+                st.notice_head();
+                // El salto tras `[!NOTE]` separa la marca del texto.
+                if st.details.len() == open {
+                    st.text(if ev == Event::SoftBreak { " " } else { "\n" }, false);
+                }
+            }
             Event::Rule => {
                 st.flush_text();
                 st.out.push(Block::Rule);
@@ -343,8 +444,8 @@ pub fn parse(text: &str) -> Vec<Block> {
     }
     // Sin su `</details>` (el texto aún está llegando), se cierra al final.
     st.skipped = 0;
-    while !st.details.is_empty() {
-        st.tag(DetailsTag::Close);
+    while let Some(o) = st.details.last() {
+        if o.notice.is_some() { st.close_notice() } else { st.tag(DetailsTag::Close) }
     }
     st.out
 }
@@ -480,6 +581,43 @@ b
         let b = parse("| a |\n|---|\n| [x](https://y) |\n");
         let Block::Table { rows, .. } = &b[0] else { panic!("{b:?}") };
         assert_eq!(rows[0][0][0].link.as_deref(), Some("https://y"));
+    }
+
+    #[test]
+    fn avisos_con_su_clase_y_lo_de_dentro() {
+        let b = parse("antes\n\n> [!WARNING]\n> Cuidado con **esto**.\n>\n> - uno\n> - dos\n\ndespués\n");
+        let Block::Notice { kind: Notice::Warning, title, blocks } = &b[1] else { panic!("{b:?}") };
+        assert!(title.is_empty() && matches!(&blocks[..], [Block::Para(s), Block::Item { depth: 0, .. }, Block::Item { .. }] if plain(s) == "Cuidado con esto."), "{blocks:?}");
+        assert!(matches!(&b[2], Block::Para(s) if plain(s) == "después") && b.len() == 3);
+        for (md, kind) in [("> [!note]\n>\n> x", Notice::Note), ("> [!TIP] x", Notice::Tip), ("> [!IMPORTANTE]\n> x", Notice::Important), ("> [!Caution]\n> x", Notice::Caution), ("> [!aviso]  \n> x", Notice::Warning)] {
+            assert!(matches!(&parse(md)[..], [Block::Notice { kind: k, .. }] if *k == kind), "{md:?}: {:?}", parse(md));
+        }
+        let b = parse("> [!NOTE] Lee `esto`\n> x");
+        assert!(matches!(&b[0], Block::Notice { title, blocks, .. } if plain(title) == "Lee esto" && blocks.len() == 1), "{b:?}");
+        // Una cita normal, y una clase que no existe, siguen siendo citas.
+        assert!(matches!(&parse("> [!RARO]\n> x")[..], [Block::Quote(_)]) && matches!(&parse("> hola [!NOTE]")[..], [Block::Quote(_)]));
+    }
+
+    #[test]
+    fn avisos_dentro_de_listas_detalles_y_a_medias() {
+        let b = parse("- uno\n\n  > [!TIP]\n  > dentro\n\n- dos\n");
+        assert!(matches!(&b[..], [Block::Item { .. }, Block::Notice { .. }, Block::Item { .. }]), "{b:?}");
+        let b = parse("> [!NOTE]\n> <details><summary>T</summary>\n>\n> x\n\nfuera\n");
+        assert!(matches!(&b[..], [Block::Notice { blocks, .. }, Block::Para(_)] if matches!(&blocks[..], [Block::Details { .. }])), "{b:?}");
+        assert!(matches!(&parse("> [!NOTE]\n> </details>\n> x\n")[..], [Block::Notice { .. }]));
+        assert!(matches!(&parse("> [!NOTE]")[..], [Block::Notice { blocks, .. }] if blocks.is_empty()));
+        // Miles, unos dentro de otros, no desbordan la pila.
+        let deep: String = (1..400).map(|n| format!("{}[!NOTE]\n", "> ".repeat(n))).collect();
+        fn depth(b: &[Block]) -> usize {
+            b.iter().map(|b| if let Block::Notice { blocks, .. } = b { 1 + depth(blocks) } else { 0 }).max().unwrap_or(0)
+        }
+        assert!(depth(&parse(&deep)) <= MAX_DETAILS);
+    }
+
+    #[test]
+    fn el_tipo_de_una_grafica_detras_del_lenguaje() {
+        assert_eq!(parse("```grafica anillo\na | 1\n```")[0], Block::Code { lang: "grafica".into(), text: "tipo: anillo\na | 1\n".into() });
+        assert_eq!(parse("```rust ignore\nx\n```")[0], Block::Code { lang: "rust".into(), text: "x\n".into() });
     }
 
     /// El título y los bloques del `<details>` que va en `b[i]`.

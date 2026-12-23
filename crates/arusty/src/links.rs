@@ -220,6 +220,11 @@ pub fn show_in_folder(path: PathBuf) {
     });
 }
 
+/// `Ctrl+Shift+clic` en una ruta: una carpeta se abre ella misma en el gestor de ficheros; un fichero, seleccionado en la suya.
+pub fn reveal(path: PathBuf) {
+    std::thread::spawn(move || if path.is_dir() { open_folder(path) } else { show_in_folder(path) });
+}
+
 /// Orden de `command` para un fichero sin plantilla ni `code`. En Windows, `explorer` lo enseña seleccionado en su
 /// carpeta: abrirlo con `explorer` ejecutaría un programa.
 const FILE_FALLBACK: &str = if cfg!(windows) { "explorer /select, {path}" } else { "xdg-open {path}" };

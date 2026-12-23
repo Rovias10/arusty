@@ -1,6 +1,7 @@
 //! `arusty contexto`: hook `SessionStart` de Claude Code. Si el proceso lleva `ARUSTY_ENTORNO` (el panel usa un entorno
 //! de `entornos.toml`), le dice a Claude en qué entorno trabaja (`additionalContext`). Si lleva `ARUSTY_VIGILA` (lo lanzó
-//! el chat) y hay `gh`, le dice que no espere a las pruebas de GitHub. Sin nada de eso, sin salida. Siempre sale con 0.
+//! el chat) y hay `gh`, le dice que no espere a las pruebas de GitHub. Con `ARUSTY_VISUAL` (también del chat), qué bloques sabe
+//! pintar. Sin nada de eso, sin salida. Siempre sale con 0.
 
 use serde_json::json;
 use std::io::Read;
@@ -12,6 +13,22 @@ pub const WATCH: &str = "ARUSTY_VIGILA";
 pub fn watch_text() -> &'static str {
     "Arusty vigila las pruebas de GitHub después de un git push o un gh pr create en el repositorio de esta sesión, y el usuario te pasará el resultado si algo falla. Ahí no hace falta que esperes con sleep ni que consultes gh cada poco."
 }
+
+/// Variable que pone el chat al lanzar `claude` con «Respuestas visuales» encendido. El hook también corre en consolas, en VS Code y
+/// en otros programas, que no pintan estos bloques: sin ella, no se le dice nada.
+pub const VISUAL: &str = "ARUSTY_VISUAL";
+
+/// Lo que se le dice a Claude con `VISUAL`: qué bloques se pintan y cuándo usarlos. Cada chat lo paga una vez al arrancar.
+pub const VISUAL_TEXT: &str = "Este chat dibuja mermaid y estos bloques ```:
+grafica: «tipo: barras|lineas|area|anillo|puntos», filas «nombre | 12 MB»
+pasos: «[x] hecho», «[>] en curso», «[ ] pendiente», «[!] falla»
+arbol: rutas con sangría, «a.rs # nota»
+comparar: «# Antes», «- punto»…
+También > [!NOTE], TIP, WARNING.
+Úsalos solo si explican mejor que una frase.";
+
+/// Lo que se enseña de su coste, por arriba: con Haiku 5.5, un texto parecido de 477 caracteres sumó unos 270 tokens; este tiene 334.
+pub const VISUAL_TOKENS: u64 = 200;
 
 /// «Este panel usa el entorno prod (AWS_PROFILE=prod-admin, región eu-west-1). <aviso>». `profile` y `region` salen
 /// de las variables del proceso (las que valen de verdad); `aviso`, de la clave `aviso` de ese entorno en
@@ -58,7 +75,8 @@ pub fn run() -> ! {
             text(&name, var("AWS_PROFILE").as_deref(), region.as_deref(), aviso(&file, &name).as_deref())
         });
         let watch = (var(WATCH).is_some() && crate::plataforma::find_program("gh").is_some()).then(|| watch_text().to_string());
-        let parts: Vec<String> = env.into_iter().chain(watch).collect();
+        let visual = var(VISUAL).map(|_| VISUAL_TEXT.to_string());
+        let parts: Vec<String> = env.into_iter().chain(watch).chain(visual).collect();
         if !parts.is_empty() {
             println!("{}", output(&parts.join(" ")));
         }
@@ -105,5 +123,14 @@ env = { AWS_PROFILE = "prod-admin" }
     fn salida_con_additional_context() {
         let v: serde_json::Value = serde_json::from_str(&output("hola")).unwrap();
         assert_eq!(v, json!({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": "hola"}}));
+    }
+
+    #[test]
+    fn lo_que_se_le_dice_de_los_dibujos_es_corto_y_cierto() {
+        // Con Haiku 5.5, 477 caracteres sumaron unos 270 tokens: 340 no llegan a 200.
+        assert!(VISUAL_TEXT.chars().count() < 340, "{}", VISUAL_TEXT.chars().count());
+        for lang in ["mermaid", "grafica", "pasos", "arbol", "comparar"] {
+            assert!(VISUAL_TEXT.contains(lang) && crate::figure::kind(lang).is_some());
+        }
     }
 }

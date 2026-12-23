@@ -35,7 +35,8 @@ impl Store {
              CREATE TABLE IF NOT EXISTS dismissed (finding TEXT PRIMARY KEY);
              CREATE TABLE IF NOT EXISTS tasks (project TEXT NOT NULL, name TEXT NOT NULL, grp TEXT NOT NULL, repo TEXT NOT NULL,
                                                base TEXT NOT NULL, session TEXT, account INTEGER, created INTEGER NOT NULL,
-                                               merged INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (project, name));",
+                                               merged INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (project, name));
+             CREATE TABLE IF NOT EXISTS missions (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, data TEXT NOT NULL);",
         )?;
         Ok(Store { db })
     }
@@ -163,6 +164,23 @@ impl Store {
         .unwrap_or_default()
     }
 
+    /// Guarda una misión (`missions::Mission`, en JSON) o, si el usuario ya contestó su parte, la borra.
+    pub fn save_mission(&self, m: &crate::missions::Mission) {
+        if m.phase == crate::missions::Phase::Closed {
+            return self.exec("DELETE FROM missions WHERE id = ?1", params![m.id]);
+        }
+        match serde_json::to_string(m) {
+            Ok(json) => self.exec("INSERT OR REPLACE INTO missions VALUES (?1, ?2, ?3)", params![m.id, m.session, json]),
+            Err(e) => eprintln!("aviso: no se pudo guardar la misión: {e}"),
+        }
+    }
+
+    /// Las misiones sin cerrar. Una fila que no se entiende (de otra versión) se salta.
+    pub fn missions(&self) -> Vec<crate::missions::Mission> {
+        let Ok(mut q) = self.db.prepare("SELECT data FROM missions") else { return vec![] };
+        q.query_map([], |r| r.get::<_, String>(0)).map(|rows| rows.flatten().filter_map(|j| serde_json::from_str(&j).ok()).collect()).unwrap_or_default()
+    }
+
     /// Título guardado para `path`, solo si el fichero sigue teniendo `size` bytes.
     pub fn cached_title(&self, path: &Path, size: u64) -> Option<String> {
         self.db
@@ -279,6 +297,21 @@ mod tests {
         assert_eq!(s.tasks(), [t]);
         s.delete_task("web", "login");
         assert!(s.tasks().is_empty());
+    }
+
+    #[test]
+    fn misiones_se_guardan_y_al_cerrarlas_se_borran() {
+        use crate::missions::{Event, Limits, Mission, Order};
+        let s = Store::open_in_memory().unwrap();
+        let mut m = Mission::new("s1".into(), "/r".into(), Order { goal: "x".into(), ..Order::default() }, Limits::default(), 5);
+        s.save_mission(&m);
+        m.step(Event::Ready { tree: None }, 6);
+        s.save_mission(&m);
+        s.exec("INSERT INTO missions VALUES ('rota', 's2', '{}')", []);
+        assert_eq!(s.missions(), [m.clone()]);
+        m.step(Event::Close, 7);
+        s.save_mission(&m);
+        assert!(s.missions().is_empty());
     }
 
     #[test]

@@ -18,6 +18,7 @@ use crate::sidebar::{self, Sidebar, SidebarAction};
 use crate::store::Store;
 use crate::themes::{self, scale::{LINE, RADIUS, S1, S2, S3, SMALL, TEXT}};
 use crate::viewer::{Viewer, ViewerAction};
+use crate::viewer_head::Mode;
 use stats::Agent;
 // Entornos por panel: sus métodos de `App` van en `app_envs.rs`.
 #[path = "app_envs.rs"]
@@ -29,8 +30,7 @@ mod app_recipes;
 // Ahorro de tokens: «Carga inicial», tarjeta de sesión fría y «Compactar la sesión…» van en `app_savings.rs`.
 #[path = "app_savings.rs"]
 mod app_savings;
-// Puente del móvil (solo Linux): arrancarlo, pararlo y su tarjeta van en `app_phone.rs`.
-#[cfg(unix)]
+// Puente del móvil: arrancarlo, pararlo y su tarjeta van en `app_phone.rs`.
 #[path = "app_phone.rs"]
 mod app_phone;
 use alacritty_terminal::grid::Scroll;
@@ -72,6 +72,8 @@ pub enum UserEvent {
     Switch(PaneId),
     /// El hilo de «Copiar rápido» leyó `copiar.toml`.
     QuickCopy,
+    /// El Lienzo tiene una imagen o una respuesta nueva: solo se redibuja.
+    Lienzo,
     /// Un módulo tiene datos nuevos. Con 0 (ningún panel), el hilo de la paleta leyó la lista de módulos.
     Module(PaneId),
     /// El hijo `arusty --stats-json` de la ventana «Estadísticas de uso» acabó.
@@ -87,7 +89,6 @@ pub enum UserEvent {
     /// El hilo `arusty-reglas` leyó `reglas.toml`: las reglas buenas y un error por regla rota (`rules::parse`).
     Rules(Vec<crate::rules::Rule>, Vec<String>),
     /// El puente del móvil de esa vez (`App::phone_gen`) salió, con la última línea de su stderr.
-    #[cfg(unix)]
     PhoneEnded(u64, Option<String>),
 }
 
@@ -338,17 +339,17 @@ pub struct App {
     /// Depuración: `ARUSTY_ESTADISTICAS=<s>` cierra la ventana a los `s` segundos (para medir la RAM después).
     stats_close: Option<Instant>,
     /// Puente del móvil en marcha (`app_phone.rs`); `None` parado. Soltarlo lo para.
-    #[cfg(unix)]
     phone: Option<crate::phone::Bridge>,
     /// Cuántas veces se arrancó el puente: `UserEvent::PhoneEnded` de uno ya parado no toca al nuevo.
-    #[cfg(unix)]
     phone_gen: u64,
     /// Tarjeta del puente del móvil (URL o error); `None` cerrada.
-    #[cfg(unix)]
     phone_card: Option<app_phone::PhoneCard>,
     /// Primer acceso de un móvil al puente, esperando «Aceptar» o «Rechazar»; `None` sin ninguno.
-    #[cfg(unix)]
     phone_login: Option<app_phone::PhoneLogin>,
+    /// Lo que el móvil ve cambiar; lo publica `publish_phone`.
+    phone_board: Arc<crate::phone_feed::Board>,
+    /// El móvil con sesión en el puente; `None` si no hay ninguno.
+    phone_session: Option<app_phone::PhoneSession>,
     /// Ventana «Carga inicial» (`app_savings.rs`); `None` cerrada.
     inventory: Option<crate::inventory_view::InventoryView>,
     /// Chats que esperan a que la barra conozca su sesión para decidir la tarjeta de sesión fría
@@ -400,6 +401,9 @@ pub struct App {
     /// Hilo que guarda el estado de restauración en `settings.restore`: recibe el JSON de `saved` y los
     /// `(panel, child_pid)` de los paneles sin sesión. `None` si esta instancia no restaura (ni guarda).
     saver: Option<(std::sync::mpsc::Sender<SaveMsg>, std::thread::JoinHandle<()>)>,
+    /// Misiones sin cerrar por su sesión, y el hilo que las guarda (`spawn_mission_saver`).
+    missions: HashMap<String, crate::missions::Mission>,
+    mission_saver: Option<(std::sync::mpsc::Sender<crate::missions::Mission>, std::thread::JoinHandle<()>)>,
     /// Comprobación de `systemd-run` en curso; `resumed` la une antes de abrir el primer panel.
     scope_check: Option<std::sync::mpsc::Receiver<bool>>,
     /// Los paneles se lanzan en su scope de systemd (`systemd-run` funciona aquí).
@@ -410,6 +414,8 @@ pub struct App {
     res_tx: Option<std::sync::mpsc::Sender<Vec<(PaneId, u32)>>>,
     /// Skin de todos los chats (menú «Apariencia», `settings.chat_skin`).
     chat_skin: crate::skins::Skin,
+    /// «Respuestas visuales» (menú «Apariencia», `settings.visual`): los chats le dicen a Claude qué bloques se pintan.
+    visual: bool,
     /// Panel que espera la confirmación de `Ctrl+Shift+J` (Claude trabaja: cambiar corta el turno).
     confirm_switch: Option<PaneId>,
     /// «Seguir con la cuenta»: la sesión y la cuenta pedidas, mientras se pregunta si enviar «continúa».
@@ -525,6 +531,7 @@ pub fn run(mut config: Config, first_command: Vec<String>, db: PathBuf) -> Resul
     // El tamaño de «Apariencia» es el de arranque, pero no pisa `config.font_size`: Ctrl+0 vuelve a ese.
     let font_pt = settings.as_ref().and_then(|s| s.get_setting("font_size")?.parse().ok()).unwrap_or(config.font_size);
     let zoom = settings.as_ref().and_then(|s| s.get_setting("ui_zoom")?.parse().ok()).map_or(1.0, clamp_zoom);
+    let visual = settings.as_ref().and_then(|s| s.get_setting("visual")).as_deref() != Some("0");
     let chat_skin = crate::skins::Skin::from_setting(&settings.as_ref().and_then(|s| s.get_setting("chat_skin")).unwrap_or_default());
     let event_loop = EventLoop::<UserEvent>::with_user_event().build().map_err(|e| e.to_string())?;
     let palette = themes::palette(&config.theme);
@@ -538,6 +545,7 @@ pub fn run(mut config: Config, first_command: Vec<String>, db: PathBuf) -> Resul
     let mut app = App {
         tasks,
         chat_skin,
+        visual,
         zoom,
         font_pt,
         config,
@@ -601,14 +609,12 @@ pub fn run(mut config: Config, first_command: Vec<String>, db: PathBuf) -> Resul
         agent_map: None,
         stats: None,
         stats_close: None,
-        #[cfg(unix)]
         phone: None,
-        #[cfg(unix)]
         phone_gen: 0,
-        #[cfg(unix)]
         phone_card: None,
-        #[cfg(unix)]
         phone_login: None,
+        phone_board: Arc::default(),
+        phone_session: None,
         inventory: None,
         cold_pending: vec![],
         cold: std::sync::mpsc::channel(),
@@ -620,6 +626,8 @@ pub fn run(mut config: Config, first_command: Vec<String>, db: PathBuf) -> Resul
         hook_socket: false,
         ctl_notify: Default::default(),
         saver: None,
+        missions: HashMap::new(),
+        mission_saver: None,
         scope_check: Some({
             let (tx, rx) = std::sync::mpsc::channel();
             std::thread::spawn(move || {
@@ -892,6 +900,13 @@ impl App {
                 }
             }
             ui.separator();
+            let tip = "Claude sabe que aquí puede contestar con gráficas, diagramas, pasos, árboles de ficheros, comparaciones y avisos.\nVale para los chats que arranquen a partir de ahora.";
+            if ui.checkbox(&mut self.visual, "Respuestas visuales").on_hover_text(tip).changed() {
+                self.save_setting("visual", if self.visual { "1" } else { "0" });
+                self.panes.values_mut().filter_map(Pane::chat_mut).for_each(|c| c.visual = self.visual);
+            }
+            ui.weak(format!("Unos {} tokens al arrancar cada chat", crate::context::VISUAL_TOKENS));
+            ui.separator();
             ui.label(egui::RichText::new("Fuente").strong());
             ui.menu_button(cut(&self.config.font_family, 30), |ui| {
                 egui::ScrollArea::vertical().max_height(FONT_LIST_H).show(ui, |ui| {
@@ -1064,7 +1079,7 @@ impl App {
                 // sin `Shift`).
                 let egui_pane = self.focused_pane().is_some_and(|p| p.module().is_some() || p.recipe().is_some());
                 if let Some(g) = self.gfx.as_mut()
-                    && (egui_pane || g.egui.memory(|m| m.has_focus(crate::viewer::focus_id())) || g.egui.text_edit_focused())
+                    && (egui_pane || g.egui.memory(|m| m.has_focus(crate::viewer::focus_id()) || m.has_focus(crate::lienzo::page_id())) || g.egui.text_edit_focused())
                 {
                     g.egui_state.egui_input_mut().events.push(egui::Event::Copy);
                 } else {
@@ -1077,7 +1092,7 @@ impl App {
             // Con un campo de texto enfocado (búsqueda, paleta, buscador de la barra), pega en él y no en el panel:
             // egui-winit solo pega con `Ctrl+V` sin `Shift`.
             Action::Paste => {
-                let field = self.gfx.as_ref().is_some_and(|g| g.egui.text_edit_focused());
+                let field = self.gfx.as_ref().is_some_and(|g| g.egui.text_edit_focused() || g.egui.memory(|m| m.has_focus(crate::lienzo::page_id())));
                 if let Some(text) = self.clipboard_text(false) {
                     if field {
                         if let Some(g) = self.gfx.as_mut() {
@@ -1180,18 +1195,22 @@ impl App {
                 None => self.open_inventory(self.focused_cwd()),
             },
             Action::Compact => self.open_compact(),
-            #[cfg(unix)]
-            Action::PhoneBridge => self.phone_action(),
-            #[cfg(windows)]
-            Action::PhoneBridge => {}
-            // Con la lista a la vista, cierra el visor.
-            Action::Modules => {
-                if self.visor_visible && self.viewer.as_ref().is_some_and(|v| v.modules.is_some()) {
-                    self.viewer_action(ViewerAction::Close);
-                } else {
-                    self.open_module_list();
+            Action::Mission => {
+                if let Some(c) = self.focused_id().and_then(|id| self.panes.get_mut(&id)).and_then(Pane::chat_mut) {
+                    c.toggle_mission();
+                    self.redraw();
                 }
             }
+            Action::PhoneBridge => self.phone_action(),
+            Action::Modules => self.toggle_viewer_mode(Mode::Modules),
+            Action::Files => {
+                self.toggle_viewer_mode(Mode::Files);
+                // Con el teclado: lo siguiente que se escribe filtra la carpeta.
+                if let Some(g) = self.gfx.as_ref().filter(|_| self.visor_visible) {
+                    g.egui.memory_mut(|m| m.request_focus(crate::viewer::focus_id()));
+                }
+            }
+            Action::Lienzo => self.toggle_viewer_mode(Mode::Lienzo),
             Action::PrevPrompt | Action::NextPrompt => {
                 if let Some(t) = self.focused_pane().and_then(Pane::term) {
                     crate::marks::jump(&mut t.term.lock(), a == Action::PrevPrompt);
@@ -1377,6 +1396,7 @@ impl App {
 
     /// Quita un panel ya soltado de su pestaña, y la pestaña si queda vacía.
     fn forget_pane(&mut self, id: PaneId) {
+        self.park_missions();
         self.sizes.remove(&id);
         self.proposals.drop_pane(id);
         if self.search.as_ref().is_some_and(|s| s.pane == id) {
@@ -1431,14 +1451,13 @@ impl App {
                     return;
                 }
                 // `Ctrl+clic` en un enlace lo abre, también con el informe de ratón del programa activo:
-                // un fichero en el visor (con `Shift`, su carpeta con él seleccionado) y una URL en el navegador.
+                // un fichero o una carpeta en el visor (con `Shift`, en el gestor de ficheros) y una URL en el navegador.
                 if self.mods.ctrl
                     && let Some(target) = self.link_at(pos)
                 {
                     match target {
-                        links::Target::File { path, .. } if self.mods.shift => links::show_in_folder(path),
-                        // Una carpeta no cabe en el visor: se abre ella misma en el gestor de ficheros.
-                        links::Target::File { path, .. } if path.is_dir() => links::open_folder(path),
+                        links::Target::File { path, .. } if self.mods.shift => links::reveal(path),
+                        // Si es una carpeta, la abre el explorador (lo mira el hilo que la lee).
                         links::Target::File { path, line, .. } => self.open_viewer(path, line),
                         url => links::open(url, self.config.editor.clone()),
                     }
@@ -2135,6 +2154,7 @@ impl App {
             }
         };
         self.switching.insert(id, to);
+        self.park_missions();
         let proxy = Mutex::new(self.proxy.clone());
         std::thread::spawn(move || {
             if let Some(rx) = done {
@@ -2209,9 +2229,15 @@ impl App {
         let env = env.map(crate::envs::Env::process_vars).unwrap_or_default();
         let launch = Launch { program, account, scope: self.scope, cwd: cwd.to_path_buf(), agent, fork, env, mode: "auto" };
         let proxy = Mutex::new(self.proxy.clone());
-        ChatPane::new(session.to_string(), title, launch, move || {
+        let mut chat = ChatPane::new(session.to_string(), title, launch, move || {
             let _ = proxy.lock().map(|p| p.send_event(UserEvent::Chat(id)));
-        })
+        });
+        chat.visual = self.visual;
+        // Una misión a medias sale parada: se reanuda con un clic.
+        if let Some(m) = self.missions.get(session) {
+            chat.restore_mission(m.clone());
+        }
+        chat
     }
 
     /// Lo que pide un chat: estado en vivo, enlace con su sesión, abrir Cambios o el mapa.
@@ -2274,6 +2300,7 @@ impl App {
                     self.answer_proposal(&p, result.map(|r| serde_json::json!({ "resultado": r })));
                 }
                 ChatAction::Groups { session, result } => self.on_groups(&session, result),
+                ChatAction::Mission(m) => self.on_mission(*m),
                 ChatAction::Notify(text) => {
                     if !self.in_view(&session) {
                         self.notify(&session, text)
@@ -2329,7 +2356,7 @@ impl App {
                     links::show_in_folder(path)
                 }
                 // `ChatPane::ui` ya lo ha escrito en su cuadro.
-                ChatAction::Conv(ConvAction::Answer(..)) => {}
+                ChatAction::Conv(ConvAction::Answer(..) | ConvAction::Quote(_)) => {}
                 ChatAction::Conv(ConvAction::OpenFile(path, line)) => {
                     if std::env::var_os("ARUSTY_DEBUG_LIVE").is_some() {
                         eprintln!("chat: abrir en el visor {}", path.display());
@@ -2339,6 +2366,56 @@ impl App {
             }
         }
         self.redraw();
+    }
+
+    /// Una misión ha cambiado: se guarda en su hilo y la fila de su sesión la enseña.
+    fn on_mission(&mut self, m: crate::missions::Mission) {
+        let badge = m.badge();
+        if let Some(sb) = &mut self.sidebar {
+            sb.set_mission(&m.session, badge.clone());
+        }
+        if let Some((tx, _)) = &self.mission_saver {
+            let _ = tx.send(m.clone());
+        }
+        match badge {
+            Some(_) => self.missions.insert(m.session.clone(), m),
+            None => self.missions.remove(&m.session),
+        };
+    }
+
+    /// Las misiones en marcha cuyo chat se ha cerrado o ha pasado a la consola quedan paradas: la barra lo dice.
+    fn park_missions(&mut self) {
+        let open: std::collections::HashSet<&str> = self.panes.values().filter(|p| p.chat().is_some()).filter_map(|p| p.session_id.as_deref()).collect();
+        let lost: Vec<_> = self.missions.values().filter(|m| m.active() && !open.contains(m.session.as_str())).cloned().collect();
+        for mut m in lost {
+            m.step(crate::missions::Event::Reopened, crate::live::now_ms());
+            self.on_mission(m);
+        }
+    }
+
+    /// Lee las misiones sin cerrar y arranca el hilo que las guarda, con su propia conexión a SQLite. Al salir se espera a que
+    /// acabe (`exiting`): el tope de dinero cuenta lo gastado hasta el último momento.
+    fn spawn_mission_saver(&mut self) {
+        for m in self.settings.as_ref().map(Store::missions).unwrap_or_default() {
+            if let Some(sb) = &mut self.sidebar {
+                let mut parked = m.clone();
+                parked.step(crate::missions::Event::Reopened, crate::live::now_ms());
+                sb.set_mission(&m.session, parked.badge());
+            }
+            self.missions.insert(m.session.clone(), m);
+        }
+        let (tx, rx) = std::sync::mpsc::channel::<crate::missions::Mission>();
+        let db = self.db.clone();
+        let handle = std::thread::spawn(move || {
+            let store = match Store::open(&db) {
+                Ok(s) => s,
+                Err(e) => return eprintln!("aviso: no se pudo abrir {} para guardar las misiones: {e}", db.display()),
+            };
+            for m in rx {
+                store.save_mission(&m);
+            }
+        });
+        self.mission_saver = Some((tx, handle));
     }
 
     /// Claude dijo cómo agrupar los cambios de `session` (`chat_view::Ask::Groups`): van al visor.
@@ -2485,17 +2562,160 @@ impl App {
         self.visor_visible = true;
         self.redraw();
         let (db, reviews) = (self.db.clone(), self.config.review_dir.clone());
+        let settings = &self.settings;
         self.viewer.get_or_insert_with(|| {
             let mut v = Viewer::new(move || {
                 let _ = proxy.lock().map(|p| p.send_event(UserEvent::Sessions));
             });
             (v.review.db, v.review.dir) = (Some(db), reviews);
+            v.prefs = settings.as_ref().and_then(|s| s.get_setting("explorador")).map(|s| crate::explorer::Prefs::from_setting(&s)).unwrap_or_default();
             v
         })
     }
 
+    /// Modo Lienzo del visor.
+    fn open_lienzo(&mut self) -> &mut crate::lienzo::Lienzo {
+        let proxy = Mutex::new(self.proxy.clone());
+        self.show_viewer().open_lienzo(move || {
+            let _ = proxy.lock().map(|p| p.send_event(UserEvent::Lienzo));
+        })
+    }
+
+    /// El panel al que se manda lo señalado en el Lienzo: el del foco si tiene una sesión de Claude; si no, el primer chat con
+    /// Claude de la pestaña.
+    fn lienzo_target(&self) -> Option<PaneId> {
+        let claude = |id: &PaneId| self.panes.get(id).is_some_and(|p| p.chat().is_some_and(|c| c.agent() == Agent::Claude));
+        // Una consola solo vale si su sesión de Claude no se ha cerrado: si no, el texto iría a una shell.
+        let console = |id: &PaneId| {
+            let Some(p) = self.panes.get(id).filter(|p| p.term().is_some()) else { return false };
+            let session = p.session_id.as_deref().filter(|s| {
+                let now = SystemTime::now();
+                self.live.status(s, now, now) != crate::live::Status::Closed
+            });
+            session.is_some_and(|s| self.sidebar.as_ref().and_then(|sb| sb.session(s)).is_none_or(|s| s.agent == Agent::Claude))
+        };
+        let tab = self.tabs.get(self.active)?;
+        Some(tab.focus).filter(|id| claude(id) || console(id)).or_else(|| layout::pane_order(std::slice::from_ref(tab), 0).into_iter().find(claude))
+    }
+
+    /// Lo que el Lienzo sabe de esa sesión. Se llama en cada frame.
+    fn feed_lienzo(&mut self) {
+        if self.viewer.as_ref().is_none_or(|v| v.lienzo.is_none()) {
+            return;
+        }
+        use crate::lienzo::{Feed, To};
+        let target = self.lienzo_target();
+        let pane = target.and_then(|id| self.panes.get(&id));
+        let chat = pane.and_then(Pane::chat);
+        // El turno que se sigue es el del chat que tiene lo señalado, aunque el foco esté en otro.
+        let work = self.viewer.as_ref().and_then(|v| v.lienzo.as_ref()?.working()).or(target);
+        let worker = work.and_then(|id| self.panes.get(&id)?.chat());
+        let feed = Feed {
+            session: crate::lienzo_servers::Session {
+                cwd: pane.map_or_else(|| self.focused_cwd(), |p| p.cwd.clone()),
+                pids: pane.map(|p| p.child_pid).filter(|p| *p != 0).into_iter().collect(),
+            },
+            to: match (pane, chat) {
+                (_, Some(_)) => To::Chat,
+                (Some(_), None) => To::Console,
+                (None, _) => To::Nobody,
+            },
+            pane: work,
+            busy: worker.is_some_and(ChatPane::busy),
+            edits: worker.map_or(0, |c| c.edits),
+        };
+        let visible = self.visor_visible;
+        if let Some(v) = self.viewer.as_mut() {
+            let on = visible && v.mode() == Mode::Lienzo;
+            if let Some(l) = v.lienzo.as_mut() {
+                l.feed = feed;
+                l.visible(on);
+            }
+        }
+    }
+
+    /// Manda lo señalado: al chat, como un mensaje con sus imágenes; a una consola, escrito sin Enter y con las rutas de los
+    /// recortes, para que el usuario lo repase y lo envíe él.
+    fn send_marks(&mut self, text: &str, images: Vec<Vec<u8>>) {
+        let id = self.lienzo_target();
+        let result = if let Some((id, chat)) = id.and_then(|id| Some((id, self.panes.get_mut(&id)?.chat_mut()?))) {
+            let images: Vec<(Vec<u8>, &str)> = images.into_iter().map(|i| (i, "image/png")).collect();
+            let actions = chat.send_blocks(crate::attach::blocks(text, &images, &[]));
+            self.chat_actions(id, actions);
+            Ok(Some(id))
+        } else if let Some(t) = id.and_then(|id| self.panes.get(&id)?.term()) {
+            use base64::Engine;
+            let dir = crate::attach::image_cache_dir();
+            let save = |png: &Vec<u8>| crate::attach::cache_image(dir.as_deref()?, &base64::engine::general_purpose::STANDARD.encode(png), "image/png");
+            let mut all: Vec<String> = images.iter().filter_map(save).map(|p| crate::attach::mention(&p.to_string_lossy())).collect();
+            all.push(text.to_string());
+            t.term.lock().scroll_display(Scroll::Bottom);
+            t.write(crate::review::pty_bytes(&all.join("\n"), t.mode().contains(TermMode::BRACKETED_PASTE)));
+            Ok(None)
+        } else {
+            Err("Abre un chat con Claude (Ctrl+Shift+N) para mandárselo. Lo que has señalado sigue aquí.".to_string())
+        };
+        if let Some(l) = self.viewer.as_mut().and_then(|v| v.lienzo.as_mut()) {
+            l.sent(result);
+        }
+    }
+
+    /// Deja `text` escrito en la sesión del Lienzo, sin enviarlo, y le da el teclado.
+    fn draft_from_lienzo(&mut self, text: &str) {
+        let Some(id) = self.lienzo_target() else { return };
+        if let Some(chat) = self.panes.get_mut(&id).and_then(Pane::chat_mut) {
+            chat.add_draft(text);
+            if let Some(t) = self.tabs.get_mut(self.active) {
+                t.focus = id;
+            }
+            if let Some(g) = &self.gfx {
+                g.egui.memory_mut(|m| m.request_focus(crate::chat_view::input_id(id)));
+            }
+        } else if let Some(t) = self.panes.get(&id).and_then(Pane::term) {
+            t.write(crate::review::pty_bytes(text, t.mode().contains(TermMode::BRACKETED_PASTE)));
+        }
+        self.redraw();
+    }
+
     fn open_viewer(&mut self, path: PathBuf, line: Option<u32>) {
-        self.show_viewer().open_file(path, line);
+        let (key, root, session) = self.files_place(None);
+        let v = self.show_viewer();
+        v.set_place(&key, root, session);
+        v.open_file(path, line);
+    }
+
+    /// De quién es el modo Ficheros: de `session`, de la del panel con foco o, sin sesión, de su carpeta. Y dónde empieza, y si hay sesión.
+    fn files_place(&self, session: Option<String>) -> (String, PathBuf, bool) {
+        let session = session.or_else(|| self.focused_pane().and_then(|p| p.session_id.clone()));
+        let known = session.as_ref().and_then(|id| Some(self.sidebar.as_ref()?.session(id)?.cwd.clone()));
+        let any = known.is_some();
+        let dir = known.unwrap_or_else(|| self.focused_cwd());
+        (session.unwrap_or_else(|| dir.to_string_lossy().into_owned()), dir, any)
+    }
+
+    /// Adjunta un fichero o una carpeta del visor al panel con foco: al próximo mensaje de su chat o, en una consola con una
+    /// sesión, como `@ruta` sin Enter.
+    fn attach_from_viewer(&mut self, path: &Path) {
+        let says = match self.focused_id().and_then(|id| self.panes.get_mut(&id)) {
+            Some(p) => {
+                let session = p.session_id.is_some();
+                if let Some(chat) = p.chat_mut() {
+                    chat.attach(path.to_path_buf());
+                    Ok("Adjuntado al próximo mensaje del chat")
+                } else if let Some(t) = p.term().filter(|_| session) {
+                    let text = crate::attach::mention(&path.to_string_lossy()) + " ";
+                    t.write(crate::review::pty_bytes(&text, t.mode().contains(TermMode::BRACKETED_PASTE)));
+                    Ok("Escrito en la consola de la sesión, sin Enter")
+                } else {
+                    Err("El panel con foco no es un chat: pulsa en uno y prueba otra vez")
+                }
+            }
+            None => Err("No hay ningún panel abierto"),
+        };
+        if let Some(v) = self.viewer.as_mut() {
+            v.say(says.unwrap_or_else(|e| e), says.is_err());
+        }
+        self.redraw();
     }
 
     /// Modo Cambios del visor para `session`. Las sesiones de Codex no tienen cambios que leer.
@@ -2542,6 +2762,36 @@ impl App {
         v.review.groups.cost = s.cache.as_ref().and_then(|c| Some(crate::savings::read_cost(c.context, crate::savings::price(&c.model)?)));
     }
 
+    /// Pasa el visor a `mode`: sobre la sesión que ya enseñaba (cambios o conversación) o, sin ella, la del panel con foco.
+    fn viewer_mode(&mut self, mode: Mode) {
+        let shown = self.viewer.as_ref().and_then(|v| v.changes_session().or(v.conversation_session()));
+        let session = shown.map(String::from).or_else(|| self.focused_pane().and_then(|p| p.session_id.clone()));
+        match (mode, session) {
+            (Mode::Files, session) => {
+                let (key, root, session) = self.files_place(session);
+                let v = self.show_viewer();
+                v.set_place(&key, root, session);
+                v.open_files();
+            }
+            (Mode::Lienzo, _) => {
+                self.open_lienzo();
+            }
+            (Mode::Modules, _) => self.open_module_list(),
+            (Mode::Changes, Some(id)) => self.open_changes(id),
+            (Mode::Conversation, Some(id)) => self.open_conversation(id),
+            (Mode::Changes | Mode::Conversation, None) => self.show_viewer().show_notice("Este panel no tiene una sesión"),
+        }
+    }
+
+    /// Un atajo o un botón de un modo: lo abre o, si ya se ve, cierra el visor.
+    fn toggle_viewer_mode(&mut self, mode: Mode) {
+        if self.visor_visible && self.viewer.as_ref().is_some_and(|v| v.mode() == mode) {
+            self.viewer_action(ViewerAction::Close);
+        } else {
+            self.viewer_mode(mode);
+        }
+    }
+
     fn viewer_action(&mut self, action: ViewerAction) {
         match action {
             ViewerAction::Close => {
@@ -2554,10 +2804,14 @@ impl App {
                     g.egui.memory_mut(|m| m.surrender_focus(crate::viewer::focus_id()));
                 }
             }
+            ViewerAction::Mode(mode) => self.viewer_mode(mode),
             ViewerAction::OpenEditor(target) => links::open(target, self.config.editor.clone()),
             ViewerAction::OpenUrl(url) => links::open(links::Target::Url(url), None),
             ViewerAction::OpenFile(path, line) => self.open_viewer(path, line),
             ViewerAction::ShowInFolder(path) => links::show_in_folder(path),
+            ViewerAction::OpenFolder(path) => links::open_folder(path),
+            ViewerAction::Attach(path) => self.attach_from_viewer(&path),
+            ViewerAction::Prefs(value) => self.save_setting("explorador", &value),
             ViewerAction::OpenChangesAt(tool_use_id) => {
                 if let Some(session) = self.viewer.as_ref().and_then(Viewer::conversation_session).map(String::from) {
                     let title = self.sidebar.as_ref().and_then(|sb| sb.title_of(&session)).unwrap_or_default().to_string();
@@ -2574,6 +2828,8 @@ impl App {
             ViewerAction::Group(question) => self.ask_groups(&question),
             ViewerAction::ToggleFollow => self.toggle_follow(),
             ViewerAction::Modules(pick) => self.on_module_pick(pick),
+            ViewerAction::Draft(text) => self.draft_from_lienzo(&text),
+            ViewerAction::SendMarks { text, images } => self.send_marks(&text, images),
         }
     }
 
@@ -2620,12 +2876,9 @@ impl App {
         chat_summary(chat.model(), chat.mode(), context)
     }
 
-    /// El puente del móvil corre (solo Linux): el botón «Móvil» de la barra lleva `●`.
+    /// El puente del móvil corre: el botón «Móvil» de la barra lleva `●`.
     fn phone_running(&self) -> bool {
-        #[cfg(unix)]
-        return self.phone.is_some();
-        #[cfg(not(unix))]
-        false
+        self.phone.is_some()
     }
 
     fn tab_bar(&mut self, ui: &mut egui::Ui, chrome: &crate::skins::Chrome) {
@@ -2647,7 +2900,7 @@ impl App {
         let mut select = None;
         let mut close = None;
         let mut new_tab = false;
-        let mut modules = false;
+        let (mut modules, mut files, mut lienzo) = (false, false, false);
         let mut phone = false;
         let mut drag = self.tab_drag;
         let mut moved = None;
@@ -2711,6 +2964,11 @@ impl App {
                 }
                 // Siempre a la vista: abre (o cierra) el modo «Módulos» del visor.
                 modules = actions::available(Action::Modules) && press(ui, plain("Módulos")).on_hover_text("Módulos y recetas").clicked();
+                // En una ventana estrecha solo quedan en la paleta, en sus atajos y en la cabecera del visor.
+                if ui.available_width() > 620.0 {
+                    lienzo = press(ui, plain("Lienzo")).on_hover_text("La web que estáis haciendo, para verla y señalar (Ctrl+Shift+L)").clicked();
+                    files = press(ui, plain("Ficheros")).on_hover_text("Las carpetas de la sesión (Ctrl+Shift+X)").clicked();
+                }
                 // El puente del móvil: arrancarlo o, si ya corre (punto verde), ver su tarjeta con la URL y el QR. El punto se
                 // pinta: las fuentes de egui no tienen `●`.
                 if actions::available(Action::PhoneBridge) {
@@ -2908,6 +3166,12 @@ impl App {
         if let Some(i) = close {
             self.close_tab(i);
         }
+        if files {
+            self.run_action(Action::Files);
+        }
+        if lienzo {
+            self.run_action(Action::Lienzo);
+        }
         if modules {
             self.run_action(Action::Modules);
         }
@@ -2961,23 +3225,27 @@ impl App {
                 self.sidebar_action(a);
             }
         }
+        self.feed_lienzo();
         if self.visor_visible {
             let cwd = self.focused_cwd();
             let width = ui.ctx().content_rect().width();
-            let fill = self.palette.viewer_bg;
+            let look = crate::skins::look(self.chat_skin, &self.config.theme, &self.palette);
+            let fill = crate::viewer::rgb(look.bg);
+            let session = self.focused_pane().and_then(|p| p.session_id.clone());
             let mut action = None;
             if let Some(v) = self.viewer.as_mut() {
                 v.poll();
                 v.cwd = cwd;
                 v.follow = self.follow_agent;
-                v.review.look = Some(crate::skins::look(self.chat_skin, &self.config.theme, &self.palette));
-                if let Some(m) = v.modules.as_mut() {
-                    m.skin = Some((crate::skins::look(self.chat_skin, &self.config.theme, &self.palette), chrome));
-                }
+                v.session_focus = session;
+                v.review.look = Some(look);
+                v.skin = self.chat_skin;
                 egui::Panel::right("visor")
                     .resizable(true)
                     .default_size(0.45 * width)
                     .min_size(VIEWER_MIN_W)
+                    // La pinta el visor (`viewer_kit::dress`): la de egui sale del tema, y una clara no pega con una skin oscura.
+                    .show_separator_line(false)
                     .frame(egui::Frame::NONE.fill(fill).inner_margin(egui::Margin::symmetric(S2 as i8, S1 as i8)))
                     .show(ui, |ui| action = v.ui(ui, &self.config.theme, &self.palette, self.font_pt));
             }
@@ -3024,9 +3292,7 @@ impl App {
         self.search_bar(ui.ctx());
         self.proposal_bar(ui.ctx());
         self.proposal_area(ui.ctx());
-        #[cfg(unix)]
         self.phone_card_ui(ui.ctx());
-        #[cfg(unix)]
         self.phone_login_ui(ui.ctx());
         self.palette_bar(ui.ctx());
         self.env_notice_bar(ui.ctx());
@@ -3164,7 +3430,6 @@ impl App {
     fn on_module_pick(&mut self, pick: crate::module_list::Pick) {
         use crate::module_list::Pick;
         match pick {
-            Pick::Show => self.open_module_list(),
             Pick::Module(path) => self.open_module(&path),
             Pick::Recipe(path) => self.open_recipe(&path),
             // La carpeta se crea si no existe (sin ella no hay nada que abrir); en un hilo: el principal no hace E/S.
@@ -3231,10 +3496,7 @@ impl App {
             None => "Editar reglas".to_string(),
         };
         let toggle_rules = if self.limiter.paused() { "Reanudar reglas" } else { "Pausar reglas" };
-        #[cfg(unix)]
         let phone = if self.phone.is_some() { "Puente del móvil: ver la URL o parar" } else { "Puente del móvil: arrancar" };
-        #[cfg(windows)]
-        let phone = "Puente del móvil";
         let Some((query, sel)) = self.palette_open.as_mut() else { return };
         let id = palette_id();
         // Las flechas y Enter se consumen antes del campo: así no mueven su cursor.
@@ -3253,7 +3515,7 @@ impl App {
                 Action::PhoneBridge => phone.to_string(),
                 _ => e.label.to_string(),
             };
-            let acts = actions::filter(q).into_iter().filter(|e| e.action != Action::Fork || fork).filter(|e| e.action != Action::Compact || compact).map(|e| (label(e), e.chords.first().map(actions::chord_text).unwrap_or_default(), PaletteChoice::Action(e.action)));
+            let acts = actions::filter(q).into_iter().filter(|e| e.action != Action::Fork || fork).filter(|e| !matches!(e.action, Action::Compact | Action::Mission) || compact).map(|e| (label(e), e.chords.first().map(actions::chord_text).unwrap_or_default(), PaletteChoice::Action(e.action)));
             let mods = crate::modules::filter(&modules, q).into_iter().map(|(n, p)| (format!("Módulo: {n}"), String::new(), PaletteChoice::Module(p.clone())));
             // Módulos, recetas y entornos van escondidos en Windows con su acción (`actions`).
             let (show_modules, show_envs) = (actions::available(Action::Modules), actions::envs_available());
@@ -3630,7 +3892,8 @@ impl App {
 
     fn frame(&mut self) {
         let Some(mut g) = self.gfx.take() else { return };
-        let raw = g.egui_state.take_egui_input(&g.window);
+        let mut raw = g.egui_state.take_egui_input(&g.window);
+        probe_mouse(&mut raw);
         let copied = raw.events.iter().any(|e| matches!(e, egui::Event::Copy));
         let t_frame = Instant::now();
         let mut out = g.egui.clone().run_ui(raw, |ui| self.ui(ui));
@@ -3645,18 +3908,20 @@ impl App {
         let prims = g.egui.tessellate(out.shapes, ppp);
         let t_tess = crate::profile::ms(t);
         let mut t_prep = 0.0;
-        let t = Instant::now();
         let _ = t_prep;
         let screen = egui_wgpu::ScreenDescriptor {
             size_in_pixels: [g.surface_config.width, g.surface_config.height],
             pixels_per_point: ppp,
         };
+        let t_tex = Instant::now();
         for (id, deltas) in &out.textures_delta.set {
             for delta in deltas {
                 g.renderer.update_texture(&g.device, &g.queue, *id, delta);
             }
         }
 
+        let t_tex = crate::profile::ms(t_tex);
+        let t = Instant::now();
         let got = g.surface.get_current_texture();
         let t_wait = crate::profile::ms(t);
         let frame = match got {
@@ -3712,7 +3977,7 @@ impl App {
             let shape = crate::render::SHAPE_US.swap(0, Relaxed) as f32 / 1000.0;
             let glyphon = crate::render::PREPARE_US.swap(0, Relaxed) as f32 / 1000.0;
             let rows = crate::render::ROWS_SHAPED.swap(0, Relaxed) as f32;
-            self.profile.frame([sb, panes, map, t_ui, t_tess, t_prep, shape, glyphon, rows, t_wait, crate::profile::ms(t_frame)]);
+            self.profile.frame([sb, panes, map, t_ui, t_tess, t_prep, shape, glyphon, rows, t_wait, crate::profile::ms(t_frame), t_tex]);
             if let (Some(path), Some(tex)) = (capture, offscreen) {
                 save_ppm(&g.device, &g.queue, &tex, g.surface_config.format, &path);
                 self.exit_requested = true;
@@ -3801,6 +4066,11 @@ impl App {
         self.live.apply(&e);
         if self.visor_visible
             && let Some(v) = self.viewer.as_mut()
+        {
+            v.on_hook(&e);
+        }
+        if self.visor_visible
+            && let Some(v) = self.viewer.as_mut()
             && v.changes_session() == Some(e.session.as_str())
         {
             // Una sesión que la barra lateral aún no conoce toma el `cwd` del hook.
@@ -3853,6 +4123,7 @@ impl App {
             self.next_live_check = self.next_live_check.min(Instant::now() + Duration::from_secs(1));
         }
         self.notify_if_waiting(&e.session);
+        self.publish_phone();
         self.redraw();
     }
 
@@ -3861,6 +4132,10 @@ impl App {
         use crate::live::{Status, WaitReason};
         let now = SystemTime::now();
         let Status::Waiting(reason) = self.live.status(session, now, now) else { return };
+        // Entre dos turnos de una misión no hay nada que contestar: ella avisa cuando acaba o cuando te espera.
+        if reason == WaitReason::YourTurn && self.missions.get(session).is_some_and(crate::missions::Mission::running) {
+            return;
+        }
         let has_pane = self.panes.values().any(|p| p.session_id.as_deref() == Some(session));
         let at = Instant::now();
         if !crate::live::should_notify(&reason, has_pane, self.focused, self.notified.get(session).copied(), at) {
@@ -4090,7 +4365,8 @@ impl App {
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("Arusty"),
             // Con `Performance`, wgpu reserva unos 240 MB de memoria de GPU en la Intel Iris Xe.
-            memory_hints: wgpu::MemoryHints::MemoryUsage,
+            // `MemoryUsage` pide bloques de 8, 16, 32… MB: una imagen o unas miniaturas en el visor sumaban 20 MB de golpe.
+            memory_hints: wgpu::MemoryHints::Manual { suballocated_device_memory_block_size: 4 << 20..8 << 20 },
             ..Default::default()
         }))
         .map_err(|e| e.to_string())?;
@@ -4458,6 +4734,7 @@ impl ApplicationHandler<UserEvent> for App {
             if self.check_live() {
                 self.redraw();
             }
+            self.publish_phone();
             self.expire_proposals();
             self.save_state();
             if let Some(tx) = &self.res_tx {
@@ -4516,9 +4793,14 @@ impl ApplicationHandler<UserEvent> for App {
 
     fn exiting(&mut self, _: &ActiveEventLoop) {
         self.profile.report();
+        crate::chrome::quit();
         // Estado final, aunque no haya cambiado (el `cwd` de las shells sí puede); se espera a que el hilo lo escriba.
         self.save_state();
         if let Some((tx, handle)) = self.saver.take() {
+            drop(tx);
+            let _ = handle.join();
+        }
+        if let Some((tx, handle)) = self.mission_saver.take() {
             drop(tx);
             let _ = handle.join();
         }
@@ -4567,6 +4849,7 @@ impl ApplicationHandler<UserEvent> for App {
         self.sidebar = Some(Sidebar::new(self.db.clone(), move || {
             let _ = proxy.lock().map(|p| p.send_event(UserEvent::Sessions));
         }));
+        self.spawn_mission_saver();
         let cwd = std::env::current_dir().unwrap_or_else(|_| home());
         let restore_on = restore::enabled(
             self.config.restore,
@@ -4595,13 +4878,13 @@ impl ApplicationHandler<UserEvent> for App {
             self.stats_close = v.parse::<u64>().ok().filter(|&s| s > 1).map(|s| Instant::now() + Duration::from_secs(s));
         }
         // Prueba: `ARUSTY_MOVIL=1` arranca el puente del móvil al inicio y, solo con esta variable y si stderr es una
-        // terminal, escribe su URL (con el token) en stderr para probarlo con curl.
-        #[cfg(unix)]
+        // terminal, escribe su URL (con el token) en stderr para probarlo con curl. En una compilación de depuración con
+        // `ARUSTY_MOVIL_ACEPTAR=1`, también si no lo es (Wine no da una terminal a una ventana).
         if std::env::var_os("ARUSTY_MOVIL").is_some() {
             self.phone_action();
             if let Some(b) = &self.phone {
                 use std::io::IsTerminal;
-                eprintln!("{}", crate::phone::stderr_line(&b.url, std::io::stderr().is_terminal()));
+                eprintln!("{}", crate::phone::stderr_line(&b.url, std::io::stderr().is_terminal() || app_phone::auto_accept()));
             }
         }
         // Depuración: `ARUSTY_INVENTARIO=<carpeta>` abre «Carga inicial» sobre esa carpeta al arrancar (relativa al cwd).
@@ -4634,6 +4917,24 @@ impl ApplicationHandler<UserEvent> for App {
         if let Ok(id) = std::env::var("ARUSTY_VISOR_CONVERSACION") {
             self.open_conversation(id);
         }
+        // Depuración: `ARUSTY_CARPETA=<carpeta>` abre el visor en esa carpeta (relativa al cwd) y `ARUSTY_LIENZO=<dirección>`, el
+        // Lienzo en esa dirección (`1`: sin ninguna; `ARUSTY_LIENZO_PRUEBA`, en `lienzo::Lienzo::play`).
+        // Con `ARUSTY_CARPETA_FILTRO=<texto>`, ese texto en el filtro; con `ARUSTY_CARPETA_VISTA=<ajuste>` (`cuadricula`,
+        // `sin-ocultos`, `fecha`, `al-reves`…), se ve así.
+        if let Ok(dir) = std::env::var("ARUSTY_CARPETA") {
+            let v = self.show_viewer();
+            if let Ok(prefs) = std::env::var("ARUSTY_CARPETA_VISTA") {
+                v.prefs = crate::explorer::Prefs::from_setting(&prefs);
+            }
+            v.open_folder(cwd.join(dir));
+            v.demo(std::env::var("ARUSTY_CARPETA_FILTRO").ok(), None);
+        }
+        if let Ok(url) = std::env::var("ARUSTY_LIENZO") {
+            let lienzo = self.open_lienzo();
+            if url != "1" {
+                lienzo.open(&url);
+            }
+        }
         // Depuración: `ARUSTY_MODULOS=1` abre el visor en modo Módulos al arrancar.
         if std::env::var_os("ARUSTY_MODULOS").is_some() {
             self.open_module_list();
@@ -4645,6 +4946,10 @@ impl ApplicationHandler<UserEvent> for App {
                 _ => (spec.as_str(), None),
             };
             self.open_viewer(cwd.join(path), line);
+            // `ARUSTY_VISOR_BUSCAR=<texto>`: la búsqueda del fichero, abierta con ese texto.
+            if let Some(v) = self.viewer.as_mut() {
+                v.demo(None, std::env::var("ARUSTY_VISOR_BUSCAR").ok());
+            }
         }
         // Depuración: `ARUSTY_CHAT=<id de sesión>` abre esa sesión en chat dividiendo la primera pestaña, en el `cwd`
         // actual; `ARUSTY_CHAT_ENVIAR=<texto>` le envía ese texto en cuanto carga el historial.
@@ -4659,6 +4964,21 @@ impl ApplicationHandler<UserEvent> for App {
             for text in std::env::var("ARUSTY_CHAT_ENVIAR").unwrap_or_default().split("\n---\n") {
                 let actions = self.panes.get_mut(&id).and_then(Pane::chat_mut).map(|c| c.send_text(text)).unwrap_or_default();
                 self.chat_actions(id, actions);
+            }
+            // `ARUSTY_MISION=1` abre la tarjeta «Sigue hasta que…»; `ARUSTY_MISION=<orden>|<encargo>|<$>` empieza esa misión.
+            if let Ok(spec) = std::env::var("ARUSTY_MISION") {
+                let actions = self.panes.get_mut(&id).and_then(Pane::chat_mut).map(|c| {
+                    let mut f = spec.splitn(3, '|');
+                    let (line, goal) = (f.next().unwrap_or_default(), f.next());
+                    match goal {
+                        Some(g) => c.mission_probe(line, g, f.next().unwrap_or("5")),
+                        None => {
+                            c.toggle_mission();
+                            vec![]
+                        }
+                    }
+                });
+                self.chat_actions(id, actions.unwrap_or_default());
             }
             // `ARUSTY_CONTEXTO=1`: abre su ventana «Contexto» (capturas).
             if std::env::var_os("ARUSTY_CONTEXTO").is_some() {
@@ -4785,11 +5105,10 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Hook(e) => return self.on_hook(*e),
             UserEvent::Ctl(c) => return self.on_ctl(*c),
             UserEvent::Switch(id) => return self.finish_switch(id),
-            UserEvent::QuickCopy | UserEvent::Stats | UserEvent::Envs => return self.redraw(),
+            UserEvent::QuickCopy | UserEvent::Stats | UserEvent::Envs | UserEvent::Lienzo => return self.redraw(),
             UserEvent::Tasks => return self.poll_tasks(),
             UserEvent::Recipe(id) => return self.on_recipe(id),
             UserEvent::Rules(rules, errors) => return self.set_rules(rules, errors),
-            #[cfg(unix)]
             UserEvent::PhoneEnded(generation, last) => return self.phone_ended(generation, last),
             UserEvent::Module(id) => {
                 // La pestaña lleva el `nombre` del módulo, que se conoce al leer su fichero.
@@ -4915,6 +5234,18 @@ impl ApplicationHandler<UserEvent> for App {
             }
             return;
         }
+        // Con el foco en la página del Lienzo, el teclado es suyo, menos los atajos de Arusty: no le llegan. `Copiar` y `Pegar`
+        // actúan en la página.
+        if let WindowEvent::KeyboardInput { event, .. } = &event
+            && event.state == ElementState::Pressed
+            && self.gfx.as_ref().is_some_and(|g| g.egui.memory(|m| m.has_focus(crate::lienzo::page_id())))
+            && self.shortcut(&event.logical_key)
+        {
+            if self.exit_requested {
+                el.exit();
+            }
+            return;
+        }
         let Some(g) = self.gfx.as_mut() else { return };
         // El teclado es del panel salvo que un widget de egui (el buscador) tenga el foco. Si egui recibiera
         // `Tab` con el foco en el panel, lo usaría para mover el foco entre sus widgets.
@@ -4923,8 +5254,11 @@ impl ApplicationHandler<UserEvent> for App {
         // Otra tecla (`Esc` incluido) le quita el foco y va al panel en este mismo evento.
         if let WindowEvent::KeyboardInput { event, .. } = &event
             && event.state == ElementState::Pressed
+            // Una tecla que se mantiene pulsada es de quien recibió la primera: el `Enter` que abre un fichero o el `Esc` que
+            // quita un filtro no pueden acabar, repetidos, contestando un permiso o parando al agente.
+            && !event.repeat
             && g.egui.memory(|m| m.has_focus(crate::viewer::focus_id()))
-            && !input::viewer_keeps(&event.logical_key, self.mods, viewer_selection(&g.egui), self.viewer.as_ref().is_some_and(Viewer::grouped))
+            && !input::viewer_keeps(&event.logical_key, self.mods, viewer_selection(&g.egui), self.viewer.as_ref().map_or(input::Keeps::Text, Viewer::keeps))
         {
             g.egui.memory_mut(|m| m.surrender_focus(crate::viewer::focus_id()));
             g.window.request_redraw();
@@ -5064,7 +5398,7 @@ impl ApplicationHandler<UserEvent> for App {
                 let id = self.pane_at(self.cursor).map(|(id, _)| id).or(self.focused_id());
                 // Sobre un chat, el fichero se adjunta al próximo mensaje; sobre un terminal, se escribe su ruta.
                 if let Some(chat) = id.and_then(|id| self.panes.get_mut(&id)).and_then(Pane::chat_mut) {
-                    chat.attach_file(path);
+                    chat.attach(path);
                     self.redraw();
                 } else if let Some(pane) = id.and_then(|id| self.panes.get(&id)).and_then(Pane::term) {
                     pane.write(input::dropped_path(&path).into_bytes());
@@ -5077,6 +5411,27 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             _ => {}
+        }
+    }
+}
+
+/// Depuración: `ARUSTY_RATON=x,y[,ms]` pone el ratón de egui en ese punto y, con `ms`, hace un clic ahí a esos milisegundos del
+/// arranque. Para capturar lo que sale al pasar por un dibujo o al señalarlo.
+fn probe_mouse(raw: &mut egui::RawInput) {
+    static AT: std::sync::LazyLock<Option<Vec<f32>>> = std::sync::LazyLock::new(|| std::env::var("ARUSTY_RATON").ok()?.split(',').map(|v| v.trim().parse().ok()).collect());
+    static STEP: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    let Some([x, y, rest @ ..]) = AT.as_deref() else { return };
+    let pos = Pos2::new(*x, *y);
+    // Después se deja quieto: el texto de ayuda sale con el ratón parado.
+    if raw.time.is_none_or(|t| t * 1000.0 < rest.first().map_or(5000.0, |ms| *ms as f64 + 200.0)) {
+        raw.events.push(egui::Event::PointerMoved(pos));
+    }
+    if rest.first().is_some_and(|ms| raw.time.is_some_and(|t| t * 1000.0 >= *ms as f64)) {
+        let step = STEP.fetch_add(1, std::sync::atomic::Ordering::Relaxed).min(2);
+        if step < 2 {
+            raw.events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: step == 0, modifiers: Default::default() });
+        } else {
+            STEP.store(2, std::sync::atomic::Ordering::Relaxed);
         }
     }
 }
@@ -5187,13 +5542,17 @@ impl App {
                 Ok(()) => return,
                 Err(r) => r,
             },
-            #[cfg(unix)]
             Op::PhoneLogin { ip, agent } => match self.phone_login(ip, agent, call.reply.clone()) {
                 None => return,
                 Some(r) => r,
             },
-            #[cfg(not(unix))]
-            Op::PhoneLogin { .. } => crate::ctl::Reply::bad(crate::ctl::PHONE_ONLY),
+            // El móvil empieza a mirar: la lista al día. Lo demás lo contesta el hilo del canal (`ctl::dispatch_phone`).
+            Op::PhoneWatch { .. } | Op::PhoneOlder { .. } => {
+                self.publish_phone();
+                crate::ctl::Reply::good(serde_json::Value::Null)
+            }
+            Op::PhoneEnd => self.phone_session_ended(),
+            Op::PhoneAddress { url } => self.phone_address(url),
             Op::OpenChat { dir, account, model, message } => {
                 let chat = crate::proposal::NewChat { dir: dir.into(), account, model, message };
                 match self.ctl_open_chat(&call.peer, chat, call.reply.clone()) {

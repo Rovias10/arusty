@@ -1,7 +1,10 @@
-//! Visor: panel de egui a la derecha con dos modos. Fichero: código resaltado o Markdown formateado.
+//! Visor: panel de egui a la derecha con cinco modos (`viewer_head::Mode`). Módulos (`module_list.rs`), Lienzo
+//! (`lienzo.rs`), Conversación (`conversation_view.rs`) y las carpetas (`explorer.rs`) se pintan solos. Fichero: código
+//! resaltado, Markdown formateado, imagen (`picture.rs`) o tabla (`sheet.rs`), con búsqueda (`finder.rs`).
 //! Cambios: los ficheros que cambió cada turno de una sesión de Claude, con su diff.
 //! La lectura y el resaltado van en un hilo (`load`, `load_changes`); el frame solo pinta lo que ya está cargado.
 
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -19,7 +22,14 @@ use crate::highlight::{self, Highlighter, Tok};
 use crate::links::Target;
 use crate::markdown::{self, Block, Span};
 use crate::review::{Review, Row, Slot};
-use crate::skins::Skin;
+use crate::explorer::{self, Do, Explorer, Paint, Prefs};
+use crate::finder::{self, Finder, Hit, Source};
+use crate::lienzo::Lienzo;
+use crate::skins::{Chrome, Look, Skin};
+use crate::picture::Picture;
+use crate::sheet::{Sheet, SheetView};
+use crate::viewer_head::{self, Act, Head, Mode, Pick};
+use crate::viewer_kit::{self as kit, Tool};
 use crate::themes::{Palette, mix, scale::{RADIUS, S1, S2, S3}};
 
 /// Tramos coloreados de una línea.
@@ -43,12 +53,16 @@ pub enum Content {
     /// Aviso que no es un error: se pinta en el color del texto.
     Notice(String),
     Binary,
-    /// PNG o JPEG decodificado en el hilo (`pixels`). El primer frame lo sube a la GPU (`tex`) y suelta `pixels`.
-    Image { pixels: Option<egui::ColorImage>, tex: Option<egui::TextureHandle> },
+    /// La ruta es de una carpeta: la abre el explorador.
+    Folder,
+    /// Una imagen, decodificada en el hilo.
+    Image(Box<Picture>),
+    /// Un CSV o un TSV como tabla.
+    Sheet(Box<SheetView>),
     /// Líneas listas para pintar (ver `prepare`). `toks` va vacío si el fichero se cortó (`cut`) o no hay resaltador.
-    Code { lines: Vec<String>, toks: Vec<Toks>, cut: bool },
+    Code { lines: Arc<Vec<String>>, toks: Vec<Toks>, cut: bool },
     /// `code` tiene una entrada por bloque: las líneas preparadas de los `Block::Code`, vacías en los demás.
-    Markdown { blocks: Vec<Block>, source: Vec<String>, code: Vec<(Vec<String>, Vec<Toks>)> },
+    Markdown { blocks: Vec<Block>, source: Arc<Vec<String>>, code: Vec<(Vec<String>, Vec<Toks>)> },
     /// Modo Cambios: turnos con cambios en el orden del transcript. Las líneas de los diffs ya van
     /// preparadas (`prepare_diff`) y `toks[t][f]` tiene los tramos de cada una en el fichero `f` del turno `t`
     /// (en `Separate`, las líneas de todos sus cambios seguidas). `turn` y `file`: lo elegido.
@@ -57,6 +71,8 @@ pub enum Content {
 
 pub enum ViewerAction {
     Close,
+    /// Cabecera: pasar a otro modo.
+    Mode(Mode),
     OpenEditor(Target),
     /// URL `http` o `https` de un enlace del Markdown: va al navegador.
     OpenUrl(String),
@@ -72,20 +88,31 @@ pub enum ViewerAction {
     Group(String),
     /// Botón «Seguir» de la cabecera: activa o desactiva «Seguir al agente».
     ToggleFollow,
+    /// Lienzo: texto para el cuadro de escribir del chat. No se envía.
+    Draft(String),
+    /// Lienzo: lo señalado, en un mensaje con sus recortes en PNG.
+    SendMarks { text: String, images: Vec<Vec<u8>> },
+    /// Adjuntar un fichero o una carpeta al panel con foco.
+    Attach(PathBuf),
+    /// Abrir una carpeta en el gestor de ficheros.
+    OpenFolder(PathBuf),
+    /// Cómo se ven las carpetas (`explorer::Prefs::to_setting`): se guarda.
+    Prefs(String),
     /// Modo Módulos (`module_list.rs`) y su botón en la cabecera de los otros modos.
     Modules(crate::module_list::Pick),
 }
 
-/// Lado máximo, en píxeles, de una imagen del visor: una mayor se reduce al leerla (4 bytes por píxel en la GPU).
-const IMAGE_MAX: u32 = 2048;
-
-/// `bytes` como imagen si es un PNG o un JPEG que se puede decodificar, reducida a `IMAGE_MAX` de lado.
-fn decode_image(bytes: &[u8]) -> Option<egui::ColorImage> {
-    let img = image::load_from_memory(bytes).ok()?;
-    let (w, h) = crate::attach::fit_within(img.width(), img.height(), IMAGE_MAX);
-    let img = if (w, h) == (img.width(), img.height()) { img } else { img.resize_exact(w, h, image::imageops::FilterType::Triangle) };
-    let rgba = img.to_rgba8();
-    Some(egui::ColorImage::from_rgba_unmultiplied([rgba.width() as usize, rgba.height() as usize], rgba.as_raw()))
+/// Lee `path` si es un fichero normal de `max` bytes como mucho. Una tubería o un dispositivo no se abren: podrían no acabar
+/// nunca. E/S: en un hilo.
+pub fn read_up_to(path: &Path, max: u64) -> std::io::Result<Vec<u8>> {
+    let meta = std::fs::metadata(path)?;
+    if !meta.is_file() || meta.len() > max {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    // Con tope: puede crecer mientras se lee.
+    std::fs::File::open(path)?.take(max).read_to_end(&mut bytes)?;
+    Ok(bytes)
 }
 
 /// Hay un byte `0` en el principio del fichero.
@@ -93,25 +120,49 @@ pub fn is_binary(head: &[u8]) -> bool {
     head.contains(&0)
 }
 
-/// Lee y prepara `path`. Se ejecuta en un hilo.
-pub fn load(path: &Path, hl: Option<&Highlighter>) -> Content {
+/// Lee y prepara `path`. Se ejecuta en un hilo. `as_text`: un CSV, como texto.
+pub fn load(path: &Path, hl: Option<&Highlighter>, as_text: bool) -> Content {
+    let fail = |e: std::io::Error| Content::Error(format!("{}\n{}", crate::folder::shown(path), crate::folder::why(&e)));
+    let size = match std::fs::metadata(path) {
+        Err(e) => return fail(e),
+        Ok(m) if m.is_dir() => return Content::Folder,
+        Ok(m) if !m.is_file() => return Content::Error(format!("{}\nNo es un fichero normal.", crate::folder::shown(path))),
+        Ok(m) => m.len(),
+    };
     let mut bytes = Vec::new();
     if let Err(e) = std::fs::File::open(path).and_then(|f| f.take(MAX_BYTES + 1).read_to_end(&mut bytes)) {
-        return Content::Error(format!("{}: {e}", path.display()));
+        return fail(e);
     }
     let cut = bytes.len() as u64 > MAX_BYTES;
-    bytes.truncate(MAX_BYTES as usize);
-    // Una imagen de más de 5 MB llega cortada y no se decodifica: sale como binaria.
-    if !cut && image::guess_format(&bytes).is_ok() {
-        return decode_image(&bytes).map_or(Content::Binary, |i| Content::Image { pixels: Some(i), tex: None });
+    if crate::picture::format_of(&bytes).is_some() {
+        if size > crate::picture::MAX_FILE {
+            return Content::Error(format!("{}\nPesa {}: es demasiado para abrirla aquí.", crate::folder::shown(path), crate::folder::size_text(size)));
+        }
+        if cut {
+            bytes = match read_up_to(path, crate::picture::MAX_FILE) {
+                Ok(b) => b,
+                Err(e) => return fail(e),
+            };
+        }
+        let img = crate::picture::load(path, bytes);
+        crate::plataforma::trim_memory();
+        return match img {
+            Ok(p) => Content::Image(Box::new(p)),
+            Err(e) => Content::Error(format!("{}\n{e}", crate::folder::shown(path))),
+        };
     }
+    bytes.truncate(MAX_BYTES as usize);
     if is_binary(&bytes[..bytes.len().min(8 << 10)]) {
         return Content::Binary;
     }
     // El corte de los 5 MB puede partir un carácter: `from_utf8_lossy` lo cambia por `�`.
     let text = String::from_utf8_lossy(&bytes);
+    let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    if !as_text && matches!(ext.as_str(), "csv" | "tsv") {
+        return Content::Sheet(Box::new(SheetView::new(Sheet::parse(&text, &ext, cut))));
+    }
     if cut {
-        return Content::Code { lines: prepare(&text, path, None).0, toks: vec![], cut };
+        return Content::Code { lines: Arc::new(prepare(&text, path, None).0), toks: vec![], cut };
     }
     if markdown::is_markdown(path) {
         let blocks = markdown::parse(&text);
@@ -123,10 +174,10 @@ pub fn load(path: &Path, hl: Option<&Highlighter>) -> Content {
                 _ => (vec![], vec![]),
             })
             .collect();
-        return Content::Markdown { blocks, source: prepare(&text, path, None).0, code };
+        return Content::Markdown { blocks, source: Arc::new(prepare(&text, path, None).0), code };
     }
     let (lines, toks) = prepare(&text, path, hl);
-    Content::Code { lines, toks, cut }
+    Content::Code { lines: Arc::new(lines), toks, cut }
 }
 
 /// Deja las líneas de `text` listas para pintarlas sin más trabajo en el frame: corta cada una a
@@ -272,6 +323,10 @@ fn keep_selection(old: &[(Turn, Vec<FileDiff>)], turn: usize, file: usize, new: 
 /// `file://` o una ruta (relativa a `doc`) se abre en el visor. Cualquier otro esquema, o un ancla
 /// sola (`#título`), no hace nada: un enlace escrito por un agente no puede lanzar programas con `xdg-open`.
 fn link_action(url: &str, doc: &Path) -> Option<ViewerAction> {
+    // El visor no tiene cuadro de escribir: no hay dónde citar.
+    if crate::figure::cited(url).is_some() {
+        return None;
+    }
     let lower = url.to_ascii_lowercase();
     if lower.starts_with("http://") || lower.starts_with("https://") {
         return Some(ViewerAction::OpenUrl(url.to_string()));
@@ -385,10 +440,41 @@ pub struct Viewer {
     pub follow: bool,
     /// Con `ARUSTY_PROFILE`: cuándo empezó la última carga, para imprimir en stderr cuánto tardó en llegar.
     load_started: Option<Instant>,
+    /// Cuándo se pidió lo que se está cargando.
+    asked_at: Instant,
     /// Depuración: `ARUSTY_VISOR_DESPLAZAR=1` baja tres filas por frame en el modo Fichero (coste por frame al desplazar).
     demo_scroll: bool,
+    /// Depuración: `ARUSTY_VISOR_REAL=1` enseña la imagen a su tamaño real en su primer frame.
+    demo_real: bool,
     /// Modo Módulos: la lista de módulos y recetas. Si está, es lo que se pinta.
     pub modules: Option<crate::module_list::ModuleList>,
+    /// Skin de la ventana. La pone `App` en cada frame.
+    pub skin: Skin,
+    /// Modo Ficheros: dónde se está, en una carpeta o en un fichero suyo. Se queda en los demás modos, sin mirar el disco.
+    explorer: Option<Explorer>,
+    /// De qué sesión (o carpeta, sin sesión) es `explorer`, y los sitios de las demás: cada una vuelve a donde estaba.
+    place: String,
+    places: HashMap<String, Explorer>,
+    /// Carpeta de la sesión: la ruta se enseña desde ella.
+    root: PathBuf,
+    session_root: Option<PathBuf>,
+    /// El fichero que hay en `content`.
+    shown: Option<(PathBuf, Option<u32>)>,
+    /// Desplazamiento que hay que recuperar al volver a un fichero ya visto.
+    top: Option<f32>,
+    finder: Finder,
+    /// Cómo se ven las carpetas. Lo lee `App` de los ajustes.
+    pub prefs: Prefs,
+    /// Sesión del panel con foco (la pone `App` en cada frame) y los ficheros que ha cambiado.
+    pub session_focus: Option<String>,
+    touched: Touched,
+    /// Avisos de que el fichero ha cambiado en el disco (`check_file`).
+    stale: (Sender<PathBuf>, Receiver<PathBuf>),
+    checking: Option<std::thread::JoinHandle<()>>,
+    /// El Lienzo: se crea la primera vez que se abre y sigue vivo en los demás modos.
+    pub lienzo: Option<Lienzo>,
+    /// Modo Lienzo a la vista.
+    lienzo_open: bool,
 }
 
 /// Fichero que abre «Seguir al agente» con el evento `e`: el de su herramienta (`HookEvent::file`) si `e` es de
@@ -400,6 +486,55 @@ pub fn follow_target(e: &crate::live::HookEvent, session: Option<&str>) -> Optio
     }
     let (path, line) = e.file.as_ref().filter(|(p, _)| crate::plataforma::may_check_on_disk(Path::new(p)))?;
     Some((Path::new(&e.cwd).join(path), *line))
+}
+
+/// Lo que ha cambiado la sesión del panel con foco: lo que dice su transcript y, al momento, lo que dicen los hooks.
+struct Touched {
+    session: Option<String>,
+    files: HashSet<PathBuf>,
+    /// Sube con cada cambio, para saber si el explorador ya lo tiene (`given`: con qué carpeta y qué versión).
+    version: u64,
+    given: Option<(PathBuf, u64)>,
+    tx: Sender<(String, HashSet<PathBuf>)>,
+    rx: Receiver<(String, HashSet<PathBuf>)>,
+}
+
+impl Default for Touched {
+    fn default() -> Self {
+        let (tx, rx) = channel();
+        Touched { session: None, files: HashSet::new(), version: 0, given: None, tx, rx }
+    }
+}
+
+impl Touched {
+    fn read(&self, wake: &Arc<dyn Fn() + Send + Sync>) {
+        let Some(id) = self.session.clone() else { return };
+        let (tx, wake) = (self.tx.clone(), wake.clone());
+        std::thread::spawn(move || {
+            let files = crate::folder::load_touched(&id);
+            if tx.send((id, files)).is_ok() {
+                wake();
+            }
+        });
+    }
+
+    /// Pasa al explorador lo de la sesión `focus`. Lee su transcript la primera vez.
+    fn sync(&mut self, focus: Option<&str>, explorer: &mut Explorer, wake: &Arc<dyn Fn() + Send + Sync>) {
+        if self.session.as_deref() != focus {
+            (self.session, self.version) = (focus.map(String::from), self.version + 1);
+            self.files.clear();
+            self.read(wake);
+        }
+        while let Ok((id, files)) = self.rx.try_recv() {
+            if Some(&id) == self.session.as_ref() {
+                (self.files, self.version) = (files, self.version + 1);
+            }
+        }
+        if self.given.as_ref().is_none_or(|(d, v)| d != explorer.dir() || *v != self.version) {
+            explorer.set_touched(&self.files);
+            self.given = Some((explorer.dir().to_path_buf(), self.version));
+        }
+    }
 }
 
 impl Viewer {
@@ -433,14 +568,34 @@ impl Viewer {
             review: Default::default(),
             follow: false,
             load_started: None,
+            asked_at: Instant::now(),
             demo_scroll: std::env::var_os("ARUSTY_VISOR_DESPLAZAR").is_some(),
+            demo_real: std::env::var_os("ARUSTY_VISOR_REAL").is_some(),
             modules: None,
+            skin: Skin::Clasico,
+            explorer: None,
+            place: String::new(),
+            places: HashMap::new(),
+            root: PathBuf::new(),
+            session_root: None,
+            shown: None,
+            top: None,
+            finder: Finder::default(),
+            prefs: Prefs::default(),
+            session_focus: None,
+            touched: Touched::default(),
+            stale: channel(),
+            checking: None,
+            lienzo: None,
+            lienzo_open: false,
         }
     }
 
     /// Enseña los cambios de `session`, con el último turno y su primer fichero elegidos.
     pub fn open_changes(&mut self, session: String, title: String) {
         self.modules = None;
+        self.leave_files();
+        self.lienzo_open = false;
         self.conversation = None;
         self.parked = None;
         self.edit_missing = false;
@@ -452,6 +607,7 @@ impl Viewer {
         self.back = None;
         self.reload_pending = false;
         self.content = Content::Loading;
+        self.asked_at = Instant::now();
         self.spawn_load(Duration::ZERO);
     }
 
@@ -511,6 +667,8 @@ impl Viewer {
     /// Al cerrar el visor: olvida los cambios (y la flecha «←» hacia ellos) y tira la carga en marcha.
     pub fn close(&mut self) {
         self.modules = None;
+        self.leave_files();
+        self.lienzo_open = false;
         self.conversation = None;
         self.parked = None;
         self.edit_missing = false;
@@ -551,30 +709,159 @@ impl Viewer {
         self.session.as_deref().filter(|_| self.changes)
     }
 
-    /// Enseña `path` y, con `line`, marca esa línea. Un Markdown con línea se abre como fuente.
-    /// Si se abre desde el modo Cambios, la flecha «←» vuelve a ellos.
+    /// El explorador deja de mirar el disco; dónde estaba se queda.
+    fn leave_files(&mut self) {
+        if let Some(e) = self.explorer.as_mut() {
+            e.pause();
+        }
+        self.shown = None;
+        self.finder.close();
+        // Fuera de aquí no se atiende a los hooks: al volver se lee otra vez lo que ha cambiado la sesión.
+        self.touched.session = None;
+    }
+
+    /// El modo Ficheros pasa a ser el de `key` (una sesión), que empieza en `root` o donde se quedó la última vez.
+    /// `session`: hay una sesión, y `root` es su carpeta.
+    pub fn set_place(&mut self, key: &str, root: PathBuf, session: bool) {
+        if self.place != key {
+            self.leave_files();
+            if let Some(e) = self.explorer.take() {
+                self.places.insert(std::mem::replace(&mut self.place, key.to_string()), e);
+            }
+            self.place = key.to_string();
+            self.explorer = self.places.remove(key);
+        }
+        self.session_root = session.then(|| root.clone());
+        self.root = root;
+    }
+
+    fn explorer_at(&mut self, dir: PathBuf) -> &mut Explorer {
+        let (wake, prefs, session) = (self.wake.clone(), self.prefs, &self.session_root);
+        let e = self.explorer.get_or_insert_with(|| Explorer::new(dir, wake));
+        e.prefs = prefs;
+        if e.session != *session {
+            e.session = session.clone();
+        }
+        e
+    }
+
+    /// Modo Ficheros donde se quedó la sesión: la carpeta o el fichero que se veía.
+    pub fn open_files(&mut self) {
+        self.close();
+        self.explorer_at(self.root.clone());
+    }
+
+    /// Enseña `path` y, con `line`, marca esa línea. Un Markdown con línea se abre como fuente. Si es una carpeta, la abre
+    /// el explorador. Si se abre desde el modo Cambios, la flecha «←» vuelve a ellos.
     pub fn open_file(&mut self, path: PathBuf, line: Option<u32>) {
         self.modules = None;
+        self.lienzo_open = false;
         self.conversation = None;
+        let dir = crate::folder::parent(&path).unwrap_or_default();
+        self.explorer_at(dir).open(path.clone(), line);
         let prev = std::mem::replace(&mut self.content, Content::Loading);
+        self.show_file(path, line);
         // Con el aviso de `show_notice` (sin sesión) no hay cambios a los que volver.
         if std::mem::take(&mut self.changes) && self.session.is_some() {
             self.back = Some(prev);
         }
-        self.path = path;
-        self.line = line;
-        self.source = line.is_some();
-        self.mtime = None;
-        self.jump = Some(line.unwrap_or(0));
         self.spawn_load(Duration::ZERO);
     }
 
-    /// «Seguir al agente»: abre `path` (en `line`, si se sabe) solo con el visor en modo Fichero. El fichero que ya se
-    /// ve no se vuelve a abrir sin una línea nueva: no pierde la posición (`check_file` lo relee si cambia).
+    /// Deja `path` como el fichero que se ve. Falta leerlo (`spawn_load`).
+    fn show_file(&mut self, path: PathBuf, line: Option<u32>) {
+        self.content = Content::Loading;
+        self.asked_at = Instant::now();
+        self.shown = Some((path.clone(), line));
+        (self.path, self.line) = (path, line);
+        self.source = line.is_some();
+        self.mtime = None;
+        self.back = None;
+        self.top = self.explorer.as_ref().map(Explorer::top).filter(|t| *t > 0.0);
+        self.jump = Some(line.unwrap_or(0));
+        self.finder.run(None, &self.wake, false);
+    }
+
+    /// El explorador ha ido a otro sitio (atrás, una fila, una parte de la ruta): se lee el fichero en el que está o, en una
+    /// carpeta, se suelta el que había.
+    fn sync_file(&mut self) {
+        let want = self.explorer.as_ref().and_then(|e| e.file().cloned());
+        if want == self.shown {
+            return;
+        }
+        match want {
+            Some((path, line)) => {
+                self.show_file(path, line);
+                self.spawn_load(Duration::ZERO);
+            }
+            None => {
+                (self.shown, self.back) = (None, None);
+                self.finder.close();
+                self.generation += 1;
+                self.loaded = self.generation;
+                self.content = Content::Loading;
+            }
+        }
+    }
+
+    /// Un evento de los hooks: lo que cambia la sesión del panel con foco se marca al momento, y git se vuelve a mirar.
+    pub fn on_hook(&mut self, e: &crate::live::HookEvent) {
+        if self.mode() != Mode::Files {
+            return;
+        }
+        if self.touched.session.as_deref() == Some(e.session.as_str()) {
+            let edits = e.detail.as_deref().and_then(|d| d.split(' ').next()).is_some_and(|t| matches!(t, "Edit" | "MultiEdit" | "Write"));
+            if let Some((path, _)) = e.file.as_ref().filter(|_| edits) {
+                self.touched.files.insert(Path::new(&e.cwd).join(path));
+                self.touched.version += 1;
+            }
+            // Lo que cambió con Bash solo está en el transcript.
+            if e.kind == crate::live::Kind::Stop {
+                self.touched.read(&self.wake);
+            }
+        }
+        if let Some(x) = self.explorer.as_ref().filter(|x| x.file().is_none() && rereads_changes(e)) {
+            x.ask_git();
+        }
+    }
+
+    /// Lo que hacen con el teclado los demás modos lo decide `input::viewer_keeps`: aquí, qué se está viendo.
+    pub fn keeps(&self) -> crate::input::Keeps {
+        use crate::input::Keeps;
+        match (self.mode(), self.explorer.as_ref()) {
+            (Mode::Files, Some(e)) if e.file().is_none() => Keeps::Folder { filtering: e.filtering() },
+            (Mode::Files, _) if matches!(self.content, Content::Image(_)) => Keeps::Image,
+            (Mode::Files, _) => Keeps::File,
+            _ if self.grouped() => Keeps::Groups,
+            _ => Keeps::Text,
+        }
+    }
+
+    /// Dice al pie del modo Ficheros lo que ha pasado con lo que se pidió.
+    pub fn say(&mut self, text: &str, error: bool) {
+        if let Some(e) = self.explorer.as_mut() {
+            e.say(text.to_string(), error);
+        }
+    }
+
+    /// Depuración: lo escrito en el filtro de la carpeta y en la búsqueda del fichero.
+    pub fn demo(&mut self, filter: Option<String>, find: Option<String>) {
+        if let (Some(e), Some(f)) = (self.explorer.as_mut(), filter) {
+            e.demo_filter(f);
+        }
+        if let Some(f) = find {
+            self.finder.demo(f);
+        }
+    }
+
+    /// «Seguir al agente»: abre `path` (en `line`, si se sabe) solo si ya se ve un fichero. El que ya se ve no se vuelve a
+    /// abrir sin una línea nueva: no pierde la posición (`check_file` lo relee si cambia).
     pub fn follow_file(&mut self, path: PathBuf, line: Option<u32>) {
         let same = path == self.path && (line.is_none() || line == self.line);
-        if self.conversation.is_none() && self.modules.is_none() && !self.changes && !same {
-            self.open_file(path, line);
+        if self.mode() == Mode::Files && self.shown.is_some() && !same {
+            let dir = crate::folder::parent(&path).unwrap_or_default();
+            self.explorer_at(dir).swap(path, line);
+            self.sync_file();
         }
     }
 
@@ -587,6 +874,7 @@ impl Viewer {
         let session = self.changes_session().map(String::from);
         // Solo la primera carga enseña antes el texto plano: una recarga deja a la vista el resaltado anterior.
         let plain_first = matches!(self.content, Content::Loading);
+        let as_text = self.source;
         std::thread::spawn(move || {
             std::thread::sleep(delay);
             let send = |content, mtime, done| {
@@ -606,19 +894,19 @@ impl Viewer {
                     let mtime = meta.as_ref().and_then(|m| m.modified().ok());
                     // Más de `HIGHLIGHT_MAX` no se resalta: basta con una carga.
                     if meta.as_ref().is_some_and(|m| m.len() > HIGHLIGHT_MAX) {
-                        send(load(&path, None), mtime, true);
+                        send(load(&path, None, as_text), mtime, true);
                         return;
                     }
                     if plain_first && meta.is_some_and(|m| (PLAIN_FIRST + 1..=MAX_BYTES).contains(&m.len())) {
                         // Una imagen o un binario no se resaltan: no hace falta leerlos otra vez.
-                        let plain = load(&path, None);
-                        let done = matches!(plain, Content::Image { .. } | Content::Binary);
+                        let plain = load(&path, None, as_text);
+                        let done = !matches!(plain, Content::Code { .. } | Content::Markdown { .. });
                         send(plain, mtime, done);
                         if done {
                             return;
                         }
                     }
-                    send(load(&path, Some(hl.get_or_init(Highlighter::load))), mtime, true);
+                    send(load(&path, Some(hl.get_or_init(Highlighter::load)), as_text), mtime, true);
                 }
             }));
             if run.is_err() {
@@ -629,6 +917,12 @@ impl Viewer {
 
     pub fn poll(&mut self) {
         self.review.poll();
+        self.finder.poll();
+        while let Ok(path) = self.stale.1.try_recv() {
+            if self.shown.as_ref().is_some_and(|(p, _)| *p == path) && self.loaded == self.generation {
+                self.spawn_load(Duration::ZERO);
+            }
+        }
         for c in self.conversation.iter_mut().chain(self.parked.iter_mut()) {
             c.poll();
         }
@@ -636,7 +930,17 @@ impl Viewer {
         // El desplazamiento se conserva porque el `ScrollArea` no cambia de id, y `jump` ya se gastó con el primero.
         while let Ok((generation, content, mtime, done)) = self.rx.try_recv() {
             if generation == self.generation {
+                let first = matches!(self.content, Content::Loading);
                 self.content = match (content, &self.content) {
+                    // Ha cambiado en el disco: se sigue mirando igual.
+                    (Content::Image(mut new), Content::Image(old)) => {
+                        new.keep_view(old);
+                        Content::Image(new)
+                    }
+                    (Content::Sheet(mut new), Content::Sheet(old)) => {
+                        new.keep_order(old, &self.wake);
+                        Content::Sheet(new)
+                    }
                     (Content::Changes { turns, toks, .. }, Content::Changes { turns: old, turn, file, .. }) => {
                         let (turn, file) = keep_selection(old, *turn, *file, &turns);
                         Content::Changes { turns, toks, turn, file }
@@ -658,6 +962,15 @@ impl Viewer {
                 }
                 self.mtime = mtime;
                 self.md_heights.clear();
+                if matches!(self.content, Content::Folder) {
+                    if let Some(e) = self.explorer.as_mut() {
+                        e.file_is_dir();
+                    }
+                    self.sync_file();
+                    continue;
+                }
+                let source = self.search_in();
+                self.finder.run(source, &self.wake, first && self.finder.open && self.top.is_none() && self.line.is_none());
                 if let Some(t) = self.load_started {
                     let what = if done { "carga completa" } else { "texto plano" };
                     eprintln!("visor: {what} a los {:.0} ms de pedirla ({})", crate::profile::ms(t), self.path.display());
@@ -673,34 +986,57 @@ impl Viewer {
         }
     }
 
-    /// Vuelve a leer el fichero si cambió su fecha de modificación. Lo llama `App::check_live` cada 2 s.
+    /// Mira en un hilo si el fichero ha cambiado y, si es así, lo vuelve a leer. Lo llama `App::check_live` cada 2 s.
     /// Con una carga en marcha no hace nada: una carga nueva tiraría la anterior, y un fichero que tarda
     /// más de 2 s en cargarse no se actualizaría nunca.
     pub fn check_file(&mut self) {
-        if self.conversation.is_some() || self.modules.is_some() || self.changes || self.loaded != self.generation || self.path.as_os_str().is_empty() {
+        let Some((path, _)) = self.shown.clone().filter(|_| self.mode() == Mode::Files && self.loaded == self.generation) else { return };
+        // En un disco de red que no contesta, una sola pregunta esperando.
+        if self.checking.as_ref().is_some_and(|h| !h.is_finished()) {
             return;
         }
-        if std::fs::metadata(&self.path).and_then(|m| m.modified()).ok() != self.mtime {
-            self.spawn_load(Duration::ZERO);
+        let (seen, tx, wake) = (self.mtime, self.stale.0.clone(), self.wake.clone());
+        self.checking = Some(std::thread::spawn(move || {
+            if std::fs::metadata(&path).and_then(|m| m.modified()).ok() != seen && tx.send(path).is_ok() {
+                wake();
+            }
+        }));
+    }
+
+    /// Dónde busca «Buscar» en lo que se ve: el Markdown, en su texto.
+    fn search_in(&self) -> Option<Source> {
+        match &self.content {
+            Content::Code { lines, .. } => Some(Source::Lines(lines.clone())),
+            Content::Markdown { source, .. } => Some(Source::Lines(source.clone())),
+            Content::Sheet(v) => Some(Source::Sheet(v.sheet.clone())),
+            _ => None,
         }
     }
 
     pub fn ui(&mut self, ui: &mut egui::Ui, theme: &Theme, pal: &Palette, font_pt: f32) -> Option<ViewerAction> {
         let focused = take_focus(ui);
+        let (look, chrome) = (crate::skins::look(self.skin, theme, pal), crate::skins::chrome(self.skin, theme, pal));
+        let action = self.header(ui, &look, &chrome);
+        // El cuerpo es de la skin hasta los bordes del panel (`App` le pone `S2` y `S1` de margen), y todo lo que se pinta en
+        // él sale de `theme` y `pal`: con un tema claro y una skin de fondo fijo también se lee.
+        let (theme, pal) = kit::body(&look, theme);
+        let (theme, pal) = (&theme, &pal);
+        let rect = ui.available_rect_before_wrap();
+        kit::dress(ui, &look, &chrome, theme, egui::Rect::from_min_max(rect.min - vec2(S2, S1), rect.max + vec2(S2, S1)));
+        let paint = Paint { look: &look, chrome: &chrome, theme };
         if let Some(m) = self.modules.as_mut() {
-            return m.ui(ui);
+            return m.ui(ui, &look, &chrome).or(action);
         }
-        let mut action = self.header(ui);
-        ui.separator();
+        if let Some(l) = self.lienzo.as_mut().filter(|_| self.lienzo_open) {
+            return l.ui(ui, &look, &chrome).or(action);
+        }
         let font = FontId::monospace(font_pt * 4.0 / 3.0);
-        let row_h = ui.fonts_mut(|f| f.row_height(&font));
-        let page = (ui.available_height() - 2.0 * row_h).max(row_h);
-        let mut keys = if focused { key_scroll(ui, row_h, page) } else { Vec2::ZERO };
-        if self.demo_scroll && matches!(self.content, Content::Code { .. }) {
-            keys.y -= 3.0 * row_h;
-            ui.ctx().request_repaint();
+        if self.mode() == Mode::Files {
+            return self.files_ui(ui, paint, focused, &font, font_pt).or(action);
         }
+        let keys = if focused { keys_of(ui, &font) } else { Vec2::ZERO };
         if let Some(c) = self.conversation.as_mut() {
+            c.look = Some(look);
             let from_conversation = c.ui(ui, theme, pal, keys).and_then(|a| Some(match a {
                 ConvAction::OpenChanges { tool_use_id } => ViewerAction::OpenChangesAt(tool_use_id),
                 ConvAction::AgentMap => ViewerAction::AgentMap,
@@ -708,152 +1044,451 @@ impl Viewer {
                 ConvAction::ShowInFolder(path) => ViewerAction::ShowInFolder(path),
                 ConvAction::OpenFile(path, line) => ViewerAction::OpenFile(path, line),
                 // Los botones de contestar solo salen en el chat.
-                ConvAction::Answer(..) => return None,
+                ConvAction::Answer(..) | ConvAction::Quote(_) => return None,
             }));
             return from_conversation.or(action);
         }
-        let jump = if matches!(self.content, Content::Loading) { None } else { self.jump.take() };
+        let icon = Mode::Changes.icon();
         match &mut self.content {
-            Content::Loading => {
-                ui.weak("Cargando…");
+            Content::Changes { turns, .. } if turns.is_empty() => {
+                viewer_head::empty(ui, &look, icon, "Sin cambios", "Esta sesión no ha cambiado ficheros.");
+                action
             }
-            Content::Error(e) => {
-                ui.colored_label(rgb(theme.ansi[1]), e.as_str());
-            }
-            Content::Notice(msg) => {
-                ui.label(msg.as_str());
-            }
-            Content::Binary => {
-                ui.label("Fichero binario");
-            }
-            Content::Image { pixels, tex } => image_ui(ui, pixels, tex, &self.path),
-            Content::Code { lines, toks, cut } => {
-                if *cut {
-                    ui.colored_label(rgb(theme.ansi[3]), "El fichero pasa de 5 MB: se ven los primeros 5 MB, sin resaltado.");
-                }
-                code_rows(ui, lines, toks, self.line, jump, keys, &font, theme);
-            }
-            Content::Markdown { source, .. } if self.source => code_rows(ui, source, &[], self.line, jump, keys, &font, theme),
             Content::Changes { turns, toks, turn, file } => {
                 if self.edit_missing {
                     ui.colored_label(rgb(theme.ansi[3]), "Esta edición no tiene cambios guardados");
                 }
-                if let Some(a) = changes_ui(ui, turns, toks, turn, file, &self.session_cwd, keys, focused, &font, (theme, pal), &mut self.review) {
-                    action = Some(a);
-                }
+                changes_ui(ui, turns, toks, turn, file, &self.session_cwd, keys, focused, &font, (theme, pal), &mut self.review).or(action)
             }
-            Content::Markdown { blocks, code, .. } => {
-                if let Some(a) = markdown_ui(ui, blocks, code, &mut self.md_heights, &self.path, jump.is_some(), keys, font_pt, theme) {
-                    action = Some(a);
-                }
+            Content::Error(e) => {
+                viewer_head::empty(ui, &look, crate::pixel_art::CROSS, "No se pueden leer los cambios", e);
+                action
             }
+            Content::Notice(msg) => {
+                viewer_head::empty(ui, &look, icon, "Aquí no hay cambios que enseñar", msg);
+                action
+            }
+            _ => {
+                match explorer::QUIET.checked_sub(self.asked_at.elapsed()) {
+                    Some(left) => ui.ctx().request_repaint_after(left),
+                    None => viewer_head::empty(ui, &look, icon, "Cargando…", "Una sesión larga puede tardar unos segundos."),
+                }
+                action
+            }
+        }
+    }
+
+    /// Modo Ficheros: la carpeta (`explorer.rs`) o el fichero, con la misma fila de ruta y el mismo pie.
+    fn files_ui(&mut self, ui: &mut egui::Ui, p: Paint, focused: bool, font: &FontId, font_pt: f32) -> Option<ViewerAction> {
+        let wake = self.wake.clone();
+        let image = matches!(self.content, Content::Image(_));
+        self.explorer_at(self.root.clone());
+        let root = self.root.clone();
+        let ex = self.explorer.as_mut()?;
+        // Con una imagen, la carpeta se lee para saber cuál es la siguiente.
+        ex.poll(ex.file().is_none() || image);
+        if ex.file().is_none() {
+            self.touched.sync(self.session_focus.as_deref(), ex, &wake);
+            let action = ex.ui(ui, p, focused, &root);
+            self.prefs = ex.prefs;
+            self.sync_file();
+            if self.shown.is_some() {
+                ui.ctx().request_repaint();
+            }
+            return action;
+        }
+        self.sync_file();
+        let (alt, ctrl) = ui.input(|i| (i.modifiers.alt, i.modifiers.command));
+        let mut back = false;
+        if focused {
+            back = alt && ui.input(|i| i.key_pressed(egui::Key::ArrowLeft));
+            if ctrl && ui.input(|i| i.key_pressed(egui::Key::F)) && !image {
+                let source = self.search_in();
+                self.finder.start(source, &wake);
+            }
+        }
+        let ex = self.explorer.as_mut()?;
+        let nav = ex.nav(ui, p, &root, self.back.is_some().then_some("Volver a los cambios"));
+        if nav || (back && self.back.is_some()) {
+            self.back_to_changes();
+            ui.ctx().request_repaint();
+            return None;
+        }
+        if back {
+            ex.back();
+        }
+        if self.explorer.as_ref().and_then(Explorer::file) != self.shown.as_ref() {
+            ui.ctx().request_repaint();
+            return None;
+        }
+        let mut action = self.file_bar(ui, p);
+        if self.finder.open && !image {
+            let source = self.search_in();
+            self.finder.ui(ui, p, source, &wake);
+        }
+        let says = self.about_file(ui.ctx());
+        if let Some(what) = kit::foot(ui, p.look, p.chrome, (&says.0, says.1), &explorer::file_tools(false)) {
+            action = self.act(ui.ctx(), what).or(action);
+        }
+        let mut keys = if focused && !alt { keys_of(ui, font) } else { Vec2::ZERO };
+        if self.demo_scroll && matches!(self.content, Content::Code { .. }) {
+            keys.y -= 3.0 * ui.fonts_mut(|f| f.row_height(font));
+            ui.ctx().request_repaint();
+        }
+        if image {
+            if focused && !alt {
+                self.image_keys(ui);
+            }
+            // Las flechas de los lados pasan de imagen.
+            keys.x = 0.0;
+        }
+        let look = *p.look;
+        let action = kit::well(ui, &look, |ui| self.file_body(ui, p, keys, font, font_pt)).or(action);
+        if self.explorer.as_ref().and_then(Explorer::file) != self.shown.as_ref() {
+            ui.ctx().request_repaint();
         }
         action
     }
 
-    fn header(&mut self, ui: &mut egui::Ui) -> Option<ViewerAction> {
-        let mut action = None;
-        if let Some(c) = &self.conversation {
-            ui.horizontal(|ui| {
-                ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("×").on_hover_text("Cerrar el visor").clicked() {
-                        action = Some(ViewerAction::Close);
-                    }
-                    if crate::module_list::header_button(ui) {
-                        action = Some(ViewerAction::Modules(crate::module_list::Pick::Show));
-                    }
-                    let title = if c.title.is_empty() { "Conversación".to_string() } else { format!("Conversación · «{}»", c.title) };
-                    ui.add(Label::new(RichText::new(title).strong()).truncate());
-                });
-            });
-            return action;
-        }
-        if self.changes {
-            let mut to_conversation = false;
-            let parked = self.parked.is_some();
-            ui.horizontal(|ui| {
-                if parked {
-                    to_conversation = back_button(ui).on_hover_text("Volver a la conversación").clicked();
-                }
-                ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("×").on_hover_text("Cerrar el visor").clicked() {
-                        action = Some(ViewerAction::Close);
-                    }
-                    if crate::module_list::header_button(ui) {
-                        action = Some(ViewerAction::Modules(crate::module_list::Pick::Show));
-                    }
-                    if let Content::Changes { turns, turn, file, .. } = &self.content
-                        && let Some(d) = turns.get(*turn).and_then(|(_, d)| d.get(*file))
-                    {
-                        let path = d.path().to_path_buf();
-                        if ui.button("Abrir en editor").on_hover_text("En la primera línea añadida").clicked() {
-                            action = Some(ViewerAction::OpenEditor(Target::File { path: path.clone(), line: first_added(d), col: None }));
-                        }
-                        if ui.button("Abrir carpeta").clicked() {
-                            action = Some(ViewerAction::ShowInFolder(path.clone()));
-                        }
-                        if ui.button("Abrir").on_hover_text("Abrir el fichero en el visor").clicked() {
-                            action = Some(ViewerAction::OpenFile(path, None));
-                        }
-                    }
-                    let title = if self.title.is_empty() { "Cambios".to_string() } else { format!("Cambios · «{}»", self.title) };
-                    ui.add(Label::new(RichText::new(title).strong()).truncate());
-                });
-            });
-            if to_conversation {
-                self.back_to_conversation();
-            }
-            return action;
-        }
-        let mut back = false;
-        ui.horizontal(|ui| {
-            if self.back.is_some() {
-                back = back_button(ui).on_hover_text("Volver a los cambios").clicked();
-            }
-            ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("×").on_hover_text("Cerrar el visor").clicked() {
-                    action = Some(ViewerAction::Close);
-                }
-                if crate::module_list::header_button(ui) {
-                    action = Some(ViewerAction::Modules(crate::module_list::Pick::Show));
-                }
-                let follow = ui.add(egui::Button::selectable(self.follow, "Seguir"));
-                if follow.on_hover_text("Seguir al agente: abre aquí cada fichero que lee o edita la sesión del panel con foco").clicked() {
-                    action = Some(ViewerAction::ToggleFollow);
-                }
-                if ui.button("Abrir en editor").clicked() {
-                    action = Some(ViewerAction::OpenEditor(Target::File { path: self.path.clone(), line: self.line, col: None }));
-                }
-                if ui.button("Abrir carpeta").clicked() {
-                    action = Some(ViewerAction::ShowInFolder(self.path.clone()));
-                }
-                if matches!(self.content, Content::Markdown { .. }) && ui.button(if self.source { "Formateado" } else { "Fuente" }).clicked() {
-                    self.source = !self.source;
-                }
-                let shown = self.path.strip_prefix(&self.cwd).unwrap_or(&self.path);
-                ui.add(Label::new(RichText::new(shown.to_string_lossy()).strong()).truncate()).on_hover_text(self.path.to_string_lossy());
-            });
-        });
-        if back && let Some(content) = self.back.take() {
-            // Vuelve con los cambios que había y los relee: pudieron llegar turnos nuevos mientras tanto.
+    /// Vuelve de un fichero a los cambios desde los que se abrió, y los relee: pudieron llegar turnos nuevos mientras tanto.
+    fn back_to_changes(&mut self) {
+        if let Some(content) = self.back.take() {
+            self.leave_files();
             self.content = content;
             self.changes = true;
             self.spawn_load(Duration::ZERO);
         }
+    }
+
+    fn act(&mut self, ctx: &egui::Context, what: Do) -> Option<ViewerAction> {
+        let (path, line) = (self.path.clone(), self.line);
+        self.explorer.as_mut()?.act(ctx, what, path, false, line)
+    }
+
+    fn image_keys(&mut self, ui: &egui::Ui) {
+        use egui::Key;
+        let pressed = |k: Key| ui.input(|i| i.key_pressed(k));
+        let by = pressed(Key::ArrowRight) as isize - pressed(Key::ArrowLeft) as isize;
+        if by != 0 {
+            self.image_step(by);
+        }
+        let Content::Image(pic) = &mut self.content else { return };
+        if pressed(Key::Plus) || pressed(Key::Equals) {
+            pic.zoom_by(ZOOM);
+        } else if pressed(Key::Minus) {
+            pic.zoom_by(1.0 / ZOOM);
+        } else if pressed(Key::Num0) {
+            pic.fit();
+        } else if pressed(Key::Num1) {
+            pic.real();
+        }
+        if ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Key { pressed: true, .. }))) {
+            ui.ctx().request_repaint();
+        }
+    }
+
+    /// Pasa a la imagen de al lado, en el orden de su carpeta.
+    fn image_step(&mut self, by: isize) {
+        let Some(e) = self.explorer.as_mut() else { return };
+        if let Some(path) = e.image_beside(&self.path, by) {
+            e.swap(path, None);
+        }
+    }
+
+    /// Los botones del fichero que se ve. Cambian con lo que es.
+    fn file_bar(&mut self, ui: &mut egui::Ui, p: Paint) -> Option<ViewerAction> {
+        let look = p.look;
+        let place = self.explorer.as_mut().and_then(|e| e.image_place(&self.path));
+        let mut list = vec![];
+        let mut zoom = None;
+        match &self.content {
+            Content::Image(pic) => {
+                zoom = Some(format!("{} %", pic.percent()));
+                list.push(Tool::new(FileAct::Smaller, kit::MINUS, "Alejar", "Más pequeña (- o la rueda)"));
+                list.push(Tool::new(FileAct::Bigger, kit::PLUS, "Acercar", "Más grande (+ o la rueda)"));
+                list.push(Tool::new(FileAct::Fit, kit::FIT, "Ajustar", "Entera en el hueco (0 o doble clic)").on(pic.is_fit()));
+                list.push(Tool::new(FileAct::Real, REAL, "Tamaño real", "Un píxel suyo, un píxel de la pantalla (1 o doble clic)").on(pic.is_real()));
+                let many = place.is_some_and(|(_, n)| n > 1);
+                list.push(Tool::new(FileAct::PrevImage, kit::BACK, "Anterior", "La imagen anterior de la carpeta (←)").enabled(many));
+                list.push(Tool::new(FileAct::NextImage, kit::FORWARD, "Siguiente", "La imagen siguiente de la carpeta (→)").enabled(many));
+            }
+            Content::Code { .. } | Content::Markdown { .. } | Content::Sheet(_) => {
+                list.push(Tool::new(FileAct::Find, crate::pixel_art::LENS, "Buscar", "Buscar en el fichero (Ctrl+F)").on(self.finder.open));
+                match &self.content {
+                    Content::Markdown { .. } => list.push(Tool::new(FileAct::Source, kit::LINES, "Fuente", "Ver el texto tal cual, sin formato").on(self.source)),
+                    _ if self.is_sheet() => list.push(Tool::new(FileAct::Source, kit::LINES, "Texto", "Ver el fichero tal cual, sin tabla").on(self.source)),
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        let tip = "Abre aquí cada fichero que lee o edita la sesión del panel con foco";
+        list.push(Tool::new(FileAct::Follow, kit::TARGET, "Seguir", tip).on(self.follow));
+        let mut pick = None;
+        ui.horizontal(|ui| {
+            // El tanto por ciento va entre «Alejar» y «Acercar», en un sitio fijo para que no se muevan los botones.
+            let zoom_w = if zoom.is_some() { 52.0 } else { 0.0 };
+            let named = kit::tools_width(ui, look, &list, true) + zoom_w <= ui.available_width();
+            // Los de la imagen se entienden por su dibujo.
+            let named = named && zoom.is_none();
+            let rest = if let Some(z) = &zoom {
+                pick = kit::tools(ui, look, p.chrome, &list[..1], false);
+                let (rect, r) = ui.allocate_exact_size(vec2(zoom_w - S1, kit::TOOL_H), Sense::hover());
+                ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, z, kit::row_font(), rgb(look.fg));
+                r.on_hover_text("Tamaño al que se ve");
+                &list[1..]
+            } else {
+                &list[..]
+            };
+            // Con una imagen, tres grupos: el tamaño, pasar a otra y seguir al agente.
+            let groups = if zoom.is_some() { vec![&rest[..3], &rest[3..5], &rest[5..]] } else { vec![rest] };
+            for g in groups {
+                pick = kit::tools(ui, look, p.chrome, g, named).or(pick);
+                ui.add_space(S2);
+            }
+        });
+        match pick? {
+            FileAct::Find if self.finder.open => self.finder.close(),
+            FileAct::Find => {
+                let source = self.search_in();
+                self.finder.start(source, &self.wake);
+            }
+            FileAct::Source => {
+                self.source = !self.source;
+                if self.is_sheet() {
+                    self.jump = Some(0);
+                    self.content = Content::Loading;
+                    self.spawn_load(Duration::ZERO);
+                }
+            }
+            FileAct::Follow => return Some(ViewerAction::ToggleFollow),
+            FileAct::PrevImage => self.image_step(-1),
+            FileAct::NextImage => self.image_step(1),
+            what => {
+                if let Content::Image(pic) = &mut self.content {
+                    match what {
+                        FileAct::Smaller => pic.zoom_by(1.0 / ZOOM),
+                        FileAct::Bigger => pic.zoom_by(ZOOM),
+                        FileAct::Fit => pic.fit(),
+                        _ => pic.real(),
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn is_sheet(&self) -> bool {
+        self.path.extension().is_some_and(|e| e.eq_ignore_ascii_case("csv") || e.eq_ignore_ascii_case("tsv"))
+    }
+
+    /// Lo que se dice al pie del fichero, y si es un error.
+    fn about_file(&mut self, ctx: &egui::Context) -> (String, bool) {
+        if let Some(n) = self.explorer.as_mut().and_then(|e| e.note(ctx)) {
+            return n;
+        }
+        let lines = |n: usize| format!("{} línea{}", explorer::thousands(n), if n == 1 { "" } else { "s" });
+        let mut parts = match &self.content {
+            Content::Code { lines: l, .. } => vec![lines(l.len())],
+            Content::Markdown { source, .. } => vec![lines(source.len())],
+            Content::Sheet(v) => {
+                let (r, c) = (v.sheet.len().saturating_sub(1), v.sheet.cols);
+                vec![format!("{} fila{}", explorer::thousands(r), if r == 1 { "" } else { "s" }), format!("{c} columna{}", if c == 1 { "" } else { "s" })]
+            }
+            Content::Image(pic) => {
+                let i = &pic.info;
+                let mut parts = vec![format!("{} × {} px", i.size[0], i.size[1]), crate::folder::size_text(i.bytes), i.format.to_string()];
+                if let Some((at, n)) = self.explorer.as_mut().and_then(|e| e.image_place(&self.path)).filter(|(_, n)| *n > 1) {
+                    parts.push(format!("{at} de {n}"));
+                }
+                return (parts.join(" · "), false);
+            }
+            _ => return (String::new(), false),
+        };
+        if let Some(t) = self.mtime {
+            parts.push(explorer::ago(t));
+        }
+        (parts.join(" · "), false)
+    }
+
+    /// El contenido del fichero, dentro de su caja.
+    fn file_body(&mut self, ui: &mut egui::Ui, p: Paint, keys: Vec2, font: &FontId, font_pt: f32) -> Option<ViewerAction> {
+        let theme = p.theme;
+        let wake = self.wake.clone();
+        let loading = matches!(self.content, Content::Loading);
+        let mut to = if loading { None } else { self.jump.take().map(|line| self.top.take().map_or(Jump::Line(line), Jump::Top)) };
+        let found = if loading { None } else { self.finder.take_jump() };
+        if let Some(h) = found {
+            to = Some(Jump::Line(h.line + 1));
+        }
+        let hits = self.finder.hits();
+        let marks = crate::sheet::marks(p);
+        let notice = |ui: &mut egui::Ui, text: &str| {
+            ui.add(Label::new(RichText::new(text).color(rgb(theme.ansi[3]))).wrap());
+        };
+        let mut top = None;
+        let mut action = None;
+        match &mut self.content {
+            Content::Loading | Content::Folder | Content::Changes { .. } => {
+                // Casi todo llega antes: el aviso sería un parpadeo.
+                match explorer::QUIET.checked_sub(self.asked_at.elapsed()) {
+                    Some(left) => ui.ctx().request_repaint_after(left),
+                    None => viewer_head::empty(ui, p.look, Mode::Files.icon(), "Cargando…", &self.path.file_name().unwrap_or_default().to_string_lossy()),
+                }
+            }
+            Content::Error(e) => viewer_head::empty(ui, p.look, crate::pixel_art::CROSS, "No se puede enseñar", e),
+            Content::Notice(msg) => {
+                ui.label(msg.as_str());
+            }
+            Content::Binary => viewer_head::empty(ui, p.look, crate::pixel_art::GEAR, "Fichero binario", "No es texto ni una imagen que se sepa leer. Puedes abrirlo en el gestor de ficheros."),
+            Content::Image(pic) => {
+                if std::mem::take(&mut self.demo_real) {
+                    pic.real();
+                }
+                pic.pan(vec2(0.0, keys.y));
+                pic.ui(ui, p.look, &wake);
+            }
+            Content::Sheet(v) => {
+                if v.sheet.cut {
+                    notice(ui, "El fichero pasa de 5 MB: solo se ve el principio.");
+                }
+                v.ui(ui, p, keys, hits, found, &wake);
+            }
+            Content::Code { lines, toks, cut } => {
+                if *cut {
+                    notice(ui, "El fichero pasa de 5 MB: se ven los primeros 5 MB, sin resaltado.");
+                }
+                top = Some(code_rows(ui, lines, toks, self.line, to, keys, font, theme, (hits, marks)));
+            }
+            // Lo encontrado se enseña en el texto tal cual: con formato no tiene línea.
+            Content::Markdown { source, .. } if self.source || self.finder.open => top = Some(code_rows(ui, source, &[], self.line, to, keys, font, theme, (hits, marks))),
+            Content::Markdown { blocks, code, .. } => {
+                let heights = &mut self.md_heights;
+                let read = egui::Frame::NONE.inner_margin(egui::Margin { left: S2 as i8, right: S1 as i8, ..Default::default() });
+                let (a, y) = read.show(ui, |ui| markdown_ui(ui, blocks, code, heights, &self.path, to, keys, font_pt, (theme, p.look.skin))).inner;
+                (action, top) = (a, Some(y));
+            }
+        }
+        if let (Some(y), Some(e)) = (top, self.explorer.as_mut()) {
+            e.set_top(y);
+        }
         action
+    }
+
+    /// Lo que se está viendo.
+    pub fn mode(&self) -> Mode {
+        if self.modules.is_some() {
+            Mode::Modules
+        } else if self.lienzo_open {
+            Mode::Lienzo
+        } else if self.conversation.is_some() {
+            Mode::Conversation
+        } else if self.changes {
+            Mode::Changes
+        } else {
+            Mode::Files
+        }
+    }
+
+    /// Modo Lienzo. El Lienzo sigue vivo al pasar a otro modo: se vuelve a la misma página. `wake`, solo para el Lienzo: avisa
+    /// con cada imagen, y solo tiene que redibujar.
+    pub fn open_lienzo(&mut self, wake: impl Fn() + Send + Sync + 'static) -> &mut Lienzo {
+        self.close();
+        self.lienzo_open = true;
+        self.lienzo.get_or_insert_with(|| Lienzo::new(wake))
+    }
+
+    /// Modo Ficheros sobre la carpeta `dir`.
+    pub fn open_folder(&mut self, dir: PathBuf) {
+        self.close();
+        self.explorer_at(dir.clone()).go(dir);
+    }
+
+    fn header(&mut self, ui: &mut egui::Ui, look: &Look, chrome: &Chrome) -> Option<ViewerAction> {
+        let (mode, named) = (self.mode(), |what: &str, title: &str| if title.is_empty() { what.to_string() } else { format!("{what} · «{title}»") });
+        let (mut title, mut back, mut acts) = (String::new(), None, vec![]);
+        match mode {
+            Mode::Modules => {
+                title = "Módulos y recetas".into();
+                acts.push(Act::new(HeadAct::Reload, "Releer", "Volver a leer las carpetas de módulos y recetas"));
+            }
+            Mode::Lienzo => {}
+            Mode::Conversation => title = named("Conversación", self.conversation.as_ref().map_or("", |c| &c.title)),
+            Mode::Changes => {
+                title = named("Cambios", &self.title);
+                back = self.parked.is_some().then_some("Volver a la conversación");
+                if self.changed_file().is_some() {
+                    acts.push(Act::new(HeadAct::Open, "Abrir", "Abrir el fichero en el visor"));
+                    acts.push(Act::new(HeadAct::Folder, "Abrir carpeta", "Enseñar el fichero en su carpeta"));
+                    acts.push(Act::new(HeadAct::Editor, "Abrir en editor", "En la primera línea añadida"));
+                }
+            }
+            // La ruta y sus botones van en el cuerpo (`files_ui`).
+            Mode::Files => {}
+        }
+        let pick = viewer_head::ui(ui, look, chrome, &Head { mode, title: &title, tip: "", back, acts })?;
+        let changed = self.changed_file();
+        let (path, line) = changed.clone().unwrap_or((self.path.clone(), self.line));
+        Some(match pick {
+            Pick::Mode(m) => ViewerAction::Mode(m),
+            Pick::Close => ViewerAction::Close,
+            Pick::Back => {
+                self.back_to_conversation();
+                return None;
+            }
+            Pick::Act(HeadAct::Reload) => {
+                if let Some(m) = &self.modules {
+                    m.reload();
+                }
+                return None;
+            }
+            Pick::Act(HeadAct::Open) => ViewerAction::OpenFile(path, None),
+            Pick::Act(HeadAct::Folder) => ViewerAction::ShowInFolder(path),
+            Pick::Act(HeadAct::Editor) => ViewerAction::OpenEditor(Target::File { path, line, col: None }),
+        })
+    }
+
+    /// Modo Cambios: el fichero elegido y su primera línea añadida.
+    fn changed_file(&self) -> Option<(PathBuf, Option<u32>)> {
+        let Content::Changes { turns, turn, file, .. } = &self.content else { return None };
+        let d = turns.get(*turn)?.1.get(*file)?;
+        Some((d.path().to_path_buf(), first_added(d)))
     }
 }
 
-/// Botón con una flecha a la izquierda dibujada con formas: las fuentes de egui no tienen `←`.
-fn back_button(ui: &mut egui::Ui) -> egui::Response {
-    let h = ui.spacing().interact_size.y;
-    let r = ui.add(egui::Button::new("").min_size(vec2(h * 1.4, h)));
-    let (c, w) = (r.rect.center(), h * 0.3);
-    let stroke = Stroke::new(1.5, ui.visuals().text_color());
-    ui.painter().line_segment([c + vec2(w, 0.0), c - vec2(w, 0.0)], stroke);
-    ui.painter().line_segment([c - vec2(w, 0.0), c + vec2(0.0, -w)], stroke);
-    ui.painter().line_segment([c - vec2(w, 0.0), c + vec2(0.0, w)], stroke);
-    r
+/// Botones de la segunda fila de la cabecera.
+#[derive(Clone, Copy)]
+enum HeadAct {
+    Reload,
+    Open,
+    Folder,
+    Editor,
+}
+
+/// Botones de un fichero (`Viewer::file_bar`).
+#[derive(Clone, Copy)]
+enum FileAct {
+    Find,
+    Source,
+    Follow,
+    Smaller,
+    Bigger,
+    Fit,
+    Real,
+    PrevImage,
+    NextImage,
+}
+
+/// Lo que cambia el tamaño de una imagen cada pulsación.
+const ZOOM: f32 = 1.25;
+/// «1:1».
+const REAL: crate::pixel_art::Sprite = &["#.....#", "#..#..#", "#.....#", "#.....#", "#..#..#", "#.....#", "#.....#"];
+
+/// Adónde lleva la vista un contenido recién llegado: a una línea (0: el principio) o a donde estaba, en puntos.
+#[derive(Clone, Copy)]
+enum Jump {
+    Line(u32),
+    Top(f32),
 }
 
 /// Parte del alto que ocupa como mucho la lista de ficheros o de grupos: el resto es para el diff.
@@ -976,7 +1611,8 @@ fn changes_ui(ui: &mut egui::Ui, turns: &[(Turn, Vec<FileDiff>)], toks: &[Vec<Ve
     // Cada aviso, bajo la última de sus líneas que está en el diff; los demás, arriba del todo. Si un turno posterior cambió el
     // fichero, las líneas del aviso no son las de este diff: van todos arriba.
     let changed_later = !findings.is_empty() && turns[*turn + 1..].iter().any(|(_, ds)| ds.iter().any(|x| x.path() == d.path()));
-    let (indent, width) = crate::review::card_x(ui.available_width());
+    // La caja del diff (`viewer_kit::well`) le quita algo de ancho.
+    let (indent, width) = crate::review::card_x(ui.available_width() - S2 * 2.0);
     let row_h = ui.fonts_mut(|f| f.row_height(font));
     let mut cards: Vec<_> = findings
         .iter()
@@ -990,7 +1626,7 @@ fn changes_ui(ui: &mut egui::Ui, turns: &[(Turn, Vec<FileDiff>)], toks: &[Vec<Ve
     let slots: Vec<Slot> = cards.iter().map(|(_, _, s)| *s).collect();
     let mut chosen = None;
     let spacing = ui.spacing().clone();
-    let clicked = diff_rows(ui, &blocks, toks, (*turn, *file), keys, font, theme, &slots, |ui, k, top| {
+    let clicked = kit::well(ui, &look, |ui| diff_rows(ui, &blocks, toks, (*turn, *file), keys, font, theme, &slots, |ui, k, top| {
         let (at, f, slot) = &cards[k];
         let rect = egui::Rect::from_min_size(egui::pos2(ui.clip_rect().left() + indent, top + S1), vec2(width, slot.rows as f32 * row_h));
         // Con su propio id: al desplazar, la tarjeta puede empezar a pintarse desde otra de sus filas.
@@ -1000,7 +1636,7 @@ fn changes_ui(ui: &mut egui::Ui, turns: &[(Turn, Vec<FileDiff>)], toks: &[Vec<Ve
         if let Some(c) = crate::review::finding_card(&mut child, skin, f, review.state_of(f), at.is_some()) {
             chosen = Some((c, k));
         }
-    });
+    }));
     // Un clic en una línea abre su comentario (`review::Review::start`).
     if let Some((b, i)) = clicked {
         review.start(shown(d), number, blocks[b], i);
@@ -1237,10 +1873,17 @@ fn take_focus(ui: &egui::Ui) -> bool {
                 m.surrender_focus(id);
             }
         }
-        // Las flechas desplazan el visor en vez de pasar el foco a otro widget.
-        m.set_focus_lock_filter(id, egui::EventFilter { horizontal_arrows: true, vertical_arrows: true, ..Default::default() });
+        // Las flechas desplazan el visor en vez de pasar el foco a otro widget. Un `Esc` que llega aquí quita el filtro de la carpeta
+        // (`input::viewer_keeps`): egui, si no se le dice, quita el foco.
+        m.set_focus_lock_filter(id, egui::EventFilter { horizontal_arrows: true, vertical_arrows: true, escape: true, ..Default::default() });
         m.has_focus(id)
     })
+}
+
+/// `key_scroll` con las filas de `font` y la página de lo que queda de `ui`.
+fn keys_of(ui: &egui::Ui, font: &FontId) -> Vec2 {
+    let row_h = ui.fonts_mut(|f| f.row_height(font));
+    key_scroll(ui, row_h, (ui.available_height() - 2.0 * row_h).max(row_h))
 }
 
 /// Desplazamiento pedido con el teclado, en puntos (positivo: hacia el principio).
@@ -1261,9 +1904,9 @@ fn key_scroll(ui: &egui::Ui, row_h: f32, page: f32) -> Vec2 {
 
 /// `ScrollArea::show_rows` (filas de alto fijo `row_h` sin espacio entre ellas) con una selección de texto que sigue
 /// al ratón aunque salga de la vista (`sidebar::follow_selection`). La fila donde empezó se guarda en la memoria de
-/// egui, con el id del contenido.
-fn selectable_rows(ui: &mut egui::Ui, area: ScrollArea, row_h: f32, total: usize, keys: Vec2, mut row: impl FnMut(&mut egui::Ui, usize)) {
-    area.show_viewport(ui, |ui, viewport| {
+/// egui, con el id del contenido. Devuelve cuánto queda desplazado.
+fn selectable_rows(ui: &mut egui::Ui, area: ScrollArea, row_h: f32, total: usize, keys: Vec2, mut row: impl FnMut(&mut egui::Ui, usize)) -> f32 {
+    let out = area.show_viewport(ui, |ui, viewport| {
         scroll_by(ui, keys);
         ui.set_height(row_h * total as f32);
         let first = ((viewport.min.y / row_h).floor() as usize).min(total);
@@ -1293,6 +1936,7 @@ fn selectable_rows(ui: &mut egui::Ui, area: ScrollArea, row_h: f32, total: usize
             None => d.remove::<usize>(id),
         });
     });
+    out.state.clamped_offset().y
 }
 
 fn scroll_by(ui: &egui::Ui, keys: Vec2) {
@@ -1321,31 +1965,21 @@ fn append_line(job: &mut LayoutJob, line: &str, toks: Option<&Toks>, font: &Font
     }
 }
 
-/// La imagen del modo Fichero a su tamaño real o, si no cabe, ajustada al ancho del visor; una alta se desplaza.
-fn image_ui(ui: &mut egui::Ui, pixels: &mut Option<egui::ColorImage>, tex: &mut Option<egui::TextureHandle>, path: &Path) {
-    if let Some(img) = pixels.take() {
-        *tex = Some(ui.ctx().load_texture(format!("visor:{}", path.display()), img, egui::TextureOptions::LINEAR));
-    }
-    let Some(tex) = tex else { return };
-    let real = tex.resolution_vec2() / ui.pixels_per_point();
-    let w = real.x.min(ui.available_width()).max(1.0);
-    ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-        ui.add(egui::Image::new(&*tex).fit_to_exact_size(vec2(w, real.y * w / real.x)));
-    });
-}
-
-/// Líneas con su número; solo se maquetan las visibles. `mark` es la línea marcada (desde 1).
-#[allow(clippy::too_many_arguments)]
-fn code_rows(ui: &mut egui::Ui, lines: &[String], toks: &[Toks], mark: Option<u32>, jump: Option<u32>, keys: Vec2, font: &FontId, theme: &Theme) {
+/// Líneas con su número; solo se maquetan las visibles. `mark` es la línea marcada (desde 1). `hits`: lo encontrado, cuál es
+/// el elegido, y los colores de lo uno y lo otro. Devuelve cuánto queda desplazado.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn code_rows(ui: &mut egui::Ui, lines: &[String], toks: &[Toks], mark: Option<u32>, jump: Option<Jump>, keys: Vec2, font: &FontId, theme: &Theme, ((hits, at), (found, chosen)): ((&[Hit], usize), ((Color32, Color32), (Color32, Color32)))) -> f32 {
     let row_h = ui.fonts_mut(|f| f.row_height(font));
     let digits = lines.len().max(1).ilog10() as usize + 1;
     let (bg, fg) = (theme.background, theme.foreground);
     let number = rgb(mix(bg, fg, 0.4));
     let mark_bg = rgb(mix(bg, theme.ansi[3], 0.2));
     let mut area = ScrollArea::both().id_salt("visor-codigo").auto_shrink(false);
-    if let Some(line) = jump {
+    match jump {
         // La línea pedida queda a un tercio de la altura.
-        area = area.vertical_scroll_offset((line.saturating_sub(1) as f32 * row_h - ui.available_height() / 3.0).max(0.0));
+        Some(Jump::Line(line)) => area = area.vertical_scroll_offset((line.saturating_sub(1) as f32 * row_h - ui.available_height() / 3.0).max(0.0)),
+        Some(Jump::Top(y)) => area = area.vertical_scroll_offset(y),
+        None => {}
     }
     ui.scope(|ui| {
         // Filas pegadas y de alto fijo: `show_rows` calcula qué filas se ven con ese alto.
@@ -1362,10 +1996,20 @@ fn code_rows(ui: &mut egui::Ui, lines: &[String], toks: &[Toks], mark: Option<u3
                 ui.add(Label::new(n).selectable(false));
                 let mut job = LayoutJob::default();
                 append_line(&mut job, &lines[i], toks.get(i), font, theme);
+                let marks: Vec<_> = finder::on_line(hits, i as u32)
+                    // Con el fichero recién cambiado, lo encontrado aún es del texto anterior.
+                    .filter(|(_, h)| lines[i].get(h.a as usize..h.b as usize).is_some())
+                    .map(|(k, h)| {
+                        let (bg, fg) = if k == at { chosen } else { found };
+                        (h.a as usize, h.b as usize, bg, fg)
+                    })
+                    .collect();
+                finder::highlight(&mut job, &marks);
                 ui.add(Label::new(job).extend());
             });
-        });
-    });
+        })
+    })
+    .inner
 }
 
 /// Pinta los tramos de un párrafo seguidos; con `wrap`, parte líneas donde haga falta. Devuelve el enlace pulsado.
@@ -1436,6 +2080,8 @@ fn estimate_height(block: &Block, size: f32, width: f32) -> f32 {
             let col = |s: &[Span]| (chars(s) * size * 0.55 * header.len().max(1) as f32 / width.max(50.0)).ceil().max(1.0);
             rows.iter().map(|r| row * r.iter().map(|c| col(c)).fold(1.0, f32::max) + size * 0.4).sum::<f32>() + row * 3.0
         }
+        Block::Tree { text, .. } => row * 1.4 * (text.lines().count() + 2) as f32,
+        Block::Notice { title, blocks, .. } => row * (1.0 + wrapped(chars(title))) + S2 * 2.0 + blocks.iter().map(|b| estimate_height(b, size, (width - 50.0).max(50.0))).sum::<f32>(),
         Block::Details { .. } | Block::Rule => row,
     };
     h + size * 0.4
@@ -1601,7 +2247,12 @@ pub(crate) fn block_ui(ui: &mut egui::Ui, i: usize, block: &Block, code: Option<
             ui.painter().vline(r.response.rect.left() + 2.0, r.response.rect.y_range(), Stroke::new(3.0, rgb(mix(bg, fg, 0.3))));
             r.inner
         }
-        Block::Code { lang, text } => {
+        Block::Code { .. } | Block::Tree { .. } => {
+            let (lang, text, files) = match block {
+                Block::Code { lang, text } => (lang.as_str(), text, &[][..]),
+                Block::Tree { text, files } => ("arbol", text, &files[..]),
+                _ => return None,
+            };
             let id = ui.scope_id().with(("copiar-bloque", i));
             let pixel = skin.is_some_and(crate::skins::Skin::is_pixel);
             // «Píxel»: la caja de la skin, pintada detrás del código cuando se sabe su alto.
@@ -1616,34 +2267,44 @@ pub(crate) fn block_ui(ui: &mut egui::Ui, i: usize, block: &Block, code: Option<
                 }
             };
             let weak = ui.visuals().weak_text_color();
+            let mut picked = None;
             let r = base.show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 let see = id.with("ver-codigo");
                 let mut source = ui.data(|d| d.get_temp::<bool>(see)).unwrap_or(false);
-                let diagram = if lang == "mermaid" { crate::diagram::cached(ui, id.with("diagrama"), text, size * 0.92) } else { None };
+                let drawn = crate::figure::cached(ui, id.with("dibujo"), lang, text, files, size * 0.92);
                 // En su propia fila, encima del código: el lenguaje a la izquierda y los botones a la derecha.
-                ui.horizontal(|ui| {
-                    ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
-                        copy_button(ui, id, text, size * 0.85, weak, theme, skin);
-                        if diagram.is_some() {
-                            let (code, drawn) = ("ver código", "ver diagrama");
-                            if small_button(ui, if source { drawn } else { code }, drawn, size * 0.85, theme, skin, None, false).clicked() {
-                                source = !source;
-                                ui.data_mut(|d| d.insert_temp(see, source));
-                                ui.ctx().request_repaint();
+                let buttons = |ui: &mut egui::Ui, source: &mut bool| {
+                    copy_button(ui, id, text, size * 0.85, weak, theme, skin);
+                    if drawn.is_some() {
+                        let (code, picture) = ("ver código", "ver dibujo");
+                        if small_button(ui, if *source { picture } else { code }, picture, size * 0.85, theme, skin, None, false).clicked() {
+                            *source = !*source;
+                            ui.data_mut(|d| d.insert_temp(see, *source));
+                            ui.ctx().request_repaint();
+                        }
+                    }
+                };
+                if ui.available_width() < size * 18.0 && drawn.is_some() {
+                    // Sin sitio para los dos en una línea, el segundo baja.
+                    ui.horizontal_wrapped(|ui| buttons(ui, &mut source));
+                } else {
+                    ui.horizontal(|ui| {
+                        ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+                            buttons(ui, &mut source);
+                            // El lenguaje, en lo que dejan los botones: en un panel estrecho se corta él.
+                            if !lang.is_empty() {
+                                ui.with_layout(Layout::left_to_right(egui::Align::Center), |ui| {
+                                    let name = crate::figure::kind(lang).filter(|_| drawn.is_some() && !source).unwrap_or(lang);
+                                    ui.add(Label::new(RichText::new(name).monospace().size(size * 0.85).color(weak)).truncate().selectable(false));
+                                });
                             }
-                        }
-                        // El lenguaje, en lo que dejan los botones: en un panel estrecho se corta él.
-                        if !lang.is_empty() {
-                            ui.with_layout(Layout::left_to_right(egui::Align::Center), |ui| {
-                                ui.add(Label::new(RichText::new(lang).monospace().size(size * 0.85).color(weak)).truncate().selectable(false));
-                            });
-                        }
+                        });
                     });
-                });
-                if let Some(d) = diagram.filter(|_| !source) {
-                    ui.add_space(S1);
-                    d.show(ui, id.with("ancho"), theme, skin, fill);
+                }
+                if let Some(d) = drawn.filter(|_| !source) {
+                    ui.add_space(S2);
+                    picked = d.show(ui, id.with("ancho"), theme, skin, fill);
                     return;
                 }
                 let mut job = LayoutJob::default();
@@ -1671,8 +2332,9 @@ pub(crate) fn block_ui(ui: &mut egui::Ui, i: usize, block: &Block, code: Option<
             if let Some(back) = back {
                 ui.painter().set(back, crate::skins::pixel_box(r.response.rect, fill, crate::conversation_view::pix::tool_border(), false));
             }
-            None
+            picked
         }
+        Block::Notice { kind, title, blocks } => crate::blocks::notice_ui(ui, i, *kind, title, blocks, size, theme, wrap, skin),
         Block::Table { header, rows } => crate::table::table_ui(ui, i, header, rows, size, theme, skin),
         Block::Details { summary, blocks } => details_ui(ui, i, summary, blocks, size, theme, wrap, skin),
         Block::Rule => {
@@ -1741,7 +2403,7 @@ fn details_ui(ui: &mut egui::Ui, i: usize, summary: &[Span], blocks: &[Block], s
 /// (estimado con `estimate_height` hasta que se pintan y se mide). `doc` es la ruta del fichero,
 /// para resolver los enlaces relativos.
 #[allow(clippy::too_many_arguments)]
-fn markdown_ui(ui: &mut egui::Ui, blocks: &[Block], code: &[(Vec<String>, Vec<Toks>)], heights: &mut Vec<f32>, doc: &Path, top: bool, keys: Vec2, font_pt: f32, theme: &Theme) -> Option<ViewerAction> {
+fn markdown_ui(ui: &mut egui::Ui, blocks: &[Block], code: &[(Vec<String>, Vec<Toks>)], heights: &mut Vec<f32>, doc: &Path, jump: Option<Jump>, keys: Vec2, font_pt: f32, (theme, skin): (&Theme, Skin)) -> (Option<ViewerAction>, f32) {
     let size = font_pt * 4.0 / 3.0;
     if heights.len() != blocks.len() {
         let width = ui.available_width();
@@ -1749,10 +2411,12 @@ fn markdown_ui(ui: &mut egui::Ui, blocks: &[Block], code: &[(Vec<String>, Vec<To
     }
     let mut link = None;
     let mut area = ScrollArea::vertical().id_salt("visor-markdown").auto_shrink(false);
-    if top {
-        area = area.vertical_scroll_offset(0.0);
+    match jump {
+        Some(Jump::Top(y)) => area = area.vertical_scroll_offset(y),
+        Some(Jump::Line(_)) => area = area.vertical_scroll_offset(0.0),
+        None => {}
     }
-    area.show_viewport(ui, |ui, viewport| {
+    let out = area.show_viewport(ui, |ui, viewport| {
         scroll_by(ui, keys);
         let mut y = 0.0;
         for (i, block) in blocks.iter().enumerate() {
@@ -1762,7 +2426,7 @@ fn markdown_ui(ui: &mut egui::Ui, blocks: &[Block], code: &[(Vec<String>, Vec<To
                 continue;
             }
             let top = ui.cursor().min.y;
-            let clicked = block_ui(ui, i, block, code.get(i), size, theme, false, None);
+            let clicked = block_ui(ui, i, block, code.get(i), size, theme, false, Some(skin));
             if let Some(url) = clicked {
                 link = link_action(&url, doc);
             }
@@ -1771,7 +2435,7 @@ fn markdown_ui(ui: &mut egui::Ui, blocks: &[Block], code: &[(Vec<String>, Vec<To
             y += heights[i];
         }
     });
-    link
+    (link, out.state.clamped_offset().y)
 }
 
 #[cfg(test)]
@@ -1875,7 +2539,7 @@ mod tests {
             let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 800.0))), events, ..Default::default() };
             let mut out = ctx.run_ui(input, |ui| {
                 let list = egui::UiBuilder::new().max_rect(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 600.0)));
-                ui.scope_builder(list, |ui| code_rows(ui, &lines, &[], None, None, Vec2::ZERO, &font, &theme));
+                ui.scope_builder(list, |ui| code_rows(ui, &lines, &[], None, None, Vec2::ZERO, &font, &theme, ((&[], 0), Default::default())));
             });
             out.textures_delta.clear();
             out.platform_output.commands.into_iter().find_map(|c| match c {
@@ -1942,7 +2606,7 @@ mod tests {
     #[test]
     fn detalles_y_diagramas_con_un_clic() {
         let theme = Theme::default();
-        let blocks = markdown::parse("<details><summary>Título</summary>\n\ndentro\n\n</details>\n\n```mermaid\ngraph LR\nA[uno] --> B[dos]\n```\n\n```mermaid\npie\n```\n");
+        let blocks = markdown::parse("<details><summary>Título</summary>\n\ndentro\n\n</details>\n\n```mermaid\ngraph LR\nA[uno] --> B[dos]\n```\n\n```mermaid\njourney\n```\n");
         for skin in [None, Some(Skin::Clasico), Some(Skin::Terminal), Some(Skin::Retro), Some(Skin::Pixel), Some(Skin::Cosmic)] {
             let ctx = egui::Context::default();
             let run = |events: Vec<egui::Event>| {
@@ -1963,13 +2627,13 @@ mod tests {
             };
             run(vec![]);
             let t = run(vec![]);
-            assert!(find(&t, "dentro").is_none() && find(&t, "uno").is_some() && find(&t, "graph lr").is_none() && find(&t, "pie").is_some(), "{skin:?}: {t:?}");
+            assert!(find(&t, "dentro").is_none() && find(&t, "uno").is_some() && find(&t, "graph lr").is_none() && find(&t, "journey").is_some(), "{skin:?}: {t:?}");
             let line = egui::pos2(480.0, find(&t, "título").unwrap().center().y);
             assert!(find(&click(line), "dentro").is_some(), "{skin:?}: se abre");
             let t = click(line);
             assert!(find(&t, "dentro").is_none(), "{skin:?}: se cierra");
             let t = click(find(&t, "ver código").unwrap().center());
-            assert!(find(&t, "graph lr").is_some() && find(&t, "ver diagrama").is_some(), "{skin:?}: {t:?}");
+            assert!(find(&t, "graph lr").is_some() && find(&t, "ver dibujo").is_some(), "{skin:?}: {t:?}");
         }
     }
 
@@ -1986,20 +2650,127 @@ mod tests {
     }
 
     #[test]
-    fn una_imagen_se_ve_y_una_rota_es_binaria() {
+    fn una_imagen_se_ve_y_una_rota_lo_dice() {
         let png = tmp("foto.png");
         image::RgbaImage::from_pixel(40, 20, image::Rgba([1, 2, 3, 255])).save(&png).unwrap();
-        assert!(matches!(load(&png, None), Content::Image { pixels: Some(i), .. } if i.resolution() == [40, 20]));
-        let jpg = tmp("foto.jpg");
-        image::RgbImage::from_pixel(3000, 1000, image::Rgb([9, 9, 9])).save(&jpg).unwrap();
-        let side = IMAGE_MAX as usize;
-        assert!(matches!(load(&jpg, None), Content::Image { pixels: Some(i), .. } if i.resolution() == [side, side / 3]), "se reduce a IMAGE_MAX");
+        assert!(matches!(load(&png, None, false), Content::Image(p) if p.info.size == [40, 20]));
         let rota = tmp("rota.png");
         std::fs::write(&rota, b"\x89PNG\r\n\x1a\n\0\0basura").unwrap();
-        assert!(matches!(load(&rota, None), Content::Binary));
-        for p in [png, jpg, rota] {
+        assert!(matches!(load(&rota, None, false), Content::Error(e) if e.contains("dañado")));
+        for p in [png, rota] {
             std::fs::remove_file(p).unwrap();
         }
+    }
+
+    #[test]
+    fn un_csv_sale_como_tabla_o_como_texto() {
+        let p = tmp("datos.csv");
+        std::fs::write(&p, "a,b\n1,\"x\ny\"\n").unwrap();
+        assert!(matches!(load(&p, None, false), Content::Sheet(v) if v.sheet.len() == 2 && v.sheet.cell(1, 1) == "x\ny"));
+        assert!(matches!(load(&p, None, true), Content::Code { lines, .. } if lines.len() == 3));
+        std::fs::remove_file(p).unwrap();
+    }
+
+    /// Una tubería se quedaría esperando para siempre a que alguien escriba en ella.
+    #[cfg(unix)]
+    #[test]
+    fn un_dispositivo_no_se_abre() {
+        assert!(matches!(load(Path::new("/dev/zero"), None, false), Content::Error(e) if e.contains("fichero normal")));
+        assert!(read_up_to(Path::new("/dev/zero"), 10).is_err());
+    }
+
+    /// Un fichero que cambia mientras se busca en él (un registro) no devuelve la vista a lo encontrado en cada lectura.
+    #[test]
+    fn releer_un_fichero_no_mueve_la_busqueda() {
+        let mut v = Viewer::new(|| {});
+        v.generation = 1;
+        v.finder.demo("x".into());
+        let mut arrives = |text: &str| {
+            v.tx.send((1, Content::Code { lines: Arc::new(vec![text.into()]), toks: vec![], cut: false }, None, true)).unwrap();
+            let start = Instant::now();
+            v.poll();
+            while v.finder.hits().0.len() != text.len() {
+                assert!(start.elapsed() < Duration::from_secs(5));
+                v.poll();
+            }
+            v.finder.take_jump().is_some()
+        };
+        assert!(arrives("x"), "la primera vez lleva a lo encontrado");
+        assert!(!arrives("xx"), "al releerlo, no");
+    }
+
+    /// Entre que llega el fichero cambiado y acaba de buscarse otra vez, lo encontrado es del texto anterior: puede caer en
+    /// mitad de una letra.
+    #[test]
+    fn lo_encontrado_en_el_texto_anterior_no_tira_la_ventana() {
+        let ctx = egui::Context::default();
+        let lines = vec!["ñandú".to_string()];
+        let hits = [Hit { line: 0, a: 1, b: 3 }, Hit { line: 0, a: 4, b: 90 }, Hit { line: 7, a: 0, b: 1 }];
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let c = (Color32::RED, Color32::WHITE);
+            code_rows(ui, &lines, &[], None, None, Vec2::ZERO, &FontId::monospace(12.0), &Theme::default(), ((&hits, 0), (c, c)));
+        });
+        out.textures_delta.clear();
+    }
+
+    /// Con el foco de egui de verdad, que al recibir `Esc` se lo quita a quien no lo pida.
+    #[test]
+    fn esc_quita_el_filtro_y_no_el_foco() {
+        let dir = tmp("esc");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), "hola").unwrap();
+        let (theme, ctx) = (Theme::default(), egui::Context::default());
+        let pal = crate::themes::palette(&theme);
+        let mut v = Viewer::new(|| {});
+        v.open_folder(dir.clone());
+        let mut frame = |events: Vec<egui::Event>| {
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(500.0, 600.0))), events, ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| {
+                v.ui(ui, &theme, &pal, 11.0);
+            });
+            out.textures_delta.clear();
+            (v.explorer.as_ref().unwrap().filtering(), ctx.memory(|m| m.has_focus(focus_id())))
+        };
+        frame(vec![]);
+        ctx.memory_mut(|m| m.request_focus(focus_id()));
+        frame(vec![]);
+        assert_eq!(frame(vec![egui::Event::Text("a".into())]), (true, true));
+        let esc = egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
+        assert_eq!(frame(vec![esc]), (false, true));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Cada sesión vuelve a su fichero o a su carpeta, y una ruta que es una carpeta la abre el explorador.
+    #[test]
+    fn cada_sesion_recuerda_donde_estaba() {
+        let dir = tmp("sitios");
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("a.txt"), "hola").unwrap();
+        let mut v = Viewer::new(|| {});
+        v.set_place("s1", dir.clone(), true);
+        v.open_file(dir.join("a.txt"), None);
+        esperar(&mut v);
+        assert_eq!(v.keeps(), crate::input::Keeps::File);
+        v.set_place("s2", dir.join("sub"), true);
+        v.open_files();
+        assert_eq!((v.explorer.as_ref().unwrap().dir(), v.shown.clone()), (dir.join("sub").as_path(), None));
+        v.set_place("s1", dir.clone(), true);
+        v.open_files();
+        v.sync_file();
+        assert_eq!(v.shown, Some((dir.join("a.txt"), None)), "s1 vuelve a su fichero");
+        v.close();
+        v.open_files();
+        v.sync_file();
+        assert!(v.shown.is_some(), "cerrar y abrir el visor no lo pierde");
+        v.open_file(dir.join("sub"), None);
+        let start = Instant::now();
+        while v.shown.is_some() {
+            assert!(start.elapsed() < Duration::from_secs(10));
+            v.poll();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(v.explorer.as_ref().unwrap().dir(), dir.join("sub"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -2007,7 +2778,7 @@ mod tests {
         let p = tmp("grande.rs");
         std::fs::write(&p, "fn x() {}\n".repeat(600_000)).unwrap();
         let hl = Highlighter::load();
-        match load(&p, Some(&hl)) {
+        match load(&p, Some(&hl), false) {
             Content::Code { lines, toks, cut } => {
                 assert!(cut);
                 assert!(toks.is_empty());
@@ -2020,7 +2791,7 @@ mod tests {
 
     #[test]
     fn fichero_que_no_existe() {
-        match load(Path::new("/no/existe/x.rs"), None) {
+        match load(Path::new("/no/existe/x.rs"), None, false) {
             Content::Error(e) => assert!(e.contains("/no/existe/x.rs"), "{e}"),
             _ => panic!("se esperaba Error"),
         }
@@ -2042,6 +2813,18 @@ mod tests {
     }
 
     /// Espera a que llegue la carga en marcha.
+    /// `check_file` mira el disco en un hilo: espera a que pida otra carga que la `now`.
+    fn relee(v: &mut Viewer, now: u64) -> bool {
+        (0..500).any(|_| {
+            std::thread::sleep(Duration::from_millis(5));
+            while let Ok(path) = v.stale.1.try_recv() {
+                assert_eq!(v.shown.as_ref().map(|s| &s.0), Some(&path));
+                v.spawn_load(Duration::ZERO);
+            }
+            v.generation != now
+        })
+    }
+
     fn esperar(v: &mut Viewer) {
         for _ in 0..500 {
             v.poll();
@@ -2063,11 +2846,13 @@ mod tests {
         assert_eq!(v.generation, 1, "con la carga en marcha no se lanza otra");
         esperar(&mut v);
         v.check_file();
+        std::thread::sleep(Duration::from_millis(50));
+        v.poll();
         assert_eq!(v.generation, 1, "sin cambios no se relee");
         let f = std::fs::File::options().write(true).open(&p).unwrap();
         f.set_modified(SystemTime::now() + std::time::Duration::from_secs(60)).unwrap();
         v.check_file();
-        assert_eq!(v.generation, 2, "una mtime nueva relee");
+        assert!(relee(&mut v, 1), "una mtime nueva relee");
         v.check_file();
         assert_eq!(v.generation, 2);
         esperar(&mut v);
@@ -2201,7 +2986,7 @@ mod tests {
     fn dos_mensajes_de_la_misma_carga() {
         let mut v = Viewer::new(|| {});
         v.generation = 3;
-        let code = |toks: Vec<Toks>| Content::Code { lines: vec!["fn f() {}".into()], toks, cut: false };
+        let code = |toks: Vec<Toks>| Content::Code { lines: Arc::new(vec!["fn f() {}".into()]), toks, cut: false };
         v.tx.send((3, code(vec![]), None, false)).unwrap();
         v.poll();
         assert!(matches!(&v.content, Content::Code { toks, .. } if toks.is_empty()), "el texto plano se enseña ya");
@@ -2279,7 +3064,7 @@ mod tests {
         wait(&mut v, false);
         v.mtime = None;
         v.check_file();
-        assert_ne!(v.loaded, v.generation, "check_file lanza la recarga");
+        assert!(relee(&mut v, 1), "check_file lanza la recarga");
         wait(&mut v, true);
         std::fs::remove_file(p).unwrap();
     }
@@ -2398,7 +3183,7 @@ mod tests {
         let p = tmp("plan.md");
         std::fs::write(&p, "# Plan\n\n```rust\nfn main() {}\n```\n").unwrap();
         let hl = Highlighter::load();
-        match load(&p, Some(&hl)) {
+        match load(&p, Some(&hl), false) {
             Content::Markdown { blocks, source, code } => {
                 assert_eq!(blocks.len(), 2);
                 assert_eq!(source.len(), 5);

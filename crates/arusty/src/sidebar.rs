@@ -127,6 +127,8 @@ pub struct Sidebar {
     pane_accounts: HashMap<String, u32>,
     /// `session_id → entorno` con el que arrancó el panel de cada sesión abierta (`Pane.env`), para su etiqueta.
     pane_envs: HashMap<String, crate::envs::Tag>,
+    /// Misión de cada sesión: lo que enseña su segunda línea y si espera al usuario (`missions::Mission::badge`).
+    missions: HashMap<String, (String, bool)>,
     /// Sesión que se está renombrando y el texto del campo.
     renaming: Option<(String, String)>,
     /// El campo de renombrar pide el foco en su primer frame.
@@ -286,6 +288,7 @@ impl Sidebar {
             costs: HashMap::new(),
             pane_accounts: HashMap::new(),
             pane_envs: HashMap::new(),
+            missions: HashMap::new(),
             renaming: None,
             rename_focus: false,
             shown,
@@ -437,6 +440,13 @@ impl Sidebar {
     }
 
     /// Entorno del panel de cada sesión abierta (`Pane.env`): la fila lleva su etiqueta («PROD»).
+    pub fn set_mission(&mut self, session: &str, badge: Option<(String, bool)>) {
+        match badge {
+            Some(b) => self.missions.insert(session.to_string(), b),
+            None => self.missions.remove(session),
+        };
+    }
+
     pub fn set_pane_envs(&mut self, by_session: HashMap<String, crate::envs::Tag>) {
         if self.pane_envs != by_session {
             self.pane_envs = by_session;
@@ -1294,6 +1304,11 @@ impl Sidebar {
         let (text, tone) = match &status {
             Status::Waiting(WaitReason::Failed(d)) => (self.failure_text(&s.id, d, now), Tone::Wait),
             _ => second_line(&status, self.stuck.get(&s.id).map(String::as_str)),
+        };
+        // Con una misión, su estado dice más que el de la sesión, que entre dos turnos parece «tu turno».
+        let (text, tone) = match self.missions.get(&s.id) {
+            Some((text, waits)) => (text.clone(), if *waits { Tone::Wait } else { Tone::Agent }),
+            None => (text, tone),
         };
         let cost = self.costs.get(&s.id);
         let your_turn = status == Status::Waiting(WaitReason::YourTurn);
@@ -2278,8 +2293,16 @@ pub fn with_anchor(range: std::ops::Range<usize>, anchor: Option<usize>) -> std:
 /// Devuelve lo que necesita `close_clip`: el recorte real y la primera forma pintada después.
 pub fn open_clip(ui: &mut egui::Ui) -> (egui::Rect, egui::layers::ShapeIdx) {
     let clip = ui.clip_rect();
+    ui.data_mut(|d| d.insert_temp(egui::Id::unique("recorte-abierto"), clip));
     ui.set_clip_rect(egui::Rect::EVERYTHING);
     (clip, ui.painter().add(egui::Shape::Noop))
+}
+
+/// La parte de la lista que se ve: el recorte de `ui` o, con una selección en marcha (`open_clip`), el de verdad. Lo que se coloca
+/// según el recorte no se mueve al pulsar.
+pub fn view_rect(ui: &egui::Ui) -> egui::Rect {
+    let clip = ui.clip_rect();
+    if clip.is_finite() { clip } else { ui.data(|d| d.get_temp(egui::Id::unique("recorte-abierto"))).unwrap_or(clip) }
 }
 
 /// Recorta a `clip` todas las formas que `ui` pintó desde `first` (`open_clip`) y le devuelve su recorte.

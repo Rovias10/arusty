@@ -1,5 +1,6 @@
 //! Tablas de los mensajes y del visor: el ancho de cada columna sale de su contenido y las celdas bajan de línea. Un clic
-//! en una cabecera ordena las filas sin tocar el Markdown. Dos botones la copian para Slack o para una hoja de cálculo.
+//! en una cabecera ordena las filas sin tocar el Markdown. Dos botones la copian para Slack o para una hoja de cálculo y, si
+//! lleva números, otro la enseña como gráfica (`chart::from_table`), sin gastar tokens. En el chat, un clic en una celda la cita.
 
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -10,7 +11,7 @@ use crate::config::Theme;
 use crate::markdown::Span;
 use crate::skins::Skin;
 use crate::themes::{mix, scale::{S1, S2, SMALL}};
-use crate::viewer::{rgb, small_copy_button, spans_job, spans_ui};
+use crate::viewer::{rgb, small_button, small_copy_button, spans_job, spans_ui};
 
 type Cell = Vec<Span>;
 
@@ -27,6 +28,8 @@ struct Measured {
     sort: Sort,
     /// Las filas en el orden en que se pintan.
     order: Arc<[usize]>,
+    /// La gráfica de sus números, con las filas en ese orden; `None` si no hay nada que comparar.
+    chart: Option<Arc<crate::chart::Chart>>,
     /// Bytes de cada celda, fila a fila, lo que ocupa uno en cada columna y alto de una línea: con ellos se calcula el alto de
     /// una fila sin pintarla.
     bytes: Arc<[u32]>,
@@ -118,7 +121,7 @@ pub fn widths(natural: &[f32], min: &[f32], avail: f32) -> (Vec<f32>, bool) {
 }
 
 /// Cuánto vale una unidad frente a la menor de las suyas: así 1,5 GB va detrás de 512 MB.
-fn unit(u: &str) -> f64 {
+pub fn unit(u: &str) -> f64 {
     match u {
         "µs" | "us" => 1e-6,
         "ms" => 1e-3,
@@ -156,6 +159,48 @@ fn number(s: &str, dot_decimal: bool) -> Option<f64> {
         (last, rest) = (unit, after);
     }
     Some(sign * total)
+}
+
+/// Una cantidad de una celda: su valor en la unidad menor, el nombre de su unidad y cuánto vale una.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Amount {
+    pub value: f64,
+    pub unit: String,
+    pub each: f64,
+}
+
+/// La cantidad de una celda, si no lleva nada más: `3 de 5`, `1e5` y `12 y 14` no lo son; `12 ms (p95)`, sí.
+pub fn amount(s: &str, dot_decimal: bool) -> Option<Amount> {
+    let value = number(s.trim(), dot_decimal)?;
+    let (_, u, rest) = quantity(signed(s).1, dot_decimal)?;
+    let symbol = s.chars().find(|c| matches!(c, '%' | '$' | '€'));
+    let rest = rest.trim_start_matches(['%', '$', '€', ' ']).split('(').next().unwrap_or_default().trim();
+    // `1 h 20 min`, pero no `2 h - 3 h` ni `2 h / 5`.
+    let time = matches!(u, "d" | "h" | "min") && rest.split_whitespace().all(|w| {
+        let w = w.trim_start_matches(|c: char| c.is_ascii_digit() || matches!(c, '.' | ','));
+        matches!(w, "" | "h" | "min" | "s")
+    });
+    if matches!(u, "de" | "of" | "a" | "y" | "x" | "e" | "E") || (!time && rest.contains(|c: char| c.is_ascii_digit())) || rest.chars().count() > 24 {
+        return None;
+    }
+    let mut name = u.to_string();
+    name.extend(symbol);
+    if !rest.is_empty() && !time {
+        name = format!("{name} {rest}").trim().to_string();
+    }
+    Some(Amount { value, unit: name, each: unit(u) })
+}
+
+/// En estas celdas, un punto separa decimales y no miles: una es como `1.5` y ninguna lleva coma decimal.
+pub fn dot_decimal<'a>(texts: impl Iterator<Item = &'a str> + Clone) -> bool {
+    let has = |sep: char| {
+        texts.clone().any(|t| {
+            let n: String = t.chars().skip_while(|c| !c.is_ascii_digit()).take_while(|c| c.is_ascii_digit() || matches!(c, '.' | ',')).collect();
+            let n = n.trim_end_matches(['.', ',']);
+            n.matches(['.', ',']).count() == 1 && n.contains(sep) && !thousands(n, sep)
+        })
+    };
+    has('.') && !has(',')
 }
 
 /// El signo de `s` y lo que sigue, sin lo que va delante de una cifra (`~`, `<`, `$`…).
@@ -212,18 +257,19 @@ fn thousands(s: &str, sep: char) -> bool {
 /// Orden de las filas por la columna de `sort`: los números, por su valor; después los textos, sin mirar mayúsculas; las
 /// celdas vacías (o con una raya) van siempre al final. Las filas iguales se quedan en el orden del mensaje.
 fn order(rows: &[Vec<Cell>], sort: Sort) -> Vec<usize> {
-    let mut out: Vec<usize> = (0..rows.len()).collect();
-    let Some((col, desc)) = sort else { return out };
-    let texts: Vec<String> = rows.iter().map(|r| r.get(col).map(|c| plain(c)).unwrap_or_default()).collect();
-    // Una celda como `1.5` dice que en esta columna el punto separa decimales, salvo que otra lleve coma decimal.
-    let has = |sep: char| {
-        texts.iter().any(|t| {
-            let n: String = t.chars().skip_while(|c| !c.is_ascii_digit()).take_while(|c| c.is_ascii_digit() || matches!(c, '.' | ',')).collect();
-            let n = n.trim_end_matches(['.', ',']);
-            n.matches(['.', ',']).count() == 1 && n.contains(sep) && !thousands(n, sep)
-        })
-    };
-    let dot = has('.') && !has(',');
+    let Some((col, desc)) = sort else { return (0..rows.len()).collect() };
+    order_texts(rows.iter().map(|r| r.get(col).map(|c| plain(c)).unwrap_or_default()).collect(), desc)
+}
+
+/// `t` es solo una cantidad, con su unidad si la lleva (para ponerla a la derecha).
+pub(crate) fn is_amount(t: &str) -> bool {
+    number(t, false).is_some() && t.chars().filter(|c| c.is_alphabetic()).count() <= 3
+}
+
+/// El orden de `order` para los textos de una columna.
+pub(crate) fn order_texts(texts: Vec<String>, desc: bool) -> Vec<usize> {
+    let mut out: Vec<usize> = (0..texts.len()).collect();
+    let dot = dot_decimal(texts.iter().map(String::as_str));
     let keys: Vec<(u8, f64, String)> = texts
         .into_iter()
         .map(|t| match number(&t, dot) {
@@ -291,7 +337,27 @@ pub fn wide<R>(ui: &mut egui::Ui, id: egui::Id, theme: &Theme, add: impl FnOnce(
     .inner
 }
 
-/// Pinta la tabla `i` y sus dos botones de copiar. Devuelve el enlace pulsado.
+/// La gráfica de la tabla con las filas en el orden de `order`.
+fn chart(header: &[Cell], rows: &[Vec<Cell>], order: &[usize]) -> Option<Arc<crate::chart::Chart>> {
+    let names: Vec<String> = header.iter().map(|c| plain(c)).collect();
+    // Con más filas solo se dibujan las primeras: basta con una de más para decirlo.
+    let texts: Vec<Vec<String>> = order.iter().take(crate::chart::MAX_BARS).map(|&r| rows[r].iter().map(|c| plain(c)).collect()).collect();
+    let cells: Vec<Vec<&str>> = texts.iter().map(|r| r.iter().map(String::as_str).collect()).collect();
+    crate::chart::from_table(&names, &cells, rows.len()).map(Arc::new)
+}
+
+/// Lo que se cita al señalar la celda `c` de una fila: la fila, la columna y su texto.
+fn cell_quote(header: &[Cell], row: &[Cell], c: usize) -> String {
+    let (name, column, text) = (row.first().map(|x| plain(x)).unwrap_or_default(), header.get(c).map(|x| plain(x)).unwrap_or_default(), plain(&row[c]));
+    match (c, name.is_empty(), column.is_empty()) {
+        (0, ..) | (_, true, true) => text,
+        (_, false, true) => format!("{name}: {text}"),
+        (_, true, false) => format!("{column}: {text}"),
+        _ => format!("{name} · {column}: {text}"),
+    }
+}
+
+/// Pinta la tabla `i` y sus botones. Devuelve el enlace pulsado o, en el chat, la celda señalada.
 pub fn table_ui(ui: &mut egui::Ui, i: usize, header: &[Cell], rows: &[Vec<Cell>], size: f32, theme: &Theme, skin: Option<Skin>) -> Option<String> {
     let id = ui.scope_id().with(("tabla", i));
     let gap = size;
@@ -326,7 +392,8 @@ pub fn table_ui(ui: &mut egui::Ui, i: usize, header: &[Cell], rows: &[Vec<Cell>]
             let longest = |c: usize| sizes.iter().skip(c).step_by(header.len()).map(|s| s.0).max().unwrap_or(0).max(1);
             let per_byte = natural.iter().enumerate().map(|(c, n)| n / longest(c) as f32).collect();
             let sort = before.and_then(|m| m.sort).filter(|s| s.0 < header.len());
-            let m = Measured { key, natural: natural.into(), min: min.into(), sort, order: order(rows, sort).into(), bytes: sizes.iter().map(|s| s.0).collect(), per_byte, line, heights: Default::default() };
+            let order: Arc<[usize]> = order(rows, sort).into();
+            let m = Measured { key, natural: natural.into(), min: min.into(), sort, chart: chart(header, rows, &order), order, bytes: sizes.iter().map(|s| s.0).collect(), per_byte, line, heights: Default::default() };
             ui.data_mut(|d| d.insert_temp(id, m.clone()));
             m
         }
@@ -385,6 +452,22 @@ pub fn table_ui(ui: &mut egui::Ui, i: usize, header: &[Cell], rows: &[Vec<Cell>]
             y = row.bottom();
             if r > 0 {
                 heights.rows[m.order[r - 1]] = (row.height(), true);
+                // Como en la cabecera, solo pide el clic: arrastrar sigue marcando texto, y un enlace se queda con el suyo.
+                let mut x = top.x + S1;
+                for (c, &w) in cols.iter().enumerate().filter(|_| skin.is_some()) {
+                    let rect = egui::Rect::from_min_max(pos2(x - gap * 0.4, row.top()), pos2(x + w + gap * 0.4, row.bottom()));
+                    x += w + gap;
+                    if cells.get(c).is_none_or(|t| t.iter().all(|s| s.text.trim().is_empty()) || t.iter().any(|s| s.link.is_some())) {
+                        continue;
+                    }
+                    let hit = ui.interact(rect, id.with(("citar", r, c)), Sense::click());
+                    if hit.hovered() {
+                        ui.painter().rect_stroke(rect.shrink(1.0), 0.0, Stroke::new(1.0, rgb(mix(theme.background, theme.foreground, 0.55))), egui::StrokeKind::Inside);
+                    }
+                    if hit.on_hover_text("Clic: citarlo en tu mensaje").clicked() {
+                        clicked = Some(crate::figure::cite(&cell_quote(header, cells, c)));
+                    }
+                }
             }
             if r == 0 {
                 ui.painter().set(back, Shape::rect_filled(row, 0.0, rgb(band)));
@@ -422,21 +505,42 @@ pub fn table_ui(ui: &mut egui::Ui, i: usize, header: &[Cell], rows: &[Vec<Cell>]
         ui.advance_cursor_after_rect(egui::Rect::from_min_max(start, pos2(start.x + total, y)));
         clicked
     };
-    let clicked = ui.vertical(|ui| if fits { paint(ui) } else { wide(ui, id, theme, paint) }).inner;
+    let as_chart = id.with("como-grafica");
+    let mut drawn = m.chart.is_some() && ui.available_width() >= crate::figure::MIN_W && ui.data(|d| d.get_temp::<bool>(as_chart)).unwrap_or(*CHARTS);
+    let clicked = match m.chart.clone().filter(|_| drawn) {
+        Some(c) => {
+            let scene = crate::figure::memo(ui, id.with("grafica"), (key, m.sort), size, |avail| Some(c.place(ui, avail, size * 0.92)));
+            let ink = crate::figure::ink(theme, skin, rgb(theme.background));
+            scene.and_then(|s| s.show(ui, id.with("grafica-ancha"), theme, &ink))
+        }
+        None => ui.vertical(|ui| if fits { paint(ui) } else { wide(ui, id, theme, paint) }).inner,
+    };
     if let Some(sort) = sorted {
         m.sort = sort;
         m.order = order(rows, sort).into();
+        m.chart = chart(header, rows, &m.order);
         ui.data_mut(|d| d.insert_temp(id, m.clone()));
         ui.ctx().request_repaint();
     }
     ui.add_space(S1);
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = Vec2::splat(S2);
+        if m.chart.is_some() {
+            let (table, picture) = ("Ver tabla", "Ver como gráfica");
+            if small_button(ui, if drawn { table } else { picture }, picture, SMALL, theme, skin, None, false).clicked() {
+                drawn = !drawn;
+                ui.data_mut(|d| d.insert_temp(as_chart, drawn));
+                ui.ctx().request_repaint();
+            }
+        }
         small_copy_button(ui, id.with("slack"), "Copiar para Slack", || slack(header, rows, &m.order), SMALL, theme, skin);
         small_copy_button(ui, id.with("hoja"), "Copiar tabla", || tabs(header, rows, &m.order), SMALL, theme, skin);
     });
     clicked
 }
+
+/// Pruebas: `ARUSTY_GRAFICAS=1` enseña como gráfica las tablas que se pueden dibujar, para capturarlas.
+static CHARTS: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("ARUSTY_GRAFICAS").is_some());
 
 /// Triángulo del orden: hacia arriba, de menor a mayor. Las fuentes de egui no tienen esas flechas.
 fn paint_arrow(p: &egui::Painter, c: egui::Pos2, r: f32, down: bool, color: egui::Color32) {
@@ -616,5 +720,36 @@ mod tests {
         assert!((same - height).abs() < 40.0 && texts.iter().any(|t| t == "fila 5000"), "{height} {same} {texts:?}");
         // Con margen para una máquina cargada: antes, el primer frame tardaba 15 s y los demás 1 s.
         assert!(first < std::time::Duration::from_secs(2) && next < std::time::Duration::from_millis(500), "{first:?} {next:?}");
+    }
+
+    /// Un clic en una celda la cita; en el visor, que no tiene cuadro de escribir, no hace nada. «Ver como gráfica» cambia la tabla por
+    /// su dibujo y vuelve.
+    #[test]
+    fn una_celda_se_cita_y_la_tabla_se_ve_como_grafica() {
+        use crate::figure::tests::{frame, press};
+        let (h, r) = table("| Opción | Riesgo | Min |\n|---|---|---|\n| A | Ninguno | 10 |\n| B | Llega tarde | 2 |\n");
+        for skin in crate::figure::tests::SKINS {
+            let ctx = egui::Context::default();
+            let run = |events: Vec<egui::Event>| {
+                let mut out = None;
+                let texts = frame(&ctx, 420.0, events, |ui| out = table_ui(ui, 0, &h, &r, 13.0, &Theme::default(), skin));
+                (texts, out)
+            };
+            let click = |t: &str| {
+                run(vec![]);
+                let texts = run(vec![]).0;
+                let p = texts.iter().find(|x| x.0.to_lowercase().contains(t)).unwrap_or_else(|| panic!("{skin:?}: falta «{t}» en {texts:?}")).1.center();
+                run(vec![egui::Event::PointerMoved(p), press(p, true)]);
+                run(vec![press(p, false)]).1
+            };
+            assert_eq!(click("llega tarde"), skin.map(|_| crate::figure::cite("B · Riesgo: Llega tarde")), "{skin:?}");
+            click("ver como gráfica");
+            let texts = run(vec![]).0;
+            assert!(texts.iter().any(|t| t.0 == "10") && texts.iter().all(|t| t.0 != "Ninguno"), "{skin:?}: {texts:?}");
+            click("ver tabla");
+            assert!(run(vec![]).0.iter().any(|t| t.0 == "Ninguno"), "{skin:?}");
+        }
+        let (h, r) = table("| a | b |\n|---|---|\n| x | y |\n| z | w |\n");
+        assert!(chart(&h, &r, &[0, 1]).is_none(), "sin números no hay gráfica");
     }
 }

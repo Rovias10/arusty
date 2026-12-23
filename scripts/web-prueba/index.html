@@ -1,0 +1,175 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Cometas Levante</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="estilo.css">
+  <script type="module" src="catalogo.js"></script>
+</head>
+<body>
+  <header class="cabecera">
+    <a class="marca" href="index.html">
+      <svg style="--tela:#ffd23f;--tela-2:#fff;--tela-3:#e23a2e" aria-hidden="true"><use href="cometas.svg#gaviota"/></svg>
+      Cometas Levante
+    </a>
+    <nav class="menu" aria-label="Principal">
+      <a href="index.html" aria-current="page">Catálogo</a>
+      <a href="encargo.html">Por encargo</a>
+      <a href="pedidos.html">Pedidos</a>
+    </nav>
+    <medidor-viento></medidor-viento>
+    <button class="boton boton--limon abrir-cesta" type="button">Cesta</button>
+  </header>
+
+  <main>
+    <section class="cielo">
+      <div class="cielo__texto">
+        <h1>Dinos cuánto sopla y te decimos qué vuela</h1>
+        <p>Mueve el viento. Las cometas que lo aguantan suben; las demás esperan en la arena.</p>
+        <div class="viento">
+          <label for="viento">Viento en la playa <output for="viento">14 nudos</output></label>
+          <input id="viento" type="range" min="0" max="36" value="14">
+          <p id="resumen-viento" role="status"></p>
+        </div>
+      </div>
+      <svg class="escena" viewBox="0 -100 800 660" aria-hidden="true">
+      <g data-cometa="vencejo" data-x="430" data-alto="-15" style="--tela:#10284a;--tela-2:#2b86dc;--tela-3:#ffffff">
+        <path class="hilo"/><rect class="estaca" x="368" y="490" width="4" height="14"/>
+        <use href="cometas.svg#vencejo" x="-88" y="-88" width="176" height="176"/>
+      </g>
+      <g data-cometa="gaviota" data-x="250" data-alto="90" style="--tela:#ffffff;--tela-2:#dfe9f4;--tela-3:#e23a2e">
+        <path class="hilo"/><rect class="estaca" x="188" y="490" width="4" height="14"/>
+        <use href="cometas.svg#gaviota" x="-88" y="-88" width="176" height="176"/>
+      </g>
+      <g data-cometa="medusa" data-x="700" data-alto="40" style="--tela:#ff8fa3;--tela-2:#ffc4cf;--tela-3:#ffffff">
+        <path class="hilo"/><rect class="estaca" x="638" y="490" width="4" height="14"/>
+        <use href="cometas.svg#medusa" x="-88" y="-88" width="176" height="176"/>
+      </g>
+      <g data-cometa="brisa" data-x="130" data-alto="250" style="--tela:#e23a2e;--tela-2:#ffffff;--tela-3:#ffd23f">
+        <path class="hilo"/><rect class="estaca" x="68" y="490" width="4" height="14"/>
+        <use href="cometas.svg#brisa" x="-88" y="-88" width="176" height="176"/>
+      </g>
+      <g data-cometa="nandu" data-x="560" data-alto="200" style="--tela:#ffd23f;--tela-2:#e23a2e;--tela-3:#10284a">
+        <path class="hilo"/><rect class="estaca" x="498" y="490" width="4" height="14"/>
+        <use href="cometas.svg#nandu" x="-88" y="-88" width="176" height="176"/>
+      </g>
+      <g data-cometa="ciguena" data-x="410" data-alto="300" style="--tela:#158069;--tela-2:#1da888;--tela-3:#0c4d40">
+        <path class="hilo"/><rect class="estaca" x="348" y="490" width="4" height="14"/>
+        <use href="cometas.svg#ciguena" x="-88" y="-88" width="176" height="176"/>
+      </g>
+      </svg>
+    </section>
+
+    <section class="seccion">
+      <div class="seccion__cabeza">
+        <h2>Cosidas a mano, probadas en la playa</h2>
+        <label class="campo">Líneas
+          <select id="hilos">
+            <option value="todas">Todas las cometas</option>
+            <option value="una">Una línea, para empezar</option>
+            <option value="dos">Dos líneas, acrobáticas</option>
+          </select>
+        </label>
+      </div>
+      <ul class="catalogo">
+        <li class="ficha" id="gaviota" data-min="6" data-max="18" data-hilos="una" data-precio="34">
+          <div class="ficha__tela" style="--fondo:#2b86dc;--tela:#ffffff;--tela-2:#dfe9f4;--tela-3:#e23a2e">
+            <svg role="img" aria-label="Cometa Gaviota"><use href="cometas.svg#gaviota"/></svg>
+          </div>
+          <h3><a class="ficha__enlace" href="encargo.html?forma=gaviota">Gaviota</a></h3>
+          <p class="ficha__texto">Delta de una línea. Despega sola con un paso atrás.</p>
+          <p class="ficha__viento">De 6 a 18 nudos</p>
+          <div class="ficha__pie">
+            <span class="precio">34 €</span>
+            <button class="boton" type="button">Añadir</button>
+          </div>
+        </li>
+        <li class="ficha" id="nandu" data-min="8" data-max="22" data-hilos="una" data-precio="26">
+          <div class="ficha__tela" style="--fondo:#bfe3d6;--tela:#ffd23f;--tela-2:#e23a2e;--tela-3:#10284a">
+            <svg role="img" aria-label="Cometa Ñandú"><use href="cometas.svg#nandu"/></svg>
+          </div>
+          <h3><a class="ficha__enlace" href="encargo.html?forma=nandu">Ñandú</a></h3>
+          <p class="ficha__texto">El rombo de toda la vida, con cola de lazos.</p>
+          <p class="ficha__viento">De 8 a 22 nudos</p>
+          <div class="ficha__pie">
+            <span class="precio">26 €</span>
+            <button class="boton-viejo" type="button">Añadir</button>
+          </div>
+        </li>
+        <li class="ficha" id="ciguena" data-min="12" data-max="28" data-hilos="una" data-precio="58">
+          <div class="ficha__tela" style="--fondo:#ffd9c9;--tela:#158069;--tela-2:#1da888;--tela-3:#0c4d40">
+            <svg role="img" aria-label="Cometa Cigüeña"><use href="cometas.svg#ciguena"/></svg>
+          </div>
+          <h3><a class="ficha__enlace" href="encargo.html?forma=ciguena">Cigüeña</a></h3>
+          <p class="ficha__texto">Celular de dos cuerpos. Con viento firme no se mueve del sitio.</p>
+          <p class="ficha__viento">De 12 a 28 nudos</p>
+          <div class="ficha__pie">
+            <span class="precio">58 €</span>
+            <button class="boton" type="button">Añadir</button>
+          </div>
+        </li>
+        <li class="ficha ficha--nueva" id="medusa" data-min="7" data-max="20" data-hilos="una" data-precio="72">
+          <div class="ficha__tela" style="--fondo:#10284a;--tela:#ff8fa3;--tela-2:#ffc4cf;--tela-3:#ffffff">
+            <svg role="img" aria-label="Cometa Medusa"><use href="cometas.svg#medusa"/></svg>
+          </div>
+          <h3><a class="ficha__enlace" href="encargo.html?forma=medusa">Medusa</a></h3>
+          <p class="ficha__texto">Sin varillas: se hincha con el aire y cabe en el bolsillo.</p>
+          <p class="ficha__viento">De 7 a 20 nudos</p>
+          <div class="ficha__pie">
+            <span class="precio">72 €</span>
+            <button class="boton" type="button">Añadir</button>
+          </div>
+        </li>
+        <li class="ficha" id="vencejo" data-min="10" data-max="32" data-hilos="dos" data-precio="89">
+          <div class="ficha__tela" style="--fondo:#ffd23f;--tela:#10284a;--tela-2:#2b86dc;--tela-3:#ffffff">
+            <svg role="img" aria-label="Cometa Vencejo"><use href="cometas.svg#vencejo"/></svg>
+          </div>
+          <h3><a class="ficha__enlace" href="encargo.html?forma=vencejo">Vencejo</a></h3>
+          <p class="ficha__texto">Acrobática de dos líneas. Gira en un palmo y silba al bajar.</p>
+          <p class="ficha__viento">De 10 a 32 nudos</p>
+          <div class="ficha__pie">
+            <span class="precio">89 €</span>
+            <button class="boton" type="button">Añadir</button>
+          </div>
+        </li>
+        <li class="ficha" id="brisa" data-min="3" data-max="12" data-hilos="una" data-precio="19">
+          <div class="ficha__tela" style="--fondo:#cfe3f6;--tela:#e23a2e;--tela-2:#ffffff;--tela-3:#ffd23f">
+            <svg role="img" aria-label="Cometa Brisa"><use href="cometas.svg#brisa"/></svg>
+          </div>
+          <h3><a class="ficha__enlace" href="encargo.html?forma=brisa">Brisa</a></h3>
+          <p class="ficha__texto">Papel de seda y bambú, para las tardes en que casi no sopla.</p>
+          <p class="ficha__viento">De 3 a 12 nudos</p>
+          <div class="ficha__pie">
+            <span class="precio">19 €</span>
+            <button class="boton" type="button">Añadir</button>
+          </div>
+        </li>
+      </ul>
+    </section>
+
+    <section class="reparar">
+      <div>
+        <h2>Reparamos cometas</h2>
+        <p>¿Se ha roto una varilla o se ha rasgado la tela? Tráela al taller o mándanosla: la mayoría vuelve a volar en una semana.</p>
+      </div>
+      <a class="boton" href="encargo.html#visita">Pedir una reparación</a>
+    </section>
+  </main>
+
+  <footer class="pie">
+    <p>Cometas Levante cose cometas en Tarifa desde 1987. Abrimos de martes a sábado, si no hay buen viento.</p>
+  </footer>
+
+  <dialog id="cesta" aria-labelledby="cesta-titulo">
+    <h2 id="cesta-titulo">Tu cesta</h2>
+    <ul></ul>
+    <p></p>
+    <div class="dialogo__pie">
+      <button class="boton boton--claro vaciar" type="button">Vaciar</button>
+      <button class="boton cerrar" type="button" autofocus>Seguir mirando</button>
+    </div>
+  </dialog>
+</body>
+</html>

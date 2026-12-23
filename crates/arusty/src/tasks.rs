@@ -291,7 +291,6 @@ pub fn admit(limits: &[usize], mut running: usize) -> Vec<usize> {
 /// lanzar programas (`core.fsmonitor`, los ganchos, `gpg.program` al comprobar firmas, un diff externo o un `textconv`)
 /// ni traer de la red los objetos que falten.
 pub fn git_read(dir: &Path, args: &[&str]) -> Result<String, String> {
-    const SAFE: [&str; 6] = ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "log.showSignature=false"];
     let (sub, rest) = args.split_first().map_or((&[][..], args), |(s, r)| (std::slice::from_ref(s), r));
     let plain: &[&str] = if matches!(sub, ["diff" | "show" | "log"]) { &["--no-ext-diff", "--no-textconv"] } else { &[] };
     run_git(dir, &[&SAFE, sub, plain, rest].concat(), &SAFE_ENV)
@@ -321,7 +320,50 @@ fn run_git(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Result<String, St
     }
 }
 
+/// Lo que puede tardar una orden de `git_bytes` y lo que puede escribir.
+const GIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(15);
+const GIT_OUT: u64 = 256 << 20;
+
+/// Como `git_read`, con la salida tal cual (una ruta puede no ser UTF-8) y, con `input`, esa entrada. Además, un repo sin
+/// carpeta de trabajo escondido dentro de otro no cuenta como repo: su configuración sería otra. Pasado `GIT_LIMIT`, se mata a
+/// git y es un error. E/S: en un hilo.
+pub fn git_bytes(dir: &Path, args: &[&str], input: Option<Vec<u8>>) -> Result<Vec<u8>, String> {
+    let mut cmd = std::process::Command::new("git");
+    cmd.arg("-C").arg(dir).args(SAFE).args(["-c", "safe.bareRepository=explicit", "-c", "submodule.recurse=false"]).args(args).envs(SAFE_ENV);
+    run_within(cmd, input, GIT_LIMIT).map_err(|e| format!("git {}: {e}", args.join(" ")))
+}
+
+fn run_within(mut cmd: std::process::Command, input: Option<Vec<u8>>, limit: std::time::Duration) -> Result<Vec<u8>, String> {
+    use std::io::{Read, Write};
+    use std::process::Stdio;
+    crate::plataforma::no_window(&mut cmd);
+    let stdin = if input.is_some() { Stdio::piped() } else { Stdio::null() };
+    let mut child = cmd.stdin(stdin).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|e| e.to_string())?;
+    // Cada extremo en su hilo: con mucha entrada, llenaría su salida antes de leerla entera. Acaban al morir el proceso.
+    if let (Some(mut stdin), Some(text)) = (child.stdin.take(), input) {
+        std::thread::spawn(move || stdin.write_all(&text));
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    if let Some(out) = child.stdout.take() {
+        std::thread::spawn(move || {
+            let mut all = vec![];
+            let read = out.take(GIT_OUT).read_to_end(&mut all);
+            let _ = tx.send(read.map(|_| all));
+        });
+    }
+    let out = rx.recv_timeout(limit);
+    if !matches!(&out, Ok(Ok(all)) if (all.len() as u64) < GIT_OUT) {
+        let _ = child.kill();
+    }
+    let status = child.wait().map_err(|e| e.to_string())?;
+    match out {
+        Ok(Ok(all)) if status.success() => Ok(all),
+        _ => Err(status.to_string()),
+    }
+}
+
 /// Opciones de `git_read`.
+const SAFE: [&str; 6] = ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "log.showSignature=false"];
 const SAFE_ENV: [(&str, &str); 3] = [("GIT_NO_LAZY_FETCH", "1"), ("GIT_OPTIONAL_LOCKS", "0"), ("GIT_TERMINAL_PROMPT", "0")];
 
 /// El contenido en el último commit de cada fichero de `names` (rutas desde la raíz, con `/`): vacío si no estaba, `None` si
@@ -499,6 +541,20 @@ mod tests {
         assert!(git_read(&dir, &["diff", "HEAD", "--", "a.txt"]).unwrap().contains("+dos"));
         assert!(!mark.exists(), "la configuración del repo se ejecutó");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn una_orden_que_no_acaba_se_mata() {
+        let sh = |c: &str| {
+            let mut cmd = std::process::Command::new("sh");
+            cmd.args(["-c", c]);
+            cmd
+        };
+        let start = std::time::Instant::now();
+        assert!(run_within(sh("exec sleep 30"), Some(vec![b'x'; 1 << 20]), std::time::Duration::from_millis(50)).is_err());
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+        assert_eq!(run_within(sh("cat"), Some(vec![b'x'; 1 << 20]), GIT_LIMIT).unwrap().len(), 1 << 20, "más de lo que cabe en una tubería");
     }
 
     #[cfg(unix)]

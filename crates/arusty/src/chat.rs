@@ -145,6 +145,10 @@ pub enum Event {
     /// El turno se paró por un error de la API (`error` de un mensaje `assistant`): lleva el tipo y el texto del error,
     /// como el detalle del hook `StopFailure` («rate_limit: API Error: Rate limit reached»).
     Failed(String),
+    /// Lo que lleva gastado este proceso, en dólares a precio de API (`missions::Meter`).
+    Spent(f64),
+    /// El plan se ha agotado y Claude Code sigue con uso que se paga aparte.
+    ExtraUsage,
     /// Petición de Claude que Arusty no atiende. `Chat` la contesta con error y no la reenvía.
     Unsupported(String),
     /// El proceso cerró su salida. `stderr` lleva el final de lo que escribió.
@@ -165,6 +169,11 @@ pub struct Protocol {
     /// Órdenes que suben algo a GitHub, y lo que subió la que acaba de terminar bien (el hilo lector envía `Event::Pushed`).
     pushes: crate::ci::Pushes,
     pub pushed: Option<crate::ci::Pushed>,
+    /// Gasto del proceso, y el total nuevo si la última línea lo subió (el hilo lector envía `Event::Spent`).
+    meter: crate::missions::Meter,
+    pub spent: Option<f64>,
+    /// La última línea dice que se está pagando uso extra (el hilo lector envía `Event::ExtraUsage`).
+    pub extra_usage: bool,
 }
 
 impl Default for Protocol {
@@ -176,7 +185,7 @@ impl Default for Protocol {
 impl Protocol {
     /// Sigue con `reader`, el que ya leyó el historial (`load_history`).
     pub fn new(reader: Reader) -> Protocol {
-        Protocol { reader, failure: None, in_turn: false, pushes: Default::default(), pushed: None }
+        Protocol { reader, failure: None, in_turn: false, pushes: Default::default(), pushed: None, meter: Default::default(), spent: None, extra_usage: false }
     }
 
     fn note_push(&mut self, v: &Value) {
@@ -189,6 +198,10 @@ impl Protocol {
     pub fn feed(&mut self, line: &str) -> Option<Event> {
         let v: Value = serde_json::from_str(line).ok()?;
         let top = v["parent_tool_use_id"].is_null();
+        if self.meter.feed(&v) {
+            self.spent = Some(self.meter.total);
+        }
+        self.extra_usage = v["type"] == "rate_limit_event" && v["rate_limit_info"]["isUsingOverage"] == true;
         if v["type"] == "result" || v["type"] == "system" && v["subtype"] == "init" {
             self.in_turn = false;
         }
@@ -428,8 +441,9 @@ impl Chat {
                     }
                     wake();
                 }
-                if let Some(p) = protocol.pushed.take() {
-                    if tx.send(Event::Pushed(p)).is_err() {
+                let more = [protocol.pushed.take().map(Event::Pushed), protocol.spent.take().map(Event::Spent), std::mem::take(&mut protocol.extra_usage).then_some(Event::ExtraUsage)];
+                for e in more.into_iter().flatten() {
+                    if tx.send(e).is_err() {
                         return;
                     }
                     wake();
@@ -571,6 +585,17 @@ mod tests {
         assert_eq!((reason.as_str(), usage), ("completed", serde_json::from_str::<Value>(RESULT_OK).unwrap()["usage"].clone()));
         assert_eq!(p.feed(r#"{"type":"rate_limit_event"}"#), None);
         assert_eq!(p.feed("no es json"), None);
+    }
+
+    #[test]
+    fn el_uso_que_se_paga_aparte_y_el_gasto_se_notan() {
+        let mut p = Protocol::default();
+        p.feed(r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","isUsingOverage":true}}"#);
+        assert!(p.extra_usage);
+        p.feed(r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","isUsingOverage":false}}"#);
+        assert!(!p.extra_usage && p.spent.is_none());
+        p.feed(r#"{"type":"assistant","message":{"id":"m1","model":"claude-opus-5-5","content":[],"usage":{"output_tokens":1000}},"parent_tool_use_id":null}"#);
+        assert!(p.spent.is_some_and(|s| s > 0.0));
     }
 
     // Capturadas el 2026-12-09: `/clear` y `set_permission_mode`.

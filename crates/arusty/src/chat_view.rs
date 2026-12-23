@@ -30,6 +30,8 @@ mod chat_activity;
 mod chat_context;
 #[path = "chat_margin.rs"]
 pub(crate) mod chat_margin;
+#[path = "mission_view.rs"]
+mod mission_view;
 
 /// Petición nuestra a Claude Code que espera su respuesta (`ChatPane::ask`, `Event::Control`).
 #[derive(Clone, Debug, PartialEq)]
@@ -311,6 +313,8 @@ pub enum ChatAction {
     Proposal(ProposalChoice),
     /// Abrir (o no) las sesiones nuevas de esta carpeta y cuenta desde la sesión base (`App::set_base_auto`).
     BaseAuto(bool),
+    /// La misión de este chat ha cambiado: se guarda y se enseña en la barra lateral.
+    Mission(Box<crate::missions::Mission>),
 }
 
 /// Botón pulsado en la tarjeta de un mensaje propuesto.
@@ -320,6 +324,9 @@ pub enum ProposalChoice {
     Edit,
     Drop,
 }
+
+/// Una imagen leída en un hilo. `Err`: no se pudo leer; va como `@ruta`.
+type Read = Result<attach::Pasted, PathBuf>;
 
 pub struct ChatPane {
     pub state: ChatState,
@@ -360,6 +367,8 @@ pub struct ChatPane {
     files_rx: Option<mpsc::Receiver<Vec<String>>>,
     /// Cuándo acabó el último turno: la mascota celebra un rato (`mascot::DONE_FOR`).
     ended_at: Option<std::time::Instant>,
+    /// Ediciones de ficheros que han acabado bien desde que se abrió el chat: el Lienzo recarga la página con cada una.
+    pub edits: u64,
     /// Cuándo empezó el turno en curso: la línea de estado cuenta los segundos (`working_line`).
     busy_since: Option<std::time::Instant>,
     /// Lo que ha andado el muñeco por el suelo de «Píxel», en puntos, y cuándo dio el último paso (`pixel_ground`).
@@ -383,7 +392,7 @@ pub struct ChatPane {
     /// Imágenes y ficheros que irán con el próximo mensaje.
     attachments: Vec<Attachment>,
     /// Imágenes pegadas que se están codificando en un hilo (`attach::encode`).
-    pasted: (mpsc::Sender<attach::Pasted>, mpsc::Receiver<attach::Pasted>),
+    pasted: (mpsc::Sender<Read>, mpsc::Receiver<Read>),
     /// Imagen adjunta ampliada (clic en su miniatura): índice y textura a tamaño real.
     zoom: Option<(usize, egui::TextureHandle)>,
     /// Permiso en pantalla y desde cuándo: las teclas 1, 2 y 3 esperan `CARD_KEYS_DELAY`.
@@ -398,6 +407,8 @@ pub struct ChatPane {
     pub copy_button: egui::Rect,
     /// Pastillas «Autocompactar» y «Subagentes»: van en el siguiente arranque de `claude` (`launch_argv`).
     pub savings: Savings,
+    /// «Respuestas visuales»: al arrancar, `claude` se entera de los bloques que pinta el chat (`context::VISUAL`).
+    pub visual: bool,
     /// Formulario de «Compactar…» abierto, con las instrucciones que el usuario edita.
     compact_form: Option<String>,
     /// Tarjeta de sesión fría (`set_cold`): contexto en tokens, último texto de Claude y ficheros cambiados (relevo).
@@ -408,6 +419,8 @@ pub struct ChatPane {
     relay_error: Option<String>,
     /// Sesión base que había al pintar el último frame (`ChatInfo::base`).
     base: Option<String>,
+    /// «Sigue hasta que…» (`mission_view.rs`).
+    mission: mission_view::Missions,
 }
 
 /// Lo que el panel enseña bajo el cuadro de escribir y no sale de `claude`: la cuenta (`Pane.account`) y el contexto de
@@ -833,6 +846,7 @@ impl ChatPane {
             modal: None,
             silent_from: None,
             ended_at: None,
+            edits: 0,
             busy_since: None,
             walk: (0.0, None),
             skin: crate::skins::Skin::Clasico,
@@ -853,11 +867,13 @@ impl ChatPane {
             wake,
             copy_button: egui::Rect::NOTHING,
             savings: Savings::default(),
+            visual: true,
             compact_form: None,
             cold: None,
             relay: None,
             relay_error: None,
             base: None,
+            mission: Default::default(),
         }
     }
 
@@ -886,12 +902,13 @@ impl ChatPane {
 
     /// El relevo se puede pedir: un chat de Claude con sesión, sin turno ni tareas en marcha y sin otro relevo a medias.
     fn can_relay(&self) -> bool {
-        !self.acp() && self.session_exists() && !self.state.busy && self.activity.tasks_running() == 0 && self.state.queue.is_empty() && self.history.is_none() && self.relay.is_none()
+        !self.acp() && !self.mission_open() && self.session_exists() && !self.state.busy && self.activity.tasks_running() == 0 && self.state.queue.is_empty() && self.history.is_none() && self.relay.is_none()
     }
 
     /// La ayuda de «relevo»: lo que hace y cuándo se paga, o por qué hay que esperar.
     fn relay_tip(&self, info: &ChatInfo) -> String {
         match self.activity.tasks_running() {
+            _ if self.mission_open() => "Hay una misión sin acabar en este chat. Termínala antes".into(),
             0 => relay_tip(&self.cost_model(info), info),
             1 => "Hay una tarea en segundo plano y el relevo la cortaría. Espera a que acabe o párala en «En marcha»".into(),
             n => format!("Hay {n} tareas en segundo plano y el relevo las cortaría. Espera a que acaben o páralas en «En marcha»"),
@@ -1154,6 +1171,9 @@ impl ChatPane {
 
     /// Corta el turno en curso. `false` si no había ninguno.
     pub fn interrupt(&mut self) -> bool {
+        if self.mission_interrupted() {
+            return true;
+        }
         match self.engine.as_mut() {
             Some(e) if self.state.busy => e.interrupt().is_ok(),
             _ => false,
@@ -1209,6 +1229,7 @@ impl ChatPane {
                 Event::Pushed(what) => self.activity_pushed(what.clone()),
                 _ => {}
             }
+            self.mission_event(&e);
             ended |= matches!(e, Event::TurnEnd { .. } | Event::Exited { .. });
             effects.extend(self.state.on_event(e));
         }
@@ -1270,12 +1291,18 @@ impl ChatPane {
         }
         self.view.pending.clone_from(&self.state.pending);
         self.margin_send(&mut out);
+        self.mission_poll(&mut out);
         out
     }
 
     fn apply(&mut self, e: Effect, out: &mut Vec<ChatAction>) {
         match e {
-            Effect::Show(u) => self.view.push(u),
+            Effect::Show(u) => {
+                let changed: Vec<usize> = u.changed.iter().map(|(i, _)| *i).collect();
+                self.view.push(u);
+                let edited = |i: &usize| matches!(self.view.items().get(*i), Some(crate::conversation::Item::Tool { edit: Some(_), result: Some(_), error: false, .. }));
+                self.edits += changed.iter().filter(|i| edited(i)).count() as u64;
+            }
             Effect::ClearView => {
                 self.view.clear();
                 self.view.margin.clear();
@@ -1410,7 +1437,7 @@ impl ChatPane {
     /// anterior salió y se llevó el suyo), vuelve a leer el historial y arranca al llegar.
     /// Con Codex no hay `Reader`: arranca `AcpChat`, que carga la sesión si ya existe.
     fn start(&mut self, out: &mut Vec<ChatAction>) {
-        if self.engine.is_some() || self.history.is_some() {
+        if self.engine.is_some() || self.history.is_some() || self.mission.closing.is_some() {
             return;
         }
         let w = self.wake.clone();
@@ -1440,11 +1467,13 @@ impl ChatPane {
             self.effort_due = false;
             match launched {
                 Some((program, argv)) => {
+                    let (program, argv) = self.mission_launch(program, argv);
                     // El diff de lo que cambia cada orden de Bash, en todos los modos de permisos (`changes::bash_edits`), los
                     // hallazgos de `/code-review` como llamada a `ReportFindings` (`findings.rs`) y el aviso de que la franja
                     // «En marcha» vigila GitHub (`context::watch_text`).
                     let extra = ["CLAUDE_CODE_BASH_EDIT_DIFF", "CLAUDE_CODE_REPORT_FINDINGS", crate::context::WATCH].map(|k| (k.to_string(), "1".to_string()));
-                    let env = [&self.launch.env[..], &extra].concat();
+                    let visual = self.visual.then(|| (crate::context::VISUAL.to_string(), "1".to_string()));
+                    let env: Vec<_> = self.launch.env.iter().chain(&extra).cloned().chain(visual).collect();
                     let spawned = Chat::spawn_with(&program, &argv, &env, &self.launch.cwd, reader, move || w()).map(Engine::Claude);
                     (program, spawned)
                 }
@@ -1508,6 +1537,7 @@ impl ChatPane {
                 }
             }
             self.zoom = None;
+            self.mission_user_wrote(out);
             if let Some(e) = self.state.submit_blocks(attach::blocks(&text, &images, &files)) {
                 self.apply(e, out);
             }
@@ -1867,7 +1897,29 @@ impl ChatPane {
         self.choose(ui, id, range, &item)
     }
 
-    /// Adjunta un fichero (arrastrado sobre el chat): irá como `@ruta` en el próximo mensaje.
+    /// Añade `text` al final de lo que haya en el cuadro de escribir. No lo envía.
+    pub fn add_draft(&mut self, text: &str) {
+        self.input = if self.input.trim().is_empty() { text.to_string() } else { format!("{}\n\n{text}", self.input.trim_end()) };
+    }
+
+    /// Hay un turno en marcha.
+    pub fn busy(&self) -> bool {
+        self.state.busy
+    }
+
+    /// Adjunta un fichero al próximo mensaje: una imagen PNG o JPEG, con su miniatura (se lee en un hilo); lo demás, como `@ruta`.
+    pub fn attach(&mut self, path: PathBuf) {
+        if attach::image_media(&path).is_none() {
+            return self.attach_file(path);
+        }
+        let (tx, wake) = (self.pasted.0.clone(), self.wake.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(attach::load_image_file(&path).ok_or(path));
+            wake();
+        });
+    }
+
+    /// Adjunta un fichero como `@ruta`.
     pub fn attach_file(&mut self, path: PathBuf) {
         if !self.attachments.iter().any(|a| matches!(a, Attachment::File(f) if *f == path)) {
             self.attachments.push(Attachment::File(path));
@@ -1897,29 +1949,26 @@ impl ChatPane {
                 (images, paths)
             });
             for path in paths {
-                if attach::image_media(&path).is_some() {
-                    let (tx, wake) = (self.pasted.0.clone(), self.wake.clone());
-                    std::thread::spawn(move || {
-                        if let Some(p) = attach::load_image_file(&path) {
-                            let _ = tx.send(p);
-                            wake();
-                        }
-                    });
-                } else {
-                    self.attach_file(path);
-                }
+                self.attach(path);
             }
             for img in images {
                 let (tx, wake) = (self.pasted.0.clone(), self.wake.clone());
                 std::thread::spawn(move || {
                     if let Some(p) = attach::encode(&img) {
-                        let _ = tx.send(p);
+                        let _ = tx.send(Ok(p));
                         wake();
                     }
                 });
             }
         }
         while let Ok(p) = self.pasted.1.try_recv() {
+            let p = match p {
+                Ok(p) => p,
+                Err(path) => {
+                    self.attach_file(path);
+                    continue;
+                }
+            };
             let thumb = ui.ctx().load_texture("adjunto", p.thumb, egui::TextureOptions::LINEAR);
             self.attachments.push(Attachment::Image { data: p.data, media_type: p.media_type, thumb });
         }
@@ -1996,6 +2045,9 @@ impl ChatPane {
             self.run_bang(b);
             return out;
         }
+        if !text.trim().is_empty() && (self.state.acp || !chat_state::is_local_command(text)) {
+            self.mission_user_wrote(&mut out);
+        }
         if let Some(e) = self.state.submit(text) {
             self.apply(e, &mut out);
         }
@@ -2006,8 +2058,14 @@ impl ChatPane {
     /// Envía `text` tal cual, como un bloque de texto: sin `bang::parse` (`!comando`) ni las órdenes `/` del chat
     /// (`ChatState::submit`). Para mensajes que no escribió el usuario en este cuadro (reglas, API local).
     pub fn send_external(&mut self, text: &str) -> Vec<ChatAction> {
+        self.send_blocks(serde_json::json!([{"type": "text", "text": text}]))
+    }
+
+    /// `send_external` con imágenes (`attach::blocks`): lo señalado en el Lienzo.
+    pub fn send_blocks(&mut self, content: serde_json::Value) -> Vec<ChatAction> {
         let mut out = vec![];
-        if let Some(e) = self.state.submit_blocks(serde_json::json!([{"type": "text", "text": text}])) {
+        self.mission_user_wrote(&mut out);
+        if let Some(e) = self.state.submit_blocks(content) {
             self.apply(e, &mut out);
         }
         self.view.pending.clone_from(&self.state.pending);
@@ -2026,6 +2084,7 @@ impl ChatPane {
             return;
         }
         let Some(id) = self.state.answered() else { return };
+        self.mission.answered = Some(matches!(answer, Answer::Allow { .. }));
         if let Some(e) = &self.engine {
             let _ = e.answer(&id, &answer);
         }
@@ -2140,6 +2199,7 @@ impl ChatPane {
         }
         self.modal_ui(ui, (theme, pal, look), &mut out);
         self.context_ui(ui, (theme, pal, look), info, &mut out);
+        self.mission_ui(ui, (theme, pal, look), info, &mut out);
         egui::CentralPanel::default().frame(Frame::NONE.inner_margin(Margin::symmetric(S3 as i8, S2 as i8))).show(ui, |ui| {
             self.view.bubbles = true;
             self.view.busy = self.state.busy;
@@ -2149,13 +2209,12 @@ impl ChatPane {
                 // Contestar por puntos escribe en el cuadro y le da el foco; enviarlo es cosa del usuario.
                 Some(ConvAction::Answer(n, a)) => {
                     let (text, cursor) = crate::answers::answer(&self.input, n, a);
-                    self.input = text;
-                    let id = input_id(pane);
-                    let mut st = egui::text_edit::TextEditState::load(ui.ctx(), id).unwrap_or_default();
-                    st.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(cursor))));
-                    st.store(ui.ctx(), id);
-                    ui.memory_mut(|m| m.request_focus(id));
-                    ui.ctx().request_repaint();
+                    self.write_input_at(ui, pane, text, cursor);
+                }
+                // Señalar algo de un mensaje lo cita en el cuadro; escribir la pregunta es cosa del usuario.
+                Some(ConvAction::Quote(what)) => {
+                    let text = crate::figure::quote_into(&self.input, &what);
+                    self.write_input(ui, pane, text);
                 }
                 Some(a) => out.push(ChatAction::Conv(a)),
                 None => {}
@@ -2163,6 +2222,22 @@ impl ChatPane {
             self.margin_after(ui, pane, &mut out);
         });
         out
+    }
+
+    /// Pone `text` en el cuadro de escribir, con el foco y el cursor al final.
+    fn write_input(&mut self, ui: &egui::Ui, pane: PaneId, text: String) {
+        let end = text.chars().count();
+        self.write_input_at(ui, pane, text, end);
+    }
+
+    fn write_input_at(&mut self, ui: &egui::Ui, pane: PaneId, text: String, cursor: usize) {
+        self.input = text;
+        let id = input_id(pane);
+        let mut st = egui::text_edit::TextEditState::load(ui.ctx(), id).unwrap_or_default();
+        st.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(cursor))));
+        st.store(ui.ctx(), id);
+        ui.memory_mut(|m| m.request_focus(id));
+        ui.ctx().request_repaint();
     }
 
     /// Cabecera de «Retro CRT»: `ARUSTY//OS 0.9` en vídeo inverso, la sesión, la carpeta, el modo y el contexto.
@@ -2573,6 +2648,13 @@ impl ChatPane {
     /// «Compactar…» y «Autocompactar» de «Clásico», «Terminal» y «Retro». `item` da el rótulo en el estilo
     /// de la skin. «Autocompactar» vale para el siguiente arranque de `claude` y enseña siempre su valor.
     fn savings_pills(&mut self, ui: &mut egui::Ui, info: &ChatInfo, dim: egui::Color32, item: impl Fn(String, egui::Color32) -> RichText) {
+        let on = self.view.look.filter(|_| self.mission_pill_on()).map(|l| rgb(l.accent));
+        if crate::actions::available(crate::actions::Action::Mission) {
+            let r = ui.add(Label::new(item(mission_view::LABEL.into(), on.unwrap_or(dim))).sense(egui::Sense::click()).selectable(false).extend());
+            if r.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(mission_view::TIP).clicked() {
+                self.toggle_mission();
+            }
+        }
         let ready = self.can_relay();
         let r = ui.add(Label::new(item("relevo".into(), if ready { dim } else { dim.gamma_multiply(0.5) })).sense(egui::Sense::click()).selectable(false));
         let r = if ready { r.on_hover_cursor(egui::CursorIcon::PointingHand) } else { r };
@@ -2605,6 +2687,11 @@ impl ChatPane {
         use crate::conversation_view::pix;
         use crate::pixel_art as art;
         let pill = |ui: &mut egui::Ui, t: &str, sprite: art::Sprite, fg| icon_pill(ui, t, (pix::tool_border(), fg, pix::TOOL_BG), |c, at| art::icon(c, at, sprite, fg));
+        let fg = if self.mission_pill_on() { pix::USER_BORDER } else { pal.weak };
+        let shown = crate::actions::available(crate::actions::Action::Mission);
+        if shown && pill(ui, "SIGUE HASTA…", mission_view::FLAG, fg).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(mission_view::TIP).clicked() {
+            self.toggle_mission();
+        }
         let ready = self.can_relay();
         // Apagada, se lee menos que las demás pero se lee.
         let fg = if ready { pal.weak } else { art::blend(pal.weak, pix::TOOL_BG, 0.25) };

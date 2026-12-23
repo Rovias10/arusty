@@ -11,11 +11,15 @@ mod agents;
 mod answers;
 mod app;
 mod changes;
+mod checks;
 mod attach;
 mod bang;
+mod blocks;
+mod chart;
 mod chat;
 mod chat_state;
 mod chat_view;
+mod chrome;
 mod ci;
 mod config;
 mod context;
@@ -23,21 +27,33 @@ mod context_view;
 mod ctl;
 mod conversation;
 mod conversation_view;
+mod explorer;
+mod figure;
 mod findings;
 mod global_search;
 mod groups;
 mod grid;
 mod guard;
+mod mission_guard;
+mod mission_run;
+mod missions;
 mod highlight;
 mod input;
 mod install;
 mod inventory;
+mod isolate;
 mod inventory_view;
 mod layout;
+mod lienzo;
+mod lienzo_draw;
+mod lienzo_input;
+mod lienzo_marks;
+mod lienzo_servers;
 mod links;
 mod markdown;
 mod margin;
 mod marks;
+mod mermaid;
 mod mcp;
 mod mascot;
 mod modules;
@@ -47,8 +63,8 @@ mod live;
 mod diagram;
 mod envs;
 mod pane;
-#[cfg(unix)]
 mod phone;
+mod phone_feed;
 mod receipt;
 mod recipes;
 mod relay;
@@ -56,7 +72,6 @@ mod recipe_view;
 mod pixel_art;
 mod pixel_balloon;
 mod pixel_font;
-#[cfg(unix)]
 mod qr;
 mod quick_copy;
 mod quick_select;
@@ -70,13 +85,23 @@ mod search;
 mod sessions;
 mod sidebar;
 mod skins;
+mod snapshot;
 mod stats_view;
 mod store;
 mod task_view;
 mod table;
 mod tasks;
 mod usage;
+mod file_icons;
+mod finder;
+mod folder;
+mod picture;
+mod repo;
+mod sheet;
+mod thumbs;
+mod viewer_kit;
 mod viewer;
+mod viewer_head;
 mod themes;
 // Reglas «cuando X, entonces Y» y la tarjeta de mensaje propuesto.
 mod proposal;
@@ -141,6 +166,10 @@ fn migrate_old_names() {
 }
 
 fn main() {
+    // Antes que nada: desde aquí ningún otro programa del usuario puede abrir este proceso para leerlo. Si falla, el
+    // puente del móvil no arranca (`phone.rs`); lo demás funciona igual.
+    #[cfg(windows)]
+    plataforma::close_self();
     // Windows: con el subsistema «windows» (arriba), un doble clic y cada hook no abren consola. Las órdenes de texto
     // escriben en la consola de quien las lanzó.
     #[cfg(windows)]
@@ -164,6 +193,12 @@ fn main() {
     }
     // Guardia de producción: hook `PreToolUse` de Claude Code. A diferencia de `hook`, sí responde. No vuelve.
     if args.get(1).map(String::as_str) == Some("guardia") {
+        // La de una misión solo la lleva su `claude` (`isolate::settings`).
+        match (args.get(2).map(String::as_str), args.get(3)) {
+            (Some("mision"), Some(store)) => mission_guard::run(store),
+            (Some("saludo"), Some(store)) => mission_guard::greet(store),
+            _ => {}
+        }
         guard::run();
     }
     // Contexto del entorno: hook `SessionStart` de Claude Code. También responde. No vuelve.

@@ -144,19 +144,40 @@ pub fn accept_osc52(from: u64, focused_pane: Option<u64>, window_focused: bool, 
     focused_pane == Some(from) && window_focused && len <= OSC52_MAX_BYTES
 }
 
+/// Qué enseña el visor, para saber qué teclas son suyas.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Keeps {
+    /// Algo que solo se desplaza.
+    Text,
+    /// Los cambios agrupados: `J` y `K` pasan de grupo.
+    Groups,
+    /// Una carpeta: escribir filtra, Enter abre y Retroceso borra o sube. `Esc` se queda solo si hay un filtro que quitar.
+    Folder { filtering: bool },
+    /// Un fichero: `Ctrl+F` busca.
+    File,
+    /// Una imagen: `+`, `-`, `0` y `1` cambian su tamaño.
+    Image,
+}
+
 /// Con el foco en el visor, las teclas que se quedan en él: flechas, RePág/AvPág, Inicio/Fin, copiar
 /// (`Ctrl+Shift+C`, y `Ctrl+C` si hay texto seleccionado: `selection`) y los modificadores sueltos,
 /// que se pulsan antes que la tecla. Las demás (`Esc`, `Tab`, letras, `Ctrl+C` sin selección) le quitan
 /// el foco al visor y van al panel con foco: así `Esc` y `Ctrl+C` siguen parando al agente.
-/// Con los cambios agrupados a la vista (`groups`), también `J` y `K`, que pasan de grupo.
-pub fn viewer_keeps(key: &Key, mods: Mods, selection: bool, groups: bool) -> bool {
+/// `kind` dice qué se ve: algunos modos usan más teclas (`Keeps`).
+pub fn viewer_keeps(key: &Key, mods: Mods, selection: bool, kind: Keeps) -> bool {
     use NamedKey::*;
     match key {
+        Key::Named(Escape) => matches!(kind, Keeps::Folder { filtering: true }),
+        // En una carpeta, escribir filtra: es la única forma de llegar a un fichero sin el ratón.
+        Key::Named(Enter | Backspace | Space) if matches!(kind, Keeps::Folder { .. }) => !mods.ctrl,
+        Key::Character(_) if matches!(kind, Keeps::Folder { .. }) && !mods.ctrl && !mods.alt => true,
+        Key::Character(c) if kind == Keeps::File && mods.ctrl && !mods.shift && !mods.alt && c.eq_ignore_ascii_case("f") => true,
+        Key::Character(c) if kind == Keeps::Image && !mods.ctrl && !mods.alt && matches!(c.as_str(), "+" | "-" | "=" | "0" | "1") => true,
         Key::Named(n) => matches!(
             n,
             ArrowUp | ArrowDown | ArrowLeft | ArrowRight | PageUp | PageDown | Home | End | Control | Shift | Alt | AltGraph | Super
         ),
-        Key::Character(c) if groups && !mods.ctrl && !mods.alt && (c.eq_ignore_ascii_case("j") || c.eq_ignore_ascii_case("k")) => true,
+        Key::Character(c) if kind == Keeps::Groups && !mods.ctrl && !mods.alt && (c.eq_ignore_ascii_case("j") || c.eq_ignore_ascii_case("k")) => true,
         Key::Character(c) => mods.ctrl && !mods.alt && c.eq_ignore_ascii_case("c") && (mods.shift || selection),
         _ => false,
     }
@@ -329,11 +350,23 @@ mod tests {
     fn teclas_que_se_quedan_en_el_visor() {
         let ch = |c: &str| Key::Character(c.into());
         for k in [NamedKey::ArrowUp, NamedKey::PageDown, NamedKey::Home, NamedKey::End, NamedKey::Control, NamedKey::Shift] {
-            assert!(viewer_keeps(&Key::Named(k), NONE, false, false), "{k:?}");
+            assert!(viewer_keeps(&Key::Named(k), NONE, false, Keeps::Text), "{k:?}");
         }
-        assert!(viewer_keeps(&ch("c"), CTRL, true, false), "Ctrl+C con selección la copia");
-        assert!(!viewer_keeps(&ch("c"), CTRL, false, false), "Ctrl+C sin selección va al agente");
-        assert!(viewer_keeps(&ch("C"), Mods { shift: true, ..CTRL }, false, false), "Ctrl+Shift+C copia siempre");
+        assert!(viewer_keeps(&ch("c"), CTRL, true, Keeps::Text), "Ctrl+C con selección la copia");
+        assert!(!viewer_keeps(&ch("c"), CTRL, false, Keeps::Text), "Ctrl+C sin selección va al agente");
+        assert!(viewer_keeps(&ch("C"), Mods { shift: true, ..CTRL }, false, Keeps::Text), "Ctrl+Shift+C copia siempre");
+    }
+
+    /// En una carpeta, escribir filtra. `Esc` sin nada escrito vuelve al panel, y `Ctrl+C` sigue parando al agente.
+    #[test]
+    fn en_una_carpeta_se_escribe_y_en_un_fichero_no() {
+        let folder = |filtering| Keeps::Folder { filtering };
+        assert!(viewer_keeps(&ch("a"), NONE, false, folder(false)) && viewer_keeps(&Key::Named(NamedKey::Enter), NONE, false, folder(false)));
+        assert!(viewer_keeps(&Key::Named(NamedKey::Escape), NONE, false, folder(true)));
+        assert!(!viewer_keeps(&Key::Named(NamedKey::Escape), NONE, false, folder(false)));
+        assert!(!viewer_keeps(&ch("c"), CTRL, false, folder(true)));
+        assert!(viewer_keeps(&ch("f"), CTRL, false, Keeps::File) && !viewer_keeps(&ch("f"), CTRL, false, Keeps::Text));
+        assert!(viewer_keeps(&ch("+"), NONE, false, Keeps::Image) && !viewer_keeps(&ch("a"), NONE, false, Keeps::Image));
     }
 
     #[test]
@@ -343,13 +376,13 @@ mod tests {
         assert!(!egui_pane_copies(&ch("c"), CTRL, false, true), "en una consola, Ctrl+C va al programa");
         assert!(!egui_pane_copies(&ch("c"), NONE, true, true), "una «c» suelta no copia");
         for k in [NamedKey::Escape, NamedKey::Tab, NamedKey::Enter, NamedKey::Backspace] {
-            assert!(!viewer_keeps(&Key::Named(k), NONE, true, false), "{k:?} va al panel");
+            assert!(!viewer_keeps(&Key::Named(k), NONE, true, Keeps::File), "{k:?} va al panel");
         }
-        assert!(!viewer_keeps(&ch("c"), NONE, true, false), "una letra va al panel");
-        assert!(!viewer_keeps(&ch("d"), CTRL, true, false));
-        assert!(viewer_keeps(&ch("j"), NONE, false, true) && viewer_keeps(&ch("K"), NONE, false, true), "J y K pasan de grupo");
-        assert!(!viewer_keeps(&ch("j"), NONE, false, false) && !viewer_keeps(&ch("j"), CTRL, false, true), "sin grupos o con Ctrl van al panel");
-        assert!(!viewer_keeps(&ch("c"), Mods { alt: true, ..CTRL }, true, false));
+        assert!(!viewer_keeps(&ch("c"), NONE, true, Keeps::File), "una letra va al panel");
+        assert!(!viewer_keeps(&ch("d"), CTRL, true, Keeps::Text));
+        assert!(viewer_keeps(&ch("j"), NONE, false, Keeps::Groups) && viewer_keeps(&ch("K"), NONE, false, Keeps::Groups), "J y K pasan de grupo");
+        assert!(!viewer_keeps(&ch("j"), NONE, false, Keeps::Text) && !viewer_keeps(&ch("j"), CTRL, false, Keeps::Groups), "sin grupos o con Ctrl van al panel");
+        assert!(!viewer_keeps(&ch("c"), Mods { alt: true, ..CTRL }, true, Keeps::Text));
     }
 
     #[test]

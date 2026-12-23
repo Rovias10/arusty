@@ -7,6 +7,8 @@ use std::sync::{Arc, Mutex};
 
 /// Bytes que se guardan de cada salida (stdout y stderr) de un comando.
 pub const OUTPUT_MAX: usize = 64 * 1024;
+/// Bytes que se guardan en `RunState::tail`.
+pub const TAIL_MAX: usize = 16 * 1024;
 /// Se añade una vez al final de una salida que llega a `OUTPUT_MAX` y se recorta: lo ven el chat y Claude.
 pub const CUT_NOTICE: &str = "\n[… salida recortada a 64 KB]\n";
 /// Tras acabar la shell, espera máxima a la salida que quede por leer.
@@ -35,8 +37,21 @@ pub fn parse(text: &str) -> Option<Bang> {
 pub struct RunState {
     pub out: String,
     pub err: String,
+    /// El final de las dos salidas, en el orden en que llegaron: también lo que ya no cabe en `out` ni en `err`.
+    pub tail: String,
     /// `Some` al acabar; `-1` si lo mató una señal (por ejemplo, `Esc`).
     pub code: Option<i32>,
+}
+
+impl RunState {
+    fn push_tail(&mut self, text: &str) {
+        self.tail.push_str(text);
+        // Se recorta de tarde en tarde: con una salida enorme, no en cada trozo.
+        if self.tail.len() > 2 * TAIL_MAX {
+            let cut = (self.tail.len() - TAIL_MAX..).find(|&i| self.tail.is_char_boundary(i)).unwrap_or(0);
+            self.tail.drain(..cut);
+        }
+    }
 }
 
 /// Un comando en marcha. `state` lo comparten los hilos que leen su salida y la interfaz.
@@ -106,6 +121,7 @@ pub fn spawn_argv_env(argv: &[String], cwd: &Path, vars: &[(String, String)], wa
                 // Con la salida llena se sigue leyendo (si no, el comando se bloquearía) pero sin despertar a la
                 // interfaz: con `!yes` redibujaría sin parar.
                 let grew = !text.is_empty() && state.lock().is_ok_and(|mut s| {
+                    s.push_tail(&text);
                     let buf = if err { &mut s.err } else { &mut s.out };
                     let room = buf.len() < OUTPUT_MAX;
                     if room {
@@ -234,6 +250,16 @@ mod tests {
         wait(&run);
         let s = run.state.lock().unwrap();
         assert_eq!((s.out.as_str(), s.err.as_str(), s.code), ("hola", "mal", Some(0)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn el_final_de_una_salida_enorme_no_se_pierde() {
+        let run = spawn_argv(&["sh".into(), "-c".into(), "yes ñandú | head -c 300000; echo; echo FALLO final".into()], Path::new("/tmp"), || {}).unwrap();
+        wait(&run);
+        let s = run.state.lock().unwrap();
+        assert!(s.tail.ends_with("FALLO final\n") && s.tail.len() <= 2 * TAIL_MAX, "{}", s.tail.len());
+        assert!(!s.out.contains("FALLO"));
     }
 
     #[cfg(windows)]

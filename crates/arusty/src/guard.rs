@@ -24,16 +24,16 @@ use std::path::{Path, PathBuf};
 pub const UNCHECKED: &str = "Guardia: no se pudo comprobar la orden";
 
 /// Tamaño máximo de la entrada del hook (bytes). Una entrada más larga no se comprueba y se pregunta.
-const MAX_INPUT: u64 = 1 << 20;
+pub(crate) const MAX_INPUT: u64 = 1 << 20;
 
 /// Límites del trabajo de comprobar una orden: formas, bytes de todas las formas y tiempo. Al pasarlos, se pregunta.
-const MAX_FORMS: usize = 2000;
+pub(crate) const MAX_FORMS: usize = 2000;
 const MAX_BYTES: usize = 4 * MAX_INPUT as usize;
 /// En los tests, más tiempo: con la máquina cargada, 20 ms de reloj no bastan ni para una orden corta y fallaba uno al azar.
 const TIME_LIMIT: std::time::Duration = std::time::Duration::from_millis(if cfg!(test) { 300 } else { 20 });
 
 /// Niveles de `sh -c`, `eval`, `$( … )` y comillas invertidas que se abren.
-const DEPTH: usize = 3;
+pub(crate) const DEPTH: usize = 3;
 
 /// Lo que escribe «Editar reglas de la guardia» la primera vez.
 const EXAMPLE: &str = r#"# Guardia de producción de Arusty. Antes de cada orden de Bash o de PowerShell, Claude Code ejecuta
@@ -90,10 +90,10 @@ pub fn create(path: &Path) -> std::io::Result<()> {
 }
 
 /// Carácter de escape de una orden de Bash (y de `sh -c`, `eval`…).
-const BASH: char = '\\';
+pub(crate) const BASH: char = '\\';
 /// Carácter de escape de una orden de PowerShell (herramienta `PowerShell`, `pwsh -c`, `iex`, `cmd /c`): allí `\`
 /// separa carpetas (`C:\temp\`) y no escapa nada.
-const PS: char = '`';
+pub(crate) const PS: char = '`';
 /// Carácter de escape de cmd (cada orden de `cmd /c`, ya partida con `cmd_split`): `^a` es `a` y `^^` es `^`.
 const CMD: char = '^';
 
@@ -267,7 +267,7 @@ fn hides(n: &str) -> bool {
 /// crecería con el cuadrado) y si no se ve lo que ejecutan: una orden codificada, un guion de PowerShell o un `iex`
 /// sin texto literal (`iex $x`, `… | iex`). `esc` es el escape del trozo (`BASH` o `PS`); cada orden de dentro va con
 /// el suyo: `BASH` dentro de `sh -c` y `eval`, `PS` dentro de PowerShell y cmd, y el del trozo dentro de `$( … )`.
-fn inners(piece: &str, esc: char) -> Option<Vec<(String, char)>> {
+pub(crate) fn inners(piece: &str, esc: char) -> Option<Vec<(String, char)>> {
     let mut out = Vec::new();
     let b = piece.as_bytes();
     let (mut from, mut bytes) = (0, 0);
@@ -456,7 +456,7 @@ fn cmd_split(line: &str) -> Option<Vec<&str>> {
 
 /// `cmd` sin las continuaciones de línea (`esc` seguido de salto de línea; en PowerShell también de `\r\n`) fuera de
 /// comillas simples, como hace la shell antes de partir la orden.
-fn join_lines(cmd: &str, esc: char) -> String {
+pub(crate) fn join_lines(cmd: &str, esc: char) -> String {
     let mut out = String::with_capacity(cmd.len());
     let (mut chars, mut quote) = (cmd.chars(), None::<char>);
     while let Some(c) = chars.next() {
@@ -660,6 +660,27 @@ pub fn output(reason: &str) -> String {
     .to_string()
 }
 
+/// Escribe la respuesta del hook y avisa a Arusty (`Kind::Guard`) para que la fila de la sesión enseñe el motivo.
+pub(crate) fn ask(input: &[u8], reason: String) {
+    println!("{}", output(&reason));
+    let v: Value = serde_json::from_slice(input).unwrap_or_default();
+    if let Some(session) = v["session_id"].as_str().filter(|s| !s.is_empty()) {
+        let e = crate::live::HookEvent {
+            agent: stats::Agent::Claude,
+            session: session.to_string(),
+            kind: crate::live::Kind::Guard,
+            detail: Some(reason),
+            cwd: v["cwd"].as_str().unwrap_or_default().to_string(),
+            pid: crate::live::agent_pid(std::process::id()),
+            at: crate::live::now_ms(),
+            transcript: None,
+            agent_id: v["agent_id"].as_str().filter(|id| !id.is_empty()).map(String::from),
+            file: None,
+        };
+        crate::live::send_event(&crate::live::socket_path(), &e);
+    }
+}
+
 /// `arusty guardia`: lee el JSON del hook por stdin. Si hay que preguntar, escribe `output` y avisa a Arusty
 /// (`Kind::Guard`) para que la fila de la sesión enseñe el motivo. Siempre sale con 0.
 pub fn run() -> ! {
@@ -670,23 +691,7 @@ pub fn run() -> ! {
         let env = crate::envs::current();
         let Some(rules) = rules(&text, env.as_deref()).filter(|r| !r.is_empty()) else { return };
         let Some(reason) = from_hook(&input, &rules) else { return };
-        println!("{}", output(&reason));
-        let v: Value = serde_json::from_slice(&input).unwrap_or_default();
-        if let Some(session) = v["session_id"].as_str().filter(|s| !s.is_empty()) {
-            let e = crate::live::HookEvent {
-                agent: stats::Agent::Claude,
-                session: session.to_string(),
-                kind: crate::live::Kind::Guard,
-                detail: Some(reason),
-                cwd: v["cwd"].as_str().unwrap_or_default().to_string(),
-                pid: crate::live::agent_pid(std::process::id()),
-                at: crate::live::now_ms(),
-                transcript: None,
-                agent_id: v["agent_id"].as_str().filter(|id| !id.is_empty()).map(String::from),
-                file: None,
-            };
-            crate::live::send_event(&crate::live::socket_path(), &e);
-        }
+        ask(&input, reason);
     });
     std::process::exit(0)
 }

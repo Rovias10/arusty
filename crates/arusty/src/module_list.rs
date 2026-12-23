@@ -10,7 +10,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 
 use egui::{Label, Layout, RichText, Sense};
 
-use crate::module_view::{caption, style, title_ui};
+use crate::module_view::{caption, title_ui};
 use crate::recipes::{Part, Recipe};
 use crate::skins::{Chrome, Look, Skin};
 use crate::themes::scale::{S1, S2, SMALL};
@@ -33,8 +33,6 @@ pub struct Lists {
 /// Lo que pide la lista (va dentro de `ViewerAction::Modules`).
 #[derive(Debug, PartialEq)]
 pub enum Pick {
-    /// Botón «Módulos» de la cabecera de los otros modos: abre la lista.
-    Show,
     Module(PathBuf),
     Recipe(PathBuf),
     /// Enlace «Abrir carpeta» de un grupo: la abre en el gestor de ficheros (y la crea si no existe).
@@ -120,12 +118,6 @@ fn tilde(path: &Path, home: &Path) -> String {
     }
 }
 
-/// Botón «Módulos» de la cabecera de los modos Fichero, Cambios y Conversación del visor.
-pub fn header_button(ui: &mut egui::Ui) -> bool {
-    // Escondido en Windows con `Action::Modules`.
-    crate::actions::available(crate::actions::Action::Modules) && ui.button("Módulos").on_hover_text("Módulos y recetas: abrir uno en un panel").clicked()
-}
-
 /// Un grupo de la lista: título, filas, carpeta, comienzo del texto sin filas y lo que pide un clic en una fila.
 type Group<'a> = (&'a str, &'a [Entry], PathBuf, &'a str, fn(PathBuf) -> Pick);
 
@@ -135,15 +127,13 @@ pub struct ModuleList {
     wake: Arc<dyn Fn() + Send + Sync>,
     /// `None` hasta que llega la primera lectura. Al releer se queda la anterior a la vista.
     lists: Option<Lists>,
-    /// Skin de la ventana (`skins::look` y `skins::chrome`). La pone `App` en cada frame.
-    pub skin: Option<(Look, Chrome)>,
 }
 
 impl ModuleList {
     /// Lista nueva; empieza a leer las carpetas en un hilo. `wake` pide un frame al terminar.
     pub fn new(wake: impl Fn() + Send + Sync + 'static) -> ModuleList {
         let (tx, rx) = channel();
-        let list = ModuleList { tx, rx, wake: Arc::new(wake), lists: None, skin: None };
+        let list = ModuleList { tx, rx, wake: Arc::new(wake), lists: None };
         list.reload();
         list
     }
@@ -159,38 +149,16 @@ impl ModuleList {
         });
     }
 
-    pub fn ui(&mut self, ui: &mut egui::Ui) -> Option<ViewerAction> {
+    pub fn ui(&mut self, ui: &mut egui::Ui, look: &Look, chrome: &Chrome) -> Option<ViewerAction> {
         while let Ok(lists) = self.rx.try_recv() {
             self.lists = Some(lists);
         }
         let mut action = None;
-        // Cabecera como la de los otros modos: título a la izquierda y botones a la derecha, con los widgets de la ventana.
-        ui.horizontal(|ui| {
-            ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("×").on_hover_text("Cerrar el visor").clicked() {
-                    action = Some(ViewerAction::Close);
-                }
-                if ui.button("Releer").on_hover_text("Volver a leer las carpetas de módulos y recetas").clicked() {
-                    self.reload();
-                }
-                ui.add(Label::new(RichText::new("Módulos y recetas").strong()).truncate());
-            });
-        });
-        ui.separator();
-        let Some((look, chrome)) = self.skin else { return action };
-        // El cuerpo, como el panel de un módulo: fondo de la skin (con las líneas de barrido de «Retro» y los puntos de
-        // «Píxel») y sus widgets (`module_view::style`).
+        // El fondo y los widgets de la skin ya los ha puesto el visor (`viewer_kit::dress`).
         let rect = ui.available_rect_before_wrap();
-        ui.painter().rect_filled(rect, look.radius, rgb(look.bg));
-        match look.skin {
-            Skin::Retro => crate::skins::paint_scanlines(ui.painter(), rect),
-            Skin::Pixel | Skin::Cosmic => crate::skins::paint_dots(look.skin, ui.ctx(), ui.painter(), rect),
-            _ => {}
-        }
         let mut body = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink(S2)));
-        style(&mut body, &look, &chrome);
         let Some(lists) = &self.lists else {
-            body.label(RichText::new(caption(&look, "Leyendo…")).color(rgb(look.weak)));
+            body.label(RichText::new(caption(look, "Leyendo…")).color(rgb(look.weak)));
             return action;
         };
         let home = PathBuf::from(std::env::home_dir().map(std::path::PathBuf::into_os_string).unwrap_or_default());
@@ -203,7 +171,7 @@ impl ModuleList {
                 if i > 0 {
                     ui.add_space(S2);
                 }
-                if let Some(p) = group_ui(ui, &look, &chrome, (title, list, &dir), &format!("{hint} {}", tilde(&dir, &home)), open) {
+                if let Some(p) = group_ui(ui, look, chrome, (title, list, &dir), &format!("{hint} {}", tilde(&dir, &home)), open) {
                     action = Some(ViewerAction::Modules(p));
                 }
             }
