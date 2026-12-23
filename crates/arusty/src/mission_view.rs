@@ -154,6 +154,9 @@ fn read_form(f: &Form, cwd: &std::path::Path) -> Result<(Order, Limits), &'stati
     }
     let usd = cap(&f.usd).ok_or("El tope de dinero va de 0,05 a 500 $.")?;
     let hours = number(&f.hours).filter(|h| (0.1..=48.0).contains(h)).ok_or("El tope de tiempo va de 0,1 a 48 horas.")?;
+    if crate::checks::always_passes(&f.line) {
+        return Err("Esa orden acaba bien siempre, falle lo que falle. Quítale el final (`|| true`, `; echo…`).");
+    }
     if crate::mission_guard::command_ships(&f.line) {
         return Err("Esa orden sube, publica o despliega. Una comprobación solo comprueba.");
     }
@@ -208,8 +211,13 @@ impl ChatPane {
 
     /// Una misión guardada de esta sesión: sale parada, y su parte si ya acabó.
     pub fn restore_mission(&mut self, mut m: Mission) {
+        let left = m.active();
         m.step(missions::Event::Reopened, crate::live::now_ms());
         let mut l = Live::new(m, &self.launch, self.wake.clone());
+        // Lo que cambie desde aquí hasta «Seguir» es del usuario.
+        if left {
+            l.worker.send(Job::Pause);
+        }
         if matches!(l.m.phase, Phase::Ended(_)) && l.m.card().report.is_none() {
             l.worker.send(Job::Report(Box::new(l.m.clone())));
         }
@@ -230,6 +238,12 @@ impl ChatPane {
         }
         if self.input.trim() == form.goal.trim() {
             self.input.clear();
+        }
+        // Una sola vez: después el chat ya está en «auto». Sin saberlo (sesión reabierta sin escribir), queda «default».
+        if !self.state.mode.is_empty() {
+            m.mode.clone_from(&self.state.mode);
+        } else if self.fresh {
+            m.mode = self.launch.mode.into();
         }
         let mut l = Live::new(m, &self.launch, self.wake.clone());
         l.prepare(true, &self.launch.env);
@@ -255,7 +269,7 @@ impl ChatPane {
         }
         let unset = kit.unset.into_iter().flat_map(|n| ["-u".to_string(), n]);
         let set = kit.set.into_iter().map(|(k, v)| format!("{k}={v}"));
-        ("env".into(), unset.chain(set).chain([program]).chain(argv).collect())
+        ("env".into(), unset.chain(set).chain(kit.wrap).chain([program]).chain(argv).collect())
     }
 
     /// El usuario manda un mensaje a Claude: la misión se aparta.
@@ -286,6 +300,7 @@ impl ChatPane {
                 self.mission.meter = *total;
                 M::Spent(more)
             }
+            Event::Total(all) => M::Total(*all),
             Event::Init { mode, .. } => {
                 // Con la misión en marcha, un `claude` que no se lanzó con su equipo o cuya guardia no ha saludado es un fallo. El
                 // saludo se escribe al arrancar, antes del primer turno.
@@ -365,7 +380,8 @@ impl ChatPane {
         }
         self.mission_permission(out);
         self.mission_check(out);
-        if let Some(l) = &mut self.mission.live {
+        // Sin su hilo, la misión estaba parada o esperando al usuario: ese tiempo no cuenta.
+        if let Some(l) = self.mission.live.as_mut().filter(|l| l.ticker.is_some()) {
             let ms = l.ticked.elapsed().as_millis() as u64;
             if ms >= 1000 {
                 l.ticked = Instant::now();
@@ -447,6 +463,16 @@ impl ChatPane {
                         (u.steps, u.shown) = (Some(p), Instant::now());
                     }
                 }
+                Reply::OneUndone(path, done) => match (&mut l.m.card_mut().report, done) {
+                    (Some(r), Ok(())) => {
+                        for list in [&mut r.broken, &mut r.touched, &mut r.runs, &mut r.hidden] {
+                            list.retain(|p| *p != path);
+                        }
+                        r.files.retain(|f| f.path != path);
+                    }
+                    (_, Err(e)) => self.notice = Some(e),
+                    _ => {}
+                },
                 Reply::Undone(Ok(n)) => {
                     let kept = crate::mission_run::store_dir(&l.m.id).join("deshecho");
                     let files = if n == 1 { "1 fichero vuelve".into() } else { format!("{n} ficheros vuelven") };
@@ -496,15 +522,26 @@ impl ChatPane {
     }
 
     /// Pide la comprobación que toca y recoge la que acaba.
-    fn mission_check(&mut self, _: &mut Vec<ChatAction>) {
+    fn mission_check(&mut self, out: &mut Vec<ChatAction>) {
         let Some(l) = &mut self.mission.live else { return };
         if let Some(c) = &l.check {
             let late = c.since.elapsed() >= Duration::from_secs(missions::CHECK_MINUTES * 60);
             if c.run.done() || late {
-                let (code, tail) = c.run.state.lock().map(|s| (s.code, s.tail.clone())).unwrap_or_default();
+                let (code, tail, empty) = c
+                    .run
+                    .state
+                    .lock()
+                    // Con la salida recortada no se sabe si hubo pruebas en lo que falta.
+                    .map(|s| (s.code, s.tail.clone(), ![&s.out, &s.err].iter().any(|o| o.ends_with(bang::CUT_NOTICE)) && crate::checks::no_tests(&crate::activity::plain(&format!("{}\n{}", s.out, s.err)))))
+                    .unwrap_or_default();
                 let tail = crate::activity::tail(&crate::activity::plain(&tail), 80);
-                let result = Checked { code: code.filter(|_| !late), secs: c.since.elapsed().as_secs(), tail };
+                let result = Checked { code: code.filter(|_| !late), secs: c.since.elapsed().as_secs(), tail, empty: empty && !late };
                 l.check = None;
+                if l.m.boxed
+                    && let Some(why) = crate::isolate::not_started(result.code, &result.tail)
+                {
+                    return self.mission_step(missions::Event::CheckBroken(why), out);
+                }
                 l.worker.send(Job::Tree(result));
             }
         }
@@ -570,24 +607,37 @@ impl ChatPane {
                     l.worker.send(Job::Resume);
                 }
                 missions::Effect::Approve => l.worker.send(Job::Approve),
-                missions::Effect::Report => l.worker.send(Job::Report(Box::new(l.m.clone()))),
+                missions::Effect::Report => {
+                    l.worker.send(Job::Report(Box::new(l.m.clone())));
+                    // El chat vuelve a pedir permisos como antes de la misión.
+                    let mode = l.m.mode.clone();
+                    (self.pending_mode, self.state.mode) = (Some(mode.clone()), mode);
+                }
                 missions::Effect::Notify(t) => out.push(ChatAction::Notify(t)),
             }
         }
     }
 
-    /// Corta el turno y cierra `claude` con sus tareas en segundo plano. El siguiente mensaje arranca otro.
+    /// Corta el turno y cierra `claude` con sus tareas en segundo plano. El siguiente mensaje arranca otro. Si aún no había
+    /// arrancado, lo que esperaba para salir se tira: saldría después, sin la misión y sin sus límites.
     fn mission_halt(&mut self, out: &mut Vec<ChatAction>) {
-        let Some(engine) = self.engine.take() else { return };
-        let done = engine.close();
-        let (tx, rx) = mpsc::channel();
-        let wake = self.wake.clone();
-        std::thread::spawn(move || {
-            let _ = done.recv();
-            let _ = tx.send(());
-            wake();
-        });
-        self.mission.closing = Some(rx);
+        let engine = self.engine.take();
+        if engine.is_none() && self.outbox.is_empty() && self.steer_box.is_empty() {
+            return;
+        }
+        self.outbox.clear();
+        self.steer_box.clear();
+        if let Some(engine) = engine {
+            let done = engine.close();
+            let (tx, rx) = mpsc::channel();
+            let wake = self.wake.clone();
+            std::thread::spawn(move || {
+                let _ = done.recv();
+                let _ = tx.send(());
+                wake();
+            });
+            self.mission.closing = Some(rx);
+        }
         if self.state.busy {
             out.push(ChatAction::Interrupted);
         }

@@ -20,7 +20,7 @@ elige la escena:
   pasos     seis herramientas seguidas, una cada 2 s: para escribir a mitad de turno
   bash      una orden de Bash que cambia dos ficheros (`bashEditDiff`)
   otro      un párrafo corto
-Con una misión («Trabaja en este encargo…»), el encargo elige lo que hace en `suma.py`, que la comprobación `python3 prueba.py`
+Con una misión («Encargo: … Trabaja en él hasta que esté hecho»), el encargo elige lo que hace en `suma.py`, que la comprobación `python3 prueba.py`
 da por bueno si `sumar` suma. Ejecuta de verdad los hooks de `--settings`, como Claude Code:
   mision-bien      lo arregla a la primera, apunta una decisión y crea un fichero
   mision-mal       lo arregla mal dos veces y bien a la tercera
@@ -525,12 +525,13 @@ def edit(path, text):
     return guarded("Write", {"file_path": os.path.abspath(path), "content": text}, do, f"File created successfully at: {path}")
 
 
+ALONE = "Trabaja en él hasta que esté hecho."
 BIEN = "def sumar(a, b):\n    return a + b  # suma\n"
 
 
 def mission_turn(text):
     """Un turno de la escena de la misión. Devuelve `False` si el proceso tiene que salir."""
-    if text.startswith("Trabaja en este encargo") and (found := re.search(r"mision-\w+", text)):
+    if ALONE in text and (found := re.search(r"mision-\w+", text)):
         mission.update(scene=found[0], turn=0)
     mission["turn"] += 1
     scene, n = mission["scene"], mission["turn"]
@@ -584,7 +585,7 @@ def turn(m):
     if text.startswith("fichero "):
         with open(text.split(" ", 1)[1].strip(), encoding="utf-8") as f:
             say(f.read(), step=0.004, size=24)
-    elif mission["scene"] or text.startswith("Trabaja en este encargo"):
+    elif mission["scene"] or ALONE in text:
         mission_turn(text)
     elif "rico" in text:
         tool("Read", {"file_path": "/repo/crates/arusty/src/app_savings.rs"}, "…")

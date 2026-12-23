@@ -170,8 +170,7 @@ pub fn hidden_on_windows(_: Action) -> bool {
 
 /// La acción funciona en este sistema. En Linux, siempre.
 pub fn available(a: Action) -> bool {
-    // «Sigue hasta que…» espera a su revisión: escondida, pero compilada y con sus tests.
-    !(cfg!(windows) && hidden_on_windows(a)) && (a != Action::Mission || cfg!(test) || std::env::var_os("ARUSTY_MISION").is_some())
+    !(cfg!(windows) && hidden_on_windows(a))
 }
 
 /// Codex (sesiones en la barra, lanzador «Codex», «Chat con Codex»): funciona en los dos sistemas, como `NewCodexChat`.

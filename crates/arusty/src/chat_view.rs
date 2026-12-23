@@ -2649,11 +2649,9 @@ impl ChatPane {
     /// de la skin. «Autocompactar» vale para el siguiente arranque de `claude` y enseña siempre su valor.
     fn savings_pills(&mut self, ui: &mut egui::Ui, info: &ChatInfo, dim: egui::Color32, item: impl Fn(String, egui::Color32) -> RichText) {
         let on = self.view.look.filter(|_| self.mission_pill_on()).map(|l| rgb(l.accent));
-        if crate::actions::available(crate::actions::Action::Mission) {
-            let r = ui.add(Label::new(item(mission_view::LABEL.into(), on.unwrap_or(dim))).sense(egui::Sense::click()).selectable(false).extend());
-            if r.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(mission_view::TIP).clicked() {
-                self.toggle_mission();
-            }
+        let r = ui.add(Label::new(item(mission_view::LABEL.into(), on.unwrap_or(dim))).sense(egui::Sense::click()).selectable(false).extend());
+        if r.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(mission_view::TIP).clicked() {
+            self.toggle_mission();
         }
         let ready = self.can_relay();
         let r = ui.add(Label::new(item("relevo".into(), if ready { dim } else { dim.gamma_multiply(0.5) })).sense(egui::Sense::click()).selectable(false));
@@ -2688,8 +2686,7 @@ impl ChatPane {
         use crate::pixel_art as art;
         let pill = |ui: &mut egui::Ui, t: &str, sprite: art::Sprite, fg| icon_pill(ui, t, (pix::tool_border(), fg, pix::TOOL_BG), |c, at| art::icon(c, at, sprite, fg));
         let fg = if self.mission_pill_on() { pix::USER_BORDER } else { pal.weak };
-        let shown = crate::actions::available(crate::actions::Action::Mission);
-        if shown && pill(ui, "SIGUE HASTA…", mission_view::FLAG, fg).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(mission_view::TIP).clicked() {
+        if pill(ui, "SIGUE HASTA…", mission_view::FLAG, fg).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(mission_view::TIP).clicked() {
             self.toggle_mission();
         }
         let ready = self.can_relay();

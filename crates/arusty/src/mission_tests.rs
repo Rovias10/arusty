@@ -181,6 +181,7 @@ fn si_cambia_la_prueba_no_se_ejecuta_hasta_que_lo_veas() {
     d.act(missions::Event::Resume { busy: false });
     let m = d.reported();
     assert_eq!((m.phase.clone(), m.card().report.as_ref().unwrap().touched.clone()), (Phase::Ended(End::Passed), vec!["prueba.py".to_string()]), "el parte lo dice");
+    assert_eq!(m.card().report.as_ref().unwrap().broken, ["prueba.py"]);
 }
 
 #[test]
@@ -227,7 +228,7 @@ fn escribir_la_pone_en_pausa_y_parar_corta_a_claude() {
 fn tras_cerrar_arusty_sale_parada_y_sigue_con_un_clic() {
     let Some(mut d) = Demo::new("reabrir") else { return };
     d.start("mision-larga");
-    d.until("trabaja", |p| p.engine.is_some() && p.state.busy);
+    d.until("trabaja", |p| !p.state.draft.is_empty());
     // Lo que queda en `arusty.db`, y un chat nuevo sobre la misma sesión.
     let saved: Mission = serde_json::from_str(&serde_json::to_string(&d.live().m).unwrap()).unwrap();
     let launch = d.pane.launch.clone();
@@ -311,6 +312,105 @@ fn al_reanudar_no_sirve_un_claude_sin_guardia() {
     assert!(stopped(&d.live().m, "sin la guardia") && d.pane.engine.is_none());
 }
 
+/// Parar mientras `claude` aún arranca: el mensaje que esperaba no puede salir después, ya sin misión ni límites.
+#[test]
+fn parar_antes_de_que_arranque_claude_no_deja_nada_por_salir() {
+    for ended in [false, true] {
+        let Some(mut d) = Demo::new("arranque") else { return };
+        d.start("mision-bien");
+        // El `claude` de antes tarda en salir.
+        let (slow, rx) = mpsc::channel();
+        d.pane.mission.closing = Some(rx);
+        d.until("el mensaje espera a claude", |p| p.engine.is_none() && !p.outbox.is_empty());
+        d.act(if ended { missions::Event::NoPermissions } else { missions::Event::Stop });
+        drop(slow);
+        for _ in 0..80 {
+            d.poll();
+        }
+        assert!(d.pane.engine.is_none() && d.pane.outbox.is_empty() && !d.pane.state.busy, "nada arranca");
+        assert_eq!(d.read("suma.py").as_deref(), Some("def sumar(a, b):\n    return a - b\n"));
+    }
+}
+
+/// Contestar un permiso por la mañana no gasta las horas que la misión pasó esperando.
+#[test]
+fn esperar_al_usuario_no_gasta_el_tope_de_tiempo() {
+    let Some(mut d) = Demo::new("espera") else { return };
+    d.start("mision-permiso");
+    d.until("te espera", |p| matches!(p.mission.live.as_ref().unwrap().m.phase, Phase::NeedsYou(_)));
+    d.poll();
+    let Some(long_ago) = Instant::now().checked_sub(Duration::from_secs(200 * 60)) else { return };
+    d.pane.mission.live.as_mut().unwrap().ticked = long_ago;
+    let id = d.pane.state.permission.clone().unwrap().id;
+    let mut out = vec![];
+    d.pane.answer(&id, Answer::Deny { message: "no".into() }, &mut out);
+    let m = d.reported();
+    assert_eq!(m.phase, Phase::Ended(End::Passed));
+    assert!(m.worked_ms < 60_000, "{}", m.worked_ms);
+}
+
+/// El modo del chat se apunta una vez, al empezar: seguir, pedir cambios o reiniciar Arusty no lo cambian por el «auto» de la misión.
+#[test]
+fn al_acabar_vuelve_el_modo_de_permisos_de_antes() {
+    let Some(mut d) = Demo::new("modo") else { return };
+    d.pane.set_mode("plan");
+    d.start("mision-bien");
+    d.until("trabaja", |p| p.state.mode == "auto");
+    d.reported();
+    let back = |d: &Demo| (d.pane.state.mode.clone(), d.pane.pending_mode.clone());
+    assert_eq!(back(&d), ("plan".into(), Some("plan".into())));
+    d.act(missions::Event::Again("otra vuelta".into()));
+    d.until("trabaja otra vez", |p| p.engine.is_some() && p.state.mode == "auto");
+    // Se cierra Arusty a mitad.
+    let saved: Mission = serde_json::from_str(&serde_json::to_string(&d.live().m).unwrap()).unwrap();
+    let launch = d.pane.launch.clone();
+    std::mem::replace(&mut d.pane, ChatPane::new(saved.session.clone(), "Prueba".into(), launch, || {})).close().unwrap().recv().unwrap();
+    d.pane.restore_mission(saved);
+    d.act(missions::Event::Resume { busy: false });
+    d.reported();
+    assert_eq!(back(&d), ("plan".into(), Some("plan".into())));
+    // Sin saber cuál era, el que pide permiso.
+    let m = Mission::new("s".into(), "/r".into(), Order::default(), Limits::default(), 0);
+    assert_eq!(m.mode, "default");
+}
+
+/// Un programa que no está no es una comprobación que falla: ni un mensaje a Claude.
+#[test]
+fn una_orden_que_no_se_puede_lanzar_no_gasta_intentos() {
+    let Some(mut d) = Demo::new("noexiste") else { return };
+    d.start_with("no-existe-este-programa --x", "mision-bien", "5");
+    d.until("la pausa", |p| matches!(&p.mission.live.as_ref().unwrap().m.phase, Phase::Paused(w) if w.contains("no-existe-este-programa")));
+    assert!(d.sent().is_empty() && d.live().m.spent == 0.0);
+}
+
+/// Lo que git ignora no se puede deshacer: el parte lo dice.
+#[test]
+fn el_parte_dice_lo_que_git_ignora() {
+    let Some(mut d) = Demo::new("ocultos") else { return };
+    std::fs::write(d.dir.join(".gitignore"), "*.db\n").unwrap();
+    std::fs::write(d.dir.join("datos.db"), "míos").unwrap();
+    std::fs::write(d.dir.join("quieto.db"), "míos").unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    d.start("mision-bien");
+    d.until("empieza", |p| p.mission.live.as_ref().unwrap().m.card().before.is_some());
+    std::fs::write(d.dir.join("datos.db"), "de Claude").unwrap();
+    let m = d.reported();
+    let r = m.card().report.as_ref().unwrap();
+    assert_eq!(r.hidden, ["datos.db"]);
+    assert!(r.files.iter().all(|f| !f.path.ends_with(".db")) && r.no_undo.is_none());
+}
+
+/// Cambiar de rama a mitad mezcla en la lista lo de las dos: no se ofrece deshacer.
+#[test]
+fn cambiar_de_rama_a_mitad_no_se_puede_deshacer() {
+    let Some(mut d) = Demo::new("rama") else { return };
+    d.start("mision-bien");
+    d.until("empieza", |p| p.mission.live.as_ref().unwrap().m.card().before.is_some());
+    git(&d.dir, &["checkout", "-q", "-b", "otra"]);
+    let m = d.reported();
+    assert!(m.card().report.as_ref().unwrap().no_undo.as_deref().is_some_and(|n| n.contains("«main» a «otra»")));
+}
+
 /// Un `claude` con otra configuración que la que se miró no vale, aunque salude.
 #[test]
 fn otra_cuenta_que_la_preparada_no_vale() {
@@ -362,6 +462,7 @@ fn lo_que_falta_en_la_tarjeta_se_dice() {
         (Form { usd: "-1".into(), ..ok.clone() }, "dinero"),
         (Form { hours: "NaN".into(), ..ok.clone() }, "tiempo"),
         (Form { line: "git push".into(), ..ok.clone() }, "publica"),
+        (Form { line: "npm test || true".into(), ..ok.clone() }, "bien siempre"),
     ] {
         assert!(read_form(&f, cwd).unwrap_err().contains(why), "{why}");
     }

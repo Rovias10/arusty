@@ -1511,6 +1511,9 @@ fn rows_in_view(offsets: &[f32], top: f32, bottom: f32) -> Range<usize> {
 /// «enviando…».
 fn paint_pending(ui: &mut egui::Ui, ctx: &Ctx, text: &str) {
     let text = crate::lienzo_marks::brief(text);
+    // El de una misión, sin Markdown y sin lo plegado: solo su encargo o por qué sigue.
+    let short = crate::missions::shown_plain(text);
+    let text = short.as_deref().unwrap_or(text);
     if let Some(l) = ctx.pixel() {
         let add = |ui: &mut egui::Ui, _: &Theme| {
             ui.add(Label::new(RichText::new(text).size(TEXT).line_height(Some(LINE_H)).color(rgb(l.user_fg))).wrap());
@@ -2200,6 +2203,12 @@ fn glyph(c: &str, size: f32, color: egui::Color32) -> RichText {
 fn paint_row(ui: &mut egui::Ui, ctx: &Ctx, i: usize, item: &Item, head: bool, row: &mut Row, open: &mut HashSet<usize>) -> Option<ConvAction> {
     let fg = ctx.theme.foreground;
     let pal = ctx.pal;
+    // Lo que manda Arusty en una misión sale en corto (lo que devuelve `shown` ya no lo es).
+    if let Item::User { text, at_ms } | Item::Steer { text, at_ms } = item
+        && let Some(short) = crate::missions::shown(text)
+    {
+        return paint_row(ui, ctx, i, &Item::User { text: short, at_ms: *at_ms }, head, row, open);
+    }
     match item {
         // Se pinta como los demás mensajes de la persona; solo cambia que no cierra el turno.
         Item::Steer { text, at_ms } => paint_row(ui, ctx, i, &Item::User { text: text.clone(), at_ms: *at_ms }, head, row, open),

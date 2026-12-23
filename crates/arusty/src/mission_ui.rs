@@ -37,6 +37,7 @@ enum Act {
     Undo,
     Mark(usize, bool),
     ConfirmUndo,
+    UndoOne(String),
     Back,
     Changes,
     Open(String),
@@ -92,6 +93,12 @@ fn mono(ui: &mut egui::Ui, parts: Parts, text: &str) {
             add(ui);
         });
     }
+}
+
+/// Lo que se desplaza en la tarjeta y en el parte. El alto mínimo es el mismo que el máximo: si no, egui lo limita al alto del panel
+/// en el frame anterior, y al crecer la tarjeta sus botones quedan tapados hasta que algo vuelve a pintar.
+fn scroll(id: &str, max_h: f32) -> ScrollArea {
+    ScrollArea::vertical().id_salt(id).max_height(max_h).min_scrolled_height(max_h)
 }
 
 /// Barra de lo gastado con su cifra.
@@ -169,7 +176,7 @@ impl ChatPane {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| cancel |= close_button(ui, parts.1).on_hover_text("Cerrar").clicked());
             });
             // Los botones y el precio quedan siempre a la vista: solo se desplaza lo de encima.
-            ScrollArea::vertical().id_salt("mision-tarjeta").max_height((max_h - 130.0).max(60.0)).show(ui, |ui| {
+            scroll("mision-tarjeta", (max_h - 130.0).max(60.0)).show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 form_fields(ui, parts, &k, &mut f, &self.launch.cwd);
             });
@@ -216,6 +223,7 @@ impl ChatPane {
         let Some(l) = &self.mission.live else { return };
         let m = &l.m;
         let color = match &m.phase {
+            Phase::Ended(_) if m.card().report.as_ref().is_some_and(|r| !r.broken.is_empty() || !r.unchecked.is_empty()) => k.bad,
             Phase::Ended(End::Passed) => k.good,
             Phase::Ended(End::Stopped(_)) => k.bad,
             Phase::Ended(End::Unchecked) | Phase::NeedsYou(_) | Phase::Confirm(_) | Phase::Paused(_) | Phase::Later { .. } => k.wait,
@@ -227,6 +235,7 @@ impl ChatPane {
             ui.set_min_width(ui.available_width());
             let title = match &m.phase {
                 Phase::Ended(End::Passed) => "Misión acabada".to_string(),
+                Phase::Ended(End::Unchecked) => "Misión sin comprobar".into(),
                 Phase::Ended(_) => "Misión sin acabar".into(),
                 Phase::NeedsYou(_) | Phase::Confirm(_) => "Misión: te espera".into(),
                 Phase::Paused(_) => "Misión en pausa".into(),
@@ -306,6 +315,7 @@ impl ChatPane {
                 self.mission_step(missions::Event::Again(t), out);
             }
             Act::Undo => self.mission_undo(),
+            Act::UndoOne(p) => l.worker.send(Job::UndoOne(p)),
             Act::Mark(i, on) => {
                 if let Some(super::Undo { steps: Some(Ok(s)), .. }) = &mut l.undo {
                     s[i].on = on;
@@ -427,8 +437,32 @@ fn report(ui: &mut egui::Ui, parts: Parts, k: &Ink, l: &Live, max_h: f32, act: &
     if let Some(u) = &l.undo {
         return undo_ui(ui, parts, k, l, u, max_h, act);
     }
-    ScrollArea::vertical().id_salt("mision-parte").max_height(max_h).show(ui, |ui| {
+    scroll("mision-parte", max_h).show(ui, |ui| {
         ui.set_min_width(ui.available_width());
+        if !r.broken.is_empty() {
+            head(ui, parts, "Han cambiado ficheros protegidos", k.bad);
+            para(ui, "Deciden qué se comprueba o los ejecuta otro programa. Si no lo permitiste tú, deshazlos antes de seguir.", SMALL, k.fg);
+            for p in &r.broken {
+                ui.horizontal_wrapped(|ui| {
+                    if ui.link(RichText::new(p).monospace().size(SMALL).color(k.bad)).on_hover_text("Verlo").clicked() {
+                        *act = Some(Act::Open(p.clone()));
+                    }
+                    // De los de fuera del proyecto solo se sabe que han cambiado.
+                    if std::path::Path::new(p).is_absolute() {
+                        ui.label(RichText::new("fuera del proyecto: devuélvelo tú").size(SMALL).color(k.weak));
+                    } else if button(ui, look, "Deshacer ese fichero", l.worker.pending == 0).on_hover_text("Vuelve a como estaba al empezar. Lo que hay ahora se copia antes").clicked_by(egui::PointerButton::Primary) {
+                        *act = Some(Act::UndoOne(p.clone()));
+                    }
+                });
+            }
+        }
+        if !r.unchecked.is_empty() {
+            para(ui, format!("Sin comprobar si han cambiado, porque no se pueden leer: {}. Míralos tú.", r.unchecked.join(", ")), TEXT, k.bad);
+        }
+        let runs: Vec<&str> = r.runs.iter().filter(|p| !r.broken.contains(p)).map(String::as_str).collect();
+        if !runs.is_empty() {
+            para(ui, format!("Míralos antes de hacer commit: otros programas (git, npm, el CI, el editor) ejecutan solos estos ficheros, y la misión los ha cambiado: {}.", runs.join(", ")), TEXT, k.bad);
+        }
         head(ui, parts, "Encargo", k.title);
         para(ui, &c.order.goal, TEXT, k.fg);
         head(ui, parts, "Comprobación", k.title);
@@ -436,7 +470,7 @@ fn report(ui: &mut egui::Ui, parts: Parts, k: &Ink, l: &Live, max_h: f32, act: &
             (_, true) => para(ui, "No había ninguna orden: nadie lo ha comprobado.", TEXT, k.wait),
             (None, _) => para(ui, "No llegó a ejecutarse.", TEXT, k.wait),
             (Some(x), _) => {
-                para(ui, format!("{}: {}{}", c.order.line, x.text(), if x.secs == 0 { String::new() } else { format!(" · {}", crate::activity::clock(x.secs)) }), TEXT, if x.passed() { k.good } else { k.bad });
+                para(ui, format!("{}: {}{}", c.order.line, x.text(), if x.secs == 0 { String::new() } else { format!(" · {}", crate::activity::clock(x.secs)) }), TEXT, if !x.passed() { k.bad } else if x.empty { k.wait } else { k.good });
                 if x.passed() && c.before == Some(true) {
                     para(ui, "Ya pasaba antes de empezar: no demuestra que el encargo esté hecho. Míralo tú.", SMALL, k.wait);
                 }
@@ -449,7 +483,7 @@ fn report(ui: &mut egui::Ui, parts: Parts, k: &Ink, l: &Live, max_h: f32, act: &
             }
         }
         if !r.touched.is_empty() {
-            para(ui, format!("Ojo: ha cambiado tests o ficheros que usa la comprobación: {}.", r.touched.join(", ")), SMALL, k.wait);
+            para(ui, format!("Ojo: ha cambiado tests, ajustes o ficheros que usa la comprobación: {}.", r.touched.join(", ")), SMALL, k.wait);
         }
         if !c.order.criterion.is_empty() {
             para(ui, format!("Te toca mirar: {}", c.order.criterion), SMALL, k.wait);
@@ -467,6 +501,9 @@ fn report(ui: &mut egui::Ui, parts: Parts, k: &Ink, l: &Live, max_h: f32, act: &
         }
         for f in r.files.iter().take(if l.all_files { usize::MAX } else { FILES }) {
             file_line(ui, parts, k, &f.path, f.change, None);
+        }
+        if !r.hidden.is_empty() {
+            para(ui, format!("Además ha cambiado algo en lo que git ignora: {}. Eso no se puede deshacer desde aquí.", r.hidden.join(", ")), SMALL, k.wait);
         }
         ui.horizontal_wrapped(|ui| {
             if r.files.len() > FILES {
@@ -555,7 +592,7 @@ fn undo_ui(ui: &mut egui::Ui, parts: Parts, k: &Ink, l: &Live, u: &super::Undo, 
         Some(Ok(s)) => s,
     };
     let n = steps.iter().filter(|s| s.on && s.keep.is_none()).count();
-    ScrollArea::vertical().id_salt("mision-deshacer").max_height(max_h).show(ui, |ui| {
+    scroll("mision-deshacer", max_h).show(ui, |ui| {
         ui.set_min_width(ui.available_width());
         let free: Vec<(usize, &Step)> = steps.iter().enumerate().filter(|(_, s)| s.keep.is_none()).collect();
         if free.is_empty() {

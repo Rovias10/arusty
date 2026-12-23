@@ -5,6 +5,9 @@
 //!
 //! Comprobado con Claude Code 2.1.354: lo que `--settings` niega manda sobre lo que abren los ajustes del usuario
 //! (`denyWrite` gana a `additionalDirectories`), pero sus listas se suman. Por eso `openings` las lee antes de empezar.
+//! - Si abren una carpeta que contiene el proyecto, cerrarla con `denyWrite` cerraría también el proyecto. Entonces el `claude`
+//!   entero va además en otro `bwrap` (`wrap`): esa carpeta, de solo lectura, y el proyecto, con escritura. Lo impone el núcleo, y
+//!   el sandbox de sus órdenes va dentro y no lo puede quitar.
 
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -77,6 +80,8 @@ pub fn secrets(profiles: &[PathBuf]) -> Vec<PathBuf> {
     out.push(swap_dir());
     out.extend(profiles.iter().flat_map(|p| [".credentials.json", ".claude.json"].map(|f| p.join(f))));
     out.extend([crate::data_dir(), crate::config_path().parent().map(Path::to_path_buf).unwrap_or_default()]);
+    // Un enlace (a una carpeta de dotfiles, por ejemplo) y a dónde lleva.
+    out.extend(out.iter().filter_map(|p| p.canonicalize().ok()).collect::<Vec<_>>());
     out.retain(|p| p.is_absolute());
     out.sort();
     out.dedup();
@@ -104,9 +109,18 @@ pub fn is_claude_var(name: &str) -> bool {
     name.starts_with("ANTHROPIC_") || name.starts_with("CLAUDE_")
 }
 
+/// Lo que los ajustes de Claude Code abren a la escritura además del proyecto.
+#[derive(Debug, Default, PartialEq)]
+pub struct Openings {
+    /// Fuera del proyecto: se cierra con `denyWrite`.
+    pub outside: Vec<PathBuf>,
+    /// Contienen el proyecto, ya sin enlaces: las cierra `wrap`.
+    pub around: Vec<PathBuf>,
+}
+
 /// Lo que los ajustes de Claude Code del usuario y del proyecto abren fuera de `root`, para cerrarlo. `Err`: abren algo que no
 /// se puede cerrar desde fuera.
-pub fn openings(root: &Path, cwd: &Path, profiles: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
+pub fn openings(root: &Path, cwd: &Path, profiles: &[PathBuf]) -> Result<Openings, String> {
     // Los de la empresa mandan sobre `--settings`: si hablan del sandbox o de los hooks, no se sabe qué quedaría.
     let company = profiles.iter().map(|p| p.join("remote-settings.json")).chain([PathBuf::from("/etc/claude-code/managed-settings.json")]);
     let parts = std::fs::read_dir("/etc/claude-code/managed-settings.d").into_iter().flatten().flatten().map(|e| e.path());
@@ -119,7 +133,8 @@ pub fn openings(root: &Path, cwd: &Path, profiles: &[PathBuf]) -> Result<Vec<Pat
     for d in [root, cwd] {
         files.extend(["settings.json", "settings.local.json"].map(|f| (d.join(".claude").join(f), false)));
     }
-    let mut out = vec![];
+    let mut out = Openings::default();
+    let real = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     for (file, mine) in files {
         let text = match std::fs::read_to_string(&file) {
             Ok(t) => t,
@@ -129,18 +144,70 @@ pub fn openings(root: &Path, cwd: &Path, profiles: &[PathBuf]) -> Result<Vec<Pat
         let v: Value = serde_json::from_str(&text).map_err(|e| format!("no se entiende {}: {e}", file.display()))?;
         let base = if mine { file.parent().unwrap_or(cwd) } else { cwd };
         for p in opened(&v, mine, base).map_err(|e| format!("{} {e}", file.display()))? {
-            // Las dos formas: la escrita y la real, por si pasa por un enlace.
-            for p in [p.canonicalize().unwrap_or_else(|_| p.clone()), p] {
-                if root.starts_with(&p) {
-                    return Err(format!("{} deja escribir en {}, que contiene el proyecto", file.display(), p.display()));
+            let to = p.canonicalize().unwrap_or_else(|_| p.clone());
+            if [&p, &to].iter().any(|p| root.starts_with(p) || real.starts_with(p)) {
+                // El proyecto mismo ya está abierto, y es lo que se quiere.
+                if to != real && !out.around.contains(&to) {
+                    out.around.push(to);
                 }
-                if !p.starts_with(root) && !out.contains(&p) {
-                    out.push(p);
+                continue;
+            }
+            // Las dos formas: la escrita y la real, por si pasa por un enlace.
+            for p in [to, p] {
+                if !p.starts_with(root) && !p.starts_with(&real) && !out.outside.contains(&p) {
+                    out.outside.push(p);
                 }
             }
         }
     }
     Ok(out)
+}
+
+/// La caja del `claude` entero cuando sus ajustes abren carpetas que contienen el proyecto (`Openings::around`): el disco como
+/// está, esas carpetas de solo lectura y `root` con escritura. Vacío: no hace falta. `needed`: donde tiene que escribir el propio
+/// `claude`. `Err`: lo abierto lo contiene, y cerrarlo lo dejaría sin funcionar.
+pub fn wrap(root: &Path, around: &[PathBuf], needed: &[PathBuf]) -> Result<Vec<String>, String> {
+    if around.is_empty() {
+        return Ok(vec![]);
+    }
+    // Sirve también para lo que aún no existe.
+    let real = crate::mission_guard::real;
+    let root = real(root);
+    let mut out: Vec<String> = ["bwrap", "--die-with-parent", "--dev-bind", "/", "/"].map(String::from).into();
+    let mut around = around.to_vec();
+    // La de fuera primero: montarla después taparía lo de dentro.
+    around.sort();
+    for a in &around {
+        if let Some(n) = needed.iter().find(|n| real(n).starts_with(a)) {
+            return Err(format!("Tus ajustes de Claude Code (`additionalDirectories`) dejan escribir en {}, que contiene el proyecto y también {}, donde Claude Code necesita escribir. Arusty no puede cerrar una sin la otra", a.display(), n.display()));
+        }
+        let a = a.to_string_lossy().into_owned();
+        out.extend(["--ro-bind".into(), a.clone(), a]);
+    }
+    let r = root.to_string_lossy().into_owned();
+    out.extend(["--bind".into(), r.clone(), r, "--".into()]);
+    Ok(out)
+}
+
+/// Comprueba con órdenes de verdad que `wrap` cierra: fuera de `root` no se escribe, en `root` sí, y dentro cabe otro `bwrap`, que
+/// es el sandbox de Claude Code. E/S: en un hilo.
+pub fn wrap_holds(wrap: &[String], root: &Path, around: &[PathBuf]) -> Result<(), String> {
+    let Some((program, args)) = wrap.split_first() else { return Ok(()) };
+    let run = |argv: &[&str]| {
+        let mut c = std::process::Command::new(program);
+        c.args(args).args(argv).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        c.status().is_ok_and(|s| s.success())
+    };
+    // `test -w` pregunta al núcleo sin crear nada.
+    let nested = ["bwrap", "--unshare-pid", "--unshare-net", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--", "true"];
+    let root = root.to_string_lossy();
+    if !run(&nested) || !run(&["test", "-w", &root]) {
+        return Err("Tus ajustes de Claude Code (`additionalDirectories`) dejan escribir en una carpeta que contiene el proyecto, y este sistema no deja a Arusty cerrarla".into());
+    }
+    match around.iter().find(|a| run(&["test", "-w", &a.to_string_lossy()])) {
+        Some(a) => Err(format!("Arusty no ha podido cerrar {}, que tus ajustes de Claude Code (`additionalDirectories`) dejan abierta", a.display())),
+        None => Ok(()),
+    }
 }
 
 fn opened(v: &Value, mine: bool, base: &Path) -> Result<Vec<PathBuf>, String> {
@@ -183,7 +250,7 @@ pub struct Plan<'a> {
     pub root: &'a Path,
     /// Con sandbox. Sin él, solo la guardia, que pregunta por cada orden.
     pub boxed: bool,
-    /// Rutas en las que no se escribe: `.git`, lo que decide la comprobación y lo que abren los ajustes del usuario.
+    /// Rutas en las que no se escribe (`mission_run::Work::closed`).
     pub closed: &'a [PathBuf],
     /// Variables que `claude` conserva y sus órdenes no ven.
     pub hidden: &'a [String],
@@ -231,23 +298,26 @@ const BUILD: [&str; 3] = ["target", ".gradle", "node_modules/.cache"];
 
 /// La comprobación dentro de `bwrap`: ve el disco sin poder escribir en él, sin red, sin sockets y sin credenciales. En `root`
 /// escribe sobre una capa que se tira (`layer`, una carpeta nueva y vacía en el mismo disco): nada de lo que cambie o cree queda en
-/// el proyecto, salvo en `BUILD`. Si muere quien la lanza, muere con todo lo suyo.
-pub fn check_argv(argv: &[String], dir: &Path, root: &Path, layer: &Path, secrets: &[PathBuf], unset: &[String]) -> Vec<String> {
+/// el proyecto, salvo en `BUILD`, que nunca guarda nada de `closed`. Si muere quien la lanza, muere con todo lo suyo.
+pub fn check_argv(argv: &[String], dir: &Path, root: &Path, layer: &Path, closed: &[PathBuf], secrets: &[PathBuf], unset: &[String]) -> Vec<String> {
     let mut out: Vec<String> = ["bwrap", "--die-with-parent", "--new-session", "--unshare-pid", "--unshare-net", "--unshare-ipc", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--tmpfs", "/run"].map(String::from).into();
     let mut add = |parts: &[&str]| out.extend(parts.iter().map(|s| s.to_string()));
     let s = |p: &Path| p.to_string_lossy().into_owned();
-    for c in CACHES.map(|c| home().join(c)).iter().filter(|c| c.is_dir() && !root.starts_with(c)) {
+    // `bwrap` no monta nada sobre un enlace: se tapa a dónde lleva.
+    let mut caches: Vec<PathBuf> = CACHES.iter().filter_map(|c| home().join(c).canonicalize().ok()).filter(|c| c.is_dir() && !root.starts_with(c)).collect();
+    caches.dedup();
+    for c in &caches {
         add(&["--overlay-src", &s(c), "--tmp-overlay", &s(c)]);
     }
     add(&["--overlay-src", &s(root), "--overlay", &s(&layer.join("cambios")), &s(&layer.join("trabajo")), &s(root)]);
     let mut build: Vec<PathBuf> = [root, dir].iter().flat_map(|d| BUILD.map(|b| d.join(b))).collect();
     build.dedup();
-    // Un enlace podría llevar fuera.
-    for b in build.iter().filter(|b| b.starts_with(root) && b.is_dir() && b.canonicalize().is_ok_and(|r| root.canonicalize().is_ok_and(|root| r.starts_with(root)))) {
+    // Un enlace podría llevar fuera. Y si dentro hay algo cerrado (`closed`), lo que se compile también se tira.
+    for b in build.iter().filter(|b| !closed.iter().any(|c| c.starts_with(b) || b.starts_with(c)) && b.starts_with(root) && b.is_dir() && b.canonicalize().is_ok_and(|r| root.canonicalize().is_ok_and(|root| r.starts_with(root)))) {
         add(&["--bind", &s(b), &s(b)]);
     }
     // Al final: tapan también lo que haya dentro del proyecto y de las cachés.
-    for p in secrets {
+    for p in secrets.iter().filter(|p| p.canonicalize().is_ok_and(|r| r == **p)) {
         if p.is_dir() && !root.starts_with(p) {
             add(&["--tmpfs", &s(p)]);
         } else if p.is_file() {
@@ -260,6 +330,13 @@ pub fn check_argv(argv: &[String], dir: &Path, root: &Path, layer: &Path, secret
     add(&["--setenv", "TMPDIR", "/tmp", "--chdir", &s(dir), "--"]);
     out.extend(argv.iter().cloned());
     out
+}
+
+/// `bwrap` no ha llegado a lanzar la orden (no existe, o algo no se puede montar): no es que la comprobación falle. Lo que dijo.
+pub fn not_started(code: Option<i32>, tail: &str) -> Option<String> {
+    let said = tail.trim();
+    let missing = said.strip_prefix("bwrap: execvp ").and_then(|r| r.split_once(": ")).map(|(p, _)| format!("no se encuentra el programa «{p}»"));
+    (code == Some(1) && said.lines().count() == 1 && said.starts_with("bwrap: ")).then(|| missing.unwrap_or_else(|| said.to_string()))
 }
 
 /// Deja vacía la capa de escritura de la comprobación, o la quita (`again` falso). El núcleo deja dentro una carpeta sin permisos.
@@ -304,6 +381,8 @@ mod tests {
         assert!(is_claude_var(&s[0]) && !is_claude_var(&s[1]));
     }
 
+    // Sus rutas son de Unix, donde hay sandbox.
+    #[cfg(unix)]
     #[test]
     fn la_configuracion_cierra_red_salidas_y_ganchos() {
         let p = Plan { exe: Path::new("/opt/mi arusty/arusty"), store: Path::new("/d/m1"), root: Path::new("/r"), boxed: true, closed: &["/r/.git".into(), "/tmp".into()], hidden: &["ANTHROPIC_API_KEY".into()], secrets: &secrets(&["/otra".into()]) };
@@ -324,6 +403,8 @@ mod tests {
         assert!(v["sandbox"].is_null() && v["hooks"]["PreToolUse"].is_array(), "sin sandbox queda la guardia");
     }
 
+    // Sus rutas son de Unix, donde hay sandbox.
+    #[cfg(unix)]
     #[test]
     fn cada_cuenta_usa_su_configuracion() {
         let p = profiles(None);
@@ -337,15 +418,71 @@ mod tests {
         std::fs::create_dir_all(&d).unwrap();
         let root = Path::new("/srv/x");
         std::fs::write(d.join("settings.json"), r#"{"permissions":{"additionalDirectories":["/srv/otro"]}}"#).unwrap();
-        assert_eq!(openings(root, root, std::slice::from_ref(&d)).unwrap(), [PathBuf::from("/srv/otro")]);
+        assert_eq!(openings(root, root, std::slice::from_ref(&d)).unwrap(), Openings { outside: vec!["/srv/otro".into()], around: vec![] });
         std::fs::write(d.join("settings.json"), r#"{"permissions":{"additionalDirectories":["/srv"]}}"#).unwrap();
-        assert!(openings(root, root, std::slice::from_ref(&d)).unwrap_err().contains("contiene el proyecto"));
+        assert_eq!(openings(root, root, std::slice::from_ref(&d)).unwrap(), Openings { outside: vec![], around: vec!["/srv".into()] });
+        std::fs::write(d.join("settings.json"), r#"{"permissions":{"additionalDirectories":["/srv/x","/srv/x/sub"]}}"#).unwrap();
+        assert_eq!(openings(root, root, std::slice::from_ref(&d)).unwrap(), Openings::default(), "el proyecto ya está abierto");
         std::fs::write(d.join("settings.json"), "roto").unwrap();
         assert!(openings(root, root, std::slice::from_ref(&d)).is_err(), "lo que no se entiende no se da por bueno");
         std::fs::remove_file(d.join("settings.json")).unwrap();
         std::fs::write(d.join("remote-settings.json"), r#"{"settings":{"sandbox":{"enabled":false}}}"#).unwrap();
         assert!(openings(root, root, std::slice::from_ref(&d)).is_err());
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// El proyecto dentro de una carpeta abierta: el proceso entero escribe en él y en nada más de ella, ni en lo que ya hay, ni
+    /// creando algo nuevo, ni desde un sandbox de dentro, que es donde van las órdenes de Claude. Se salta si no hay `bwrap`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn un_proyecto_dentro_de_una_carpeta_abierta_no_deja_escribir_en_ella() {
+        if let Err(e) = available() {
+            return eprintln!("sin aislar ({e}): no se prueba");
+        }
+        let base = std::env::current_exe().unwrap().parent().unwrap().join(format!("abierta-{}", std::process::id()));
+        let (open, inner) = (base.join("trabajo"), base.join("trabajo/cliente"));
+        let (root, other) = (inner.join("proyecto"), inner.join("otro"));
+        for d in [&root, &other] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(other.join("a.txt"), "del usuario\n").unwrap();
+        std::os::unix::fs::symlink(&open, base.join("enlace")).unwrap();
+        let settings = json!({"permissions": {"additionalDirectories": [base.join("enlace"), inner, other]}}).to_string();
+        std::fs::create_dir_all(base.join("perfil")).unwrap();
+        std::fs::write(base.join("perfil/settings.json"), settings).unwrap();
+        let o = openings(&root, &root, &[base.join("perfil")]).unwrap();
+        assert_eq!((&o.outside, &o.around), (&vec![other.clone()], &vec![open.clone(), inner.clone()]));
+        let w = wrap(&root, &o.around, &[base.join("perfil")]).unwrap();
+        assert_eq!(wrap_holds(&w, &root, &o.around), Ok(()));
+        assert!(wrap_holds(&w, &root, std::slice::from_ref(&root)).is_err(), "la comprobación ve lo que sigue abierto");
+        let ok = |script: String, nested: bool| {
+            let mut c = std::process::Command::new(&w[0]);
+            c.args(&w[1..]);
+            if nested {
+                // Como monta Claude Code sus carpetas con escritura.
+                let o = open.to_str().unwrap();
+                c.args(["bwrap", "--unshare-pid", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--bind", o, o, "--"]);
+            }
+            c.args(["bash", "-c", &script]).stderr(std::process::Stdio::null()).status().unwrap().success()
+        };
+        for nested in [false, true] {
+            assert!(ok(format!("echo x > {}/dentro.txt", root.display()), nested), "en el proyecto sí");
+            for (what, script) in [
+                ("crear al lado", format!("echo x > {}/nuevo.txt", inner.display())),
+                ("crear encima", format!("mkdir {}/nueva", open.display())),
+                ("cambiar otro proyecto", format!("echo x >> {}/a.txt", other.display())),
+                ("borrar otro proyecto", format!("rm -f {}/a.txt", other.display())),
+                ("por el enlace", format!("echo x > {}/cliente/nuevo.txt", base.join("enlace").display())),
+                ("mover el proyecto", format!("mv {} {}/movido", root.display(), inner.display())),
+                ("volver a montar", format!("mount -o remount,rw {}", open.display())),
+            ] {
+                assert!(!ok(script, nested), "{what} ({nested}): tenía que fallar");
+            }
+        }
+        assert_eq!(std::fs::read_to_string(other.join("a.txt")).unwrap(), "del usuario\n");
+        assert_eq!(std::fs::read_dir(&inner).unwrap().count(), 2);
+        assert!(wrap(&root, &o.around, &[root.join("../.claude")]).unwrap_err().contains("también"), "sin su configuración, Claude Code no funciona");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// Ejecuta de verdad, dentro de la caja, lo que tiene que fallar o no dejar rastro. Se salta si aquí no hay `bwrap`.
@@ -374,7 +511,7 @@ mod tests {
         hidden.push(secret.clone());
         let ok = |script: &str| {
             reset_layer(&layer, true).unwrap();
-            let argv = check_argv(&["bash".into(), "-c".into(), script.into()], &root, &root, &layer, &hidden, &["GH_TOKEN".into()]);
+            let argv = check_argv(&["bash".into(), "-c".into(), script.into()], &root, &root, &layer, &[], &hidden, &["GH_TOKEN".into()]);
             std::process::Command::new(&argv[0]).args(&argv[1..]).env("GH_TOKEN", "secreto").output().unwrap().status.success()
         };
         // Escribe donde quiera del proyecto y lo ve, pero al acabar no queda nada: ni lo que Claude Code o git cargarían después.

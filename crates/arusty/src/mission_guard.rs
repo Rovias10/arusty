@@ -19,7 +19,7 @@ pub const GREETING: &str = "saludo";
 const LIMIT: Duration = Duration::from_secs(5);
 
 const UNCHECKED: &str = "no se puede comprobar qué hace";
-const SETTINGS: &str = "cambia git, los ajustes de Claude Code o los del editor";
+const SETTINGS: &str = "cambia git, los ajustes de Claude Code o del editor, o un fichero con claves";
 const OUTSIDE: &str = "escribe fuera del proyecto";
 
 /// Lo que vigila la guardia. Lo escribe Arusty al empezar; la sesión no llega a esa carpeta.
@@ -32,6 +32,8 @@ pub struct Rules {
     pub check: Vec<String>,
     /// Lo que no se lee (`isolate::secrets`).
     pub secrets: Vec<PathBuf>,
+    /// Rutas en las que no se escribe: las mismas que cierra el sandbox, por el que no pasan `Edit` ni `Write`.
+    pub closed: Vec<PathBuf>,
 }
 
 impl Rules {
@@ -135,11 +137,14 @@ fn writes(p: &Path, r: &Rules) -> Verdict {
     if crate::checks::defines(&parts.join("/"), &r.check) {
         return Ask("cambia un fichero que decide qué se comprueba");
     }
+    if r.closed.iter().any(|d| p.starts_with(real(d))) {
+        return Ask("cambia los ganchos de git, otro repositorio u otro sitio cerrado en esta misión");
+    }
     Pass
 }
 
 /// La ruta de verdad: sin `..` y con todos los enlaces resueltos, también el último componente y los que no llevan a nada.
-fn real(p: &Path) -> PathBuf {
+pub(crate) fn real(p: &Path) -> PathBuf {
     let mut todo: Vec<std::ffi::OsString> = p.components().rev().map(|c| c.as_os_str().to_os_string()).collect();
     let mut out = PathBuf::new();
     let mut links = 0;
@@ -234,7 +239,7 @@ mod tests {
     use super::*;
 
     fn rules(root: &Path, boxed: bool) -> Rules {
-        Rules { root: root.into(), boxed, check: vec!["sh".into(), "ver.sh".into()], secrets: crate::isolate::secrets(&[]) }
+        Rules { root: root.into(), boxed, check: vec!["sh".into(), "ver.sh".into()], secrets: crate::isolate::secrets(&[]), closed: vec![root.join("lib/otro")] }
     }
 
     fn ask(r: &Rules, tool: &str, i: Value) -> Verdict {
@@ -288,7 +293,7 @@ mod tests {
         let r = rules(&root, true);
         let write = |p: &str| ask(&r, "Write", json!({"file_path": root.join(p)}));
         assert_eq!((write("src/a.rs"), write("nueva/b.rs"), write("tests/a.rs")), (Pass, Pass, Pass));
-        for p in ["../fuera.txt", "src/../../x", ".git/config", "sub/.git/hooks/pre-commit", ".claude/settings.json", ".CLAUDE/settings.json", ".mcp.json", "ver.sh", "package.json", "crate/build.rs", "tests/conftest.py", ""] {
+        for p in ["../fuera.txt", "src/../../x", ".git/config", "sub/.git/hooks/pre-commit", ".claude/settings.json", ".CLAUDE/settings.json", ".mcp.json", "ver.sh", "package.json", "crate/build.rs", "tests/conftest.py", ".env", "web/.env.local", "lefthook-local.yaml", ".lefthook/pre-commit/x", "lib/otro/a.rs", ""] {
             assert!(matches!(write(p), Ask(_)), "{p}");
         }
         assert!(matches!(ask(&r, "Edit", json!({"file_path": crate::isolate::home().join(".bashrc")})), Ask(_)));

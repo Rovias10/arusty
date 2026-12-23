@@ -134,6 +134,27 @@ fn ci_lines(yaml: &str) -> Vec<String> {
     out
 }
 
+/// La orden acabó sin ejecutar ninguna prueba, según lo que escribió: un filtro que no encuentra nada o una carpeta sin tests. Ante
+/// la duda, `false`.
+pub fn no_tests(out: &str) -> bool {
+    use std::sync::LazyLock;
+    static NONE: LazyLock<fancy_regex::Regex> = LazyLock::new(|| {
+        fancy_regex::Regex::new(r"(?mi)^running 0 tests|\[no test files\]|\[no tests to run\]|^no tests? (files? )?(found|ran|executed)|\bno tests ran\b|^collected 0 items|^Ran 0 tests|^(#|ℹ) tests 0\b|no tests to run").expect("expresión de checks.rs")
+    });
+    static SOME: LazyLock<fancy_regex::Regex> = LazyLock::new(|| {
+        fancy_regex::Regex::new(r"(?mi)\b[1-9]\d* (tests? )?pass(ed|ing)\b|^running [1-9]\d* tests?|^Ran [1-9]\d* tests?|^(#|ℹ) tests [1-9]|Tests run: [1-9]|^ok\s+\S+\s+(\(cached\)|[\d.]+m?s)\s*$").expect("expresión de checks.rs")
+    });
+    let is = |r: &fancy_regex::Regex| r.is_match(out).unwrap_or(false);
+    is(&NONE) && !is(&SOME)
+}
+
+/// La línea acaba bien siempre, falle lo que falle: `npm test || true`.
+pub fn always_passes(line: &str) -> bool {
+    use std::sync::LazyLock;
+    static R: LazyLock<fancy_regex::Regex> = LazyLock::new(|| fancy_regex::Regex::new(r"^\s*(true|:|exit 0)\s*$|(\|\||;)\s*(true|:|exit(\s+0)?|echo\b[^|&;]*)\s*;?\s*$").expect("expresión de checks.rs"));
+    R.is_match(line).unwrap_or(false)
+}
+
 /// La línea usa algo que solo entiende una shell: operadores, variables, comodines o redirecciones fuera de comillas simples.
 fn needs_shell(line: &str) -> bool {
     let mut quote = None;
@@ -165,6 +186,10 @@ pub fn argv(line: &str) -> Option<Vec<String>> {
         return None;
     }
     if needs_shell(line) {
+        // Sin `pipefail`, `npm test | tail` acaba como `tail`: siempre bien.
+        if cfg!(unix) && line.replace("||", "").contains('|') {
+            return Some(vec!["bash".into(), "-o".into(), "pipefail".into(), "-c".into(), line.into()]);
+        }
         return Some(if cfg!(windows) { crate::plataforma::powershell_run_argv(&crate::plataforma::default_shell(), line, &[]) } else { vec!["sh".into(), "-c".into(), line.into()] });
     }
     // En Windows `\` separa carpetas: el escape es el de PowerShell.
@@ -188,17 +213,58 @@ pub fn defines(path: &str, check: &[String]) -> bool {
     check.iter().flat_map(|a| words_of(a)).any(|w| script(&w.trim_start_matches("./").to_lowercase()))
 }
 
-/// Una parte de `path` es de las que leen Claude Code, el editor o git para ejecutar algo.
+/// Una parte de `path` es de las que leen Claude Code, el editor o git para ejecutar algo, o guarda claves.
 pub fn protected(path: &str) -> bool {
-    path.to_lowercase().split('/').any(|c| c == ".git" || PROTECTED.contains(&c))
+    // Lefthook carga muchos nombres: `.lefthook/`, `lefthook-local.toml`…
+    path.to_lowercase().split('/').any(|c| c == ".git" || PROTECTED.contains(&c) || c.trim_start_matches('.').starts_with("lefthook"))
 }
 
-/// Nombres de `protected`, sin `.git`.
-pub const PROTECTED: [&str; 7] = [".claude", ".mcp.json", ".envrc", ".husky", ".gitmodules", ".vscode", ".idea"];
+/// Los nombres exactos que cierra el sandbox, que no entiende prefijos, aunque aún no existan: `PROTECTED`, `.git` y todo lo que
+/// carga Lefthook.
+pub fn closed_names() -> Vec<String> {
+    let mut out: Vec<String> = PROTECTED.iter().chain(&[".git", ".lefthook", ".lefthook-local"]).map(|s| s.to_string()).collect();
+    for start in ["", ".", ".config/", ".config/."] {
+        for local in ["", "-local"] {
+            out.extend(["yml", "yaml", "toml", "json", "jsonc"].map(|e| format!("{start}lefthook{local}.{e}")));
+        }
+    }
+    out
+}
+
+/// De los ficheros que cambió la misión, los que otro programa ejecuta solo, sin que nadie lo pida: los ganchos de git, npm al
+/// instalar, el CI, cargo al compilar, pytest o el editor. `hooks`: carpeta de los ganchos, desde `root`.
+pub fn runs_alone(changed: &[String], root: &Path, hooks: Option<&Path>) -> Vec<String> {
+    let runs = |p: &String| {
+        let low = p.to_lowercase();
+        // Lo que npm ejecuta al instalar. Si no se puede leer, no se da por bueno.
+        const INSTALL: [&str; 8] = ["preinstall", "install", "postinstall", "prepublish", "preprepare", "prepare", "postprepare", "dependencies"];
+        let installs = || root.join(p).exists() && read(&root.join(p)).and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()).is_none_or(|v| INSTALL.iter().any(|k| !v["scripts"][k].is_null()));
+        protected(p)
+            || hooks.is_some_and(|h| Path::new(p).starts_with(h))
+            || low.starts_with(".github/workflows/")
+            || [".cargo/config", ".cargo/config.toml"].iter().any(|c| low == *c || low.ends_with(&format!("/{c}")))
+            || match low.rsplit('/').next().unwrap_or(&low) {
+                "build.rs" | "conftest.py" => true,
+                "package.json" => installs(),
+                _ => false,
+            }
+    };
+    changed.iter().filter(|p| runs(p)).cloned().collect()
+}
+
+/// Nombres de `protected`, sin `.git`. Los `.env` tienen claves que suelen estar solo ahí: git no los guarda y no se podrían deshacer.
+pub const PROTECTED: [&str; 13] = [
+    ".claude", ".mcp.json", ".envrc", ".husky", ".gitmodules", ".vscode", ".idea", ".pre-commit-config.yaml", ".env", ".env.local", ".env.development", ".env.production", ".env.test",
+];
 
 /// Los ficheros de `root` que deciden qué se comprueba (`defines`), los que nombra la orden `check`, que se ejecuta en `dir`, y
 /// los de `protected`. Recorre el árbol: que git ignore un fichero no lo esconde. `Err` si hay demasiado que mirar.
 pub fn watched(root: &Path, dir: &Path, check: &[String]) -> Result<Vec<String>, String> {
+    watched_and_unseen(root, dir, check).map(|w| w.0)
+}
+
+/// `watched` y las carpetas que no se han podido abrir.
+pub fn watched_and_unseen(root: &Path, dir: &Path, check: &[String]) -> Result<(Vec<String>, Vec<String>), String> {
     // Lo que se instala o se compila: no se escribe a mano y es enorme.
     const SKIP: [&str; 9] = [".git", "node_modules", "target", ".venv", "venv", "__pycache__", ".tox", ".gradle", ".next"];
     const MOST: usize = 400_000;
@@ -214,9 +280,13 @@ pub fn watched(root: &Path, dir: &Path, check: &[String]) -> Result<Vec<String>,
             out.extend(rel(&root.join(r)));
         }
     };
-    let (mut todo, mut seen) = (vec![root.to_path_buf()], 0);
+    let (mut todo, mut seen, mut unseen) = (vec![root.to_path_buf()], 0, vec![]);
     while let Some(d) = todo.pop() {
-        for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+        let list = std::fs::read_dir(&d);
+        if list.as_ref().is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound) {
+            unseen.push(rel(&d).unwrap_or_default());
+        }
+        for e in list.into_iter().flatten().flatten() {
             seen += 1;
             if seen > MOST {
                 return Err("El proyecto tiene demasiados ficheros para vigilar los que deciden la comprobación.".into());
@@ -240,7 +310,7 @@ pub fn watched(root: &Path, dir: &Path, check: &[String]) -> Result<Vec<String>,
             }
         }
     }
-    Ok(out.into_iter().collect())
+    Ok((out.into_iter().collect(), unseen))
 }
 
 /// Las palabras de un argumento de la comprobación, que puede ser un guion entero de `sh -c`.
@@ -316,7 +386,37 @@ mod tests {
         for l in ["npm test && npm run lint", "pytest tests/*.py", "RUST_LOG=x cargo test", "echo $HOME", "echo \"$X\"", "x > y", "cargo test 'sin cerrar"] {
             assert_eq!(argv(l).unwrap(), ["sh", "-c", l], "{l}");
         }
+        #[cfg(unix)]
+        {
+            assert_eq!(argv("npm test | tail -5").unwrap(), ["bash", "-o", "pipefail", "-c", "npm test | tail -5"], "si fallan los tests, falla");
+            assert_eq!(argv("a || b").unwrap()[0], "sh");
+        }
         assert_eq!(argv("echo '$HOME && x'").unwrap(), ["echo", "$HOME && x"], "entre comillas simples no es shell");
+    }
+
+    #[test]
+    fn una_comprobacion_que_no_comprueba_nada_se_nota() {
+        for l in ["npm test || true", "npm test; true", "cargo test || echo ha fallado", "pytest ; exit 0", "true", "x || :"] {
+            assert!(always_passes(l), "{l}");
+        }
+        for l in ["npm test && echo bien", "cargo test", "./ver.sh; exit 1", "a || b", "grep -q true x"] {
+            assert!(!always_passes(l), "{l}");
+        }
+        for out in [
+            "\nrunning 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 1023 filtered out",
+            "?   \tejemplo.com/x\t[no test files]",
+            "ok  \tejemplo.com/x\t0.002s [no tests to run]",
+            "No tests found, exiting with code 0",
+            "No test files found, exiting with code 0",
+            "============ no tests ran in 0.01s ============",
+            "Ran 0 tests in 0.000s\n\nOK",
+            "ℹ tests 0\nℹ pass 0",
+        ] {
+            assert!(no_tests(out), "{out}");
+        }
+        for out in ["running 3 tests\ntest result: ok. 3 passed\n   Doc-tests x\nrunning 0 tests\ntest result: ok. 0 passed", "? a [no test files]\nok  \ta/b\t0.01s", "bien", "", "Compiling x", "Test Files  2 passed (2)\n Tests  9 passed (9)"] {
+            assert!(!no_tests(out), "{out}");
+        }
     }
 
     #[test]
@@ -331,6 +431,15 @@ mod tests {
             let w = watched(&d.0, &d.0, &check).unwrap();
             assert!(w.contains(&"herramientas/ver.sh".to_string()) && w.contains(&"src/a.rs".to_string()), "un enlace y a dónde lleva: {w:?}");
         }
+    }
+
+    #[test]
+    fn avisa_de_lo_que_otro_programa_ejecuta_solo() {
+        let d = folder("solos", &[("package.json", r#"{"scripts":{"prepare":"husky"}}"#), ("web/package.json", r#"{"scripts":{"test":"x"}}"#), ("b/package.json", r#"{"scripts":{"postinstall":"x"}}"#), ("roto/package.json", "{")]);
+        let runs = [".github/workflows/ci.yml", ".husky/pre-commit", "a/build.rs", "a/.cargo/config", ".cargo/config.toml", "b/package.json", "roto/package.json", "ganchos/pre-commit", "lefthook-local.toml", ".lefthook/pre-push/x.sh", ".Lefthook.json", "package.json", "tests/conftest.py"].map(String::from);
+        let quiet = ["web/package.json", "src/a.rs", "ganchos.md"].map(String::from);
+        let all: Vec<String> = runs.iter().chain(&quiet).cloned().collect();
+        assert_eq!(runs_alone(&all, &d.0, Some(Path::new("ganchos"))), runs);
     }
 
     #[test]

@@ -140,13 +140,15 @@ pub enum Event {
     /// Una orden de Claude o de un subagente acaba de subir algo a GitHub.
     Pushed(crate::ci::Pushed),
     /// Fin del turno (`result`). `error` es falso si acabó bien; `reason` es `terminal_reason`; `usage`, los tokens del
-    /// turno (nulo si no llegan). El `total_cost_usd` del `result` no se usa: en una copia suma el de la original.
+    /// turno (nulo si no llegan). 
     TurnEnd { error: bool, reason: String, usage: Value },
     /// El turno se paró por un error de la API (`error` de un mensaje `assistant`): lleva el tipo y el texto del error,
     /// como el detalle del hook `StopFailure` («rate_limit: API Error: Rate limit reached»).
     Failed(String),
     /// Lo que lleva gastado este proceso, en dólares a precio de API (`missions::Meter`).
     Spent(f64),
+    /// El `total_cost_usd` del `result`: lo de la sesión entera, también antes de este proceso (en una copia, lo de la original).
+    Total(f64),
     /// El plan se ha agotado y Claude Code sigue con uso que se paga aparte.
     ExtraUsage,
     /// Petición de Claude que Arusty no atiende. `Chat` la contesta con error y no la reenvía.
@@ -172,6 +174,8 @@ pub struct Protocol {
     /// Gasto del proceso, y el total nuevo si la última línea lo subió (el hilo lector envía `Event::Spent`).
     meter: crate::missions::Meter,
     pub spent: Option<f64>,
+    /// El gasto de la sesión que trae el final de un turno (el hilo lector envía `Event::Total` antes de `TurnEnd`).
+    pub total: Option<f64>,
     /// La última línea dice que se está pagando uso extra (el hilo lector envía `Event::ExtraUsage`).
     pub extra_usage: bool,
 }
@@ -185,7 +189,7 @@ impl Default for Protocol {
 impl Protocol {
     /// Sigue con `reader`, el que ya leyó el historial (`load_history`).
     pub fn new(reader: Reader) -> Protocol {
-        Protocol { reader, failure: None, in_turn: false, pushes: Default::default(), pushed: None, meter: Default::default(), spent: None, extra_usage: false }
+        Protocol { reader, failure: None, in_turn: false, pushes: Default::default(), pushed: None, meter: Default::default(), spent: None, total: None, extra_usage: false }
     }
 
     fn note_push(&mut self, v: &Value) {
@@ -204,6 +208,9 @@ impl Protocol {
         self.extra_usage = v["type"] == "rate_limit_event" && v["rate_limit_info"]["isUsingOverage"] == true;
         if v["type"] == "result" || v["type"] == "system" && v["subtype"] == "init" {
             self.in_turn = false;
+        }
+        if v["type"] == "result" {
+            self.total = v["total_cost_usd"].as_f64();
         }
         match v["type"].as_str()? {
             "system" if v["subtype"] == "init" => Some(Event::Init {
@@ -423,7 +430,13 @@ impl Chat {
             let (mut protocol, mut out, mut line) = (Protocol::new(reader), BufReader::new(stdout), Vec::new());
             // `read_until` y no `lines`: un byte no UTF-8 cortaría la lectura con el proceso vivo.
             while out.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
-                match protocol.feed(&String::from_utf8_lossy(&line)) {
+                let event = protocol.feed(&String::from_utf8_lossy(&line));
+                if let Some(t) = protocol.total.take()
+                    && tx.send(Event::Total(t)).is_err()
+                {
+                    return;
+                }
+                match event {
                     Some(Event::Unsupported(id)) => {
                         let _ = write_line(&writer, &unsupported_line(&id));
                     }
