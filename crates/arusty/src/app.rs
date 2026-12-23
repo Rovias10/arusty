@@ -319,6 +319,8 @@ pub struct App {
     notified: HashMap<String, Instant>,
     /// Sesiones base (`app_savings::base_key` → id de sesión), del ajuste `bases`.
     bases: HashMap<String, String>,
+    /// Claves de `bases` cuyas sesiones nuevas parten de la base (ajuste `bases_auto`).
+    bases_auto: HashSet<String>,
     /// Última petición de cada sesión de la que ya se avisó que su caché caduca (`check_cache`).
     cache_warned: HashMap<String, SystemTime>,
     /// Colores de la interfaz derivados del tema (incluye las claves `[theme]`). Se recalcula en `set_theme`.
@@ -590,6 +592,7 @@ pub fn run(mut config: Config, first_command: Vec<String>, db: PathBuf) -> Resul
         tail_tx: None,
         notified: HashMap::new(),
         bases: settings.as_ref().and_then(|s| serde_json::from_str(&s.get_setting("bases")?).ok()).unwrap_or_default(),
+        bases_auto: settings.as_ref().and_then(|s| serde_json::from_str(&s.get_setting("bases_auto")?).ok()).unwrap_or_default(),
         cache_warned: HashMap::new(),
         palette,
         stage_ms: [0.0; 3],
@@ -855,7 +858,7 @@ impl App {
     }
 
     /// Menú «Apariencia»: tema, familia y tamaño de letra. Se queda abierto hasta un clic fuera.
-    fn appearance_menu(&mut self, ui: &mut egui::Ui) {
+    fn appearance_menu(&mut self, ui: &mut egui::Ui) -> egui::Response {
         use egui::containers::menu::{MenuButton, MenuConfig};
         let mut theme = None;
         let mut family = None;
@@ -943,6 +946,7 @@ impl App {
             self.set_font_pt(self.font_pt + size);
             self.save_setting("font_size", &self.font_pt.to_string());
         }
+        button
     }
 
     fn focused_id(&self) -> Option<PaneId> {
@@ -1158,7 +1162,7 @@ impl App {
             },
             Action::NewChat => {
                 let cwd = self.focused_cwd();
-                self.open_chat(&cwd, None, self.default_account(), false, Agent::Claude);
+                self.new_claude_chat(&cwd, self.default_account());
             }
             Action::NewCodexChat => {
                 let cwd = self.focused_cwd();
@@ -2254,6 +2258,7 @@ impl App {
                 ChatAction::Failed(_) => {}
                 ChatAction::Linked(s) => pane.session_id = Some(s),
                 ChatAction::QuickCopy => self.toggle_quick_copy(Some(id)),
+                ChatAction::BaseAuto(on) => self.set_base_auto(id, on),
                 // El chat ya envió el texto o lo pasó a su cuadro de escribir: la propuesta se quita.
                 ChatAction::Proposal(choice) => {
                     use crate::chat_view::ProposalChoice;
@@ -2267,6 +2272,12 @@ impl App {
                         ProposalChoice::Drop => Err(crate::ctl::REJECTED),
                     };
                     self.answer_proposal(&p, result.map(|r| serde_json::json!({ "resultado": r })));
+                }
+                ChatAction::Groups { session, result } => self.on_groups(&session, result),
+                ChatAction::Notify(text) => {
+                    if !self.in_view(&session) {
+                        self.notify(&session, text)
+                    }
                 }
                 ChatAction::Answered => {
                     self.live.on_key(&session, crate::live::LiveKey::Answer, crate::live::now_ms());
@@ -2317,6 +2328,8 @@ impl App {
                     }
                     links::show_in_folder(path)
                 }
+                // `ChatPane::ui` ya lo ha escrito en su cuadro.
+                ChatAction::Conv(ConvAction::Answer(..)) => {}
                 ChatAction::Conv(ConvAction::OpenFile(path, line)) => {
                     if std::env::var_os("ARUSTY_DEBUG_LIVE").is_some() {
                         eprintln!("chat: abrir en el visor {}", path.display());
@@ -2326,6 +2339,26 @@ impl App {
             }
         }
         self.redraw();
+    }
+
+    /// Claude dijo cómo agrupar los cambios de `session` (`chat_view::Ask::Groups`): van al visor.
+    fn on_groups(&mut self, session: &str, result: Result<serde_json::Value, String>) {
+        if let Some(v) = self.viewer.as_mut() {
+            v.review.on_groups(session, result);
+        }
+        self.redraw();
+    }
+
+    /// Pregunta al margen, en el chat de la sesión de los cambios, cómo se agrupan. Sin chat, lo dice en el visor.
+    fn ask_groups(&mut self, question: &str) {
+        let Some(session) = self.viewer.as_ref().and_then(Viewer::changes_session).map(String::from) else { return };
+        let chat = self.panes.iter_mut().filter(|(_, p)| p.session_id.as_deref() == Some(session.as_str())).find_map(|(id, p)| Some((*id, p.chat_mut()?)));
+        let Some((id, chat)) = chat else {
+            return self.on_groups(&session, Err("abre esta sesión en un chat y prueba otra vez".into()));
+        };
+        let mut out = vec![];
+        chat.ask(crate::chat_view::Ask::Groups(session), serde_json::json!({"subtype": "side_question", "question": question}), &mut out);
+        self.chat_actions(id, out);
     }
 
     fn default_account(&self) -> Option<u32> {
@@ -2339,7 +2372,7 @@ impl App {
             SidebarAction::OpenAs(s, account) => self.open_session(&s, false, Some(account)),
             SidebarAction::Continue(s, account) => self.confirm_continue = Some((s, account)),
             SidebarAction::New { cwd, agent: Agent::Claude, account } => {
-                self.open_chat(&cwd, None, account, false, Agent::Claude);
+                self.new_claude_chat(&cwd, account);
             }
             SidebarAction::NewCodexChat { cwd } => {
                 self.open_chat(&cwd, None, None, false, Agent::Codex);
@@ -2451,12 +2484,12 @@ impl App {
         let proxy = Mutex::new(self.proxy.clone());
         self.visor_visible = true;
         self.redraw();
-        let db = self.db.clone();
+        let (db, reviews) = (self.db.clone(), self.config.review_dir.clone());
         self.viewer.get_or_insert_with(|| {
             let mut v = Viewer::new(move || {
                 let _ = proxy.lock().map(|p| p.send_event(UserEvent::Sessions));
             });
-            v.review.db = Some(db);
+            (v.review.db, v.review.dir) = (Some(db), reviews);
             v
         })
     }
@@ -2505,6 +2538,8 @@ impl App {
         let Some(s) = v.changes_session().and_then(|id| sb.session(id)) else { return };
         v.title = sb.title_of(&s.id).unwrap_or_default().to_string();
         v.session_cwd = s.cwd.clone();
+        // Preguntar al margen lee de caché el contexto de la sesión.
+        v.review.groups.cost = s.cache.as_ref().and_then(|c| Some(crate::savings::read_cost(c.context, crate::savings::price(&c.model)?)));
     }
 
     fn viewer_action(&mut self, action: ViewerAction) {
@@ -2536,6 +2571,7 @@ impl App {
                 }
             }
             ViewerAction::SendReview(text) => self.send_review(&text),
+            ViewerAction::Group(question) => self.ask_groups(&question),
             ViewerAction::ToggleFollow => self.toggle_follow(),
             ViewerAction::Modules(pick) => self.on_module_pick(pick),
         }
@@ -2550,7 +2586,8 @@ impl App {
         let status = if let Some((id, p)) = pane
             && let Some(chat) = p.chat_mut()
         {
-            let actions = chat.send_text(text);
+            // Tal cual: parte del texto puede venir de un revisor, y ni `!` ni `/` son órdenes aquí.
+            let actions = chat.send_external(text);
             self.chat_actions(id, actions);
             Ok("Enviado al chat de la sesión")
         } else if let Some(t) = id.and_then(|id| self.panes.get(&id)?.term()) {
@@ -2615,6 +2652,23 @@ impl App {
         let mut moved = None;
         let mut env_choice = None;
         let mut rects = Vec::with_capacity(self.tabs.len());
+        // «Píxel»: la caja con volumen va detrás del botón de egui, en el hueco reservado antes de pintarlo.
+        let behind = |ui: &egui::Ui, slot, r: &egui::Response, fill, border| {
+            let mut c = crate::pixel_art::Canvas::default();
+            crate::pixel_art::button(&mut c, r.rect, fill, border, r, true);
+            ui.painter().set(slot, c.shape());
+        };
+        let press = |ui: &mut egui::Ui, b: egui::Button| {
+            let slot = ui.painter().add(egui::Shape::Noop);
+            let r = ui.add(b);
+            if pixel {
+                behind(ui, slot, &r, pix::TOOL_BG, pix::TOOL_BORDER);
+            }
+            r
+        };
+        if pixel {
+            crate::skins::paint_dots(ui.ctx(), &ui.painter().with_clip_rect(ui.max_rect().expand(S2)), ui.max_rect().expand2(egui::vec2(S2, S1)));
+        }
         ui.horizontal_centered(|ui| {
             if classic || pixel {
                 // Las cajas de «Píxel» ya suman su borde al alto del botón: sin relleno vertical caben en la barra.
@@ -2635,7 +2689,7 @@ impl App {
             let plain = |text: &str| {
                 let b = egui::Button::new(text);
                 if pixel {
-                    b.fill(pix::TOOL_BG).stroke(Stroke::new(PIXEL_BORDER, pix::TOOL_BORDER)).corner_radius(0.0)
+                    b.fill(Color32::TRANSPARENT).stroke(Stroke::new(PIXEL_BORDER, Color32::TRANSPARENT)).corner_radius(0.0)
                 } else if htop {
                     b.stroke(Stroke::NONE).corner_radius(0.0)
                 } else {
@@ -2643,21 +2697,25 @@ impl App {
                 }
             };
             let (icon, tip) = if self.sidebar_visible { ("«", "Ocultar la barra lateral (Ctrl+Shift+B)") } else { ("»", "Mostrar la barra lateral (Ctrl+Shift+B)") };
-            if ui.add(plain(icon)).on_hover_text(tip).clicked() {
+            if press(ui, plain(icon)).on_hover_text(tip).clicked() {
                 self.sidebar_visible = !self.sidebar_visible;
             }
             // Los botones de la derecha van primero y se quedan siempre a la vista; las pestañas usan lo que dejan, en
             // una franja que se desplaza con la rueda si no caben (antes se metían debajo de «Módulos»).
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                self.appearance_menu(ui);
+                let slot = ui.painter().add(egui::Shape::Noop);
+                let r = self.appearance_menu(ui);
+                if pixel {
+                    behind(ui, slot, &r, pix::TOOL_BG, pix::TOOL_BORDER);
+                }
                 // Siempre a la vista: abre (o cierra) el modo «Módulos» del visor.
-                modules = actions::available(Action::Modules) && ui.add(plain("Módulos")).on_hover_text("Módulos y recetas").clicked();
+                modules = actions::available(Action::Modules) && press(ui, plain("Módulos")).on_hover_text("Módulos y recetas").clicked();
                 // El puente del móvil: arrancarlo o, si ya corre (punto verde), ver su tarjeta con la URL y el QR. El punto se
                 // pinta: las fuentes de egui no tienen `●`.
                 if actions::available(Action::PhoneBridge) {
                     let running = self.phone_running();
                     let tip = if running { "Puente del móvil en marcha: ver la URL y el QR" } else { "Arrancar el puente del móvil" };
-                    let r = ui.add(plain(if running { "Móvil   " } else { "Móvil" })).on_hover_text(tip);
+                    let r = press(ui, plain(if running { "Móvil   " } else { "Móvil" })).on_hover_text(tip);
                     if running {
                         let text = ui.painter().layout_no_wrap("Móvil".into(), egui::TextStyle::Button.resolve(ui.style()), bar_fg).size().x;
                         let left = r.rect.left() + ui.spacing().button_padding.x + if pixel { PIXEL_BORDER } else { 0.0 };
@@ -2693,13 +2751,16 @@ impl App {
                             };
                             let (r, fg) = if pixel {
                                 let (bg, border, fg) = if i == self.active {
-                                    (color(chrome.focus_bg), pix::USER_BORDER, color(chrome.fg))
+                                    (pix::PIN_BG, pix::USER_BORDER, color(chrome.fg))
                                 } else {
-                                    (pix::TOOL_BG, pix::TOOL_BORDER, color(chrome.weak))
+                                    (pix::INK, pix::TOOL_BORDER, color(chrome.weak))
                                 };
+                                let slot = ui.painter().add(egui::Shape::Noop);
                                 let text = egui::RichText::new(cut(&self.tab_title(tab), 28)).monospace().size(TEXT).color(fg);
                                 let button = egui::Button::new(atoms(text)).sense(egui::Sense::click_and_drag());
-                                (button.fill(bg).stroke(Stroke::new(PIXEL_BORDER, border)).corner_radius(0.0).atom_ui(ui), fg)
+                                let r = button.fill(Color32::TRANSPARENT).stroke(Stroke::new(PIXEL_BORDER, Color32::TRANSPARENT)).corner_radius(0.0).atom_ui(ui);
+                                behind(ui, slot, &r.response, bg, border);
+                                (r, fg)
                             } else {
                                 // Texto monoespaciado sin marco; la activa, en vídeo inverso.
                                 let active = i == self.active;
@@ -2727,9 +2788,18 @@ impl App {
                                         self.palette.agent(a).gamma_multiply(themes::pulse(ui.input(|i| i.time)))
                                     }
                                 };
-                                ui.painter().circle_filled(rect.center(), S2 / 2.0, c);
+                                if pixel {
+                                    // Un cuadrado de la rejilla, con borde oscuro.
+                                    let mut art = crate::pixel_art::Canvas::default();
+                                    let at = rect.center().round() - Vec2::splat(S1);
+                                    art.rect(at.x, at.y, S2, S2, pix::OUTLINE);
+                                    art.rect(at.x + 2.0, at.y + 2.0, S1, S1, c);
+                                    art.paint(ui.painter());
+                                } else {
+                                    ui.painter().circle_filled(rect.center(), S2 / 2.0, c);
+                                }
                                 // Sobre el fondo de la pestaña activa el punto apenas se ve (1,02 a 1,16:1): lleva un borde del texto.
-                                if i == self.active {
+                                if i == self.active && !pixel {
                                     ui.painter().circle_stroke(rect.center(), S2 / 2.0, egui::Stroke::new(LINE, fg));
                                 }
                                 // «Sin ver»: un anillo alrededor del punto, en el color de espera; en «Píxel», un cuadrado, como sus cajas.
@@ -2812,7 +2882,7 @@ impl App {
                     if scrolled.is_some() {
                         self.tab_scrolled = scrolled;
                     }
-                    new_tab = ui.add(plain("+")).on_hover_text("Ctrl+Shift+T").clicked();
+                    new_tab = press(ui, plain("+")).on_hover_text("Ctrl+Shift+T").clicked();
                     // Solo si cabe en lo que dejan las pestañas: si no, se pintaría encima de ellas.
                     if let Some(text) = &summary {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -2898,6 +2968,7 @@ impl App {
                 v.poll();
                 v.cwd = cwd;
                 v.follow = self.follow_agent;
+                v.review.look = Some(crate::skins::look(self.chat_skin, &self.config.theme, &self.palette));
                 if let Some(m) = v.modules.as_mut() {
                     m.skin = Some((crate::skins::look(self.chat_skin, &self.config.theme, &self.palette), chrome));
                 }
@@ -3284,12 +3355,16 @@ impl App {
                 let (context, model) = (cache.map(|c| c.context), cache.map_or("", |c| c.model.as_str()));
                 let now = SystemTime::now();
                 let warm = cache.is_some_and(|c| c.remaining(now).is_some());
-                let base = self
-                    .bases
-                    .get(&app_savings::base_key(pane.session_cwd.as_deref().unwrap_or(&pane.cwd), pane.account_number))
-                    .filter(|b| pane.session_id.as_deref() != Some(b.as_str()))
-                    .and_then(|b| self.sidebar.as_ref()?.session(b))
+                let base_key = app_savings::base_key(pane.session_cwd.as_deref().unwrap_or(&pane.cwd), pane.account_number);
+                let base_session = self.bases.get(&base_key).and_then(|b| self.sidebar.as_ref()?.session(b));
+                let base = base_session
+                    .filter(|b| pane.session_id.as_deref() != Some(b.id.as_str()))
                     .and_then(|s| Some((s.id.as_str(), app_savings::base_context(s.cache.as_ref()?, model, now)?)));
+                let base_new = base_session.map(|s| crate::context_view::BaseNew {
+                    title: self.sidebar.as_ref().and_then(|sb| sb.title_of(&s.id)).unwrap_or(&s.id),
+                    live: s.cache.as_ref().is_some_and(|c| c.remaining(now).is_some()),
+                    auto: self.bases_auto.contains(&base_key),
+                });
                 let copied = self.quick_copied.is_some_and(|t| t.elapsed() < COPIED_FOR);
                 // El mensaje propuesto a este panel cuenta su medio segundo desde que se pinta por primera vez.
                 let count = self.proposals.count_for(Some(*id));
@@ -3297,7 +3372,7 @@ impl App {
                     p.shown_at.get_or_insert_with(Instant::now);
                     (&*p, count)
                 });
-                let info = crate::chat_view::ChatInfo { account: pane.account.as_deref(), context, copied, proposal, base, warm, model };
+                let info = crate::chat_view::ChatInfo { account: pane.account.as_deref(), context, copied, proposal, base, warm, model, base_new };
                 let look = crate::skins::look(self.chat_skin, theme, pal);
                 let actions = ui.scope_builder(egui::UiBuilder::new().id_salt(("chat", *id)).max_rect(outer), |ui| chat.ui(ui, *id, theme, &look, *id == focus, &info)).inner;
                 chat_actions.push((*id, actions));
@@ -4547,6 +4622,11 @@ impl ApplicationHandler<UserEvent> for App {
             {
                 v.review.demo = Some((line, text.to_string()));
             }
+            // `ARUSTY_VISOR_AGRUPAR=1`, con `ARUSTY_CHAT` de la misma sesión: pide los grupos al llegar los cambios y
+            // despliega los avisos de otros ficheros (capturas).
+            if let Some(v) = self.viewer.as_mut().filter(|_| std::env::var_os("ARUSTY_VISOR_AGRUPAR").is_some()) {
+                (v.review.groups.demo, v.review.demo_others) = (true, true);
+            }
         }
         // Depuración: `ARUSTY_VISOR_CONVERSACION=<id de sesión>` abre el visor en modo Conversación al arrancar.
         if let Ok(id) = std::env::var("ARUSTY_VISOR_CONVERSACION") {
@@ -4566,12 +4646,23 @@ impl ApplicationHandler<UserEvent> for App {
         }
         // Depuración: `ARUSTY_CHAT=<id de sesión>` abre esa sesión en chat dividiendo la primera pestaña, en el `cwd`
         // actual; `ARUSTY_CHAT_ENVIAR=<texto>` le envía ese texto en cuanto carga el historial.
+        // Con `ARUSTY_CHAT_MARGEN=<texto>` marca ese texto en la conversación y abre su nota al margen.
         if let Ok(session) = std::env::var("ARUSTY_CHAT")
             && let Some(id) = self.open_chat(&cwd, Some(session), None, true, Agent::Claude)
-            && let Ok(text) = std::env::var("ARUSTY_CHAT_ENVIAR")
         {
-            let actions = self.panes.get_mut(&id).and_then(Pane::chat_mut).map(|c| c.send_text(&text)).unwrap_or_default();
-            self.chat_actions(id, actions);
+            if let (Ok(text), Some(chat)) = (std::env::var("ARUSTY_CHAT_MARGEN"), self.panes.get_mut(&id).and_then(Pane::chat_mut)) {
+                chat.margin_probe(text);
+            }
+            // Con `---` en una línea, varios mensajes seguidos: del segundo en adelante entran en el turno en marcha.
+            for text in std::env::var("ARUSTY_CHAT_ENVIAR").unwrap_or_default().split("\n---\n") {
+                let actions = self.panes.get_mut(&id).and_then(Pane::chat_mut).map(|c| c.send_text(text)).unwrap_or_default();
+                self.chat_actions(id, actions);
+            }
+            // `ARUSTY_CONTEXTO=1`: abre su ventana «Contexto» (capturas).
+            if std::env::var_os("ARUSTY_CONTEXTO").is_some() {
+                let actions = self.panes.get_mut(&id).and_then(Pane::chat_mut).map(ChatPane::toggle_context).unwrap_or_default();
+                self.chat_actions(id, actions);
+            }
         }
         // Depuración: `ARUSTY_CHAT_CODEX=<id de sesión o vacío>` abre un chat de Codex (esa sesión, que se carga ya, o una
         // nueva) dividiendo la primera pestaña; también con `ARUSTY_CHAT_ENVIAR`. Con `ARUSTY_CODEX_ACP`, otro agente.
@@ -4831,7 +4922,7 @@ impl ApplicationHandler<UserEvent> for App {
         if let WindowEvent::KeyboardInput { event, .. } = &event
             && event.state == ElementState::Pressed
             && g.egui.memory(|m| m.has_focus(crate::viewer::focus_id()))
-            && !input::viewer_keeps(&event.logical_key, self.mods, viewer_selection(&g.egui))
+            && !input::viewer_keeps(&event.logical_key, self.mods, viewer_selection(&g.egui), self.viewer.as_ref().is_some_and(Viewer::grouped))
         {
             g.egui.memory_mut(|m| m.surrender_focus(crate::viewer::focus_id()));
             g.window.request_redraw();

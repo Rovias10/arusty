@@ -1,5 +1,5 @@
 //! Estado local de Arusty en SQLite: sesiones archivadas, alias, caché de títulos, ajustes de apariencia y ficheros
-//! revisados del modo Cambios y tareas en worktree.
+//! revisados y avisos descartados del modo Cambios y tareas en worktree.
 
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::{HashMap, HashSet};
@@ -32,6 +32,7 @@ impl Store {
              CREATE TABLE IF NOT EXISTS aliases (session_id TEXT PRIMARY KEY, alias TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS reviewed (session_id TEXT NOT NULL, turn INTEGER NOT NULL, path TEXT NOT NULL,
                                                   PRIMARY KEY (session_id, turn, path));
+             CREATE TABLE IF NOT EXISTS dismissed (finding TEXT PRIMARY KEY);
              CREATE TABLE IF NOT EXISTS tasks (project TEXT NOT NULL, name TEXT NOT NULL, grp TEXT NOT NULL, repo TEXT NOT NULL,
                                                base TEXT NOT NULL, session TEXT, account INTEGER, created INTEGER NOT NULL,
                                                merged INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (project, name));",
@@ -89,6 +90,16 @@ impl Store {
         q.query_map(params![session], |r| Ok((r.get::<_, i64>(0)? as usize, std::path::PathBuf::from(r.get::<_, String>(1)?))))
             .map(|rows| rows.flatten().collect())
             .unwrap_or_default()
+    }
+
+    /// Descarta un aviso de revisión (`findings::Finding::key`): no vuelve a salir en el modo Cambios.
+    pub fn dismiss(&self, finding: &str) {
+        self.exec("INSERT OR IGNORE INTO dismissed VALUES (?1)", params![finding]);
+    }
+
+    pub fn dismissed(&self) -> HashSet<String> {
+        let Ok(mut q) = self.db.prepare("SELECT finding FROM dismissed") else { return HashSet::new() };
+        q.query_map([], |r| r.get(0)).map(|rows| rows.flatten().collect()).unwrap_or_default()
     }
 
     /// Proyectos que la barra lateral enseña. Vacío: todos.
@@ -216,6 +227,14 @@ mod tests {
         s.set_reviewed("b", 2, Path::new("/p/x.rs"), true);
         s.set_reviewed("a", 3, Path::new("/p/x.rs"), false);
         assert_eq!(s.reviewed("a"), [(2, std::path::PathBuf::from("/p/x.rs"))].into());
+    }
+
+    #[test]
+    fn avisos_descartados() {
+        let s = Store::open_in_memory().unwrap();
+        s.dismiss("demo\nmain\nA");
+        s.dismiss("demo\nmain\nA");
+        assert_eq!(s.dismissed(), ["demo\nmain\nA".to_string()].into());
     }
 
     #[test]

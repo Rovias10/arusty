@@ -287,8 +287,22 @@ pub fn admit(limits: &[usize], mut running: usize) -> Vec<usize> {
     out
 }
 
+/// `git` para leer un repositorio que puede venir de otro (un clon) sin que nadie lo pida: su `.git/config` no puede
+/// lanzar programas (`core.fsmonitor`, los ganchos, `gpg.program` al comprobar firmas, un diff externo o un `textconv`)
+/// ni traer de la red los objetos que falten.
+pub fn git_read(dir: &Path, args: &[&str]) -> Result<String, String> {
+    const SAFE: [&str; 6] = ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "log.showSignature=false"];
+    let (sub, rest) = args.split_first().map_or((&[][..], args), |(s, r)| (std::slice::from_ref(s), r));
+    let plain: &[&str] = if matches!(sub, ["diff" | "show" | "log"]) { &["--no-ext-diff", "--no-textconv"] } else { &[] };
+    run_git(dir, &[&SAFE, sub, plain, rest].concat(), &SAFE_ENV)
+}
+
 /// `git -C dir args…`: su salida sin el salto final o, si falla, su stderr. E/S: en un hilo.
 pub fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
+    run_git(dir, args, &[])
+}
+
+fn run_git(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Result<String, String> {
     let mut cmd = std::process::Command::new("git");
     // Sin ventana de consola en Windows (Arusty usa el subsistema «windows»).
     crate::plataforma::no_window(&mut cmd);
@@ -296,6 +310,7 @@ pub fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
         .arg("-C")
         .arg(dir)
         .args(args)
+        .envs(env.iter().copied())
         .stdin(std::process::Stdio::null())
         .output()
         .map_err(|e| format!("no se pudo lanzar git: {e}"))?;
@@ -304,6 +319,67 @@ pub fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
     } else {
         Err(format!("git {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim()))
     }
+}
+
+/// Opciones de `git_read`.
+const SAFE_ENV: [(&str, &str); 3] = [("GIT_NO_LAZY_FETCH", "1"), ("GIT_OPTIONAL_LOCKS", "0"), ("GIT_TERMINAL_PROMPT", "0")];
+
+/// El contenido en el último commit de cada fichero de `names` (rutas desde la raíz, con `/`): vacío si no estaba, `None` si
+/// ocupa más de `max` o si git falla. `cat-file` no aplica los filtros de la configuración del repo. E/S: en un hilo.
+pub fn git_blobs(root: &Path, names: &[String], max: usize) -> Vec<Option<Vec<u8>>> {
+    read_blobs(root, names, max).unwrap_or_else(|| vec![None; names.len()])
+}
+
+fn read_blobs(root: &Path, names: &[String], max: usize) -> Option<Vec<Option<Vec<u8>>>> {
+    use std::io::{BufRead, Read, Write};
+    let mut cmd = std::process::Command::new("git");
+    crate::plataforma::no_window(&mut cmd);
+    let mut child = cmd
+        .arg("-C")
+        .arg(root)
+        .args(["cat-file", "--batch"])
+        .envs(SAFE_ENV)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let (mut stdin, stdout) = (child.stdin.take()?, child.stdout.take()?);
+    // Un nombre con un salto de línea serían dos peticiones: se pide uno que no existe.
+    let ask: String = names.iter().map(|n| format!("HEAD:{}\n", if n.contains('\n') { "" } else { n })).collect();
+    // En otro hilo: con muchos nombres, git llena su salida antes de leerlos todos.
+    let writer = std::thread::spawn(move || stdin.write_all(ask.as_bytes()));
+    let mut out = std::io::BufReader::new(stdout);
+    let mut blobs = vec![];
+    for _ in names {
+        let mut head = String::new();
+        if out.read_line(&mut head).ok()? == 0 {
+            break;
+        }
+        // `<id> blob <tamaño>` y el contenido con un salto detrás, o `<nombre> missing`.
+        let Some(size) = head.trim_end().rsplit_once(" blob ").and_then(|(_, n)| n.parse::<u64>().ok()) else {
+            // Una carpeta o un submódulo también traen contenido: no hay nada que comparar.
+            if let Some(n) = head.trim_end().rsplit(' ').next().and_then(|n| n.parse::<u64>().ok()) {
+                std::io::copy(&mut (&mut out).take(n + 1), &mut std::io::sink()).ok()?;
+                blobs.push(None);
+            } else {
+                blobs.push(Some(vec![]));
+            }
+            continue;
+        };
+        let mut body = vec![];
+        if size <= max as u64 {
+            (&mut out).take(size).read_to_end(&mut body).ok()?;
+            std::io::copy(&mut (&mut out).take(1), &mut std::io::sink()).ok()?;
+            blobs.push(Some(body));
+        } else {
+            std::io::copy(&mut (&mut out).take(size + 1), &mut std::io::sink()).ok()?;
+            blobs.push(None);
+        }
+    }
+    let _ = (writer.join(), child.wait());
+    blobs.resize(names.len(), None);
+    Some(blobs)
 }
 
 /// Commits de `tarea/<nombre>` que no están en `base`; 0 si la rama ya no existe.
@@ -400,6 +476,29 @@ mod tests {
             check: vec![vec!["sh".into(), "-c".into(), "test -f preparado.txt".into()], vec!["true".into()]],
             max_building: 2,
         }
+    }
+
+    /// Un repo clonado de otro puede traer en `.git/config` programas que git lanza al leerlo.
+    #[cfg(unix)]
+    #[test]
+    fn leer_un_repo_ajeno_no_ejecuta_su_configuracion() {
+        let dir = std::env::temp_dir().join(format!("arusty-git-read-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mark = dir.join("ejecutado");
+        let run = |args: &[&str]| git(&dir, args).unwrap();
+        run(&["init", "-q"]);
+        std::fs::write(dir.join("a.txt"), "uno\n").unwrap();
+        run(&["add", "a.txt"]);
+        run(&["-c", "user.name=a", "-c", "user.email=a@example.com", "-c", "commit.gpgsign=false", "commit", "-qm", "uno"]);
+        std::fs::write(dir.join("a.txt"), "dos\n").unwrap();
+        for key in ["core.fsmonitor", "diff.external"] {
+            run(&["config", key, &format!("touch {}; false", mark.display())]);
+        }
+        assert!(git_read(&dir, &["status", "--porcelain"]).unwrap().contains("a.txt"));
+        assert!(git_read(&dir, &["diff", "HEAD", "--", "a.txt"]).unwrap().contains("+dos"));
+        assert!(!mark.exists(), "la configuración del repo se ejecutó");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]

@@ -9,7 +9,9 @@ use std::ops::Range;
 use egui::text::LayoutJob;
 use egui::{Align2, CursorIcon, FontId, Frame, Label, RichText, ScrollArea, Sense, Stroke, Vec2, vec2};
 
+use crate::answers::{self, Answer};
 use crate::config::Theme;
+use crate::chat_view::chat_margin;
 use crate::conversation::{self, Feed, Item, ToolKind, Update};
 use crate::markdown::{self, Block};
 use crate::themes::{Palette, mix, scale::{ACCENT, ICON, LINE, RADIUS, S1, S2, S3, SMALL, TEXT}};
@@ -26,6 +28,8 @@ pub enum ConvAction {
     ShowInFolder(std::path::PathBuf),
     /// Clic o `Ctrl+clic` en una ruta: el fichero en el visor, en la línea si la trae.
     OpenFile(std::path::PathBuf, Option<u32>),
+    /// «Sí», «No» u «Otra cosa» en un punto numerado de la última respuesta: el chat lo escribe en su cuadro.
+    Answer(u64, Answer),
 }
 
 /// Lo que la vista sabe de cada `Item`, en el mismo orden.
@@ -40,6 +44,8 @@ struct Row {
     blocks: Option<Vec<Block>>,
     /// Imágenes enlazadas en el mensaje (`image_paths`); se calculan con `blocks`.
     images: Vec<std::path::PathBuf>,
+    /// Puntos numerados que preguntan (`answers::questions`): su bloque y su número. Se calculan con `blocks`.
+    questions: Vec<(usize, u64)>,
 }
 
 pub struct ConversationView {
@@ -60,6 +66,9 @@ pub struct ConversationView {
     pub pending: Vec<String>,
     /// Comandos `!` del chat, cada uno delante del ítem `RunRow::before` (o al final si aún no hay ninguno después).
     pub runs: Vec<RunRow>,
+    /// Notas al margen (chat), cada una tras su mensaje, y la barra que sale al marcar texto de Claude.
+    pub margin: crate::margin::Margin,
+    pub bar: chat_margin::Bar,
     /// Alto de `pending` y `draft` en el último frame que se pintó.
     draft_h: f32,
     /// Chat: el mensaje del usuario del turno queda fijo arriba al bajar, hay «Exploró» y línea de fin de turno; los
@@ -67,6 +76,8 @@ pub struct ConversationView {
     pub bubbles: bool,
     /// El chat tiene un turno en curso: el último turno no se da por acabado (`turn_ends`).
     pub busy: bool,
+    /// Lo contestado por puntos en el cuadro del chat (`answers::given`), para marcar los botones de la última respuesta.
+    pub given: Vec<(u64, Answer)>,
     /// Filas que no se pintan: la salida de una orden que el chat enseña en su ventana (`/usage`, `/config`…).
     hidden: HashSet<usize>,
     /// Miniaturas de las imágenes de los mensajes (chat).
@@ -161,6 +172,70 @@ pub fn turn_ends(items: &[Item], hidden: &HashSet<usize>, last_closed: bool) -> 
     out
 }
 
+/// Lo que se hizo en un turno: segundos entre tu mensaje y la última respuesta, herramientas y líneas cambiadas.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Done {
+    pub secs: u64,
+    pub tools: usize,
+    pub added: u32,
+    pub removed: u32,
+}
+
+/// El resumen del turno que acaba en el ítem `i`; `None` si `i` no es el último ítem visible de un turno acabado
+/// (`last_closed`, como en `turn_ends`). Solo recorre ese turno.
+pub fn turn_done(items: &[Item], hidden: &HashSet<usize>, i: usize, last_closed: bool) -> Option<Done> {
+    let next = (i + 1..items.len()).find(|j| !hidden.contains(j));
+    if matches!(items.get(i)?, Item::User { .. }) || !next.map_or(last_closed, |j| matches!(items[j], Item::User { .. })) {
+        return None;
+    }
+    let mut done = Done::default();
+    let mut end = 0;
+    for j in (0..=i).rev().filter(|j| !hidden.contains(j)) {
+        match &items[j] {
+            Item::User { at_ms, .. } => {
+                if *at_ms > 0 {
+                    done.secs = end.max(*at_ms).saturating_sub(*at_ms) / 1000;
+                }
+                return Some(done);
+            }
+            Item::Reply { at_ms, .. } | Item::Note { at_ms, .. } => end = end.max(*at_ms),
+            Item::Tool { edit, .. } => {
+                done.tools += 1;
+                if let Some(e) = edit {
+                    done.added += e.added;
+                    done.removed += e.removed;
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Cómo se une una fila de «Píxel» con sus vecinas visibles: `above` y `below`, si también son de Claude y del mismo
+/// turno (el hilo de puntos sigue); `joined_above` y `joined_below`, si las dos son herramientas (van en el mismo panel).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Links {
+    above: bool,
+    below: bool,
+    joined_above: bool,
+    joined_below: bool,
+}
+
+/// Una herramienta o un pensamiento: «Píxel» pinta las seguidas en un solo panel.
+fn is_step(item: &Item) -> bool {
+    matches!(item, Item::Tool { .. } | Item::Thinking { .. })
+}
+
+/// Los `Links` del ítem `i`. `shown`: el ítem ocupa sitio. `tail`: detrás del último hay texto de Claude a medias.
+fn links(items: &[Item], shown: impl Fn(usize) -> bool, i: usize, tail: bool) -> Links {
+    let above = (0..i).rev().find(|&j| shown(j)).map(|j| &items[j]);
+    let below = (i + 1..items.len()).find(|&j| shown(j)).map(|j| &items[j]);
+    let claude = |it: Option<&Item>| it.is_some_and(|it| !matches!(it, Item::User { .. }));
+    let step = |it: Option<&Item>| is_step(&items[i]) && it.is_some_and(is_step);
+    Links { above: claude(above), below: claude(below) || (below.is_none() && tail), joined_above: step(above), joined_below: step(below) }
+}
+
 /// La marca de una herramienta en «Clásico», como la de un arranque de Linux.
 pub fn tool_mark(mark: Mark) -> &'static str {
     match mark {
@@ -174,7 +249,7 @@ pub fn tool_mark(mark: Mark) -> &'static str {
 /// «CLAUDE» en «Clásico». Los siguientes del mismo turno, tras una herramienta, no la repiten.
 pub fn first_claude_text(items: &[Item], i: usize) -> bool {
     let text = |item: &Item| matches!(item, Item::Reply { .. } | Item::Note { author: None, .. });
-    items.get(i).is_some_and(text) && !items[..i].iter().rev().take_while(|it| !matches!(it, Item::User { .. })).any(text)
+    items.get(i).is_some_and(text) && !items[..i].iter().rev().take_while(|it| !matches!(it, Item::User { .. } | Item::Steer { .. })).any(text)
 }
 
 /// Dónde empieza cada fila: n + 1 valores, de 0 al alto total.
@@ -198,7 +273,7 @@ fn estimate(item: &Item, lines: usize, len: usize, width: f32) -> f32 {
     let wrapped = lines.max((len as f32 * TEXT * 0.55 / width.max(50.0)).ceil() as usize).max(1) as f32;
     match item {
         Item::Thinking { text } if text.is_empty() => 0.0,
-        Item::User { .. } | Item::Reply { .. } => line + wrapped * line + S2 * 3.0,
+        Item::User { .. } | Item::Steer { .. } | Item::Reply { .. } => line + wrapped * line + S2 * 3.0,
         Item::Note { .. } => wrapped * line + S2,
         Item::Tool { .. } | Item::Thinking { .. } | Item::Interrupted => line + S2,
     }
@@ -206,7 +281,7 @@ fn estimate(item: &Item, lines: usize, len: usize, width: f32) -> f32 {
 
 fn size_of(item: &Item) -> (usize, usize) {
     let text = match item {
-        Item::User { text, .. } | Item::Reply { text, .. } | Item::Note { text, .. } | Item::Thinking { text } => text,
+        Item::User { text, .. } | Item::Steer { text, .. } | Item::Reply { text, .. } | Item::Note { text, .. } | Item::Thinking { text } => text,
         Item::Tool { .. } | Item::Interrupted => return (1, 0),
     };
     (text.bytes().filter(|&b| b == b'\n').count() + 1, text.len())
@@ -214,7 +289,7 @@ fn size_of(item: &Item) -> (usize, usize) {
 
 fn new_row(item: &Item, width: f32) -> Row {
     let (lines, len) = size_of(item);
-    Row { h: estimate(item, lines, len, width), measured: false, lines, len, blocks: None, images: vec![] }
+    Row { h: estimate(item, lines, len, width), measured: false, lines, len, blocks: None, images: vec![], questions: vec![] }
 }
 
 /// «HH:MM» en hora local; vacío sin fecha.
@@ -246,9 +321,12 @@ impl ConversationView {
             draft: String::new(),
             pending: vec![],
             runs: vec![],
+            margin: Default::default(),
+            bar: Default::default(),
             draft_h: 0.0,
             bubbles: false,
             busy: false,
+            given: vec![],
             images: Default::default(),
             hidden: HashSet::new(),
             pose: crate::mascot::Pose::Idle,
@@ -302,7 +380,7 @@ impl ConversationView {
     /// Texto de un mensaje del usuario o de Claude.
     pub fn item_text(&self, i: usize) -> Option<&str> {
         match self.items.get(i)? {
-            Item::User { text, .. } | Item::Reply { text, .. } | Item::Note { text, .. } => Some(text),
+            Item::User { text, .. } | Item::Steer { text, .. } | Item::Reply { text, .. } | Item::Note { text, .. } => Some(text),
             _ => None,
         }
     }
@@ -347,6 +425,7 @@ impl ConversationView {
         self.rows.extend(self.items[before..].iter().map(|i| new_row(i, self.width)));
         if first {
             self.runs.iter_mut().for_each(|r| r.before = self.items.len());
+            self.margin.notes.iter_mut().for_each(|n| n.after = self.items.len().saturating_sub(1));
         }
         self.groups = conversation::explored(&self.items);
         self.dirty = true;
@@ -396,21 +475,30 @@ impl ConversationView {
             }
             self.dirty = true;
         }
-        if self.items.is_empty() && self.draft.is_empty() && self.pending.is_empty() && self.runs.is_empty() {
-            ui.weak(match (self.loaded, self.found, self.feed.is_none()) {
+        if self.items.is_empty() && self.draft.is_empty() && self.pending.is_empty() && self.runs.is_empty() && self.margin.notes.is_empty() {
+            let text = match (self.loaded, self.found, self.feed.is_none()) {
                 (false, ..) => "Cargando…",
                 (true, _, true) => "Escribe un mensaje para empezar",
                 (true, false, false) => "Esta sesión aún no tiene transcript",
                 (true, true, false) => "Aún no hay mensajes en esta sesión",
-            });
+            };
+            match self.look.filter(|l| self.bubbles && l.skin == crate::skins::Skin::Pixel) {
+                Some(l) => welcome(ui, &l, (&self.character.0, &self.character.1), text),
+                None => {
+                    ui.weak(text);
+                }
+            }
             return None;
         }
         self.refresh_offsets();
         // Con un salto en curso no se pega al final: al crecer la lista (filas recién medidas), egui bajaría al final.
-        let stick = self.jump_to.is_none() && self.settle.is_none();
+        let stick = self.jump_to.is_none() && self.settle.is_none() && self.margin.reveal.is_none();
         let mut area = ScrollArea::vertical().id_salt("visor-conversacion").auto_shrink(false).stick_to_bottom(stick);
         if std::mem::take(&mut self.to_end) {
             area = area.vertical_scroll_offset((self.offsets[self.items.len()] - ui.available_height()).max(0.0));
+        } else if let Some(after) = self.margin.reveal.and_then(|id| self.margin.notes.iter().find(|n| n.id == id)).map(|n| n.after) {
+            // La nota va al final de su fila; al pintarla, `notes_ui` acaba de ajustar el desplazamiento.
+            area = area.vertical_scroll_offset((self.offsets[(after + 1).min(self.items.len())] - ui.available_height()).max(0.0));
         } else if let Some(i) = self.jump_to.filter(|_| !self.items.is_empty()) {
             // Un salto pedido antes de que llegue el transcript (la búsqueda global abre la vista antes de leerlo)
             // espera a tener ítems. El hilo lector manda el transcript entero en el primer lote.
@@ -434,12 +522,19 @@ impl ConversationView {
         let mut remeasured = false;
         let (agent, bubbles, cwd, look) = (self.agent, self.bubbles, self.cwd.as_deref(), self.look);
         let images = bubbles.then_some(&self.images);
-        let (pose, last, time) = (self.pose, self.items.len().saturating_sub(1), ui.input(|i| i.time));
+        let (pose, time) = (self.pose, ui.input(|i| i.time));
         let character = (self.character.0.as_str(), self.character.1.as_str());
-        let Self { items, rows, offsets, open, draft, pending, runs, draft_h, first_visible, groups, open_groups, hidden, sel_anchor, .. } = self;
+        let Self { items, rows, offsets, open, draft, pending, runs, margin, bar, draft_h, first_visible, groups, open_groups, hidden, sel_anchor, .. } = self;
         let mut toggled = None;
+        // La última respuesta, sin turno en marcha ni mensaje enviado detrás: sus preguntas numeradas llevan botones.
+        let open_reply = bubbles && !self.busy && pending.is_empty() && draft.is_empty();
+        let ask = items.iter().rposition(|i| open_reply && matches!(i, Item::Reply { .. } | Item::User { .. })).filter(|&i| matches!(items[i], Item::Reply { .. })).map(|i| (i, self.given.as_slice()));
+        let closed = !self.busy || !pending.is_empty();
         // «Clásico» y «Retro CRT»: una línea tras el último ítem de cada turno acabado.
-        let ends = if bubbles && look.is_some_and(|l| matches!(l.skin, crate::skins::Skin::Clasico | crate::skins::Skin::Retro)) { turn_ends(items, hidden, !self.busy || !pending.is_empty()) } else { vec![] };
+        let ends = if bubbles && look.is_some_and(|l| matches!(l.skin, crate::skins::Skin::Clasico | crate::skins::Skin::Retro)) { turn_ends(items, hidden, closed) } else { vec![] };
+        // Las notas al margen solo salen en el chat, que siempre tiene skin.
+        let aside = look.as_ref().filter(|_| bubbles).map(|l| (theme, pal, l));
+        let rewrite = if margin.offered() && !self.busy && draft.is_empty() && pending.is_empty() { chat_margin::last_reply(items, hidden) } else { None };
         let out = area.show_viewport(ui, |ui, viewport| {
             if keys != Vec2::ZERO {
                 ui.scroll_with_delta_animation(keys, egui::style::ScrollAnimation::none());
@@ -447,15 +542,21 @@ impl ConversationView {
             ui.spacing_mut().item_spacing.y = 0.0;
             let range = rows_in_view(offsets, viewport.min.y, viewport.max.y);
             *first_visible = range.start;
+            // Antes de `follow_selection`, que quita el recorte mientras se marca texto.
+            let list = ui.clip_rect();
+            if margin.offered() {
+                bar.track(ui, offsets, items);
+            }
             let (range, opened) = crate::sidebar::follow_selection(ui, sel_anchor, |y| crate::sidebar::row_at(offsets, y), range);
             ui.add_space(offsets[range.start]);
             for i in range.clone() {
                 let top = ui.cursor().min.y;
-                let ctx = Ctx { theme, pal, agent, bubbles, cwd, look, images, pose, character, last, time };
+                let ctx = Ctx { theme, pal, agent, bubbles, cwd, look, images, pose, character, time, ask };
                 // Cada fila con un id fijo por ítem: egui guarda la selección de texto por el id de cada etiqueta, y
                 // los ids automáticos (también los de `push_id`) dependen de qué fila se pinta primero, que cambia al
                 // desplazar la lista. Con ellos, la selección saltaba de fila o se borraba al arrastrar.
                 let row = egui::UiBuilder::new().scope_id(ui.scope_id().with(("fila", i)));
+                let pixel = look.filter(|l| bubbles && l.skin == crate::skins::Skin::Pixel);
                 ui.scope_builder(row, |ui| {
                     // Los comandos `!` lanzados antes del ítem `i` van delante de él, dentro de su fila (y de su alto).
                     for run in runs.iter_mut().filter(|r| r.before == i) {
@@ -467,9 +568,45 @@ impl ConversationView {
                     // Claude Code guarda el pensamiento sin texto: esa fila no tendría nada que abrir y no se pinta.
                     let empty = matches!(&items[i], Item::Thinking { text } if text.is_empty());
                     let folded = group.is_some_and(|g| !open_groups.contains(&g.start)) || hidden.contains(&i) || empty;
+                    if pixel.is_some() && !matches!(items[i], Item::User { .. }) {
+                        let head = group.filter(|g| g.start == i && !hidden.contains(&i));
+                        if folded && head.is_none() {
+                            return;
+                        }
+                        let shown = |j: usize| {
+                            let g = groups.partition_point(|g| g.start <= j).checked_sub(1).map(|k| &groups[k]).filter(|g| g.contains(&j));
+                            !hidden.contains(&j) && !matches!(&items[j], Item::Thinking { text } if text.is_empty()) && g.is_none_or(|g| g.start == j || open_groups.contains(&g.start))
+                        };
+                        let l = links(items, shown, i, !draft.is_empty());
+                        // El último ítem visible de un grupo plegado es su cabecera, pero el turno acaba en el último de verdad.
+                        let end = if folded { group.map_or(i, |g| g.end - 1) } else { i };
+                        let done = if l.below { None } else { turn_done(items, hidden, end, closed) };
+                        let kind = match &items[i] {
+                            it if is_step(it) => RowKind::Step,
+                            Item::Steer { .. } => RowKind::Yours,
+                            _ => RowKind::Text,
+                        };
+                        claude_row(ui, kind, l, done, |ui| {
+                            if let Some(g) = head {
+                                let label = format!("{} lecturas y búsquedas", g.len());
+                                let busy = g.clone().any(|j| matches!(&items[j], Item::Tool { result: None, .. }));
+                                let mark = if busy { (Mark::Pending, pal.wait) } else { (Mark::Ok, pal.ok) };
+                                if step_row(ui, &ctx, ("Exploró", "Exploró", &label), None, Some(mark), Some(!folded), "") != Click::None {
+                                    toggled = Some(g.clone());
+                                }
+                            }
+                            if !folded && let Some(a) = paint_row(ui, &ctx, i, &items[i], first_claude_text(items, i), &mut rows[i], open) {
+                                action = Some(a);
+                            }
+                            if let Some(parts) = aside {
+                                action = aside_ui(ui, parts, margin, list, &items[i], i, rewrite).or(action.take());
+                            }
+                        });
+                        return;
+                    }
                     if let Some(g) = group.filter(|g| g.start == i && !hidden.contains(&i)) {
                         let label = format!("{} lecturas y búsquedas", g.len());
-                        if tool_box(ui, &ctx, |ui| line_row(ui, &ctx, false, "Exploró", &label, None, Some(!folded), true, "")) != Click::None {
+                        if line_row(ui, &ctx, false, "Exploró", &label, None, Some(!folded), true, "") != Click::None {
                             toggled = Some(g.clone());
                         }
                         ui.add_space(S2);
@@ -479,6 +616,9 @@ impl ConversationView {
                             action = Some(a);
                         }
                         ui.add_space(S2);
+                    }
+                    if let Some(parts) = aside {
+                        action = aside_ui(ui, parts, margin, list, &items[i], i, rewrite).or(action.take());
                     }
                     if let Some(k) = ends.binary_search_by_key(&i, |e| e.0).ok().filter(|_| !hidden.contains(&i)) {
                         end_of_turn(ui, &ctx, ends[k].1);
@@ -492,21 +632,26 @@ impl ConversationView {
             ui.add_space(offsets[offsets.len() - 1] - offsets[range.end]);
             // Los mensajes por confirmar y el texto en curso van al final y se pintan solo si el final se ve; si no,
             // ocupan su último alto.
-            let tail_runs = runs.iter().any(|r| r.before >= items.len());
+            let tail_runs = runs.iter().any(|r| r.before >= items.len()) || margin.notes.iter().any(|n| n.after >= items.len());
             if draft.is_empty() && pending.is_empty() && !tail_runs {
                 *draft_h = 0.0;
             } else if range.end == items.len() {
                 let before = *draft_h;
                 let top = ui.cursor().min.y;
-                let ctx = Ctx { theme, pal, agent, bubbles, cwd, look, images, pose, character, last, time };
+                let ctx = Ctx { theme, pal, agent, bubbles, cwd, look, images, pose, character, time, ask };
                 for run in runs.iter_mut().filter(|r| r.before >= items.len()) {
                     paint_run(ui, &ctx, run);
+                }
+                // Una pregunta al margen en un chat sin mensajes.
+                if let Some(url) = aside.and_then(|parts| chat_margin::notes_ui(ui, parts, margin, list, |after| after >= items.len())) {
+                    action = link_action(&url, false);
                 }
                 for text in pending.iter() {
                     paint_pending(ui, &ctx, text);
                 }
                 if !draft.is_empty() {
-                    paint_draft(ui, &ctx, draft);
+                    let above = pending.is_empty() && items.last().is_some_and(|it| !matches!(it, Item::User { .. }));
+                    paint_draft(ui, &ctx, draft, above);
                 }
                 *draft_h = ui.cursor().min.y - top;
                 // `stick_to_bottom` baja la lista en el frame siguiente: sin pedirlo, el mensaje recién enviado queda
@@ -542,6 +687,10 @@ impl ConversationView {
             self.pinned_line(ui, out.inner_rect, i, pal);
         }
         self.images.borrow_mut().zoom_ui(ui.ctx());
+        if let Some(parts) = self.look.as_ref().filter(|_| self.bubbles).map(|l| (theme, pal, l)) {
+            self.bar.ui(ui, parts, out.inner_rect, &mut self.margin);
+            chat_margin::unseen_ui(ui, parts, out.inner_rect, if self.unseen && !self.at_end { S3 * 3.0 } else { 0.0 }, &mut self.margin);
+        }
         if self.at_end {
             self.unseen = false;
         } else if self.unseen {
@@ -592,14 +741,24 @@ impl ConversationView {
             .show(ui.ctx(), |ui| {
                 // «Píxel»: barra morada con borde, como el boceto. «Retro CRT»: raya ámbar debajo.
                 let frame = if pixel {
-                    Frame::NONE.fill(pix::PIN_BG).stroke(Stroke::new(crate::skins::PIXEL_BORDER, pix::USER_BORDER)).inner_margin(egui::Margin::symmetric(S2 as i8, S1 as i8))
+                    Frame::NONE.inner_margin(egui::Margin::symmetric(S2 as i8, S2 as i8))
                 } else if retro.is_some() {
                     Frame::NONE.fill(crate::skins::retro::PIN_BG).inner_margin(egui::Margin::symmetric(S2 as i8, S1 as i8))
                 } else {
                     Frame::NONE.fill(pal.bar_bg).stroke(Stroke::new(LINE, pal.border)).corner_radius(if self.look.is_some_and(|l| l.skin == crate::skins::Skin::Clasico) { 0.0 } else { RADIUS }).inner_margin(egui::Margin::symmetric(S2 as i8, S1 as i8))
                 };
+                let bg = ui.painter().add(egui::Shape::Noop);
                 let shown = frame.show(ui, |ui| {
-                    ui.set_width(list.width() - S2 * 2.0);
+                    ui.set_width(list.width() - S2 * 2.0 - if pixel { crate::skins::PIXEL_SHADOW } else { 0.0 });
+                    if pixel {
+                        ui.horizontal(|ui| {
+                            let w = crate::pixel_font::width("TÚ", crate::skins::PIXEL_PX);
+                            let (r, _) = ui.allocate_exact_size(vec2(w, SMALL + S1), Sense::hover());
+                            crate::pixel_art::text_in(ui.painter(), r, r.left(), "TÚ", pix::TITLE, None);
+                            ui.add(Label::new(RichText::new(&first).monospace().size(SMALL).color(egui::Color32::WHITE)).truncate().selectable(false));
+                        });
+                        return;
+                    }
                     let Some(l) = retro else {
                         ui.add(Label::new(RichText::new(format!("Tú: {first}")).size(SMALL).color(pal.weak)).truncate().selectable(false));
                         return;
@@ -616,6 +775,9 @@ impl ConversationView {
                         });
                     });
                 });
+                if pixel {
+                    ui.painter().set(bg, crate::skins::pixel_box(shown.response.rect, pix::PIN_BG, pix::USER_BORDER, true));
+                }
                 if let Some(l) = retro {
                     let rect = shown.response.rect;
                     ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(LINE, rgb(l.accent)));
@@ -666,11 +828,12 @@ struct Ctx<'a> {
     look: Option<crate::skins::Look>,
     /// Miniaturas de las imágenes de los mensajes (solo en el chat).
     images: Option<&'a std::cell::RefCell<ImageCache>>,
-    /// Pose del muñeco del turno en curso (skin «Píxel»), el ítem que la lleva (el último) y la hora de egui.
+    /// Pose del muñeco del turno en curso (skin «Píxel») y la hora de egui.
     pose: crate::mascot::Pose,
     character: (&'a str, &'a str),
-    last: usize,
     time: f64,
+    /// La respuesta que lleva botones en sus preguntas numeradas y lo ya contestado.
+    ask: Option<(usize, &'a [(u64, Answer)])>,
 }
 
 /// Una imagen leída en el hilo de `ImageCache`: su ruta, si es la ampliada y la imagen (`None` si no se pudo leer).
@@ -818,9 +981,14 @@ impl Ctx<'_> {
         self.bubbles && self.look.is_some_and(|l| l.skin == crate::skins::Skin::Retro)
     }
 
-    /// Radio de los recuadros de la lista: recto en «Clásico» y «Retro CRT».
+    /// El `Look` del chat con la skin «Píxel».
+    fn pixel(&self) -> Option<crate::skins::Look> {
+        self.look.filter(|l| self.bubbles && l.skin == crate::skins::Skin::Pixel)
+    }
+
+    /// Radio de los recuadros de la lista: recto en «Clásico», «Retro CRT» y «Píxel».
     fn radius(&self) -> f32 {
-        if self.classic() || self.retro() { 0.0 } else { RADIUS }
+        if self.classic() || self.retro() || self.pixel().is_some() { 0.0 } else { RADIUS }
     }
 
     /// Colores de lo que sale bien y lo que falla: los del tema o, en «Retro CRT», el verde y el rojo de su boceto.
@@ -858,22 +1026,38 @@ fn markdown_body(ui: &mut egui::Ui, ctx: &Ctx, i: usize, text: &str, row: &mut R
             link_paths(&mut blocks, cwd);
         }
         row.images = image_paths(&blocks);
+        row.questions = answers::questions(&blocks);
         row.blocks = Some(blocks);
     }
     let Some(blocks) = &row.blocks else { return None };
     let mut link = None;
+    let mut answer = None;
+    let pixel = ctx.pixel().is_some();
     for (b, block) in blocks.iter().enumerate() {
-        // Un bloque de código lleva aire arriba y abajo: si no, el párrafo siguiente se pega a su fondo.
-        let code = matches!(block, Block::Code { .. });
-        if code {
-            ui.add_space(S1);
+        let id = i << 16 | b & 0xffff;
+        if pixel {
+            link = pixel_block(ui, ctx, id, block).or(link);
+            // También tras el último, si detrás van los botones de su pregunta.
+            if b + 1 < blocks.len() || ctx.ask.is_some_and(|a| a.0 == i) && row.questions.iter().any(|q| q.0 == b) {
+                ui.add_space(S2);
+            }
+        } else {
+            // Un bloque de código lleva aire arriba y abajo: si no, el párrafo siguiente se pega a su fondo.
+            let code = matches!(block, Block::Code { .. });
+            if code {
+                ui.add_space(S1);
+            }
+            // La separación entre bloques va dentro de `block_ui`; el identificador de las tablas no se repite entre filas.
+            let skin = ctx.look.filter(|_| ctx.bubbles).map(|l| l.skin);
+            link = block_ui(ui, id, block, None, TEXT, ctx.theme, true, skin).or(link);
+            ui.add_space(if code { S2 } else { S1 });
         }
-        // La separación entre bloques va dentro de `block_ui`; el identificador de las tablas no se repite entre filas.
-        let skin = ctx.look.filter(|_| ctx.bubbles).map(|l| l.skin);
-        if let Some(url) = block_ui(ui, i << 16 | b & 0xffff, block, None, TEXT, ctx.theme, true, skin) {
-            link = Some(url);
+        if let Some((_, given)) = ctx.ask.filter(|a| a.0 == i)
+            && let Some(&(_, n)) = row.questions.iter().find(|q| q.0 == b)
+        {
+            let on = given.iter().find(|g| g.0 == n).map(|g| g.1);
+            answer = answer_buttons(ui, ctx, on).map(|a| ConvAction::Answer(n, a)).or(answer);
         }
-        ui.add_space(if code { S2 } else { S1 });
     }
     // En el chat, las imágenes del mensaje van debajo, en miniatura; clic las amplía.
     if let Some(cache) = ctx.images.filter(|_| !row.images.is_empty()) {
@@ -884,6 +1068,9 @@ fn markdown_body(ui: &mut egui::Ui, ctx: &Ctx, i: usize, text: &str, row: &mut R
         });
         ui.add_space(S1);
     }
+    if answer.is_some() {
+        return answer;
+    }
     let link = link?;
     let shift = ui.input(|i| i.modifiers.shift);
     // Diagnóstico (`ARUSTY_DEBUG_LIVE`, lo pone `scripts/probar.sh`): qué enlace y si llegó el Shift.
@@ -891,6 +1078,80 @@ fn markdown_body(ui: &mut egui::Ui, ctx: &Ctx, i: usize, text: &str, row: &mut R
         eprintln!("chat: clic en el enlace {link:?} con shift={shift}");
     }
     link_action(&link, shift)
+}
+
+/// «Sí», «No» y «Otra cosa» bajo una pregunta numerada, con lo ya elegido (`on`) marcado. Devuelve el pulsado.
+fn answer_buttons(ui: &mut egui::Ui, ctx: &Ctx, on: Option<Answer>) -> Option<Answer> {
+    let skin = ctx.look.map(|l| l.skin);
+    let (ok, bad) = if skin == Some(crate::skins::Skin::Pixel) { (pix::YES, pix::NO) } else { ctx.marks() };
+    let mut out = None;
+    ui.horizontal(|ui| {
+        // Bajo el texto del punto, no bajo su número.
+        ui.add_space(TEXT * 2.4);
+        ui.spacing_mut().item_spacing.x = S2;
+        for (label, a, tint) in [("Sí", Answer::Yes, Some(ok)), ("No", Answer::No, Some(bad)), ("Otra cosa", Answer::Other, None)] {
+            if crate::viewer::small_button(ui, label, label, SMALL, ctx.theme, skin, tint, on == Some(a)).clicked() {
+                out = Some(a);
+            }
+        }
+    });
+    ui.add_space(S2);
+    out
+}
+
+/// Un bloque de Markdown en «Píxel»: los títulos en su color y con una raya de puntos debajo (los dos primeros niveles), y
+/// las casillas de las tareas a la vista.
+fn pixel_block(ui: &mut egui::Ui, ctx: &Ctx, id: usize, block: &Block) -> Option<String> {
+    let arr = |c: egui::Color32| [c.r(), c.g(), c.b()];
+    let skin = Some(crate::skins::Skin::Pixel);
+    let mut theme = ctx.theme.clone();
+    match block {
+        Block::Heading(level, _) => {
+            theme.foreground = arr(pix::TITLE);
+            let link = block_ui(ui, id, block, None, TEXT, &theme, true, skin);
+            if *level <= 2 {
+                let y = (ui.min_rect().bottom() + S1).round();
+                let (left, right) = (ui.max_rect().left().round(), ui.min_rect().right());
+                ui.add_space(S1 + 2.0);
+                let mut c = crate::pixel_art::Canvas::default();
+                dots_h(&mut c, left, right, y, pix::NOTE_BORDER);
+                c.paint(ui.painter());
+            }
+            link
+        }
+        // Una tarea: la casilla, del color de los bordes y sin apagar (egui la pinta desactivada).
+        Block::Item { marker, .. } if matches!(marker.as_str(), "☐" | "☑") => {
+            ui.scope(|ui| {
+                let v = ui.visuals_mut();
+                v.disabled_alpha = 1.0;
+                v.widgets.inactive.bg_fill = pix::TOOL_BORDER;
+                v.widgets.inactive.corner_radius = egui::CornerRadius::ZERO;
+                v.widgets.inactive.fg_stroke = Stroke::new(crate::skins::PIXEL_BORDER, pix::GOOD);
+                v.widgets.noninteractive.bg_fill = pix::TOOL_BORDER;
+                block_ui(ui, id, block, None, TEXT, &theme, true, skin)
+            })
+            .inner
+        }
+        _ => block_ui(ui, id, block, None, TEXT, &theme, true, skin),
+    }
+}
+
+/// Lo que va bajo el ítem `i` en el chat: los botones de reescribir, si es la última respuesta (`rewrite`), y sus notas al
+/// margen.
+fn aside_ui(ui: &mut egui::Ui, parts: (&Theme, &Palette, &crate::skins::Look), margin: &mut crate::margin::Margin, list: egui::Rect, item: &Item, i: usize, rewrite: Option<usize>) -> Option<ConvAction> {
+    if let (true, Item::Reply { text, .. }) = (rewrite == Some(i), item) {
+        chat_margin::rewrite_ui(ui, parts, margin, i, text);
+    }
+    chat_margin::notes_ui(ui, parts, margin, list, |after| after == i).and_then(|url| link_action(&url, false))
+}
+
+/// Raya de puntos horizontal de «Píxel», de `left` a `right`.
+pub(crate) fn dots_h(c: &mut crate::pixel_art::Canvas, left: f32, right: f32, y: f32, color: egui::Color32) {
+    let mut x = left.round();
+    while x + 2.0 <= right {
+        c.rect(x, y.round(), 2.0, 2.0, color);
+        x += 6.0;
+    }
 }
 
 /// Qué hace un clic en un enlace de un mensaje. Las URLs `http(s)` van al navegador. Lo demás solo se acepta como
@@ -945,6 +1206,8 @@ fn link_paths(blocks: &mut [Block], cwd: &std::path::Path) {
         match b {
             Block::Heading(_, spans) | Block::Para(spans) | Block::Quote(spans) | Block::Item { spans, .. } => split(spans),
             Block::Table { header, rows } => header.iter_mut().chain(rows.iter_mut().flatten()).for_each(split),
+            // El título no: un clic en él pliega y despliega.
+            Block::Details { blocks, .. } => link_paths(blocks, cwd),
             Block::Code { .. } | Block::Rule => {}
         }
     }
@@ -954,6 +1217,8 @@ fn link_paths(blocks: &mut [Block], cwd: &std::path::Path) {
 /// suelta (`link_paths`). El chat pinta su miniatura debajo del mensaje.
 fn image_paths(blocks: &[Block]) -> Vec<std::path::PathBuf> {
     let mut out: Vec<std::path::PathBuf> = vec![];
+    // Las de dentro de un `<details>` salen también debajo del mensaje, detrás de las demás.
+    let mut inner = vec![];
     let mut add = |spans: &[markdown::Span]| {
         for link in spans.iter().filter_map(|s| s.link.as_deref()) {
             // `link_paths` deja `ruta:línea`; una imagen no tiene línea.
@@ -967,7 +1232,13 @@ fn image_paths(blocks: &[Block]) -> Vec<std::path::PathBuf> {
         match b {
             Block::Heading(_, spans) | Block::Para(spans) | Block::Quote(spans) | Block::Item { spans, .. } => add(spans),
             Block::Table { header, rows } => header.iter().chain(rows.iter().flatten()).for_each(|c| add(c)),
+            Block::Details { blocks, .. } => inner.extend(image_paths(blocks)),
             Block::Code { .. } | Block::Rule => {}
+        }
+    }
+    for path in inner {
+        if !out.contains(&path) {
+            out.push(path);
         }
     }
     out
@@ -985,6 +1256,15 @@ pub struct RunRow {
 
 /// Recuadro de un comando `!`: una línea con el comando, si Claude lo verá y su estado; desplegado, la salida.
 fn paint_run(ui: &mut egui::Ui, ctx: &Ctx, run: &mut RunRow) {
+    if ctx.pixel().is_some() {
+        claude_row(ui, RowKind::Step, Links::default(), None, |ui| run_ui(ui, ctx, run));
+    } else {
+        run_ui(ui, ctx, run);
+        ui.add_space(S2);
+    }
+}
+
+fn run_ui(ui: &mut egui::Ui, ctx: &Ctx, run: &mut RunRow) {
     let pal = ctx.pal;
     let Ok(state) = run.state.lock() else { return };
     let (ok, bad) = ctx.marks();
@@ -994,9 +1274,13 @@ fn paint_run(ui: &mut egui::Ui, ctx: &Ctx, run: &mut RunRow) {
         Some(_) => (Mark::Err, bad),
     };
     let who = if run.shared { "fish · Claude lo verá" } else { "fish · solo tú" };
-    let click = line_row(ui, ctx, false, who, &run.cmd, Some(mark), Some(run.open), true, "");
+    let click = if ctx.pixel().is_some() {
+        step_row(ui, ctx, ("fish", who, &run.cmd), None, Some(mark), Some(run.open), "")
+    } else {
+        line_row(ui, ctx, false, who, &run.cmd, Some(mark), Some(run.open), true, "")
+    };
     if run.open {
-        Frame::NONE.fill(pal.bar_bg).corner_radius(RADIUS).inner_margin(S2 as i8).show(ui, |ui| {
+        Frame::NONE.fill(pal.bar_bg).corner_radius(if ctx.pixel().is_some() { 0.0 } else { RADIUS }).inner_margin(S2 as i8).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             if state.out.is_empty() && state.err.is_empty() {
                 let note = if state.code.is_none() { "(sin salida todavía · Esc lo corta)" } else { "(sin salida)" };
@@ -1014,7 +1298,6 @@ fn paint_run(ui: &mut egui::Ui, ctx: &Ctx, run: &mut RunRow) {
     if click != Click::None {
         run.open = !run.open;
     }
-    ui.add_space(S2);
 }
 
 /// Filas que se pintan: las de `sidebar::visible` y, con el final de la lista a la vista, también las del final sin
@@ -1032,19 +1315,10 @@ fn rows_in_view(offsets: &[f32], top: f32, bottom: f32) -> Range<usize> {
 /// Mensaje del usuario ya enviado que Claude aún no ha devuelto: burbuja como la de `User`, sin Markdown y con
 /// «enviando…».
 fn paint_pending(ui: &mut egui::Ui, ctx: &Ctx, text: &str) {
-    if let Some(l) = ctx.look.filter(|l| l.skin == crate::skins::Skin::Pixel) {
-        let max = bubble_width(ui, text, ui.available_width() * 0.8);
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-            ui.set_max_width(max);
-            let r = pixel_frame(rgb(l.user_bg), pix::USER_BORDER).show(ui, |ui| {
-                ui.vertical(|ui| {
-                    ui.add(Label::new(RichText::new("enviando…").size(SMALL).color(rgb(l.user_fg).gamma_multiply(0.7))).selectable(false));
-                    ui.add(Label::new(RichText::new(text).size(TEXT).color(rgb(l.user_fg))).wrap());
-                });
-            });
-            pixel_corners(ui, r.response.rect, rgb(l.bg), pix::USER_BORDER);
+    if let Some(l) = ctx.pixel() {
+        user_bubble(ui, ctx, &l, text, "enviando…", |ui, _| {
+            ui.add(Label::new(RichText::new(text).size(TEXT).line_height(Some(LINE_H)).color(rgb(l.user_fg))).wrap());
         });
-        ui.add_space(S2);
         return;
     }
     if ctx.retro() {
@@ -1089,20 +1363,14 @@ fn agent_tag(agent: Option<stats::Agent>) -> &'static str {
 }
 
 /// Texto que el modelo está escribiendo: como un `Reply`, sin Markdown (se parsea cuando llega entero).
-fn paint_draft(ui: &mut egui::Ui, ctx: &Ctx, text: &str) {
-    if let Some(l) = ctx.look.filter(|l| l.skin == crate::skins::Skin::Pixel) {
-        let max = ui.available_width() * 0.82;
-        ui.with_layout(egui::Layout::left_to_right(egui::Align::Min), |ui| {
-            ui.set_max_width(max);
-            let r = pixel_frame(pix::CLAUDE_BG, rgb(l.accent)).show(ui, |ui| {
-                ui.vertical(|ui| {
-                    pixel_header(ui, ctx, agent_tag(ctx.agent), ctx.pose, 0);
-                    ui.add(Label::new(RichText::new(text).size(TEXT).color(rgb(ctx.theme.foreground))).wrap());
-                });
+/// `above`: el último ítem de la lista también es de Claude (en «Píxel», el hilo de puntos sigue).
+fn paint_draft(ui: &mut egui::Ui, ctx: &Ctx, text: &str, above: bool) {
+    if ctx.pixel().is_some() {
+        claude_row(ui, RowKind::Text, Links { above, ..Default::default() }, None, |ui| {
+            claude_bubble(ui, ctx, 0, ctx.time, |ui| {
+                ui.add(Label::new(RichText::new(text).size(TEXT).line_height(Some(LINE_H)).color(rgb(ctx.theme.foreground))).wrap());
             });
-            pixel_corners(ui, r.response.rect, rgb(l.bg), rgb(l.accent));
         });
-        ui.add_space(S2);
         return;
     }
     if ctx.retro() {
@@ -1141,65 +1409,333 @@ fn bubble_width(ui: &egui::Ui, text: &str, max: f32) -> f32 {
     (widest + S2 * 2.0 + S3).clamp(BUBBLE_MIN_W, max.max(BUBBLE_MIN_W))
 }
 
-/// Caja de la skin «Píxel»: fondo, borde de 3 px y sin redondeo (las esquinas escalonadas las pinta `pixel_corners`).
-pub(crate) fn pixel_frame(fill: egui::Color32, border: egui::Color32) -> Frame {
-    Frame::NONE.fill(fill).stroke(Stroke::new(crate::skins::PIXEL_BORDER, border)).inner_margin(egui::Margin::symmetric(S3 as i8, S2 as i8))
+/// Caja de la skin «Píxel» para un contenido propio: solo el relleno y los márgenes; el borde, la sombra y las esquinas
+/// escalonadas los pinta `pixel_corners` con el rectángulo que resulta. `border` va en los dos.
+pub(crate) fn pixel_frame(fill: egui::Color32, _border: egui::Color32) -> Frame {
+    // El radio deja sin relleno los píxeles que las esquinas de `pixel_art::edges` no cubren.
+    Frame::NONE.fill(fill).corner_radius(8.0).inner_margin(egui::Margin::symmetric(S3 as i8 + 2, S2 as i8 + 2))
 }
 
-/// Esquinas escalonadas de dos pasos de 3 px, como el boceto: en cada esquina de `rect` se tapa con el fondo un
-/// escalón de 6×3 y 3×6 px y se pone un cuadrado del borde en el ángulo de dentro.
-pub(crate) fn pixel_corners(ui: &egui::Ui, rect: egui::Rect, bg: egui::Color32, border: egui::Color32) {
-    let p = crate::skins::PIXEL_BORDER;
-    let r = rect.expand(p / 2.0);
-    let sq = |x: f32, y: f32, w: f32, h: f32, c| ui.painter().rect_filled(egui::Rect::from_min_size(egui::pos2(x, y), vec2(w, h)), 0.0, c);
-    for (x, y, dx, dy) in [(r.left(), r.top(), 1.0, 1.0), (r.right(), r.top(), -1.0, 1.0), (r.left(), r.bottom(), 1.0, -1.0), (r.right(), r.bottom(), -1.0, -1.0)] {
-        // Esquina de arriba a la izquierda vista desde (x, y) hacia dentro (dx, dy).
-        let at = |ox: f32, oy: f32, w: f32, h: f32| (if dx > 0.0 { x + ox } else { x - ox - w }, if dy > 0.0 { y + oy } else { y - oy - h }, w, h);
-        let (a, b, w, h) = at(0.0, 0.0, 2.0 * p, p);
-        sq(a, b, w, h, bg);
-        let (a, b, w, h) = at(0.0, 0.0, p, 2.0 * p);
-        sq(a, b, w, h, bg);
-        let (a, b, w, h) = at(p, p, p, p);
-        sq(a, b, w, h, border);
+/// Borde con volumen de una caja de `pixel_frame` ya pintada en `rect` (`pixel_art::edges`).
+pub(crate) fn pixel_corners(ui: &egui::Ui, rect: egui::Rect, _bg: egui::Color32, border: egui::Color32) {
+    let mut c = crate::pixel_art::Canvas::default();
+    crate::pixel_art::edges(&mut c, crate::pixel_art::snap(rect), border, crate::pixel_art::Level::Mid);
+    c.paint(ui.painter());
+}
+
+/// Alto de línea del texto de lectura de «Píxel», también en `viewer::spans_ui` (`skins::line_height`).
+pub(crate) const LINE_H: f32 = 20.0;
+/// Columna del retrato y del hilo de puntos a la izquierda de lo que dice y hace Claude, y la que queda en un panel estrecho,
+/// sin retrato. `THREAD`: el centro del hilo.
+const COLUMN: f32 = 56.0;
+const COLUMN_NARROW: f32 = 22.0;
+const NARROW: f32 = 340.0;
+const THREAD: f32 = 22.0;
+/// Ancho máximo de lo que dice Claude: unas 85 letras por línea.
+const READ_W: f32 = 720.0;
+/// Alto de la placa del nombre, montada a medias sobre el borde de la burbuja.
+const PLATE_H: f32 = 22.0;
+
+/// Qué lleva una fila de `claude_row`.
+#[derive(Clone, Copy, PartialEq)]
+enum RowKind {
+    /// Una herramienta: va en el panel que comparte con las filas vecinas (`Links`).
+    Step,
+    /// Texto de Claude.
+    Text,
+    /// Lo que escribiste con el turno en marcha: el hilo pasa de largo, sin nudo.
+    Yours,
+}
+
+/// Una fila de Claude en «Píxel»: el hilo de puntos en la columna de la izquierda, `add` a su derecha y, si el turno acaba
+/// ahí, su resumen.
+fn claude_row(ui: &mut egui::Ui, kind: RowKind, l: Links, done: Option<Done>, add: impl FnOnce(&mut egui::Ui)) {
+    use crate::pixel_art::{Canvas, Level, boxed};
+    let (left, top) = (ui.max_rect().left(), ui.cursor().min.y);
+    let narrow = ui.available_width() < NARROW;
+    let (column, x) = if narrow { (COLUMN_NARROW, left + 8.0) } else { (COLUMN, left + THREAD) };
+    let x = x.round();
+    let (thread, panel) = (ui.painter().add(egui::Shape::Noop), ui.painter().add(egui::Shape::Noop));
+    let (step, yours) = (kind == RowKind::Step, kind == RowKind::Yours);
+    let margin = egui::Margin { left: column as i8, right: if yours { 0 } else { crate::skins::PIXEL_SHADOW as i8 + 2 }, ..Default::default() };
+    let mut end = None;
+    Frame::NONE.inner_margin(margin).show(ui, |ui| {
+        if !yours {
+            ui.set_max_width(ui.available_width().min(READ_W));
+        }
+        if step {
+            let pad = |joined: bool| if joined { 0 } else { S1 as i8 };
+            let r = Frame::NONE.inner_margin(egui::Margin { left: S1 as i8, right: S1 as i8, top: pad(l.joined_above), bottom: pad(l.joined_below) }).show(ui, add);
+            // La caja entera sigue por encima y por debajo de la fila; el recorte deja solo la parte de esta.
+            let rect = crate::pixel_art::snap(r.response.rect);
+            let (up, down) = (if l.joined_above { S3 } else { 0.0 }, if l.joined_below { S3 } else { 0.0 });
+            let whole = egui::Rect::from_min_max(rect.min - vec2(0.0, up), rect.max + vec2(0.0, down));
+            let clip = egui::Rect::from_min_max(rect.min - vec2(S2, if l.joined_above { 0.0 } else { S2 }), rect.max + vec2(S2, if l.joined_below { 0.0 } else { S2 }));
+            let mut c = Canvas::default();
+            boxed(&mut c, whole, pix::TOOL_BG, pix::TOOL_BORDER, Level::Mid);
+            if l.joined_above {
+                dots_h(&mut c, rect.left() + S3, rect.right() - S3, rect.top(), pix::TOOL_BORDER.gamma_multiply(0.7));
+            }
+            ui.painter().with_clip_rect(ui.clip_rect().intersect(clip)).set(panel, c.shape());
+        } else {
+            add(ui);
+        }
+        if let Some(d) = done {
+            ui.add_space(S3);
+            end = Some(done_line(ui, d));
+        }
+    });
+    let bottom = ui.cursor().min.y;
+    if !(l.joined_below || yours && done.is_none()) {
+        ui.add_space(if done.is_some() { S3 * 1.5 } else { S3 });
     }
+    // El hilo: puntos a una altura fija del contenido, para que sigan de una fila a otra.
+    let node = top + if step { S1 + STEP_H / 2.0 } else { S3 + S2 };
+    let from = if l.above { top } else { node };
+    let to = match (l.below, end) {
+        (true, _) => ui.cursor().min.y,
+        (false, Some(y)) => y,
+        (false, None) => node.min(bottom),
+    };
+    let origin = ui.max_rect().top();
+    let mut c = Canvas::default();
+    // Solo los puntos a la vista: una respuesta larga mide miles de puntos de alto.
+    let view = ui.clip_rect();
+    let (from, to) = (from.max(view.top()), to.min(view.bottom()));
+    let mut y = origin + ((from - origin) / 6.0).ceil() * 6.0;
+    while y < to {
+        c.rect(x - 1.0, y.round(), 2.0, 2.0, pix::THREAD);
+        y += 6.0;
+    }
+    // Un nudo donde cuelga cada panel y el resumen, con su ramal.
+    let mut knot = |y: f32| {
+        let y = y.round();
+        c.rect(x - 3.0, y - 1.0, 6.0, 2.0, pix::NOTE_BORDER);
+        c.rect(x - 1.0, y - 3.0, 2.0, 6.0, pix::NOTE_BORDER);
+        c.rect(x - 1.0, y - 1.0, 2.0, 2.0, pix::TITLE);
+        dots_h(&mut c, x + 7.0, left + column - S1, y - 1.0, pix::THREAD);
+    };
+    if !l.joined_above && !yours {
+        knot(node);
+    }
+    if let Some(y) = end {
+        knot(y);
+    }
+    ui.painter().set(thread, c.shape());
+}
+
+/// El resumen de un turno acabado: una ✓, el tiempo, las herramientas y las líneas cambiadas, con una raya de puntos hasta el
+/// borde. Devuelve la altura de su centro.
+fn done_line(ui: &mut egui::Ui, d: Done) -> f32 {
+    use crate::pixel_art::{CHECK, Canvas, Level, boxed, icon};
+    let mut job = LayoutJob::default();
+    let mut part = |t: String, color| {
+        if !t.is_empty() {
+            let sep = if t.starts_with('−') && d.added > 0 { " " } else { " · " };
+            job.append(if job.text.is_empty() { "" } else { sep }, 0.0, egui::TextFormat::simple(FontId::monospace(SMALL), pix::DIM));
+            job.append(&t, 0.0, egui::TextFormat::simple(FontId::monospace(SMALL), color));
+        }
+    };
+    part(took(d.secs), pix::TEXT);
+    part(match d.tools {
+        0 => String::new(),
+        1 => "1 herramienta".into(),
+        n => format!("{n} herramientas"),
+    }, pix::DIM);
+    for (n, sign, color) in [(d.added, '+', pix::GOOD), (d.removed, '−', pix::BAD)].into_iter().filter(|c| c.0 > 0) {
+        part(format!("{sign}{n}"), color);
+    }
+    if job.text.is_empty() {
+        job.append("hecho", 0.0, egui::TextFormat::simple(FontId::monospace(SMALL), pix::DIM));
+    }
+    let g = ui.painter().layout_job(job);
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), PLATE_H), Sense::hover());
+    let plate = egui::Rect::from_min_size(rect.min.round(), vec2((g.size().x + 34.0).round(), PLATE_H));
+    let mut c = Canvas::default();
+    boxed(&mut c, plate, pix::TOOL_BG, pix::TOOL_BORDER, Level::Mid);
+    icon(&mut c, plate.left_center() + vec2(15.0, 0.0), CHECK, pix::GOOD);
+    dots_h(&mut c, plate.right() + S2, rect.right(), plate.center().y - 1.0, pix::THREAD);
+    c.paint(ui.painter());
+    ui.painter().galley(egui::pos2(plate.left() + 26.0, plate.center().y - g.size().y / 2.0), g, pix::DIM);
+    plate.center().y
+}
+
+/// «45 s», «2 min 5 s»; vacío si no se sabe.
+fn took(secs: u64) -> String {
+    match secs {
+        0 => String::new(),
+        1..=59 => format!("{secs} s"),
+        _ if secs.is_multiple_of(60) => format!("{} min", secs / 60),
+        _ => format!("{} min {} s", secs / 60, secs % 60),
+    }
+}
+
+/// Una burbuja de «Píxel»: caja alta con el pico hacia quien habla y la placa del nombre montada sobre el borde de arriba, con
+/// `note` (el modelo y la hora) en pequeño al lado.
+struct Bubble<'a> {
+    fill: egui::Color32,
+    border: egui::Color32,
+    name: &'a str,
+    note: &'a str,
+    /// La habla el usuario: el pico y la placa, a la derecha.
+    right: bool,
+}
+
+/// Ancho de la placa de `b` y de su nota.
+fn plate_w(ui: &egui::Ui, b: &Bubble) -> (f32, f32) {
+    let note = if b.note.is_empty() { 0.0 } else { ui.painter().layout_no_wrap(b.note.into(), FontId::monospace(SMALL), pix::DIM).size().x.round() + S2 * 2.0 };
+    (crate::pixel_font::width(b.name, crate::skins::PIXEL_PX) + S2 * 2.0 + 2.0, note)
+}
+
+/// Pinta `b` alrededor de `add`. Devuelve lo que devuelve `add` y el rectángulo de la caja.
+fn bubble<R>(ui: &mut egui::Ui, b: &Bubble, add: impl FnOnce(&mut egui::Ui) -> R) -> (R, egui::Rect) {
+    use crate::pixel_art::{Canvas, Level, boxed};
+    let (name_w, note_w) = plate_w(ui, b);
+    let bg = ui.painter().add(egui::Shape::Noop);
+    let margin = egui::Margin { left: 16, right: 16, top: (PLATE_H / 2.0 + S2) as i8, bottom: S3 as i8 };
+    let r = Frame::NONE.outer_margin(egui::Margin { top: (PLATE_H / 2.0) as i8, ..Default::default() }).inner_margin(margin).show(ui, |ui| {
+        ui.vertical(|ui| {
+            ui.set_min_width(name_w + note_w);
+            // Con relleno propio, igual al de la caja: egui difumina contra él los bordes de una tabla que se desplaza.
+            Frame::NONE.fill(b.fill).show(ui, add).inner
+        })
+        .inner
+    });
+    // `Frame` cuenta su margen de fuera, el hueco de la placa, en su rectángulo.
+    let rect = r.response.rect;
+    let rect = crate::pixel_art::snap(rect.with_min_y(rect.top() + PLATE_H / 2.0));
+    let mut c = Canvas::default();
+    boxed(&mut c, rect, b.fill, b.border, Level::High);
+    // El pico: `k` contorno, `b` borde, `f` relleno.
+    const TAIL: [&str; 7] = ["...kb.", "..kbb.", ".kbfff", "kbffff", ".kbfff", "..kbb.", "...kb."];
+    let y = rect.top() + 12.0;
+    let paint = |ch| match ch {
+        b'k' => Some(pix::OUTLINE),
+        b'b' => Some(b.border),
+        b'f' => Some(b.fill),
+        _ => None,
+    };
+    if b.right {
+        let flipped = TAIL.map(|row| row.chars().rev().collect::<String>());
+        c.sprite(egui::pos2(rect.right() - 4.0, y), 2.0, &flipped.each_ref().map(|r| r.as_str()), paint);
+    } else {
+        c.sprite(egui::pos2(rect.left() - 8.0, y), 2.0, &TAIL, paint);
+    }
+    ui.painter().set(bg, c.shape());
+    // La placa: el nombre sobre el color del borde y, detrás, la nota sobre fondo oscuro.
+    let total = name_w + note_w;
+    let x = if b.right { rect.right() - S3 - total } else { rect.left() + S3 };
+    let plate = egui::Rect::from_min_size(egui::pos2(x + if b.right { note_w } else { 0.0 }, rect.top() - PLATE_H / 2.0).round(), vec2(name_w, PLATE_H));
+    let mut c = Canvas::default();
+    if note_w > 0.0 {
+        let at = if b.right { egui::pos2(plate.left() - note_w, plate.top() + 2.0) } else { egui::pos2(plate.right() - 2.0, plate.top() + 2.0) };
+        let note = egui::Rect::from_min_size(at, vec2(note_w + 2.0, PLATE_H - 4.0));
+        boxed(&mut c, note, pix::INK, crate::pixel_art::blend(b.border, pix::INK, 0.55), Level::Low);
+        c.paint(ui.painter());
+        c = Canvas::default();
+        ui.painter().text(note.center(), Align2::CENTER_CENTER, b.note, FontId::monospace(SMALL), pix::DIM);
+    }
+    boxed(&mut c, plate, b.border, crate::pixel_art::blend(b.border, egui::Color32::WHITE, 0.35), Level::Mid);
+    c.paint(ui.painter());
+    crate::pixel_art::text_in(ui.painter(), plate, plate.left() + S2 + 1.0, b.name, crate::pixel_art::ink(b.border), None);
+    (r.inner, rect)
+}
+
+/// La burbuja de una respuesta (o del texto a medias, con `t` distinto de 0: el retrato habla) y el retrato en su marco.
+fn claude_bubble<R>(ui: &mut egui::Ui, ctx: &Ctx, at_ms: u64, t: f64, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let accent = ctx.look.map_or(pix::ACCENT, |l| rgb(l.accent));
+    let (model, at) = (if ctx.character.0.is_empty() { String::new() } else { crate::chat_state::model_label(ctx.character.0) }, clock(at_ms));
+    let note = [model.as_str(), at.as_str()].iter().filter(|t| !t.is_empty()).copied().collect::<Vec<_>>().join(" · ");
+    let b = Bubble { fill: pix::CLAUDE_BG, border: accent, name: agent_tag(ctx.agent), note: &note, right: false };
+    ui.with_layout(egui::Layout::left_to_right(egui::Align::Min), |ui| {
+        let gutter = ui.max_rect().left() - COLUMN;
+        let (out, rect) = bubble(ui, &b, add);
+        // Sin sitio para el retrato (`COLUMN_NARROW`), queda fuera de la lista.
+        if gutter >= ui.clip_rect().left() - 1.0 {
+            let frame = egui::Rect::from_min_size(egui::pos2(gutter + THREAD - 20.0, rect.top() - S1).round(), Vec2::splat(crate::mascot::PORTRAIT + 4.0));
+            let mut c = crate::pixel_art::Canvas::default();
+            crate::pixel_art::boxed(&mut c, frame, pix::CLAUDE_BG, accent, crate::pixel_art::Level::Mid);
+            crate::mascot::portrait(&mut c, frame.min + Vec2::splat(2.0), ctx.character, t);
+            c.paint(ui.painter());
+        }
+        out
+    })
+    .inner
+}
+
+/// Tu mensaje: burbuja a la derecha, tan ancha como su texto (como mucho, `READ_W` o el 85 %). `add` recibe el tema con los
+/// colores de la burbuja.
+fn user_bubble<R>(ui: &mut egui::Ui, ctx: &Ctx, l: &crate::skins::Look, text: &str, note: &str, add: impl FnOnce(&mut egui::Ui, &Theme) -> R) -> R {
+    let b = Bubble { fill: rgb(l.user_bg), border: pix::USER_BORDER, name: "TÚ", note, right: true };
+    let (name_w, note_w) = plate_w(ui, &b);
+    // `bubble_width` cuenta márgenes de 28 puntos; los de `bubble` son 32.
+    let max = (bubble_width(ui, text, (ui.available_width() * 0.85).min(READ_W)) + S1 + 2.0).max(name_w + note_w + 32.0);
+    let mut theme = ctx.theme.clone();
+    (theme.background, theme.foreground) = (l.user_bg, l.user_fg);
+    // A la derecha, el sitio del pico y de la sombra.
+    let r = Frame::NONE.inner_margin(egui::Margin { right: S2 as i8 + 2, ..Default::default() }).show(ui, |ui| {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+            ui.set_max_width(max);
+            bubble(ui, &b, |ui| add(ui, &theme)).0
+        })
+        .inner
+    });
+    ui.add_space(S3 + S1);
+    r.inner
+}
+
+/// El chat sin mensajes: el retrato y `text` en un cuadro de diálogo, en el centro.
+fn welcome(ui: &mut egui::Ui, l: &crate::skins::Look, character: (&str, &str), text: &str) {
+    use crate::pixel_art::{Canvas, Level, boxed};
+    let g = ui.painter().layout(text.to_string(), FontId::monospace(TEXT), rgb(l.fg), (ui.available_width() - 100.0).max(80.0));
+    let size = vec2(g.size().x + crate::mascot::PORTRAIT + S3 * 4.0, crate::mascot::PORTRAIT + S3 * 2.0);
+    let rect = egui::Rect::from_center_size(ui.max_rect().center(), size);
+    let rect = crate::pixel_art::snap(rect);
+    let mut c = Canvas::default();
+    boxed(&mut c, rect, pix::CLAUDE_BG, pix::USER_BORDER, Level::High);
+    let frame = egui::Rect::from_min_size(rect.min + Vec2::splat(S3 - 2.0), Vec2::splat(crate::mascot::PORTRAIT + 4.0));
+    boxed(&mut c, frame, pix::CLAUDE_BG, rgb(l.accent), Level::Low);
+    crate::mascot::portrait(&mut c, frame.min + Vec2::splat(2.0), character, 0.0);
+    c.paint(ui.painter());
+    ui.painter().galley(egui::pos2(frame.right() + S3, rect.center().y - g.size().y / 2.0), g, rgb(l.fg));
 }
 
 /// Colores de la skin «Píxel» que no salen del `Look` (los de los bocetos).
 pub(crate) mod pix {
     use egui::Color32;
     pub const USER_BORDER: Color32 = Color32::from_rgb(0xa5, 0x94, 0xff);
-    pub const CLAUDE_BG: Color32 = Color32::from_rgb(0x2b, 0x29, 0x45);
+    pub const CLAUDE_BG: Color32 = Color32::from_rgb(0x2a, 0x27, 0x48);
+    /// Texto normal y atenuado sobre las cajas (los de `skins::look`).
+    pub const TEXT: Color32 = Color32::from_rgb(0xe8, 0xe6, 0xff);
+    pub const DIM: Color32 = Color32::from_rgb(0xad, 0xa8, 0xda);
+    /// Hilo de puntos que une lo que Claude hace en un turno.
+    pub const THREAD: Color32 = Color32::from_rgb(0x6a, 0x62, 0xa0);
     pub const NOTE_BORDER: Color32 = Color32::from_rgb(0x8a, 0x5a, 0x43);
     pub const TOOL_BG: Color32 = Color32::from_rgb(0x24, 0x22, 0x3a);
-    pub const TOOL_BORDER: Color32 = Color32::from_rgb(0x3d, 0x3a, 0x5c);
+    pub const TOOL_BORDER: Color32 = Color32::from_rgb(0x4a, 0x46, 0x72);
     pub const PIN_BG: Color32 = Color32::from_rgb(0x3a, 0x2f, 0x7a);
     pub const INPUT_BORDER: Color32 = Color32::from_rgb(0x5e, 0x58, 0xa0);
     pub const GREEN: Color32 = Color32::from_rgb(0x2f, 0xbf, 0x6a);
-    pub const RED: Color32 = Color32::from_rgb(0xd9, 0x45, 0x5a);
-    pub const DOT: Color32 = Color32::from_rgb(0x2e, 0x2b, 0x4a);
+    pub const RED: Color32 = Color32::from_rgb(0xc4, 0x35, 0x4e);
+    /// Texto y marcas de lo que sale bien, avisa o falla, y el naranja de Claude, sobre las cajas.
+    pub const GOOD: Color32 = Color32::from_rgb(0x5f, 0xd9, 0x8a);
+    pub const AMBER: Color32 = Color32::from_rgb(0xff, 0xd3, 0x4a);
+    pub const BAD: Color32 = Color32::from_rgb(0xff, 0x7b, 0x7b);
+    pub const ACCENT: Color32 = Color32::from_rgb(0xe8, 0x83, 0x4a);
+    /// Títulos de las respuestas.
+    pub const TITLE: Color32 = Color32::from_rgb(0xff, 0xd9, 0xa0);
+    /// Tinta sobre un relleno claro, contorno de las cajas y bloque vacío de una barra.
+    pub const INK: Color32 = Color32::from_rgb(0x17, 0x13, 0x2a);
+    pub const OUTLINE: Color32 = Color32::from_rgb(0x0f, 0x0d, 0x1b);
+    pub const EMPTY: Color32 = Color32::from_rgb(0x35, 0x31, 0x55);
     /// Sombra de las cajas de la barra y fondo del botón «Nueva sesión».
-    pub const SHADOW: Color32 = Color32::from_rgb(0x0e, 0x0d, 0x18);
+    pub const SHADOW: Color32 = Color32::from_rgb(0x0b, 0x0a, 0x14);
     pub const BUTTON: Color32 = Color32::from_rgb(0x5a, 0x45, 0xc4);
-    /// Fondo del botón «COPIAR» de los bloques de código.
-    pub const COPY_BG: Color32 = Color32::from_rgb(0x4a, 0x45, 0x70);
-}
-
-/// Cabecera de una burbuja de «Píxel»: el muñeco (animado si `pose` no es `Idle`), el nombre en letra de píxeles y la
-/// hora.
-fn pixel_header(ui: &mut egui::Ui, ctx: &Ctx, name: &str, pose: crate::mascot::Pose, at_ms: u64) {
-    let accent = ctx.look.map_or(ctx.pal.claude, |l| rgb(l.accent));
-    let s = crate::skins::PIXEL_PX;
-    // El muñeco del modelo y el esfuerzo del chat; solo se mueve el del turno en curso (con `pose` distinta de Idle).
-    let (sprite, high) = (crate::skins::PIXEL_SPRITE.x, crate::skins::PIXEL_SPRITE.y);
-    let (rect, _) = ui.allocate_exact_size(vec2(sprite + S2 + crate::pixel_font::width(name, s) + crate::pixel_font::width("00:00", s) + S2 * 2.0, high), Sense::hover());
-    let t = if pose == crate::mascot::Pose::Idle { 0.0 } else { ctx.time };
-    crate::mascot::paint_character(ui.painter(), egui::Rect::from_min_size(rect.min, vec2(sprite, high)), ctx.character.0, ctx.character.1, pose, t);
-    let top = rect.min + vec2(0.0, high - crate::pixel_font::height(s) - S1);
-    let x = crate::pixel_font::paint(ui.painter(), top + vec2(sprite + S2, 0.0), name, s, accent);
-    let at = clock(at_ms);
-    if !at.is_empty() {
-        crate::pixel_font::paint(ui.painter(), top + vec2(sprite + S2 * 2.0 + x, 0.0), &at, s, ctx.pal.weak);
-    }
+    /// Botones «Sí» y «No» bajo una pregunta: más oscuros que `GREEN` y `RED`, para que se lea su letra pequeña en blanco.
+    pub const YES: Color32 = Color32::from_rgb(0x1a, 0x7f, 0x43);
+    pub const NO: Color32 = Color32::from_rgb(0xb5, 0x36, 0x4a);
+    /// Botón sin relleno propio.
+    pub const BUTTON_DIM: Color32 = Color32::from_rgb(0x3a, 0x35, 0x62);
 }
 
 /// Cabecera de un mensaje de «Clásico»: el nombre en vídeo inverso sobre `fill`, la hora, `extra` (el modelo, o
@@ -1258,6 +1794,8 @@ fn paint_row(ui: &mut egui::Ui, ctx: &Ctx, i: usize, item: &Item, head: bool, ro
     let fg = ctx.theme.foreground;
     let pal = ctx.pal;
     match item {
+        // Se pinta como los demás mensajes de la persona; solo cambia que no cierra el turno.
+        Item::Steer { text, at_ms } => paint_row(ui, ctx, i, &Item::User { text: text.clone(), at_ms: *at_ms }, head, row, open),
         Item::User { text, at_ms } if ctx.retro() => {
             // «Retro CRT»: etiqueta `TÚ` sobre ámbar, raya ámbar a la izquierda y el texto en ámbar.
             let theme = ctx.user_theme();
@@ -1288,6 +1826,10 @@ fn paint_row(ui: &mut egui::Ui, ctx: &Ctx, i: usize, item: &Item, head: bool, ro
             classic_head(ui, ctx, name, fill, *at_ms, &crate::chat_state::model_label(ctx.character.0));
             markdown_body(ui, ctx, i, text, row)
         }
+        Item::User { text, at_ms } if ctx.pixel().is_some() => {
+            let l = ctx.pixel()?;
+            user_bubble(ui, ctx, &l, text, &clock(*at_ms), |ui, theme| markdown_body(ui, &Ctx { theme, ..*ctx }, i, text, row))
+        }
         Item::User { text, at_ms } if ctx.bubbles && !ctx.user_style().3 => {
             // Skins de consola: una línea a todo el ancho con el prefijo (`>`) y fondo propio.
             let (fill, _, radius, _, prefix) = ctx.user_style();
@@ -1312,44 +1854,19 @@ fn paint_row(ui: &mut egui::Ui, ctx: &Ctx, i: usize, item: &Item, head: bool, ro
         Item::User { text, at_ms } if ctx.bubbles => {
             // Burbuja a la derecha, tan ancha como su texto (como mucho el 80 %), con el fondo de la skin.
             let (fill, _, radius, _, _) = ctx.user_style();
-            let pixel = ctx.look.filter(|l| l.skin == crate::skins::Skin::Pixel);
-            let mut max = bubble_width(ui, text, ui.available_width() * 0.8);
-            // «Píxel»: la cabecera «TÚ 12:41» en letra de píxeles también tiene que caber.
-            if pixel.is_some() {
-                let header = crate::pixel_font::width("TÚ 00:00", crate::skins::PIXEL_PX) + S3 * 2.0;
-                max = max.max(header.min(ui.available_width() * 0.8));
-            }
+            let max = bubble_width(ui, text, ui.available_width() * 0.8);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
                 ui.set_max_width(max);
-                let frame = match pixel {
-                    Some(l) => pixel_frame(rgb(l.user_bg), pix::USER_BORDER),
-                    None => Frame::NONE.fill(fill).corner_radius(radius).inner_margin(S2 as i8),
-                };
-                let r = frame.show(ui, |ui| {
+                let r = Frame::NONE.fill(fill).corner_radius(radius).inner_margin(S2 as i8).show(ui, |ui| {
                     ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
-                        ui.horizontal(|ui| {
-                            let at = clock(*at_ms);
-                            match pixel {
-                                // «Píxel»: «TÚ 12:41» en letra de píxeles, como el boceto.
-                                Some(l) => {
-                                    let label = if at.is_empty() { "TÚ".to_string() } else { format!("TÚ {at}") };
-                                    let s = crate::skins::PIXEL_PX;
-                                    let (r, _) = ui.allocate_exact_size(vec2(crate::pixel_font::width(&label, s), crate::pixel_font::height(s)), Sense::hover());
-                                    crate::pixel_font::paint(ui.painter(), r.min, &label, s, rgb(l.user_fg));
-                                }
-                                None if !at.is_empty() => {
-                                    ui.add(Label::new(RichText::new(at).size(SMALL).color(pal.weak)).selectable(false));
-                                }
-                                None => {}
-                            }
-                        });
+                        let at = clock(*at_ms);
+                        if !at.is_empty() {
+                            ui.add(Label::new(RichText::new(at).size(SMALL).color(pal.weak)).selectable(false));
+                        }
                         markdown_body(ui, ctx, i, text, row)
                     })
                     .inner
                 });
-                if let Some(l) = pixel {
-                    pixel_corners(ui, r.response.rect, rgb(l.bg), pix::USER_BORDER);
-                }
                 r.inner
             })
             .inner
@@ -1364,6 +1881,16 @@ fn paint_row(ui: &mut egui::Ui, ctx: &Ctx, i: usize, item: &Item, head: bool, ro
             });
             r.inner
         }
+        // «Píxel»: la respuesta en su burbuja con el retrato; el texto entre herramientas, en una caja plana del mismo hilo.
+        Item::Reply { text, at_ms } if ctx.pixel().is_some() => claude_bubble(ui, ctx, *at_ms, 0.0, |ui| markdown_body(ui, ctx, i, text, row)),
+        Item::Note { text, author: None, .. } if ctx.pixel().is_some() => {
+            let bg = ui.painter().add(egui::Shape::Noop);
+            let r = ui.with_layout(egui::Layout::left_to_right(egui::Align::Min), |ui| {
+                Frame::NONE.inner_margin(egui::Margin::symmetric(S3 as i8 + 2, S2 as i8 + 2)).show(ui, |ui| ui.vertical(|ui| markdown_body(ui, ctx, i, text, row)).inner)
+            });
+            ui.painter().set(bg, crate::skins::pixel_box(r.inner.response.rect, pix::TOOL_BG, pix::NOTE_BORDER, true));
+            r.inner.inner
+        }
         Item::Reply { text, at_ms } => {
             let color = ctx.agent.map_or(pal.weak, |a| pal.agent(a));
             let name = match ctx.agent {
@@ -1372,24 +1899,6 @@ fn paint_row(ui: &mut egui::Ui, ctx: &Ctx, i: usize, item: &Item, head: bool, ro
                 None => "Agente",
             };
             let skin = ctx.look.map(|l| l.skin);
-            if let Some(l) = ctx.look.filter(|l| l.skin == crate::skins::Skin::Pixel) {
-                // «Píxel»: burbuja a la izquierda con borde del color de Claude, el muñeco y «CLAUDE» en letra de píxeles.
-                let pose = if i == ctx.last { ctx.pose } else { crate::mascot::Pose::Idle };
-                let max = ui.available_width() * 0.82;
-                let r = ui.with_layout(egui::Layout::left_to_right(egui::Align::Min), |ui| {
-                    ui.set_max_width(max);
-                    let r = pixel_frame(pix::CLAUDE_BG, rgb(l.accent)).show(ui, |ui| {
-                        ui.vertical(|ui| {
-                            pixel_header(ui, ctx, agent_tag(ctx.agent), pose, *at_ms);
-                            markdown_body(ui, ctx, i, text, row)
-                        })
-                        .inner
-                    });
-                    pixel_corners(ui, r.response.rect, rgb(l.bg), rgb(l.accent));
-                    r.inner
-                });
-                return r.inner;
-            }
             let r = Frame::NONE.inner_margin(egui::Margin { left: S3 as i8, ..Default::default() }).show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.horizontal(|ui| {
@@ -1411,18 +1920,6 @@ fn paint_row(ui: &mut egui::Ui, ctx: &Ctx, i: usize, item: &Item, head: bool, ro
             r.inner
         }
         // En el chat, el texto de Claude entre herramientas también lleva formato, como en el plugin.
-        // «Píxel»: el texto de Claude entre herramientas va en su burbuja, con el borde más oscuro y sin cabecera.
-        Item::Note { text, author: None, .. } if ctx.look.is_some_and(|l| l.skin == crate::skins::Skin::Pixel) => {
-            let bg = ctx.look.map_or(ctx.theme.background, |l| l.bg);
-            let max = ui.available_width() * 0.82;
-            ui.with_layout(egui::Layout::left_to_right(egui::Align::Min), |ui| {
-                ui.set_max_width(max);
-                let r = pixel_frame(pix::CLAUDE_BG, pix::NOTE_BORDER).show(ui, |ui| ui.vertical(|ui| markdown_body(ui, ctx, i, text, row)).inner);
-                pixel_corners(ui, r.response.rect, rgb(bg), pix::NOTE_BORDER);
-                r.inner
-            })
-            .inner
-        }
         Item::Note { text, author: None, .. } if ctx.bubbles => {
             Frame::NONE.inner_margin(egui::Margin { left: S3 as i8, ..Default::default() }).show(ui, |ui| markdown_body(ui, ctx, i, text, row)).inner
         }
@@ -1437,7 +1934,11 @@ fn paint_row(ui: &mut egui::Ui, ctx: &Ctx, i: usize, item: &Item, head: bool, ro
         Item::Thinking { text } => {
             let can_open = !text.is_empty();
             let shown = open.contains(&i);
-            let clicked = tool_box(ui, ctx, |ui| line_row(ui, ctx, true, "Pensó", "", None, can_open.then_some(shown), can_open, "")) != Click::None;
+            let clicked = if ctx.pixel().is_some() {
+                step_row(ui, ctx, ("Pensó", "Pensó", ""), None, None, can_open.then_some(shown), "")
+            } else {
+                line_row(ui, ctx, true, "Pensó", "", None, can_open.then_some(shown), can_open, "")
+            } != Click::None;
             if can_open && clicked {
                 toggle(open, i);
             }
@@ -1452,10 +1953,11 @@ fn paint_row(ui: &mut egui::Ui, ctx: &Ctx, i: usize, item: &Item, head: bool, ro
         }
         Item::Tool { id, name, summary, kind, result, error, edit } => {
             let shown = open.contains(&i);
+            let plain = summary;
             // Una edición enseña cuántas líneas añade y quita.
             let summary = match edit {
-                Some(e) => format!("{summary}  +{} −{}", e.added, e.removed),
-                None => summary.clone(),
+                Some(e) if e.added + e.removed > 0 => format!("{summary}  +{} −{}", e.added, e.removed),
+                _ => summary.clone(),
             };
             let summary = summary.as_str();
             let (ok, bad) = ctx.marks();
@@ -1471,7 +1973,11 @@ fn paint_row(ui: &mut egui::Ui, ctx: &Ctx, i: usize, item: &Item, head: bool, ro
                 ToolKind::Edit => "Abrir los cambios de esta edición",
                 ToolKind::Subagent => "Abrir el mapa de agentes",
             };
-            let click = tool_box(ui, ctx, |ui| line_row(ui, ctx, false, name, summary, Some(mark), Some(shown), true, hint));
+            let click = if ctx.pixel().is_some() {
+                step_row(ui, ctx, (name, tool_name(name), plain), edit.as_deref().map(|e| (e.added, e.removed)), Some(mark), Some(shown), hint)
+            } else {
+                line_row(ui, ctx, false, name, summary, Some(mark), Some(shown), true, hint)
+            };
             let mut action = None;
             match (click, kind) {
                 (Click::None, _) => {}
@@ -1479,7 +1985,8 @@ fn paint_row(ui: &mut egui::Ui, ctx: &Ctx, i: usize, item: &Item, head: bool, ro
                 (Click::Row, ToolKind::Edit) => action = Some(ConvAction::OpenChanges { tool_use_id: id.clone() }),
                 (Click::Row, ToolKind::Subagent) => action = Some(ConvAction::AgentMap),
             }
-            if shown && let Some(e) = edit.as_deref().filter(|_| !*error) {
+            let change = edit.as_deref().filter(|_| !*error);
+            if shown && let Some(e) = change {
                 // Desplegada, una edición enseña su cambio.
                 Frame::NONE.fill(pal.bar_bg).corner_radius(ctx.radius()).inner_margin(S2 as i8).show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
@@ -1497,7 +2004,9 @@ fn paint_row(ui: &mut egui::Ui, ctx: &Ctx, i: usize, item: &Item, head: bool, ro
                     job.wrap.break_anywhere = true;
                     ui.add(Label::new(job).wrap());
                 });
-            } else if shown {
+            }
+            // Una orden de Bash que cambió ficheros enseña el cambio y, debajo, su salida.
+            if shown && (change.is_none() || matches!(name.as_str(), "Bash" | "PowerShell")) {
                 let body = match result.as_deref() {
                     Some("") => "(sin salida)",
                     Some(r) => r,
@@ -1539,24 +2048,85 @@ enum Click {
     Arrow,
 }
 
-/// Una línea de una herramienta o del razonamiento: `icon name summary … mark chevron`. Devuelve dónde se pulsó.
-/// `chevron`: `Some(abierta)` dibuja `▸` o `▾`. `hover`: texto al pasar el ratón.
-/// «Píxel»: cada fila de herramienta (y «pensó» y «Exploró») en su caja, un poco hacia dentro, como el boceto.
-/// En las demás skins, la fila sin más.
-fn tool_box(ui: &mut egui::Ui, ctx: &Ctx, row: impl FnOnce(&mut egui::Ui) -> Click) -> Click {
-    let Some(l) = ctx.look.filter(|l| l.skin == crate::skins::Skin::Pixel) else {
-        return row(ui);
-    };
-    ui.horizontal(|ui| {
-        ui.add_space(S3 * 2.0);
-        let frame = Frame::NONE.fill(pix::TOOL_BG).stroke(Stroke::new(crate::skins::PIXEL_LINE, pix::TOOL_BORDER)).inner_margin(egui::Margin::symmetric(S2 as i8, S1 as i8));
-        let r = frame.show(ui, row);
-        pixel_corners(ui, r.response.rect, rgb(l.bg), pix::TOOL_BORDER);
-        r.inner
-    })
-    .inner
+/// Alto de una herramienta en «Píxel».
+const STEP_H: f32 = 32.0;
+
+/// Nombre corto de una herramienta en «Píxel»: de una de MCP (`mcp__servidor__orden`), la orden; las demás, como son.
+fn tool_name(name: &str) -> &str {
+    name.strip_prefix("mcp__").and_then(|n| n.split_once("__")).map_or(name, |(_, tool)| tool)
 }
 
+/// Una herramienta en «Píxel»: su casilla con icono, `name`, `summary` y, a la derecha, las líneas cambiadas, el estado (✓, ✕
+/// o un reloj de arena que cae mientras corre) y la flecha. `key` elige el icono (`pixel_art::tool`).
+fn step_row(ui: &mut egui::Ui, ctx: &Ctx, (key, name, summary): (&str, &str, &str), changed: Option<(u32, u32)>, mark: Option<(Mark, egui::Color32)>, chevron: Option<bool>, hover: &str) -> Click {
+    use crate::pixel_art as art;
+    let clickable = chevron.is_some();
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), STEP_H), if clickable { Sense::click() } else { Sense::hover() });
+    if !ui.is_rect_visible(rect) {
+        return Click::None;
+    }
+    let mut c = art::Canvas::default();
+    let r = art::snap(rect);
+    if clickable && resp.hovered() {
+        c.rect(r.left(), r.top() + 2.0, r.width(), r.height() - 4.0, art::blend(pix::TOOL_BG, egui::Color32::WHITE, 0.07));
+    }
+    let mid = r.center().y;
+    art::tool_slot(&mut c, egui::pos2(r.left() + S1 + art::SLOT / 2.0, mid), key);
+    let mut right = r.right() - S2;
+    let mut arrow_from = r.right();
+    if let Some(open) = chevron {
+        art::chevron(&mut c, egui::pos2(right - 5.0, mid), open, pix::DIM);
+        right -= 10.0 + S2;
+        arrow_from = right;
+    }
+    if let Some((m, _)) = mark {
+        let at = egui::pos2(right - 7.0, mid);
+        match m {
+            Mark::Ok => art::icon(&mut c, at, art::CHECK, pix::GOOD),
+            Mark::Err => art::icon(&mut c, at, art::CROSS, pix::BAD),
+            // Sin resultado y sin turno en marcha (se cortó), la arena no cae.
+            Mark::Pending => art::hourglass(&mut c, at, pix::AMBER, if ctx.pose == crate::mascot::Pose::Thinking { ctx.time } else { 0.0 }),
+        }
+        right -= 14.0 + S2;
+    }
+    c.paint(ui.painter());
+    let p = ui.painter();
+    let put = |g: std::sync::Arc<egui::Galley>, x: f32| {
+        let size = g.size();
+        p.galley(egui::pos2(x.round(), (mid - size.y / 2.0).round()), g, pix::TEXT);
+        size.x
+    };
+    if let Some((added, removed)) = changed {
+        for (n, sign, color) in [(removed, '−', pix::BAD), (added, '+', pix::GOOD)].into_iter().filter(|c| c.0 > 0) {
+            let g = p.layout_no_wrap(format!("{sign}{n}"), FontId::monospace(SMALL), color);
+            right -= g.size().x;
+            put(g, right);
+            right -= S2;
+        }
+    }
+    let cut = |text: &str, size: f32, color, width: f32| {
+        let mut job = LayoutJob::simple(text.to_string(), FontId::monospace(size), color, f32::INFINITY);
+        job.wrap = egui::text::TextWrapping { max_width: width.max(0.0), max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+        p.layout_job(job)
+    };
+    let mut x = r.left() + S1 + art::SLOT + S2 + 2.0;
+    x += put(cut(name, TEXT, pix::TEXT, right - x), x) + S2 + 2.0;
+    if !summary.is_empty() && right - x > S3 {
+        put(cut(summary, SMALL, pix::DIM, right - x), x);
+    }
+    let resp = if clickable { resp.on_hover_cursor(CursorIcon::PointingHand) } else { resp };
+    if !hover.is_empty() {
+        resp.clone().on_hover_text(hover);
+    }
+    match resp.interact_pointer_pos().filter(|_| resp.clicked()) {
+        Some(pos) if pos.x >= arrow_from => Click::Arrow,
+        Some(_) => Click::Row,
+        None => Click::None,
+    }
+}
+
+/// Una línea de una herramienta o del razonamiento: `icon name summary … mark chevron`. Devuelve dónde se pulsó.
+/// `chevron`: `Some(abierta)` dibuja `▸` o `▾`. `hover`: texto al pasar el ratón. En «Píxel» es `step_row`.
 #[allow(clippy::too_many_arguments)]
 fn line_row(ui: &mut egui::Ui, ctx: &Ctx, weak: bool, name: &str, summary: &str, mark: Option<(Mark, egui::Color32)>, chevron: Option<bool>, clickable: bool, hover: &str) -> Click {
     let (bg, fg) = (ctx.theme.background, ctx.theme.foreground);
@@ -1828,6 +2398,59 @@ mod tests {
     }
 
     #[test]
+    fn resumen_de_un_turno_acabado() {
+        let user = |at_ms| Item::User { text: "u".into(), at_ms };
+        let edit = |added, removed| Item::Tool { id: "t".into(), name: "Edit".into(), summary: String::new(), kind: ToolKind::Edit, result: Some("ok".into()), error: false, edit: Some(Box::new(conversation::Edit { added, removed, diff: String::new() })) };
+        let items = vec![user(1_000), edit(3, 1), edit(2, 0), Item::Reply { text: "r".into(), at_ms: 19_000 }, user(20_000), edit(1, 1)];
+        let none = HashSet::new();
+        assert_eq!(turn_done(&items, &none, 3, false), Some(Done { secs: 18, tools: 2, added: 5, removed: 1 }));
+        assert_eq!(turn_done(&items, &none, 2, false), None, "no es el último del turno");
+        assert_eq!(turn_done(&items, &none, 5, false), None, "Claude sigue trabajando");
+        assert_eq!(turn_done(&items, &none, 5, true), Some(Done { secs: 0, tools: 1, added: 1, removed: 1 }));
+        assert_eq!(turn_done(&items, &HashSet::from([3]), 2, false).map(|d| d.tools), Some(2), "lo oculto no cuenta como último");
+        assert_eq!([0, 45, 120, 125].map(took), ["", "45 s", "2 min", "2 min 5 s"]);
+    }
+
+    /// El hilo de «Píxel» une lo de Claude dentro de un turno, y las herramientas seguidas comparten panel.
+    #[test]
+    fn hilo_y_panel_de_las_filas() {
+        let tool = || Item::Tool { id: "t".into(), name: "Read".into(), summary: String::new(), kind: ToolKind::Plain, result: None, error: false, edit: None };
+        let items = vec![user(), tool(), Item::Thinking { text: String::new() }, tool(), reply(), user(), reply()];
+        let l = |i| links(&items, |j| j != 2, i, false);
+        assert_eq!(l(1), Links { above: false, below: true, joined_above: false, joined_below: true }, "salta el pensamiento vacío");
+        assert_eq!(l(3), Links { above: true, below: true, joined_above: true, joined_below: false });
+        assert_eq!(l(4), Links { above: true, ..Default::default() });
+        assert_eq!(l(6), Links::default());
+        assert!(links(&items, |_| true, 6, true).below, "detrás va el texto a medias");
+    }
+
+    /// Un panel de 420 puntos: nada de «Píxel» se sale de la lista.
+    #[test]
+    fn pixel_cabe_en_un_panel_estrecho() {
+        let theme = crate::config::Theme::default();
+        let pal = crate::themes::palette(&theme);
+        for width in [300.0, 420.0, 900.0] {
+            let mut view = ConversationView::detached("s".into(), "t".into());
+            (view.bubbles, view.look) = (true, Some(crate::skins::look(crate::skins::Skin::Pixel, &theme, &pal)));
+            let long = "palabra ".repeat(60);
+            let tool = Item::Tool { id: "t".into(), name: "mcp__servidor__orden_larga".into(), summary: long.clone(), kind: ToolKind::Plain, result: Some("ok".into()), error: false, edit: None };
+            let items = vec![Item::User { text: long.clone(), at_ms: 1 }, tool, Item::Note { text: long.clone(), author: None, at_ms: 2 }, Item::Reply { text: format!("## Título\n\n{long}"), at_ms: 3 }];
+            view.push(Update { appended: items, agent: Some(stats::Agent::Claude), ..Default::default() });
+            let ctx = egui::Context::default();
+            let mut right = 0.0f32;
+            for _ in 0..3 {
+                let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 3000.0))), ..Default::default() };
+                let mut out = ctx.run_ui(input, |ui| {
+                    view.ui(ui, &theme, &pal, Vec2::ZERO);
+                });
+                out.textures_delta.clear();
+                right = out.shapes.iter().map(|s| s.shape.visual_bounding_rect()).filter(|r| r.is_finite()).map(|r| r.right()).fold(0.0, f32::max);
+            }
+            assert!(right <= width, "{width}: algo llega a {right}");
+        }
+    }
+
+    #[test]
     fn los_items_ocultos_no_tocan_los_turnos() {
         // Turno 1 (0-1); `/usage` oculto (2-3) mucho después; turno 2 (4-5).
         let items = vec![
@@ -1995,7 +2618,7 @@ mod tests {
                 ..Default::default()
             };
             let mut out = ctx.run_ui(input, |ui| {
-                let c = Ctx { theme: &theme, pal: &pal, agent: None, bubbles: true, cwd: Some(&repo), look: None, images: None, pose: crate::mascot::Pose::Idle, character: ("", ""), last: 0, time: 0.0 };
+                let c = Ctx { theme: &theme, pal: &pal, agent: None, bubbles: true, cwd: Some(&repo), look: None, images: None, pose: crate::mascot::Pose::Idle, character: ("", ""), time: 0.0, ask: None };
                 if let Some(a) = markdown_body(ui, &c, 0, text, &mut row) {
                     action = Some(a);
                 }

@@ -1,7 +1,8 @@
 //! Turnos de una sesión de Claude Code y los ficheros que cambió cada uno, leídos del transcript.
 //! Sin GPU ni egui: el visor (pieza 4) solo pinta lo que sale de aquí.
 
-use std::io::{BufRead, BufReader};
+use std::collections::{HashMap, HashSet};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
@@ -16,23 +17,31 @@ pub struct Hunk {
     pub lines: Vec<String>,
 }
 
-/// Un cambio de fichero hecho por Edit, MultiEdit o Write.
-#[derive(Clone, Debug, PartialEq)]
+/// Un cambio de fichero hecho por `Edit`, `MultiEdit`, `Write` o una orden de Bash.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Edit {
     pub path: PathBuf,
     pub tool_use_id: String,
     /// `timestamp` de la línea del resultado.
     pub at_ms: u64,
-    /// `structuredPatch`.
+    /// `structuredPatch` o, si es de Bash, los trozos de `bashEditDiff.files`.
     pub hunks: Vec<Hunk>,
-    /// `originalFile`.
+    /// `originalFile`. Vacío en un fichero que creó Bash.
     pub original: Option<String>,
     /// `content`, si `type == "create"`.
     pub created: Option<String>,
+    /// Lo hizo una orden de Bash (`bashEditDiff`).
+    pub bash: bool,
+    /// Textos cambiados (de, a, en todas partes), sacados del `input` de `Edit` y `MultiEdit`: el transcript de un
+    /// subagente no guarda `structuredPatch`.
+    pub replaced: Vec<(String, String, bool)>,
+    /// Se sabe que el fichero cambió, pero el transcript no dice cómo: Bash (`changedFiles` sin su diff) o un `Write` de
+    /// un subagente sobre un fichero que ya existía y sin copia.
+    pub unsaved: bool,
 }
 
 /// Un prompt del usuario y lo que cambió el agente (y sus subagentes) hasta el siguiente prompt.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Turn {
     /// Desde 1, contando también los turnos sin cambios.
     pub number: usize,
@@ -40,6 +49,61 @@ pub struct Turn {
     /// Primera línea del prompt, 80 caracteres como máximo.
     pub prompt: String,
     pub edits: Vec<Edit>,
+    /// Qué se ejecutó después del último cambio.
+    pub receipt: crate::receipt::Receipt,
+    /// Lo que cambió en el turno y no sale en `edits`.
+    pub lost: Lost,
+    /// Los ficheros que cambió una orden de Bash, para no recorrer `edits` en cada frame.
+    pub bash: HashSet<PathBuf>,
+}
+
+/// Cambios que el transcript no cuenta.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Lost {
+    /// Un subagente ejecutó con Bash algo que puede cambiar ficheros: su transcript no guarda qué cambió.
+    pub subagents: bool,
+    /// Claude Code no pudo sacar el diff de una orden de Bash (`unavailable`).
+    pub orders: bool,
+    /// Ficheros que cambió una orden y que Claude Code solo contó (`moreFiles`; nombra 200 como mucho).
+    pub files: usize,
+}
+
+impl Lost {
+    fn of_bash(d: &Value) -> Lost {
+        let named = |k: &str| d[k].as_array().into_iter().flatten();
+        let diffs: HashSet<&str> = named("files").filter_map(|f| f["filePath"].as_str()).collect();
+        let without = named("changedFiles").filter_map(Value::as_str).filter(|p| !diffs.contains(p)).count();
+        let files = (d["moreFiles"].as_u64().unwrap_or(0) as usize).saturating_sub(without);
+        Lost { subagents: false, orders: d["unavailable"] == true && files == 0, files }
+    }
+
+    fn add(&mut self, o: Lost) {
+        *self = Lost { subagents: self.subagents || o.subagents, orders: self.orders || o.orders, files: self.files + o.files };
+    }
+
+    /// El aviso que va bajo la lista de ficheros; `None` si no falta nada.
+    pub fn notice(&self) -> Option<String> {
+        let who = match (self.subagents, self.orders) {
+            (true, true) => Some("Puede faltar lo que cambiaron los subagentes con Bash y lo que cambió una orden"),
+            (true, false) => Some("Puede faltar lo que cambiaron los subagentes con Bash"),
+            (false, true) => Some("Puede faltar lo que cambió una orden de Bash"),
+            (false, false) => None,
+        };
+        let files = match self.files {
+            0 => None,
+            1 => Some("1 fichero más sin nombre: la orden cambió demasiados".to_string()),
+            n => Some(format!("{n} ficheros más sin nombre: la orden cambió demasiados")),
+        };
+        let all: Vec<String> = who.map(String::from).into_iter().chain(files).collect();
+        (!all.is_empty()).then(|| all.join(" · "))
+    }
+}
+
+impl Turn {
+    /// Alguno de los cambios de `path` en este turno lo hizo una orden de Bash.
+    pub fn by_bash(&self, path: &Path) -> bool {
+        self.bash.contains(path)
+    }
 }
 
 const PROMPT_CHARS: usize = 80;
@@ -58,7 +122,7 @@ pub fn transcript_path(roots: &[PathBuf], session: &str) -> Option<PathBuf> {
 /// en el turno cuyo intervalo `[at_ms, siguiente at_ms)` los contiene. Los anteriores al primer turno van al primero.
 pub fn read_turns(main: &Path) -> Vec<Turn> {
     let mut turns: Vec<Turn> = vec![];
-    let mut edits = vec![];
+    let mut tools = Tools::default();
     each_line(main, |v| {
         if is_prompt(&v) {
             let text = prompt_text(&v);
@@ -68,10 +132,10 @@ pub fn read_turns(main: &Path) -> Vec<Turn> {
                 number: turns.len() + 1,
                 at_ms: at_ms(&v),
                 prompt: first.chars().take(PROMPT_CHARS).collect(),
-                edits: vec![],
+                ..Turn::default()
             });
-        } else if let Some(e) = edit_of(&v) {
-            edits.push(e);
+        } else {
+            tools.feed(&v);
         }
     });
     let mut subs: Vec<PathBuf> = std::fs::read_dir(main.with_extension("").join("subagents"))
@@ -86,26 +150,103 @@ pub fn read_turns(main: &Path) -> Vec<Turn> {
         .collect();
     subs.sort();
     for sub in subs {
-        each_line(&sub, |v| edits.extend(edit_of(&v)));
+        (tools.last, tools.sub) = (0, true);
+        each_line(&sub, |v| tools.feed(&v));
     }
     if turns.is_empty() {
         return vec![];
     }
+    let Tools { mut edits, runs, lost, .. } = tools;
     // Estable: a igual hora, el cambio del principal va antes que el de un subagente.
     edits.sort_by_key(|e| e.at_ms);
+    let turn_at = |turns: &[Turn], at: u64| turns.partition_point(|t| t.at_ms <= at).saturating_sub(1);
     for e in edits {
-        let i = turns.partition_point(|t| t.at_ms <= e.at_ms).saturating_sub(1);
-        turns[i].edits.push(e);
+        let t = turn_at(&turns, e.at_ms);
+        if e.bash {
+            turns[t].bash.insert(e.path.clone());
+        }
+        turns[t].edits.push(e);
     }
-    turns.retain(|t| !t.edits.is_empty());
+    for (at, l) in lost {
+        let t = turn_at(&turns, at);
+        turns[t].lost.add(l);
+    }
+    turns.retain(|t| !t.edits.is_empty() || t.lost != Lost::default());
+    crate::receipt::fill(&mut turns, runs);
     turns
 }
+
+/// Cambios y órdenes de Bash de los transcripts de una sesión, en el orden en que se leen.
+#[derive(Default)]
+struct Tools {
+    edits: Vec<Edit>,
+    runs: Vec<crate::receipt::Run>,
+    /// Herramientas sin resultado todavía: id → (hora, bloque `tool_use`).
+    open: HashMap<String, (u64, Value)>,
+    /// Hora del último resultado de este transcript. Claude Code ejecuta una tras otra las herramientas de un mismo
+    /// mensaje: la segunda empieza cuando acaba la primera, no a la hora del mensaje.
+    last: u64,
+    /// Se está leyendo el transcript de un subagente.
+    sub: bool,
+    /// Lo que falta y a qué hora.
+    lost: Vec<(u64, Lost)>,
+}
+
+impl Tools {
+    fn feed(&mut self, line: &Value) {
+        let at = at_ms(line);
+        let text = line["content"].as_str().or_else(|| line["message"]["content"].as_str());
+        if let Some(t) = text.filter(|t| t.contains("<task-notification>")) {
+            crate::receipt::finished(&mut self.runs, t, at);
+        }
+        let blocks = line["message"]["content"].as_array().into_iter().flatten();
+        if line["type"] == "assistant" {
+            for b in blocks.filter(|b| b["type"] == "tool_use") {
+                if matches!(b["name"].as_str(), Some("Bash" | "PowerShell" | "Edit" | "MultiEdit" | "Write")) {
+                    self.open.insert(b["id"].as_str().unwrap_or("").to_string(), (at, b.clone()));
+                }
+            }
+        } else if line["type"] == "user" {
+            // `toolUseResult` es del primer resultado de la línea.
+            let mut saved = &line["toolUseResult"];
+            for b in blocks.filter(|b| b["type"] == "tool_result") {
+                let id = b["tool_use_id"].as_str().unwrap_or("");
+                let result = std::mem::take(&mut saved);
+                let (asked, tool) = self.open.remove(id).unwrap_or_default();
+                if let Some(cmd) = tool["input"]["command"].as_str() {
+                    self.runs.extend(crate::receipt::runs(id, cmd, asked.max(self.last), at, b, result));
+                    let mut lost = Lost::of_bash(&result["bashEditDiff"]);
+                    lost.subagents = self.sub && result.is_null() && crate::receipt::ran(b) && crate::receipt::may_write(cmd);
+                    if lost != Lost::default() {
+                        self.lost.push((at, lost));
+                    }
+                }
+                let edits = edits_of(result);
+                let edits = if edits.is_empty() && b["is_error"] != true { edit_of_input(&tool, b).into_iter().collect() } else { edits };
+                self.edits.extend(edits.into_iter().map(|e| Edit { tool_use_id: id.to_string(), at_ms: at, ..e }));
+                self.last = at;
+            }
+        }
+    }
+}
+
+/// Trozos de texto que hacen que `each_line` lea una línea: mensajes de usuario (prompts y resultados), las herramientas
+/// que cambian ficheros o ejecutan órdenes, y el aviso del fin de una orden en segundo plano.
+const WANTED: [&str; 7] = [
+    "\"type\":\"user\"",
+    "\"name\":\"Bash\"",
+    "\"name\":\"PowerShell\"",
+    "\"name\":\"Edit\"",
+    "\"name\":\"MultiEdit\"",
+    "\"name\":\"Write\"",
+    "\"type\":\"queue-operation\"",
+];
 
 /// Llama a `f` con cada línea de interés ya parseada. Las líneas rotas (la última, si se está escribiendo) se saltan.
 fn each_line(path: &Path, mut f: impl FnMut(Value)) {
     let Ok(file) = std::fs::File::open(path) else { return };
     for line in BufReader::new(file).lines().map_while(Result::ok) {
-        if !line.contains("structuredPatch") && !line.contains("\"type\":\"user\"") {
+        if !WANTED.iter().any(|w| line.contains(w)) {
             continue;
         }
         if let Ok(v) = serde_json::from_str::<Value>(&line) {
@@ -156,19 +297,13 @@ fn is_prompt(line: &Value) -> bool {
     !["<task-notification>", "<command-", "<local-command-", "[Request interrupted"].iter().any(|p| t.starts_with(p))
 }
 
-/// Un cambio de fichero sale de una línea con `toolUseResult.filePath` y `toolUseResult.structuredPatch`.
-fn edit_of(line: &Value) -> Option<Edit> {
-    let r = &line["toolUseResult"];
-    let path = r["filePath"].as_str()?;
-    let patch = r["structuredPatch"].as_array()?;
-    let tool_use_id = line["message"]["content"]
-        .as_array()
-        .and_then(|bs| bs.iter().find(|b| b["type"] == "tool_result"))
-        .and_then(|b| b["tool_use_id"].as_str())
-        .unwrap_or("");
+/// Los trozos de un `structuredPatch` o de `bashEditDiff.files[].hunks`: tienen la misma forma.
+fn hunks_of(patch: &Value) -> Vec<Hunk> {
     let n = |h: &Value, k: &str| h[k].as_u64().unwrap_or(0) as u32;
-    let hunks = patch
-        .iter()
+    patch
+        .as_array()
+        .into_iter()
+        .flatten()
         .map(|h| Hunk {
             old_start: n(h, "oldStart"),
             old_lines: n(h, "oldLines"),
@@ -176,15 +311,56 @@ fn edit_of(line: &Value) -> Option<Edit> {
             new_lines: n(h, "newLines"),
             lines: h["lines"].as_array().into_iter().flatten().filter_map(|l| l.as_str().map(String::from)).collect(),
         })
-        .collect();
-    Some(Edit {
+        .collect()
+}
+
+/// Los cambios que cuenta un `toolUseResult`, sin su `tool_use_id` ni su hora: uno de `Edit`, `MultiEdit` y `Write`
+/// (`filePath` y `structuredPatch`), o los de una orden de Bash (`bash_edits`).
+fn edits_of(r: &Value) -> Vec<Edit> {
+    let (Some(path), true) = (r["filePath"].as_str(), r["structuredPatch"].is_array()) else { return bash_edits(&r["bashEditDiff"]) };
+    vec![Edit {
         path: PathBuf::from(path),
-        tool_use_id: tool_use_id.to_string(),
-        at_ms: at_ms(line),
-        hunks,
+        hunks: hunks_of(&r["structuredPatch"]),
         original: r["originalFile"].as_str().map(String::from),
         created: if r["type"] == "create" { r["content"].as_str().map(String::from) } else { None },
-    })
+        ..Edit::default()
+    }]
+}
+
+/// Los ficheros que cambió una orden de Bash, según `bashEditDiff`: los de `files` traen su diff (5 como mucho) y el
+/// resto de `changedFiles` (200 como mucho) solo su nombre.
+pub fn bash_edits(d: &Value) -> Vec<Edit> {
+    let mut out: Vec<Edit> = vec![];
+    for f in d["files"].as_array().into_iter().flatten() {
+        let Some(path) = f["filePath"].as_str() else { continue };
+        let hunks = hunks_of(&f["hunks"]);
+        // Sin trozos, el fichero estaba vacío antes y después (creado o borrado).
+        let empty = f["created"] == true || hunks.is_empty();
+        out.push(Edit { path: PathBuf::from(path), hunks, original: empty.then(String::new), bash: true, ..Edit::default() });
+    }
+    for path in d["changedFiles"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+        if !out.iter().any(|e| e.path == Path::new(path)) {
+            out.push(Edit { path: PathBuf::from(path), bash: true, unsaved: true, ..Edit::default() });
+        }
+    }
+    out
+}
+
+/// El cambio de un `tool_use` de `Edit`, `MultiEdit` o `Write` cuyo resultado `result` llegó sin `toolUseResult`, como en
+/// los transcripts de los subagentes.
+fn edit_of_input(tool: &Value, result: &Value) -> Option<Edit> {
+    let input = &tool["input"];
+    let path = PathBuf::from(input["file_path"].as_str()?);
+    let swap = |v: &Value| Some((v["old_string"].as_str()?.to_string(), v["new_string"].as_str()?.to_string(), v["replace_all"] == true));
+    match tool["name"].as_str()? {
+        "Edit" => Some(Edit { path, replaced: vec![swap(input)?], ..Edit::default() }),
+        "MultiEdit" => Some(Edit { path, replaced: input["edits"].as_array()?.iter().filter_map(swap).collect(), ..Edit::default() }),
+        "Write" => {
+            let new = crate::conversation::result_text(&result["content"]).contains("created successfully");
+            Some(Edit { path, created: Some(input["content"].as_str()?.to_string()), original: new.then(String::new), unsaved: !new, ..Edit::default() })
+        }
+        _ => None,
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -211,19 +387,23 @@ pub enum FileDiff {
     Whole { path: PathBuf, added: usize, removed: usize, lines: Vec<DiffLine> },
     /// Sin contenido de antes, o con un parche que no encaja: los trozos de cada cambio, en orden.
     Separate { path: PathBuf, added: usize, removed: usize, edits: Vec<Vec<DiffLine>> },
+    /// El transcript no guardó ningún diff de este fichero. `lines` es lo que cambia desde el último commit (`fill_unsaved`), que puede
+    /// llevar cambios de otros turnos; vacío si no hay.
+    Unsaved { path: PathBuf, lines: Vec<DiffLine> },
 }
 
 impl FileDiff {
     pub fn path(&self) -> &Path {
         match self {
-            FileDiff::Whole { path, .. } | FileDiff::Separate { path, .. } => path,
+            FileDiff::Whole { path, .. } | FileDiff::Separate { path, .. } | FileDiff::Unsaved { path, .. } => path,
         }
     }
 
-    /// Líneas añadidas y quitadas.
-    pub fn counts(&self) -> (usize, usize) {
+    /// Líneas añadidas y quitadas. `None`: no se saben (`Unsaved`).
+    pub fn counts(&self) -> Option<(usize, usize)> {
         match self {
-            FileDiff::Whole { added, removed, .. } | FileDiff::Separate { added, removed, .. } => (*added, *removed),
+            FileDiff::Whole { added, removed, .. } | FileDiff::Separate { added, removed, .. } => Some((*added, *removed)),
+            FileDiff::Unsaved { .. } => None,
         }
     }
 }
@@ -290,14 +470,54 @@ pub fn apply(base: &str, hunks: &[Hunk]) -> Option<String> {
     Some(out)
 }
 
+/// El contenido tras aplicar `e` a `content`. `None` si no encaja o no se sabe qué cambió.
+fn after(content: &str, e: &Edit) -> Option<String> {
+    if let Some(c) = &e.created {
+        return Some(c.clone());
+    }
+    if e.unsaved {
+        return None;
+    }
+    if e.replaced.is_empty() {
+        return apply(content, &e.hunks);
+    }
+    e.replaced.iter().try_fold(content.to_string(), |c, (old, new, all)| {
+        let n = if *all { usize::MAX } else { 1 };
+        c.contains(old.as_str()).then(|| c.replacen(old.as_str(), new, n))
+    })
+}
+
+/// El contenido de antes de `e`, sacado de `content`, el de después: aplica sus trozos al revés. `None` si no encaja.
+fn undo(content: &str, e: &Edit) -> Option<String> {
+    if e.hunks.is_empty() {
+        return None;
+    }
+    let back: Vec<Hunk> = e
+        .hunks
+        .iter()
+        .map(|h| {
+            let turn = |l: &String| match l.as_bytes().first() {
+                Some(b'+') => format!("-{}", &l[1..]),
+                Some(b'-') => format!("+{}", &l[1..]),
+                _ => l.clone(),
+            };
+            Hunk { old_start: h.new_start, old_lines: h.new_lines, new_start: h.old_start, new_lines: h.old_lines, lines: h.lines.iter().map(turn).collect() }
+        })
+        .collect();
+    apply(content, &back)
+}
+
 /// Contenido del fichero de `edit` justo antes del cambio, en cascada: `originalFile`; vacío si `edit` lo
 /// crea; la copia del hook `<session_dir>/<tool_use_id>`; y la copia `<path_key>-<ms>` con el mayor
-/// `ms <= edit.at_ms`, para agentes que no mandan `tool_use_id`.
+/// `ms <= edit.at_ms`, para agentes que no mandan `tool_use_id`. El hook no copia nada antes de una orden de Bash.
 pub fn before_of(edit: &Edit, session_dir: &Path) -> Option<String> {
     if let Some(o) = &edit.original {
         return Some(o.clone());
     }
-    if edit.created.is_some() {
+    if edit.bash {
+        return None;
+    }
+    if edit.created.is_some() && !edit.unsaved {
         return Some(String::new());
     }
     let id = crate::live::sanitize(&edit.tool_use_id);
@@ -324,23 +544,46 @@ pub fn file_diffs(turn: &Turn, before: impl Fn(&Edit) -> Option<String>) -> Vec<
             None => groups.push((&e.path, vec![e])),
         }
     }
-    groups.into_iter().map(|(path, edits)| file_diff(path, &edits, before(edits[0]))).collect()
+    groups
+        .into_iter()
+        .map(|(path, edits)| {
+            // Sin copia de antes del primer cambio, sale del primero que la trae, deshaciendo los que van delante.
+            let start = before(edits[0]).or_else(|| {
+                let k = edits.iter().position(|e| e.original.is_some())?;
+                edits[..k].iter().rev().try_fold(edits[k].original.clone()?, |c, e| undo(&c, e))
+            });
+            file_diff(path, &edits, start)
+        })
+        .collect()
 }
 
 fn file_diff(path: &Path, edits: &[&Edit], before: Option<String>) -> FileDiff {
-    let after = before.as_ref().and_then(|b| {
-        edits.iter().try_fold(b.clone(), |content, e| match &e.created {
-            Some(c) => Some(c.clone()),
-            None => apply(&content, &e.hunks),
-        })
-    });
+    if before.is_none() && edits.iter().all(|e| e.unsaved) {
+        return FileDiff::Unsaved { path: path.to_path_buf(), lines: vec![] };
+    }
+    if let (None, [e]) = (&before, edits)
+        && e.bash
+    {
+        // Un solo cambio de Bash: sus trozos ya son el diff entero del turno, con tres líneas de contexto.
+        let lines = edit_lines(e);
+        let (added, removed) = count(&lines);
+        return FileDiff::Whole { path: path.to_path_buf(), added, removed, lines };
+    }
+    let after = before.as_ref().and_then(|b| edits.iter().try_fold(b.clone(), |content, e| after(&content, e)));
     let (Some(before), Some(after)) = (before, after) else {
         let edits: Vec<Vec<DiffLine>> = edits.iter().map(|e| edit_lines(e)).collect();
         let (added, removed) = count(edits.iter().flatten());
         return FileDiff::Separate { path: path.to_path_buf(), added, removed, edits };
     };
+    let lines = diff_text(&before, &after);
+    let (added, removed) = count(&lines);
+    FileDiff::Whole { path: path.to_path_buf(), added, removed, lines }
+}
+
+/// Lo que cambia de `before` a `after`, con `CONTEXT` líneas alrededor de cada grupo.
+fn diff_text(before: &str, after: &str) -> Vec<DiffLine> {
     // Con el tiempo agotado, `similar` da un diff válido pero más largo de lo necesario.
-    let diff = similar::TextDiff::configure().timeout(DIFF_TIMEOUT).diff_lines(&before, &after);
+    let diff = similar::TextDiff::configure().timeout(DIFF_TIMEOUT).diff_lines(before, after);
     let mut lines = vec![];
     for (i, group) in diff.grouped_ops(CONTEXT).iter().enumerate() {
         if i > 0 {
@@ -356,8 +599,7 @@ fn file_diff(path: &Path, edits: &[&Edit], before: Option<String>) -> FileDiff {
             lines.push(DiffLine { kind, old: n(c.old_index()), new: n(c.new_index()), text: strip_eol(c.value()).to_string() });
         }
     }
-    let (added, removed) = count(&lines);
-    FileDiff::Whole { path: path.to_path_buf(), added, removed, lines }
+    lines
 }
 
 fn gap() -> DiffLine {
@@ -372,8 +614,32 @@ fn count<'a>(lines: impl IntoIterator<Item = &'a DiffLine>) -> (usize, usize) {
     })
 }
 
+/// Lo que se lee en un cambio del que el transcript no guardó el diff, entre otros que sí lo tienen.
+const NOT_SAVED: &str = "Otro cambio, del que Claude Code no guardó el diff";
+
 /// Las líneas de los trozos de un cambio; un fichero creado sin trozos sale entero como añadido.
 fn edit_lines(e: &Edit) -> Vec<DiffLine> {
+    if e.unsaved {
+        return vec![DiffLine { kind: LineKind::Ctx, old: None, new: None, text: NOT_SAVED.into() }];
+    }
+    if !e.replaced.is_empty() {
+        // Sin el fichero de antes no se sabe en qué línea va cada texto: sale sin números.
+        let mut out = vec![];
+        for (i, (old, new, _)) in e.replaced.iter().enumerate() {
+            if i > 0 {
+                out.push(gap());
+            }
+            for c in similar::TextDiff::from_lines(old, new).iter_all_changes() {
+                let kind = match c.tag() {
+                    similar::ChangeTag::Equal => LineKind::Ctx,
+                    similar::ChangeTag::Insert => LineKind::Add,
+                    similar::ChangeTag::Delete => LineKind::Del,
+                };
+                out.push(DiffLine { kind, old: None, new: None, text: strip_eol(c.value()).to_string() });
+            }
+        }
+        return out;
+    }
     if let (true, Some(c)) = (e.hunks.is_empty(), &e.created) {
         return c.lines().zip(1..).map(|(t, n)| DiffLine { kind: LineKind::Add, old: None, new: Some(n), text: strip_eol(t).to_string() }).collect();
     }
@@ -404,6 +670,60 @@ fn edit_lines(e: &Edit) -> Vec<DiffLine> {
         }
     }
     out
+}
+
+/// De un fichero sin diff guardado se enseñan como mucho estas líneas, y solo si ocupa menos de `GIT_BYTES`. Entre todos se
+/// leen `GIT_TOTAL` bytes: una orden puede cambiar cientos de ficheros.
+const GIT_LINES: usize = 2000;
+const GIT_BYTES: usize = 512 << 10;
+const GIT_TOTAL: usize = 16 << 20;
+
+/// Pone en cada `Unsaved` lo que cambia su fichero desde el último commit. No llama a `git diff`: ese pasa el fichero del
+/// disco por los filtros de la configuración del repo (`filter.*.clean`), que son programas y pueden venir de otro.
+/// `tasks::git_blobs` da el contenido del commit tal cual y el diff se calcula aquí. E/S: va en un hilo.
+pub fn fill_unsaved<'a>(diffs: impl Iterator<Item = &'a mut FileDiff>) {
+    let mut repos: HashMap<PathBuf, Vec<(&Path, &mut Vec<DiffLine>)>> = HashMap::new();
+    for d in diffs {
+        let FileDiff::Unsaved { path, lines } = d else { continue };
+        if !crate::plataforma::may_check_on_disk(path) {
+            continue;
+        }
+        if let Some(root) = path.ancestors().skip(1).find(|p| p.join(".git").exists()).map(Path::to_path_buf) {
+            repos.entry(root).or_default().push((path, lines));
+        }
+    }
+    let mut left = GIT_TOTAL;
+    for (root, files) in repos {
+        let names: Vec<String> = files.iter().map(|(p, _)| p.strip_prefix(&root).unwrap_or(p).to_string_lossy().replace('\\', "/")).collect();
+        for ((path, lines), old) in files.into_iter().zip(crate::tasks::git_blobs(&root, &names, GIT_BYTES)) {
+            let Some(old) = old else { continue };
+            // Un fichero que ya no está se quitó entero. Un enlace no se sigue: su destino no es lo que guarda el commit, y puede
+            // ser `/dev/zero`.
+            let size = match std::fs::symlink_metadata(path) {
+                Ok(m) if m.is_file() => m.len() as usize,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+                _ => continue,
+            };
+            if size > GIT_BYTES || size + old.len() > left {
+                continue;
+            }
+            left -= size + old.len();
+            let mut new = vec![];
+            // Con tope: el fichero puede crecer mientras se lee.
+            match std::fs::File::open(path).and_then(|f| f.take(GIT_BYTES as u64).read_to_end(&mut new)) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => continue,
+                _ => {}
+            }
+            if crate::viewer::is_binary(&new) || crate::viewer::is_binary(&old) {
+                continue;
+            }
+            *lines = diff_text(&String::from_utf8_lossy(&old), &String::from_utf8_lossy(&new));
+            if lines.len() > GIT_LINES {
+                lines.truncate(GIT_LINES);
+                lines.push(gap());
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -578,11 +898,11 @@ mod tests {
     }
 
     fn change(id: &str, path: &str, original: Option<&str>, hunks: Vec<Hunk>) -> Edit {
-        Edit { path: PathBuf::from(path), tool_use_id: id.into(), at_ms: 1000, hunks, original: original.map(String::from), created: None }
+        Edit { path: PathBuf::from(path), tool_use_id: id.into(), at_ms: 1000, hunks, original: original.map(String::from), ..Edit::default() }
     }
 
     fn turn(edits: Vec<Edit>) -> Turn {
-        Turn { number: 1, at_ms: 0, prompt: "p".into(), edits }
+        Turn { number: 1, at_ms: 0, prompt: "p".into(), edits, ..Turn::default() }
     }
 
     const DIEZ: &str = "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\n";
@@ -707,5 +1027,210 @@ mod tests {
         assert_eq!(path, &PathBuf::from("y.md"));
         assert!(lines.iter().all(|l| l.kind == LineKind::Add));
         assert_eq!(lines.iter().map(|l| l.new).collect::<Vec<_>>(), vec![Some(1), Some(2), Some(3)]);
+    }
+
+    fn bash(ts: &str, id: &str, diff: Value) -> String {
+        json!({"type":"user","timestamp":ts,
+            "message":{"role":"user","content":[{"tool_use_id":id,"type":"tool_result","content":"","is_error":false}]},
+            "toolUseResult":{"stdout":"","stderr":"","interrupted":false,"bashEditDiff":diff}})
+        .to_string()
+    }
+
+    fn patch(old: &str, new: &str) -> Value {
+        json!([{"oldStart":1,"oldLines":1,"newStart":1,"newLines":1,"lines":[format!("-{old}"),format!("+{new}")]}])
+    }
+
+    #[test]
+    fn cambios_de_una_orden_de_bash() {
+        let d = dir("bash");
+        let p = write(&d, &[
+            prompt(T1, "uno"),
+            bash(T2, "toolu_1", json!({"files":[{"filePath":"/r/a.rs","hunks":patch("a", "b")},{"filePath":"/r/n.rs","hunks":[{"oldStart":1,"oldLines":0,"newStart":1,"newLines":1,"lines":["+x"]}],"created":true}],
+                "changedFiles":["/r/a.rs","/r/n.rs","/r/c.rs"],"createdFiles":["/r/n.rs"],"moreFiles":1})),
+            // Una orden de git que mueve el árbol y otra que no pudo sacar el diff: sin cambios.
+            bash(T2, "toolu_2", json!({"files":[],"moreFiles":0,"skipped":true})),
+            bash(T2, "toolu_3", json!({"files":[],"moreFiles":0,"unavailable":true})),
+        ]);
+        let turns = read_turns(&p);
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].edits.len(), 3);
+        assert!(turns[0].edits.iter().all(|e| e.bash && e.tool_use_id == "toolu_1") && turns[0].by_bash(Path::new("/r/c.rs")));
+        let diffs = file_diffs(&turns[0], |e| before_of(e, &d));
+        assert!(matches!(&diffs[0], FileDiff::Whole { added: 1, removed: 1, .. }), "{diffs:?}");
+        assert!(matches!(&diffs[1], FileDiff::Whole { added: 1, removed: 0, .. }), "{diffs:?}");
+        // Sin diff guardado: sale en la lista, sin cifras.
+        assert_eq!(diffs[2], FileDiff::Unsaved { path: "/r/c.rs".into(), lines: vec![] });
+    }
+
+    #[test]
+    fn un_fichero_cambiado_por_edit_y_por_bash_sale_una_vez() {
+        let sed = Edit { bash: true, ..change("b1", "x.rs", None, vec![hunk(1, 1, &[" l1", "-l2", "+dos", " l3"])]) };
+        let later = change("e1", "x.rs", Some(&DIEZ.replace("l2", "dos")), vec![hunk(8, 8, &[" l8", "-l9", "+nueve", " l10"])]);
+        // Bash primero: el contenido de antes sale del `originalFile` del `Edit`, deshaciendo lo de Bash.
+        let diffs = file_diffs(&turn(vec![sed.clone(), later.clone()]), |e| before_of(e, Path::new("/nada")));
+        let [FileDiff::Whole { added: 2, removed: 2, lines, .. }] = &diffs[..] else { panic!("{diffs:?}") };
+        assert_eq!(lines.iter().filter(|l| l.kind == LineKind::Del).map(|l| l.text.as_str()).collect::<Vec<_>>(), ["l2", "l9"]);
+        // Con un cambio sin diff en medio no se puede reconstruir: por separado, en orden y diciéndolo.
+        let lost = Edit { unsaved: true, bash: true, ..change("b2", "x.rs", None, vec![]) };
+        let diffs = file_diffs(&turn(vec![sed, lost, later]), |e| before_of(e, Path::new("/nada")));
+        let [FileDiff::Separate { added: 2, removed: 2, edits, .. }] = &diffs[..] else { panic!("{diffs:?}") };
+        assert_eq!((edits.len(), edits[1][0].text.as_str()), (3, NOT_SAVED));
+    }
+
+    #[test]
+    fn cambios_de_un_subagente_sin_tool_use_result() {
+        let d = dir("subagente-input");
+        let p = write(&d, &[prompt(T1, "uno")]);
+        let sub = d.join("s").join("subagents");
+        std::fs::create_dir_all(&sub).unwrap();
+        let ask = |id: &str, name: &str, input: Value| json!({"type":"assistant","timestamp":T2,"message":{"content":[{"type":"tool_use","id":id,"name":name,"input":input}]}}).to_string();
+        let done = |id: &str, text: &str, error: bool| json!({"type":"user","timestamp":T3,"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":id,"content":text,"is_error":error}]}}).to_string();
+        let lines = [
+            ask("w1", "Write", json!({"file_path":"/r/n.rs","content":"uno\ndos\n"})),
+            done("w1", "File created successfully at: /r/n.rs", false),
+            ask("e1", "Edit", json!({"file_path":"/r/n.rs","old_string":"dos","new_string":"tres"})),
+            done("e1", "The file /r/n.rs has been updated successfully.", false),
+            ask("e2", "Edit", json!({"file_path":"/r/v.rs","old_string":"a","new_string":"b"})),
+            done("e2", "The file /r/v.rs has been updated successfully.", false),
+            ask("e3", "Edit", json!({"file_path":"/r/z.rs","old_string":"a","new_string":"b"})),
+            done("e3", "<tool_use_error>File has not been read yet.</tool_use_error>", true),
+            ask("w2", "Write", json!({"file_path":"/r/w.rs","content":"x"})),
+            done("w2", "The file /r/w.rs has been updated successfully.", false),
+        ];
+        std::fs::write(sub.join("agent-a.jsonl"), lines.join("\n") + "\n").unwrap();
+        let turns = read_turns(&p);
+        let diffs = file_diffs(&turns[0], |e| before_of(e, &d));
+        assert_eq!(diffs.len(), 3, "el que falló no cuenta: {diffs:?}");
+        let FileDiff::Whole { added: 2, removed: 0, lines, .. } = &diffs[0] else { panic!("{diffs:?}") };
+        assert_eq!(lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>(), ["uno", "tres"]);
+        assert!(matches!(&diffs[1], FileDiff::Separate { added: 1, removed: 1, .. }), "{diffs:?}");
+        assert!(matches!(&diffs[2], FileDiff::Unsaved { .. }), "{diffs:?}");
+    }
+
+    #[test]
+    fn el_recibo_sale_del_transcript() {
+        let d = dir("recibo");
+        let ask = |id: &str, name: &str, cmd: &str| json!({"type":"assistant","timestamp":T1,"message":{"content":[{"type":"tool_use","id":id,"name":name,"input":{"command":cmd}}]}}).to_string();
+        // El `Edit` y el `cargo test` van en el mismo mensaje: `cargo test` empieza cuando acaba el `Edit`.
+        let p = write(&d, &[prompt(T1, "uno"), ask("b1", "Bash", "cargo test"), edit(T2, "toolu_1", "/r/a.rs"), bash(T3, "b1", Value::Null)]);
+        let turns = read_turns(&p);
+        assert_ne!(turns[0].receipt, crate::receipt::Receipt::default());
+        let sin = read_turns(&write(&d, &[prompt(T1, "uno"), edit(T2, "toolu_1", "/r/a.rs")]));
+        assert_eq!(sin[0].receipt, crate::receipt::Receipt::default());
+    }
+
+    #[test]
+    fn lo_que_no_se_guardo_se_compara_con_el_ultimo_commit() {
+        let root = dir("git");
+        let git = |args: &[&str]| assert!(crate::tasks::git(&root, args).is_ok(), "{args:?}");
+        git(&["init", "-q"]);
+        std::fs::write(root.join("a b.rs"), "uno\n-- dos\n").unwrap();
+        std::fs::write(root.join("fuera.rs"), "x\n").unwrap();
+        git(&["add", "."]);
+        git(&["-c", "user.name=x", "-c", "user.email=x@x", "commit", "-qm", "x"]);
+        std::fs::write(root.join("a b.rs"), "uno\n++ tres\n").unwrap();
+        std::fs::remove_file(root.join("fuera.rs")).unwrap();
+        std::fs::write(root.join("nuevo.rs"), "y\n").unwrap();
+        // Un repo ajeno puede traer un filtro que `git diff` ejecutaría al leer el fichero del disco.
+        let mark = root.join("ejecutado");
+        std::fs::write(root.join(".gitattributes"), "*.rs filter=x\n").unwrap();
+        git(&["config", "filter.x.clean", &format!("touch '{}'; cat", mark.display())]);
+        let mut diffs: Vec<_> = ["a b.rs", "fuera.rs", "nuevo.rs"].iter().map(|f| FileDiff::Unsaved { path: root.join(f), lines: vec![] }).collect();
+        fill_unsaved(diffs.iter_mut());
+        let text = |d: &FileDiff| match d {
+            FileDiff::Unsaved { lines, .. } => lines.iter().map(|l| (l.kind, l.text.clone())).collect::<Vec<_>>(),
+            _ => panic!("{d:?}"),
+        };
+        assert_eq!(text(&diffs[0]), [(LineKind::Ctx, "uno".into()), (LineKind::Del, "-- dos".into()), (LineKind::Add, "++ tres".into())]);
+        assert_eq!(text(&diffs[1]), [(LineKind::Del, "x".into())]);
+        assert_eq!(text(&diffs[2]), [(LineKind::Add, "y".into())], "sin seguir por git: entero");
+        assert!(!mark.exists(), "el filtro del repo se ejecutó");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn avisa_de_lo_que_el_transcript_no_guarda() {
+        let d = dir("falta");
+        let many = json!({"files":[{"filePath":"/r/a.rs","hunks":patch("a","b")}],"changedFiles":["/r/a.rs","/r/b.rs"],"moreFiles":655});
+        let ask = |id: &str, cmd: &str| json!({"type":"assistant","timestamp":T1,"message":{"content":[{"type":"tool_use","id":id,"name":"Bash","input":{"command":cmd}}]}}).to_string();
+        let p = write(&d, &[prompt(T1, "uno"), ask("t", "./genera"), bash(T2, "t", many)]);
+        let turns = read_turns(&p);
+        assert_eq!((turns[0].edits.len(), turns[0].lost.notice().as_deref()), (2, Some("654 ficheros más sin nombre: la orden cambió demasiados")));
+        // Sin ningún fichero, el turno sale igual.
+        let none = json!({"files":[],"moreFiles":0,"unavailable":true});
+        let turns = read_turns(&write(&d, &[prompt(T1, "uno"), ask("t", "./genera"), bash(T2, "t", none)]));
+        assert_eq!((turns.len(), turns[0].lost.notice().as_deref()), (1, Some("Puede faltar lo que cambió una orden de Bash")));
+        // El resultado de una orden de un subagente llega sin `toolUseResult`: solo avisa si pudo cambiar algo.
+        let p = write(&d, &[prompt(T1, "uno"), edit(T2, "e", "/r/a.rs")]);
+        let sub = d.join("s").join("subagents");
+        std::fs::create_dir_all(&sub).unwrap();
+        let done = |error: bool| json!({"type":"user","timestamp":T3,"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"b","content":"x","is_error":error}]}}).to_string();
+        for (cmd, error, want) in [("sed -i s/a/b/ b.rs", false, Some("Puede faltar lo que cambiaron los subagentes con Bash")), ("cat b.rs | head", false, None), ("rm b.rs", true, None)] {
+            std::fs::write(sub.join("agent-a.jsonl"), ask("b", cmd) + "\n" + &done(error) + "\n").unwrap();
+            assert_eq!(read_turns(&p)[0].lost.notice().as_deref(), want, "{cmd}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn un_enlace_simbolico_no_se_sigue() {
+        let root = dir("enlace");
+        let git = |args: &[&str]| assert!(crate::tasks::git(&root, args).is_ok(), "{args:?}");
+        git(&["init", "-q"]);
+        std::fs::write(root.join("fuera"), "secreto\n").unwrap();
+        std::os::unix::fs::symlink("fuera", root.join("l")).unwrap();
+        git(&["add", "l"]);
+        git(&["-c", "user.name=x", "-c", "user.email=x@x", "-c", "commit.gpgsign=false", "commit", "-qm", "x"]);
+        let mut diffs = [FileDiff::Unsaved { path: root.join("l"), lines: vec![] }];
+        fill_unsaved(diffs.iter_mut());
+        assert_eq!(diffs[0], FileDiff::Unsaved { path: root.join("l"), lines: vec![] });
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Medida con los transcripts de verdad de los últimos 14 días; solo escribe cifras.
+    /// `cargo test -p arusty -- --ignored --nocapture mide_los_transcripts`
+    #[test]
+    #[ignore = "lee ~/.claude/projects"]
+    fn mide_los_transcripts() {
+        use std::time::{Duration, Instant, SystemTime};
+        let since = SystemTime::now() - Duration::from_secs(14 * 86_400);
+        let recent = |p: &Path| p.metadata().and_then(|m| m.modified()).is_ok_and(|t| t > since);
+        let (mut files, mut bytes, mut now, mut before, mut slowest) = (0, 0, 0, 0, (Duration::ZERO, 0));
+        let (mut kinds, mut no_bash, mut ran, mut missing, mut subs, mut lost) = ([0; 3], 0, 0, 0, 0, 0);
+        let start = Instant::now();
+        let roots = crate::sessions::Roots::default_for_home().claude;
+        let dirs = roots.iter().flat_map(|r| std::fs::read_dir(r).into_iter().flatten().flatten());
+        for p in dirs.flat_map(|d| std::fs::read_dir(d.path()).into_iter().flatten().flatten()).map(|e| e.path()) {
+            if p.extension().is_none_or(|x| x != "jsonl") || !recent(&p) {
+                continue;
+            }
+            let size = p.metadata().map_or(0, |m| m.len());
+            let t0 = Instant::now();
+            let turns = read_turns(&p);
+            slowest = slowest.max((t0.elapsed(), size));
+            (files, bytes, now) = (files + 1, bytes + size, now + turns.len());
+            for t in &turns {
+                // Lo que veía la versión anterior: solo los cambios con `structuredPatch`.
+                before += t.edits.iter().any(|e| !e.bash && !e.unsaved && e.replaced.is_empty() && (e.created.is_none() || e.original.is_none())) as usize;
+                no_bash += t.edits.iter().any(|e| !e.bash) as usize;
+                subs += t.lost.subagents as usize;
+                lost += (t.lost.orders || t.lost.files > 0) as usize;
+                let text = format!("{:?}", t.receipt);
+                ran += !text.contains("after: []") as usize;
+                missing += !text.contains("missing: []") as usize;
+                for d in file_diffs(t, |e| before_of(e, Path::new("/nada"))) {
+                    kinds[match d {
+                        FileDiff::Whole { .. } => 0,
+                        FileDiff::Separate { .. } => 1,
+                        FileDiff::Unsaved { .. } => 2,
+                    }] += 1;
+                }
+            }
+        }
+        println!("{files} transcripts, {} MB, {:?} en total; el más lento, {:?} con {} MB", bytes >> 20, start.elapsed(), slowest.0, slowest.1 >> 20);
+        println!("turnos con cambios: antes {before}, sin contar Bash {no_bash}, ahora {now}");
+        println!("turnos con aviso: {subs} por subagentes, {lost} por órdenes");
+        println!("ficheros: {} con diff entero, {} por separado, {} sin diff", kinds[0], kinds[1], kinds[2]);
+        println!("recibos: {ran} con algo ejecutado después, {missing} con comprobaciones sin repetir");
     }
 }

@@ -107,6 +107,10 @@ const NOTIFY_WAIT: Duration = Duration::from_secs(15 * 60);
 /// Notificación de KDE (`notify-send`) con `title` y `body` (vacío: sin cuerpo), lanzada en su propio hilo. Con `go`,
 /// lleva el botón «Ir», y `go` se llama si se pulsa.
 pub fn notify(title: String, body: String, go: Option<super::OnGo>) {
+    // Una ventana de prueba no avisa en el escritorio del usuario.
+    if std::env::var_os("ARUSTY_SCREENSHOT").is_some() {
+        return;
+    }
     std::thread::spawn(move || {
         let body = (!body.is_empty()).then_some(body);
         let Some(go) = go else {

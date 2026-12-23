@@ -22,6 +22,32 @@ use std::path::PathBuf;
 use std::collections::HashMap;
 use std::sync::{Arc, mpsc};
 
+// Partes del chat con su propio fichero: métodos de `ChatPane` (hijos de este módulo para llegar a sus campos).
+#[path = "chat_activity.rs"]
+mod chat_activity;
+#[path = "chat_context.rs"]
+mod chat_context;
+#[path = "chat_margin.rs"]
+pub(crate) mod chat_margin;
+
+/// Petición nuestra a Claude Code que espera su respuesta (`ChatPane::ask`, `Event::Control`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Ask {
+    /// Pregunta al margen (`side_question`) de la nota con ese número (`chat_margin.rs`).
+    Margin(u64),
+    /// Grupos de los cambios de esa sesión (`side_question`), para el visor (`ChatAction::Groups`).
+    Groups(String),
+    /// Reparto del contexto (`get_context_usage`), para `chat_context.rs`.
+    Context,
+    /// Servidores MCP y su estado (`mcp_status`), y la respuesta a apagar o encender uno (`mcp_toggle`).
+    Servers,
+    ServerToggled,
+    /// Final de la salida de la tarea con ese id (`get_task_output`), para `chat_activity.rs`.
+    Output(String),
+    /// Una orden cuya respuesta solo importa si falla (`stop_task`, `mcp_toggle`, `cancel_async_message`…).
+    Plain,
+}
+
 /// Cómo lanzar el agente de este chat. El argv de Claude se construye en cada arranque (`launch_argv`).
 #[derive(Clone, Debug)]
 pub struct Launch {
@@ -275,9 +301,15 @@ pub enum ChatAction {
     /// Un agente ACP empezó (`true`) o acabó (`false`) un turno. Claude lo cuenta con sus hooks; con ACP lo cuenta el
     /// chat, para que la barra y la pestaña digan «corriendo» y «tu turno».
     Turn(bool),
+    /// Claude contestó cómo agrupar los cambios de `session` (`Ask::Groups`).
+    Groups { session: String, result: Result<serde_json::Value, String> },
+    /// Acabaron las pruebas de GitHub que vigila la franja «En marcha»: notificación con este texto.
+    Notify(String),
     /// Clic en la tarjeta del mensaje propuesto (`ChatInfo::proposal`). El chat ya lo envió o lo pasó al cuadro de
     /// escribir; `App` quita la propuesta.
     Proposal(ProposalChoice),
+    /// Abrir (o no) las sesiones nuevas de esta carpeta y cuenta desde la sesión base (`App::set_base_auto`).
+    BaseAuto(bool),
 }
 
 /// Botón pulsado en la tarjeta de un mensaje propuesto.
@@ -298,6 +330,17 @@ pub struct ChatPane {
     reader: Option<Reader>,
     /// Mensajes que esperan a que arranque el motor.
     outbox: Vec<Outgoing>,
+    /// Lo mismo con los del turno en marcha (`Effect::Steer`): se escribieron mientras el motor arrancaba.
+    steer_box: Vec<chat_state::Steer>,
+    /// Peticiones sin contestar, por su id, y las que esperan a que arranque el motor.
+    asks: HashMap<String, Ask>,
+    ask_box: Vec<(Ask, serde_json::Value)>,
+    /// Agentes y órdenes en segundo plano (`chat_activity.rs`).
+    activity: crate::activity::Activity,
+    /// Ventana «Contexto» (`chat_context.rs`), si está abierta.
+    context_window: Option<crate::context_view::ContextWindow>,
+    /// La sesión nueva es una copia de la sesión base (`start_from_base`): el contexto de la base en tokens y su modelo.
+    base_copy: Option<(u64, String)>,
     /// Modo y modelo elegidos antes de que arranque `claude`: se aplican al arrancar.
     pending_mode: Option<String>,
     pending_model: Option<String>,
@@ -318,6 +361,8 @@ pub struct ChatPane {
     ended_at: Option<std::time::Instant>,
     /// Cuándo empezó el turno en curso: la línea de estado cuenta los segundos (`working_line`).
     busy_since: Option<std::time::Instant>,
+    /// Lo que ha andado el muñeco por el suelo de «Píxel», en puntos, y cuándo dio el último paso (`pixel_ground`).
+    walk: (f32, Option<std::time::Instant>),
     /// Skin con que se pintó el último frame.
     skin: crate::skins::Skin,
     /// Esfuerzo que enseña la pastilla: el de `effortLevel` en `~/.claude/settings.json` hasta que se elige otro.
@@ -381,6 +426,8 @@ pub struct ChatInfo<'a> {
     pub warm: bool,
     /// Modelo de la última petición (`CacheInfo.model`): da el precio de los costes mientras `claude` no ha dicho el suyo.
     pub model: &'a str,
+    /// Sesión base de la carpeta y la cuenta, viva o no: para el interruptor de la ventana «Contexto».
+    pub base_new: Option<crate::context_view::BaseNew<'a>>,
 }
 
 /// Icono de «Copiar rápido» dibujado con formas (la 📋 de la fuente de emojis parece una etiqueta): una tablilla con su
@@ -457,9 +504,9 @@ struct LocalModal {
 /// la fila elegida.
 /// Elegir `item` en el menú `/` deja `input`: si es una orden de consola (el panel cambia a la consola) o de ventana
 /// (`/usage`, `/config`, `/mcp`) y no hay nada más escrito, se envía ya en vez de pedir otro Enter. Con Codex (`acp`)
-/// todas van al agente y nunca se envían solas.
+/// todas van al agente y nunca se envían solas. `/btw` espera su pregunta.
 fn console_pick(acp: bool, input: &str, item: &str) -> bool {
-    !acp && input.trim() == format!("/{item}")
+    !acp && item != "btw" && input.trim() == format!("/{item}")
         && matches!(chat_state::slash(input), Some(chat_state::Slash::Console | chat_state::Slash::Modal(_)))
 }
 
@@ -548,7 +595,7 @@ const POPUP_MAX_W: f32 = S2 * 60.0;
 /// Fila de un menú de «Píxel» (`pixel_item`): ancho del muñeco, ancho mínimo y alto.
 const PIXEL_ITEM_SPRITE: f32 = 52.0;
 const PIXEL_ITEM_MIN_W: f32 = 170.0;
-const PIXEL_ITEM_H: f32 = 44.0;
+const PIXEL_ITEM_H: f32 = 34.0;
 
 /// Porcentaje del contexto del modelo que ocupan `tokens`.
 fn context_pct(tokens: u64) -> u64 {
@@ -575,7 +622,13 @@ fn keys_grid(ui: &mut egui::Ui, pal: &Palette) {
 /// Menú de «Píxel»: fondo morado oscuro y borde de 3 px, como las cajas del boceto.
 fn pixel_popup<R>(r: &egui::Response, add: impl FnOnce(&mut egui::Ui) -> R) -> Option<R> {
     use crate::conversation_view::pix;
-    let frame = Frame::NONE.fill(pix::CLAUDE_BG).stroke(Stroke::new(crate::skins::PIXEL_BORDER, pix::USER_BORDER)).inner_margin(S2 as i8);
+    let frame = Frame::NONE.fill(pix::CLAUDE_BG).stroke(Stroke::new(crate::skins::PIXEL_BORDER, pix::USER_BORDER)).shadow(egui::Shadow { offset: [4, 4], blur: 0, spread: 0, color: pix::SHADOW }).inner_margin(S2 as i8);
+    let theme = Theme::default();
+    let c = crate::skins::chrome(Skin::Pixel, &theme, &crate::themes::palette(&theme));
+    let add = |ui: &mut egui::Ui| {
+        crate::sidebar::fixed_visuals(ui.visuals_mut(), &c);
+        add(ui)
+    };
     egui::Popup::menu(r).frame(frame).show(add).map(|i| i.inner)
 }
 
@@ -586,84 +639,78 @@ fn pixel_item(ui: &mut egui::Ui, text: &str, selected: bool, character: (&str, &
     let s = crate::skins::PIXEL_PX;
     let sprite = PIXEL_ITEM_SPRITE;
     let w = (sprite + crate::pixel_font::width(text, s) + S2 * 2.0).max(PIXEL_ITEM_MIN_W);
-    let (rect, resp) = ui.allocate_exact_size(vec2(w, PIXEL_ITEM_H), egui::Sense::click());
+    let h = (crate::mascot::height(character.0, character.1, 2.0) + S2).max(PIXEL_ITEM_H);
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, h), egui::Sense::click());
     if resp.hovered() {
         ui.painter().rect_filled(rect, 0.0, pix::PIN_BG);
     }
     let pose = if resp.hovered() { crate::mascot::Pose::Thinking } else { crate::mascot::Pose::Idle };
-    let at = egui::Rect::from_min_size(rect.min + vec2(S1, S1), vec2(sprite - S2, rect.height() - S2));
+    let at = egui::Rect::from_min_size(rect.min + vec2(0.0, S1), vec2(sprite, rect.height() - S2));
     crate::mascot::paint_character(ui.painter(), at, character.0, character.1, pose, ui.input(|i| i.time));
     let color = if selected { pix::USER_BORDER } else { fg };
     crate::pixel_font::paint(ui.painter(), egui::pos2(rect.left() + S2 + sprite, rect.center().y - crate::pixel_font::height(s) / 2.0), text, s, color);
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// Pastillas de «Píxel»: ancho del muñeco y cuánto se aclaran bajo el ratón. Su borde es `skins::PIXEL_LINE`.
-const PILL_SPRITE: f32 = 30.0;
-const PILL_BORDER: f32 = crate::skins::PIXEL_LINE;
-const PILL_HOVER: f32 = 1.3;
+/// Alto de las pastillas de «Píxel» y sitio de su icono, a la izquierda del texto.
+const PILL_H: f32 = 26.0;
+const PILL_ICON: f32 = 22.0;
 
-/// Pastilla de «Píxel» con el muñeco de `(modelo, esfuerzo)` (quieto) delante del texto.
-fn character_pill(ui: &mut egui::Ui, text: &str, character: (&str, &str), fg: egui::Color32) -> egui::Response {
-    use crate::conversation_view::pix;
-    let s = crate::skins::PIXEL_PX;
-    let size = vec2(PILL_SPRITE + crate::pixel_font::width(text, s) + S2 * 2.0, crate::pixel_font::height(s) + S2);
-    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
-    let fill = if resp.hovered() { pix::TOOL_BG.gamma_multiply(PILL_HOVER) } else { pix::TOOL_BG };
-    ui.painter().rect_filled(rect, 0.0, fill);
-    ui.painter().rect_stroke(rect, 0.0, Stroke::new(PILL_BORDER, pix::TOOL_BORDER), egui::StrokeKind::Inside);
-    // `t = 0`: en la fila de pastillas el muñeco no se mueve, para no redibujar sin parar.
-    let at = egui::Rect::from_min_size(rect.min + vec2(S1, PILL_BORDER), vec2(PILL_SPRITE, rect.height() - PILL_BORDER * 2.0));
-    crate::mascot::paint_character(ui.painter(), at, character.0, character.1, crate::mascot::Pose::Idle, 0.0);
-    crate::pixel_font::paint(ui.painter(), rect.min + vec2(S1 + PILL_SPRITE, S1 - LINE), text, s, fg);
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-}
-
-/// Pastilla de «Píxel»: texto en letra de píxeles dentro de una caja con borde de `PILL_BORDER`. Tiene clic.
-fn pixel_pill(ui: &mut egui::Ui, text: &str, border: egui::Color32, fg: egui::Color32, fill: egui::Color32) -> egui::Response {
-    pixel_pill_box(ui, text, border, fg, fill).on_hover_cursor(egui::CursorIcon::PointingHand)
-}
-
-/// `pixel_pill` sin la mano: para una pastilla que ahora no hace nada (como «ENVIAR» sin texto).
-fn pixel_pill_box(ui: &mut egui::Ui, text: &str, border: egui::Color32, fg: egui::Color32, fill: egui::Color32) -> egui::Response {
-    let s = crate::skins::PIXEL_PX;
-    let size = vec2(pixel_pill_w(text), crate::pixel_font::height(s) + S2);
-    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
-    let fill = if resp.hovered() { fill.gamma_multiply(PILL_HOVER) } else { fill };
-    ui.painter().rect_filled(rect, 0.0, fill);
-    ui.painter().rect_stroke(rect, 0.0, Stroke::new(PILL_BORDER, border), egui::StrokeKind::Inside);
-    crate::pixel_font::paint(ui.painter(), rect.min + vec2(S2, S1 - LINE), text, s, fg);
+/// Pastilla de «Píxel»: un botón pequeño (`pixel_art::button_box`) con lo que `icon` pinte en su hueco (el centro que recibe)
+/// y el texto en letra de píxeles.
+fn icon_pill(ui: &mut egui::Ui, text: &str, (border, fg, fill): (egui::Color32, egui::Color32, egui::Color32), icon: impl FnOnce(&mut crate::pixel_art::Canvas, egui::Pos2)) -> egui::Response {
+    let w = PILL_ICON + pixel_pill_w(text);
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, PILL_H), egui::Sense::click());
+    let face = crate::pixel_art::button_box(ui.painter(), rect, fill, border, &resp, true);
+    let mut c = crate::pixel_art::Canvas::default();
+    icon(&mut c, egui::pos2(face.left() + PILL_ICON / 2.0 + 1.0, face.center().y));
+    c.paint(ui.painter());
+    crate::pixel_art::text_in(ui.painter(), face, face.left() + PILL_ICON + S1, text, fg, None);
     resp
+}
+
+/// Pastilla de «Píxel»: texto en letra de píxeles dentro de un botón pequeño. Tiene clic.
+fn pixel_pill(ui: &mut egui::Ui, text: &str, border: egui::Color32, fg: egui::Color32, fill: egui::Color32) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(pixel_pill_w(text), PILL_H), egui::Sense::click());
+    let face = crate::pixel_art::button_box(ui.painter(), rect, fill, border, &resp, true);
+    crate::pixel_art::text_in(ui.painter(), face, rect.left() + S2 + 1.0, text, fg, None);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// Ancho de la pastilla `pixel_pill` con `text`.
 fn pixel_pill_w(text: &str) -> f32 {
-    crate::pixel_font::width(text, crate::skins::PIXEL_PX) + S2 * 2.0
+    crate::pixel_font::width(text, crate::skins::PIXEL_PX) + S2 * 2.0 + 2.0
 }
 
-/// Botón de «Copiar rápido» de «Píxel»: la caja de `pixel_pill("?")` con una tablilla dibujada en bloques (la letra
-/// de píxeles no tiene 📋), o una ✓ tras copiar.
+/// Pastilla del contexto usado: un corazón y una barra de vida de bloques, los dos del color de `context_color`, y la cifra.
+fn context_pill(ui: &mut egui::Ui, tokens: u64) -> egui::Response {
+    use crate::conversation_view::pix;
+    use crate::pixel_art as art;
+    const BAR: Vec2 = vec2(82.0, 12.0);
+    let (label, _) = context_label(tokens);
+    let text = label.trim_start_matches("ctx ").to_uppercase();
+    let color = art::context_color(tokens);
+    let w = PILL_ICON + BAR.x + pixel_pill_w(&text);
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, PILL_H), egui::Sense::click());
+    let face = art::button_box(ui.painter(), rect, pix::TOOL_BG, art::blend(pix::TOOL_BORDER, color, 0.35), &resp, true);
+    let mut c = art::Canvas::default();
+    art::icon(&mut c, egui::pos2(face.left() + PILL_ICON / 2.0 + 1.0, face.center().y), art::HEART, color);
+    let at = egui::pos2(face.left() + PILL_ICON + 1.0, face.center().y - BAR.y / 2.0);
+    art::bar(&mut c, at, BAR, 10, tokens as f32 / crate::app::CONTEXT_MAX as f32, color);
+    c.paint(ui.painter());
+    art::text_in(ui.painter(), face, at.x + BAR.x + S2, &text, pix::TEXT, None);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Botón de «Copiar rápido» de «Píxel»: del tamaño de la pastilla «?», con una tablilla o, tras copiar, una ✓.
 fn pixel_copy(ui: &mut egui::Ui, copied: bool, fg: egui::Color32) -> egui::Response {
     use crate::conversation_view::pix;
-    let s = crate::skins::PIXEL_PX;
-    // Del tamaño de la pastilla «?».
-    let size = vec2(pixel_pill_w("?"), crate::pixel_font::height(s) + S2);
-    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
-    let p = ui.painter();
-    p.rect_filled(rect, 0.0, if resp.hovered() { pix::TOOL_BG.gamma_multiply(PILL_HOVER) } else { pix::TOOL_BG });
-    p.rect_stroke(rect, 0.0, Stroke::new(PILL_BORDER, pix::TOOL_BORDER), egui::StrokeKind::Inside);
-    // Bloques de `s` px en una rejilla de 5×7, como las letras.
-    let rows: [&str; 7] = if copied {
-        ["     ", "    #", "   # ", "#  # ", " ##  ", "  #  ", "     "]
-    } else {
-        [" ### ", "## ##", "#   #", "# # #", "#   #", "# # #", "#####"]
-    };
-    let o = rect.center() - vec2(2.5 * s, 3.5 * s);
-    for (y, row) in rows.iter().enumerate() {
-        for (x, _) in row.chars().enumerate().filter(|(_, c)| *c == '#') {
-            p.rect_filled(egui::Rect::from_min_size(o + vec2(x as f32 * s, y as f32 * s), Vec2::splat(s)), 0.0, fg);
-        }
-    }
+    let (rect, resp) = ui.allocate_exact_size(vec2(pixel_pill_w("?"), PILL_H), egui::Sense::click());
+    let face = crate::pixel_art::button_box(ui.painter(), rect, pix::TOOL_BG, pix::TOOL_BORDER, &resp, true);
+    let mut c = crate::pixel_art::Canvas::default();
+    let (sprite, color) = if copied { (crate::pixel_art::CHECK, pix::GOOD) } else { (crate::pixel_art::CLIPBOARD, fg) };
+    crate::pixel_art::icon(&mut c, face.center(), sprite, color);
+    c.paint(ui.painter());
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
@@ -690,6 +737,36 @@ fn send_button(ui: &mut egui::Ui, pal: &Palette, stop: bool, enabled: bool) -> e
         ui.painter().add(egui::Shape::convex_polygon(tip, color, Stroke::NONE));
     }
     resp
+}
+
+/// Un mensaje que aún no ha leído Claude, sobre el cuadro de escribir: una línea y, en «Píxel», en su caja.
+fn waiting_row(ui: &mut egui::Ui, look: &Look, add: impl FnOnce(&mut egui::Ui)) {
+    use crate::conversation_view::pix;
+    if look.skin != Skin::Pixel {
+        ui.horizontal(add);
+        return;
+    }
+    let bg = ui.painter().add(egui::Shape::Noop);
+    let r = Frame::NONE.inner_margin(Margin::symmetric(S3 as i8, S2 as i8)).show(ui, |ui| ui.horizontal(add));
+    ui.painter().set(bg, crate::skins::pixel_box(r.response.rect, pix::TOOL_BG, crate::pixel_art::blend(pix::TOOL_BORDER, pix::AMBER, 0.45), true));
+    ui.add_space(crate::skins::PIXEL_SHADOW);
+}
+
+/// Color de los enlaces en «Píxel»: el del tema puede ser oscuro.
+const LINK: egui::Color32 = egui::Color32::from_rgb(0x8f, 0xc7, 0xff);
+/// Suelo de «Píxel»: un tercio del alto del panel desde el que se pinta, puntos por segundo que anda el muñeco y cuánto tarda
+/// en dormirse sentado (se ve en el siguiente redibujo; no pide ninguno).
+const GROUND_MIN_H: f32 = 110.0;
+/// Píxel del muñeco en el suelo y lo que baja la hierba bajo sus pies, hasta el cuadro de escribir.
+const GROUND_SCALE: f32 = 2.0;
+const TURF: f32 = 12.0;
+const WALK_SPEED: f32 = 34.0;
+const NAP_AFTER: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// Dónde está quien ha andado `walked` puntos yendo y viniendo por un tramo de `len`, y si mira hacia la izquierda.
+fn walk_at(walked: f32, len: f32) -> (f32, bool) {
+    let m = walked % (len * 2.0);
+    if m < len { (m, false) } else { (len * 2.0 - m, true) }
 }
 
 pub fn input_id(pane: PaneId) -> egui::Id {
@@ -726,6 +803,12 @@ impl ChatPane {
             engine: None,
             reader: None,
             outbox: vec![],
+            steer_box: vec![],
+            asks: HashMap::new(),
+            ask_box: vec![],
+            activity: Default::default(),
+            context_window: None,
+            base_copy: None,
             pending_mode: None,
             pending_model: None,
             input: String::new(),
@@ -738,6 +821,7 @@ impl ChatPane {
             silent_from: None,
             ended_at: None,
             busy_since: None,
+            walk: (0.0, None),
             skin: crate::skins::Skin::Clasico,
             // El esfuerzo es de Claude Code: un chat de Codex no lo lleva (ni en su muñeco).
             effort: if acp { String::new() } else { configured_effort() },
@@ -787,9 +871,18 @@ impl ChatPane {
         self.relay_to(chat_state::relay_draft(last_reply, files), None, out);
     }
 
-    /// El relevo se puede pedir: un chat de Claude con sesión, sin turno en marcha y sin otro relevo a medias.
+    /// El relevo se puede pedir: un chat de Claude con sesión, sin turno ni tareas en marcha y sin otro relevo a medias.
     fn can_relay(&self) -> bool {
-        !self.acp() && self.session_exists() && !self.state.busy && self.state.queue.is_empty() && self.history.is_none() && self.relay.is_none()
+        !self.acp() && self.session_exists() && !self.state.busy && self.activity.tasks_running() == 0 && self.state.queue.is_empty() && self.history.is_none() && self.relay.is_none()
+    }
+
+    /// La ayuda de «relevo»: lo que hace y cuándo se paga, o por qué hay que esperar.
+    fn relay_tip(&self, info: &ChatInfo) -> String {
+        match self.activity.tasks_running() {
+            0 => relay_tip(&self.cost_model(info), info),
+            1 => "Hay una tarea en segundo plano y el relevo la cortaría. Espera a que acabe o párala en «En marcha»".into(),
+            n => format!("Hay {n} tareas en segundo plano y el relevo las cortaría. Espera a que acaben o páralas en «En marcha»"),
+        }
     }
 
     /// Pastilla «relevo»: Claude escribe el prompt en una copia de la sesión (`relay::write`). Al acabar, `poll` abre la
@@ -817,7 +910,7 @@ impl ChatPane {
             self.relay_error = Some("Sin id para la sesión nueva".into());
             return;
         }
-        self.engine = None;
+        self.engine_gone("El chat ha pasado a otra sesión", out);
         // La caché de la base es de su modelo, que es el de esta sesión.
         let model = std::mem::take(&mut self.state.model);
         // El modo también se conserva. Sin saberlo (sesión reabierta en la que aún no se ha escrito), el que pide permiso:
@@ -829,6 +922,7 @@ impl ChatPane {
             self.set_model(&model);
         }
         self.view.clear();
+        self.view.margin.clear();
         self.view.set_session(id.clone());
         self.reader = None;
         self.started = false;
@@ -930,11 +1024,12 @@ impl ChatPane {
         ui.add_space(S1);
     }
 
-    /// La sesión tiene transcript (o `claude` ya arrancó con ella): se puede reanudar con `--resume`. Con Codex, la
-    /// sesión existe en cuanto el agente le dio un id.
+    /// La sesión tiene transcript, o ya se le envió un mensaje: se puede reanudar con `--resume`. Con `claude` en marcha y
+    /// sin mensajes (una pregunta al margen, la ventana «Contexto») aún no lo tiene. Con Codex, la sesión existe en cuanto
+    /// el agente le dio un id.
     pub fn session_exists(&self) -> bool {
-        // Una bifurcación sin arrancar aún no tiene sesión propia: el historial es el de la original.
-        if self.acp() { !self.state.session.is_empty() } else { (!self.fresh && self.launch.fork.is_none()) || self.started }
+        // Una bifurcación sin mensajes no tiene sesión propia: el historial es el de la original.
+        if self.acp() { !self.state.session.is_empty() } else { !self.fresh && self.launch.fork.is_none() }
     }
 
     pub fn agent(&self) -> stats::Agent {
@@ -1069,12 +1164,13 @@ impl ChatPane {
             // El historial es de turnos ya acabados: su último texto es la respuesta, como al llegar `TurnEnd`.
             self.view.close_turn();
             self.reader = Some(reader);
-            if !self.outbox.is_empty() {
+            if !self.outbox.is_empty() || !self.ask_box.is_empty() {
                 self.start(&mut out);
             }
         }
-        // Con un turno en marcha el relevo espera: abrir la sesión nueva lo cortaría.
+        // Con un turno o una tarea en marcha el relevo espera: abrir la sesión nueva los cortaría.
         if !self.state.busy
+            && self.activity.tasks_running() == 0
             && let Some(r) = self.relay.as_ref().and_then(|w| w.rx.try_recv().ok())
         {
             self.relay = None;
@@ -1086,11 +1182,19 @@ impl ChatPane {
                 Err(e) => self.relay_error = Some(e),
             }
         }
+        self.activity_poll(&mut out);
         let (mut effects, mut ended) = (vec![], false);
         while let Some(e) = self.engine.as_ref().and_then(Engine::try_recv) {
-            if matches!(e, Event::Exited { .. }) {
-                // El proceso ya salió: soltarlo solo cierra su entrada.
-                self.engine = None;
+            match &e {
+                Event::Exited { .. } => self.engine_gone("Claude Code se ha cerrado", &mut out),
+                Event::Control { id, error, data } => {
+                    if let Some(ask) = self.asks.remove(id) {
+                        self.answered_ask(ask, error.clone().map_or_else(|| Ok(data.clone()), Err), &mut out);
+                    }
+                }
+                Event::Task(v) => self.activity_event(v),
+                Event::Pushed(what) => self.activity_pushed(what.clone()),
+                _ => {}
             }
             ended |= matches!(e, Event::TurnEnd { .. } | Event::Exited { .. });
             effects.extend(self.state.on_event(e));
@@ -1100,6 +1204,7 @@ impl ChatPane {
         }
         // El último texto del turno pasa a respuesta (`conversation::close_turn`), como en la vista «Conversación».
         if ended {
+            self.activity.turn_ended(std::time::Instant::now());
             self.view.close_turn();
             self.ended_at = Some(std::time::Instant::now());
             if self.acp() {
@@ -1151,19 +1256,26 @@ impl ChatPane {
             }
         }
         self.view.pending.clone_from(&self.state.pending);
+        self.margin_send(&mut out);
         out
     }
 
     fn apply(&mut self, e: Effect, out: &mut Vec<ChatAction>) {
         match e {
             Effect::Show(u) => self.view.push(u),
-            Effect::ClearView => self.view.clear(),
+            Effect::ClearView => {
+                self.view.clear();
+                self.view.margin.clear();
+            }
+            Effect::Aside(question) => self.margin_btw(&question, out),
             Effect::Linked(id) => {
                 self.view.set_session(id.clone());
                 out.push(ChatAction::Linked(id));
             }
             Effect::Asked(p) => out.push(ChatAction::Asked(p)),
+            Effect::Unasked => self.permission_settled(out),
             Effect::Send(o) => self.deliver(o, out),
+            Effect::Steer(s) => self.deliver_steer(s, out),
             Effect::Draft => self.view.draft.clone_from(&self.state.draft),
             Effect::ToConsole => out.push(ChatAction::ToConsole),
             Effect::SetModel(m) => self.set_model(&m),
@@ -1171,6 +1283,23 @@ impl ChatPane {
             Effect::Usage(limits) => out.push(ChatAction::Usage(limits)),
             Effect::OpenModal(kind) => self.open_modal(kind, out),
             Effect::Failed(detail) => out.push(ChatAction::Failed(detail)),
+        }
+    }
+
+    /// El proceso ya no está: salió, no se le pudo escribir o el panel cambia de sesión. Lo que esperaba su respuesta la
+    /// recibe como error, y sus tareas en segundo plano, que mueren con él, salen de la franja.
+    fn engine_gone(&mut self, why: &str, out: &mut Vec<ChatAction>) {
+        self.engine = None;
+        self.activity.exited();
+        // Una copia sin mensajes se vuelve a hacer desde la original, que puede tener otro modo de permisos y otro modelo:
+        // se le vuelven a pedir los de este chat.
+        if self.launch.fork.is_some() {
+            let keep = |now: &str| Some(now.to_string()).filter(|v| !v.is_empty());
+            self.pending_mode = self.pending_mode.take().or_else(|| keep(&self.state.mode));
+            self.pending_model = self.pending_model.take().or_else(|| keep(&self.state.model));
+        }
+        for (_, ask) in std::mem::take(&mut self.asks) {
+            self.answered_ask(ask, Err(why.into()), out);
         }
     }
 
@@ -1188,12 +1317,77 @@ impl ChatPane {
         };
         match sent {
             Ok(()) if self.acp() => out.push(ChatAction::Turn(true)),
-            Ok(()) => {}
+            // Con su primer mensaje la sesión ya tiene transcript, y una copia deja de depender de la original.
+            Ok(()) => (self.fresh, self.launch.fork) = (false, None),
             Err(e) => {
-                let effects = self.state.on_event(Event::Exited { stderr: e.to_string() });
-                self.engine = None;
-                for e in effects {
+                self.engine_gone(&e.to_string(), out);
+                for e in self.state.on_event(Event::Exited { stderr: e.to_string() }) {
                     self.apply(e, out);
+                }
+                // No le llegó: espera en la cola, como lo que quedó sin leer.
+                self.state.queue.insert(0, o);
+            }
+        }
+    }
+
+    /// Un mensaje para el turno en marcha. Si el motor aún arranca, sale detrás del que empezó el turno.
+    fn deliver_steer(&mut self, s: chat_state::Steer, out: &mut Vec<ChatAction>) {
+        self.relay = None;
+        let sent = match &self.engine {
+            Some(Engine::Claude(c)) => c.steer(&s.uuid, &s.what.content()),
+            _ => {
+                self.steer_box.push(s);
+                return;
+            }
+        };
+        if let Err(e) = sent {
+            self.engine_gone(&e.to_string(), out);
+            for e in self.state.on_event(Event::Exited { stderr: e.to_string() }) {
+                self.apply(e, out);
+            }
+        }
+    }
+
+    /// El permiso en pantalla se contestó o se retiró: la sesión vuelve a «corriendo», o a «permiso» si espera otro.
+    fn permission_settled(&mut self, out: &mut Vec<ChatAction>) {
+        out.push(ChatAction::Answered);
+        if let Some(p) = &self.state.permission {
+            out.push(ChatAction::Asked(p.clone()));
+        }
+    }
+
+    /// Hace a Claude Code una petición de control (`request` lleva `subtype`). La respuesta llega a `answered_ask`. Sin
+    /// proceso, lo arranca: no gasta tokens hasta que hay un mensaje. Con un agente ACP falla.
+    pub fn ask(&mut self, what: Ask, request: serde_json::Value, out: &mut Vec<ChatAction>) {
+        if self.acp() {
+            return self.answered_ask(what, Err("Solo con Claude Code".into()), out);
+        }
+        match self.engine.as_mut() {
+            Some(Engine::Claude(c)) => match c.control(request) {
+                Ok(id) => {
+                    self.asks.insert(id, what);
+                }
+                Err(e) => self.answered_ask(what, Err(e.to_string()), out),
+            },
+            _ => {
+                self.ask_box.push((what, request));
+                self.start(out);
+            }
+        }
+    }
+
+    /// Reparte la respuesta de una petición de `ask`: su contenido, o el error.
+    fn answered_ask(&mut self, what: Ask, result: Result<serde_json::Value, String>, out: &mut Vec<ChatAction>) {
+        match what {
+            Ask::Margin(n) => self.margin_answer(n, result),
+            Ask::Groups(session) => out.push(ChatAction::Groups { session, result }),
+            Ask::Context => self.context_answer(result),
+            Ask::Servers => self.servers_answer(result),
+            Ask::ServerToggled => self.server_toggled(result, out),
+            Ask::Output(task) => self.activity_output(&task, result),
+            Ask::Plain => {
+                if let Err(e) = result {
+                    self.notice = Some(e);
                 }
             }
         }
@@ -1226,14 +1420,19 @@ impl ChatPane {
         } else {
             let Some(reader) = self.reader.take() else {
                 self.view.clear();
-                self.history = Some(chat::load_history(self.state.session.clone(), move || w()));
+                self.history = Some(chat::load_history(self.launch.fork.clone().unwrap_or_else(|| self.state.session.clone()), move || w()));
                 return;
             };
             let launched = launch_argv(&self.launch, &self.state.session, self.fresh, self.effort_set.as_deref(), &self.savings);
             self.effort_due = false;
             match launched {
                 Some((program, argv)) => {
-                    let spawned = Chat::spawn_with(&program, &argv, &self.launch.env, &self.launch.cwd, reader, move || w()).map(Engine::Claude);
+                    // El diff de lo que cambia cada orden de Bash, en todos los modos de permisos (`changes::bash_edits`), los
+                    // hallazgos de `/code-review` como llamada a `ReportFindings` (`findings.rs`) y el aviso de que la franja
+                    // «En marcha» vigila GitHub (`context::watch_text`).
+                    let extra = ["CLAUDE_CODE_BASH_EDIT_DIFF", "CLAUDE_CODE_REPORT_FINDINGS", crate::context::WATCH].map(|k| (k.to_string(), "1".to_string()));
+                    let env = [&self.launch.env[..], &extra].concat();
+                    let spawned = Chat::spawn_with(&program, &argv, &env, &self.launch.cwd, reader, move || w()).map(Engine::Claude);
                     (program, spawned)
                 }
                 None => {
@@ -1244,9 +1443,14 @@ impl ChatPane {
         };
         match spawned {
             Ok(engine) => {
-                (self.notice, self.started, self.launch.fork) = (None, true, None);
+                (self.notice, self.started) = (None, true);
                 out.push(ChatAction::Started(engine.pid()));
                 self.engine = Some(engine);
+                // Lo primero: la franja «En marcha» para cada tarea con su botón, así que `Esc` corta el turno y no mata los
+                // agentes que corren por detrás. Sin decirlo, Claude Code los mata.
+                if !self.acp() {
+                    self.ask(Ask::Plain, serde_json::json!({"subtype": "initialize", "perTaskStopAffordance": true}), out);
+                }
                 if let Some(m) = self.pending_mode.take() {
                     self.set_mode(&m);
                 }
@@ -1256,9 +1460,19 @@ impl ChatPane {
                 for o in std::mem::take(&mut self.outbox) {
                     self.deliver(o, out);
                 }
+                for s in std::mem::take(&mut self.steer_box) {
+                    self.deliver_steer(s, out);
+                }
+                for (what, request) in std::mem::take(&mut self.ask_box) {
+                    self.ask(what, request, out);
+                }
             }
             Err(e) => {
                 self.outbox.clear();
+                self.steer_box.clear();
+                for (what, _) in std::mem::take(&mut self.ask_box) {
+                    self.answered_ask(what, Err(format!("No se pudo lanzar {program}: {e}")), out);
+                }
                 let effects = self.state.on_event(Event::Exited { stderr: format!("No se pudo lanzar {program}: {e}") });
                 for e in effects {
                     self.apply(e, out);
@@ -1499,8 +1713,8 @@ impl ChatPane {
     /// `Esc` con el cuadro de escribir enfocado: cierra el menú `@` o `/` si está abierto; si no, corta el último
     /// comando `!` que siga en marcha; si no, corta el turno. Devuelve `true` si cortó el turno.
     pub fn escape(&mut self) -> bool {
-        // La imagen ampliada y la ventana de una orden se cierran con Esc.
-        if self.zoom.take().is_some() || self.modal.take().is_some() || self.view.images.get_mut().close_zoom() {
+        // La barra sobre el texto marcado, la imagen ampliada, la ventana de una orden y «Contexto» se cierran con Esc.
+        if self.view.bar.close() || self.zoom.take().is_some() || self.modal.take().is_some() || self.context_window.take().is_some() || self.view.images.get_mut().close_zoom() {
             return false;
         }
         if let Some(p) = self.popup.take() {
@@ -1597,6 +1811,7 @@ impl ChatPane {
         let notes = items
             .iter()
             .map(|i| match (kind, self.state.slash_of(&format!("/{i}"))) {
+                ('/', Some(chat_state::Slash::Console)) if i == "btw" => "chat",
                 ('/', Some(chat_state::Slash::Console)) => "consola",
                 ('/', Some(chat_state::Slash::Model(_) | chat_state::Slash::Plan(_) | chat_state::Slash::Modal(_))) => "chat",
                 _ => "",
@@ -1786,13 +2001,22 @@ impl ChatPane {
         out
     }
 
-    fn answer(&mut self, answer: Answer, out: &mut Vec<ChatAction>) {
+    /// La tarjeta del permiso `id` lleva en pantalla lo bastante para que un clic o una tecla la contesten
+    /// (`CARD_KEYS_DELAY`): al contestar una, la siguiente ocupa su sitio bajo el ratón.
+    fn card_ready(&self, id: &str) -> bool {
+        self.card_shown.as_ref().is_some_and(|(shown, at)| shown == id && chat_state::card_keys_ready(*at, std::time::Instant::now()))
+    }
+
+    /// Contesta el permiso `id`; si ya no es el que está en pantalla, no hace nada.
+    fn answer(&mut self, id: &str, answer: Answer, out: &mut Vec<ChatAction>) {
+        if self.state.permission.as_ref().is_none_or(|p| p.id != id) {
+            return;
+        }
         let Some(id) = self.state.answered() else { return };
         if let Some(e) = &self.engine {
             let _ = e.answer(&id, &answer);
         }
-        self.deny.clear();
-        out.push(ChatAction::Answered);
+        self.permission_settled(out);
     }
 
     /// Pinta el panel. `focused`: es el panel con foco (el cuadro de escribir toma el teclado).
@@ -1812,15 +2036,22 @@ impl ChatPane {
         // cuadro de escribir la siguen sin tocar cada widget. En «Clásico» es el mismo tema.
         let mut theme = theme.clone();
         (theme.background, theme.foreground) = (look.bg, look.fg);
-        let pal = crate::themes::palette(&theme);
+        let mut pal = crate::themes::palette(&theme);
+        if look.skin == crate::skins::Skin::Pixel {
+            // Colores fijos, legibles sobre sus cajas con cualquier tema.
+            use crate::conversation_view::pix;
+            pal = Palette { bar_bg: pix::INK, border: pix::TOOL_BORDER, weak: rgb(look.weak), alert: pix::BAD, wait: pix::AMBER, ok: pix::GOOD, claude: rgb(look.accent), ..pal };
+        }
         let (theme, pal) = (&theme, &pal);
         ui.painter().rect_filled(ui.max_rect(), 0.0, rgb(look.bg));
         self.skin = look.skin;
         self.view.look = Some(*look);
         let pose = crate::mascot::pose(self.state.busy, self.state.permission.is_some(), self.ended_at, std::time::Instant::now());
         self.view.pose = pose;
-        if self.view.character.0 != self.state.model || self.view.character.1 != self.effort {
-            self.view.character = (self.state.model.clone(), self.effort.clone());
+        // «Píxel»: hasta que Claude arranca, el retrato lleva el modelo de la última petición.
+        let model = if self.state.model.is_empty() && look.skin == crate::skins::Skin::Pixel { info.model } else { self.state.model.as_str() };
+        if self.view.character.0 != model || self.view.character.1 != self.effort {
+            self.view.character = (model.to_string(), self.effort.clone());
         }
         // Las mascotas solo piden redibujar mientras se mueven (`mascot::repaint_after`); quietas, nada.
         if matches!(look.skin, crate::skins::Skin::Retro | crate::skins::Skin::Pixel)
@@ -1828,7 +2059,8 @@ impl ChatPane {
         {
             ui.ctx().request_repaint_after(after);
         }
-        if look.skin == crate::skins::Skin::Retro {
+        let retro = look.skin == crate::skins::Skin::Retro;
+        if retro {
             // Las rayas entre el encabezado, la lista y el cuadro de escribir, del verde oscuro del boceto.
             ui.visuals_mut().widgets.noninteractive.bg_stroke = Stroke::new(LINE, crate::skins::retro::RULE);
             // Líneas de barrido cada 3 px, debajo de todo lo demás, y el marco del monitor.
@@ -1836,16 +2068,23 @@ impl ChatPane {
             crate::skins::paint_scanlines(ui.painter(), r);
             ui.painter().rect_stroke(r.shrink(BEZEL_INSET), BEZEL_RADIUS, Stroke::new(BEZEL, crate::skins::retro::BEZEL), egui::StrokeKind::Inside);
         }
-        if matches!(look.skin, crate::skins::Skin::Retro | crate::skins::Skin::Pixel) {
+        if retro {
             // Fondo fijo y oscuro: el cursor y el texto de ayuda no salen del tema, que si es claro no se verían.
             let v = ui.visuals_mut();
-            v.text_cursor.stroke.color = rgb(if look.skin == crate::skins::Skin::Retro { look.accent } else { look.fg });
+            v.text_cursor.stroke.color = rgb(look.accent);
             v.weak_text_color = Some(rgb(look.weak));
         }
         if look.skin == crate::skins::Skin::Pixel {
-            // La raya sobre el cuadro de escribir, del borde de sus cajas.
-            ui.visuals_mut().widgets.noninteractive.bg_stroke.color = crate::conversation_view::pix::TOOL_BORDER;
-            // Trama de puntos cada 12 px, como el boceto.
+            // El fondo es fijo: con un tema claro, las listas, las casillas y las filas de las tablas también van en oscuro.
+            let v = ui.visuals_mut();
+            *v = crate::skins::visuals(look.skin, theme);
+            v.text_cursor.stroke.color = rgb(look.fg);
+            v.weak_text_color = Some(rgb(look.weak));
+            v.widgets.noninteractive.bg_stroke.color = crate::conversation_view::pix::TOOL_BORDER;
+            v.faint_bg_color = crate::conversation_view::pix::TOOL_BG;
+            v.extreme_bg_color = crate::conversation_view::pix::INK;
+            v.hyperlink_color = LINK;
+            ui.style_mut().text_styles.insert(crate::skins::line_height_style(), egui::FontId::monospace(crate::conversation_view::LINE_H));
             crate::skins::paint_dots(ui.ctx(), ui.painter(), ui.max_rect());
         }
         if look.mono {
@@ -1854,7 +2093,6 @@ impl ChatPane {
             }
         }
         let max_input = ui.available_height() / 3.0;
-        let retro = look.skin == crate::skins::Skin::Retro;
         if retro {
             self.retro_header(ui, pane, look, info);
         }
@@ -1865,7 +2103,8 @@ impl ChatPane {
             // Sin sol no hay relleno ni, por tanto, la raya extra sobre el cuadro (`composer`).
             self.composer_h = SUN_H;
         }
-        egui::Panel::bottom(("chat-abajo", pane)).resizable(false).frame(Frame::NONE.inner_margin(margin)).show(ui, |ui| {
+        // En «Píxel» el suelo hace de raya.
+        egui::Panel::bottom(("chat-abajo", pane)).resizable(false).show_separator_line(look.skin != crate::skins::Skin::Pixel).frame(Frame::NONE.inner_margin(margin)).show(ui, |ui| {
             // El sol y su rótulo no caben en un cuadro de escribir bajo: el relleno sube su contenido hasta `SUN_H`.
             let pad = if sun { (SUN_H - self.composer_h).max(0.0) } else { 0.0 };
             ui.add_space(pad);
@@ -1887,12 +2126,28 @@ impl ChatPane {
             Self::paint_sun(ui, look, pose);
         }
         self.modal_ui(ui, (theme, pal, look), &mut out);
+        self.context_ui(ui, (theme, pal, look), info, &mut out);
         egui::CentralPanel::default().frame(Frame::NONE.inner_margin(Margin::symmetric(S3 as i8, S2 as i8))).show(ui, |ui| {
             self.view.bubbles = true;
             self.view.busy = self.state.busy;
-            if let Some(a) = self.view.ui(ui, theme, pal, Vec2::ZERO) {
-                out.push(ChatAction::Conv(a));
+            self.margin_before(info);
+            self.view.given = crate::answers::given(&self.input);
+            match self.view.ui(ui, theme, pal, Vec2::ZERO) {
+                // Contestar por puntos escribe en el cuadro y le da el foco; enviarlo es cosa del usuario.
+                Some(ConvAction::Answer(n, a)) => {
+                    let (text, cursor) = crate::answers::answer(&self.input, n, a);
+                    self.input = text;
+                    let id = input_id(pane);
+                    let mut st = egui::text_edit::TextEditState::load(ui.ctx(), id).unwrap_or_default();
+                    st.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(cursor))));
+                    st.store(ui.ctx(), id);
+                    ui.memory_mut(|m| m.request_focus(id));
+                    ui.ctx().request_repaint();
+                }
+                Some(a) => out.push(ChatAction::Conv(a)),
+                None => {}
             }
+            self.margin_after(ui, pane, &mut out);
         });
         out
     }
@@ -1938,6 +2193,7 @@ impl ChatPane {
     #[allow(clippy::too_many_arguments)]
     fn composer(&mut self, ui: &mut egui::Ui, pane: PaneId, (theme, pal, look): (&Theme, &Palette, &Look), focused: bool, max_input: f32, info: &ChatInfo, out: &mut Vec<ChatAction>) {
         let fg = rgb(theme.foreground);
+        let scene = ui.painter().add(egui::Shape::Noop);
         if let Some(stderr) = &self.state.exited {
             let tail: String = stderr.lines().rev().take(6).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
             Frame::NONE.stroke(Stroke::new(LINE, pal.alert)).corner_radius(RADIUS).inner_margin(S2 as i8).show(ui, |ui| {
@@ -1957,16 +2213,23 @@ impl ChatPane {
         if !self.acp() {
             self.savings_cards(ui, (theme, pal, look), info, out);
         }
+        // En «Píxel» el suelo también ocupa: la franja le deja su sitio.
+        let ground = if look.skin == Skin::Pixel && max_input >= GROUND_MIN_H { self.ground_h() } else { 0.0 };
+        self.activity_ui(ui, (theme, pal, look), max_input - ground, out);
         let id = input_id(pane);
         let has_focus = ui.memory(|m| m.has_focus(id));
         // Con el cuadro vacío, 1, 2, 3… contestan la tarjeta en pantalla en vez de escribirse.
         let now = std::time::Instant::now();
         match &self.state.permission {
-            Some(p) if self.card_shown.as_ref().is_none_or(|(id, _)| *id != p.id) => self.card_shown = Some((p.id.clone(), now)),
+            Some(p) if self.card_shown.as_ref().is_none_or(|(id, _)| *id != p.id) => {
+                // Lo escrito en «Qué hacer en su lugar» era para la tarjeta anterior.
+                self.deny.clear();
+                self.card_shown = Some((p.id.clone(), now));
+            }
             None => self.card_shown = None,
             _ => {}
         }
-        let ready = self.card_shown.as_ref().is_some_and(|(_, at)| chat_state::card_keys_ready(*at, now));
+        let ready = self.state.permission.as_ref().is_some_and(|p| self.card_ready(&p.id));
         let digit = if has_focus && self.input.is_empty() && ready { take_digit(ui) } else { None };
         if let Some(p) = self.state.permission.clone() {
             if p.tool == "AskUserQuestion" {
@@ -1986,7 +2249,7 @@ impl ChatPane {
                 Outgoing::Text(t) => t.as_str(),
                 Outgoing::Blocks(_) => "[adjuntos]",
             };
-            ui.horizontal(|ui| {
+            waiting_row(ui, look, |ui| {
                 if close_button(ui, pal).on_hover_text("Quitar de la cola").clicked() {
                     unqueue = Some(k);
                 }
@@ -1996,6 +2259,20 @@ impl ChatPane {
         }
         if let Some(k) = unqueue {
             self.state.unqueue(k);
+        }
+        // Lo escrito durante el turno: sale de aquí cuando Claude lo lee. La ✕ pide retirarlo, si aún llega a tiempo.
+        let mut withdraw = None;
+        for s in &self.state.steering {
+            waiting_row(ui, look, |ui| {
+                if close_button(ui, pal).on_hover_text("Retirar el mensaje").clicked() {
+                    withdraw = Some(s.uuid.clone());
+                }
+                ui.label(RichText::new("entra en el siguiente paso").size(SMALL).color(pal.wait));
+                ui.add(Label::new(RichText::new(s.what.label()).size(SMALL).color(pal.weak)).truncate());
+            });
+        }
+        if let Some(uuid) = withdraw {
+            self.ask(Ask::Plain, serde_json::json!({"subtype": "cancel_async_message", "message_uuid": uuid}), out);
         }
         // Con el menú `@` o `/` abierto, las flechas lo recorren y Enter o Tab eligen: antes que el cuadro y que el envío.
         if has_focus && let Some(p) = self.popup.as_mut().filter(|p| !p.items.is_empty()) {
@@ -2047,19 +2324,13 @@ impl ChatPane {
         // muñeco andando y en su letra.
         let now = std::time::Instant::now();
         self.busy_since = if self.state.busy { Some(*self.busy_since.get_or_insert(now)) } else { None };
+        if self.skin == crate::skins::Skin::Pixel {
+            self.pixel_ground(ui, scene, now, max_input);
+        }
         if let Some(since) = self.busy_since.filter(|_| self.state.permission.is_none()) {
             let secs = now.saturating_duration_since(since).as_secs();
             let verb = working_verb(secs);
-            if self.skin == crate::skins::Skin::Pixel {
-                let sprite = crate::skins::PIXEL_SPRITE;
-                let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), sprite.y), egui::Sense::hover());
-                let t = ui.input(|i| i.time);
-                let at = egui::Rect::from_min_size(rect.min, vec2(sprite.x, rect.height()));
-                crate::mascot::paint_character(ui.painter(), at, &self.state.model, &self.effort, crate::mascot::Pose::Thinking, t);
-                let text = format!("{}… {secs} S", verb.to_uppercase());
-                let s = crate::skins::PIXEL_PX;
-                crate::pixel_font::paint(ui.painter(), rect.min + vec2(sprite.x + S2, rect.height() / 2.0 - crate::pixel_font::height(s) / 2.0), &text, s, pal.claude);
-            } else {
+            if self.skin != crate::skins::Skin::Pixel {
                 // «Clásico» y «Retro CRT»: ámbar, como la línea de estado del boceto (en mayúsculas en «Retro CRT»).
                 let color = match self.view.look.filter(|l| l.skin == crate::skins::Skin::Retro) {
                     Some(l) => rgb(l.accent),
@@ -2094,8 +2365,7 @@ impl ChatPane {
             // «Clásico»: borde fino del azul del tema, sin fondo ni esquinas.
             Frame::NONE.stroke(Stroke::new(LINE, if has_focus { blue } else { blue.gamma_multiply(0.6) })).inner_margin(S2 as i8)
         } else if pixel {
-            use crate::conversation_view::pix;
-            Frame::NONE.fill(pix::TOOL_BG).stroke(Stroke::new(crate::skins::PIXEL_BORDER, if has_focus { pix::USER_BORDER } else { pix::INPUT_BORDER })).inner_margin(egui::Margin::symmetric(S3 as i8, S2 as i8))
+            crate::conversation_view::pixel_frame(crate::conversation_view::pix::INK, egui::Color32::TRANSPARENT).outer_margin(Margin { right: crate::skins::PIXEL_SHADOW as i8, bottom: crate::skins::PIXEL_SHADOW as i8, ..Default::default() })
         } else {
             Frame::NONE.fill(pal.bar_bg).stroke(Stroke::new(LINE, if has_focus { pal.claude } else { pal.border })).corner_radius(RADIUS).inner_margin(S2 as i8)
         };
@@ -2108,7 +2378,7 @@ impl ChatPane {
                     ui.label(RichText::new("TÚ>").monospace().size(TEXT).color(rgb(l.accent)));
                 }
                 // En «Clásico» el envío y la parada van en la línea de teclas de abajo.
-                let w = (ui.available_width() - if classic { 0.0 } else { SEND_BUTTON + S2 }).max(0.0);
+                let w = (ui.available_width() - if classic || pixel { 0.0 } else { SEND_BUTTON + S2 }).max(0.0);
                 let resp = ScrollArea::vertical().id_salt(("chat-campo", pane)).max_height(max_input).max_width(w).stick_to_bottom(true).show(ui, |ui| {
                     ui.add(
                         TextEdit::multiline(&mut self.input)
@@ -2153,7 +2423,8 @@ impl ChatPane {
             ui.painter().hline(edit.response.rect.x_range(), edit.response.rect.top(), Stroke::new(LINE, crate::skins::retro::RULE));
         }
         if pixel {
-            crate::conversation_view::pixel_corners(ui, edit.response.rect, rgb(theme.background), if has_focus { crate::conversation_view::pix::USER_BORDER } else { crate::conversation_view::pix::INPUT_BORDER });
+            let boxed = edit.response.rect.with_max_x(edit.response.rect.right() - crate::skins::PIXEL_SHADOW).with_max_y(edit.response.rect.bottom() - crate::skins::PIXEL_SHADOW);
+            crate::conversation_view::pixel_corners(ui, boxed, rgb(theme.background), if has_focus { crate::conversation_view::pix::USER_BORDER } else { crate::conversation_view::pix::INPUT_BORDER });
         }
         if self.update_popup(ui, id, resp.rect, pal) {
             self.send_input(out);
@@ -2168,6 +2439,7 @@ impl ChatPane {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = S2;
             if self.skin == crate::skins::Skin::Pixel {
+                ui.spacing_mut().item_spacing = vec2(S1 + 2.0, S1 + 2.0);
                 self.pixel_pills(ui, pal, info, out);
                 return;
             }
@@ -2261,7 +2533,8 @@ impl ChatPane {
                 if let Some(c) = info.context {
                     sep(ui);
                     let (text, high) = context_label(c);
-                    ui.label(RichText::new(text).size(SMALL).color(if high { pal.wait } else { pal.weak }));
+                    let r = ui.add(Label::new(RichText::new(text).size(SMALL).color(if high { pal.wait } else { pal.weak })).sense(egui::Sense::click()).selectable(false));
+                    self.context_pill(r, out);
                 }
                 sep(ui);
                 self.savings_pills(ui, info, pal.weak, |t, c| RichText::new(t).size(SMALL).color(c));
@@ -2283,7 +2556,7 @@ impl ChatPane {
         let ready = self.can_relay();
         let r = ui.add(Label::new(item("relevo".into(), if ready { dim } else { dim.gamma_multiply(0.5) })).sense(egui::Sense::click()).selectable(false));
         let r = if ready { r.on_hover_cursor(egui::CursorIcon::PointingHand) } else { r };
-        if r.on_hover_text(relay_tip(&self.cost_model(info), info)).clicked() {
+        if r.on_hover_text(self.relay_tip(info)).clicked() {
             self.start_relay(&self.cost_model(info));
         }
         let r = ui.add(Label::new(item("compactar…".into(), dim)).sense(egui::Sense::click()).selectable(false));
@@ -2310,16 +2583,21 @@ impl ChatPane {
     /// Las mismas pastillas en «Píxel», en su letra y con su menú.
     fn pixel_savings_pills(&mut self, ui: &mut egui::Ui, info: &ChatInfo, pal: &Palette) {
         use crate::conversation_view::pix;
-        let pill = |ui: &mut egui::Ui, t: &str| pixel_pill(ui, t, pix::TOOL_BORDER, pal.weak, pix::TOOL_BG);
-        let fg = if self.can_relay() { pal.weak } else { pal.weak.gamma_multiply(0.5) };
-        if pixel_pill_box(ui, "RELEVO", pix::TOOL_BORDER, fg, pix::TOOL_BG).on_hover_text(relay_tip(&self.cost_model(info), info)).clicked() {
+        use crate::pixel_art as art;
+        let pill = |ui: &mut egui::Ui, t: &str, sprite: art::Sprite, fg| icon_pill(ui, t, (pix::TOOL_BORDER, fg, pix::TOOL_BG), |c, at| art::icon(c, at, sprite, fg));
+        let ready = self.can_relay();
+        // Apagada, se lee menos que las demás pero se lee.
+        let fg = if ready { pal.weak } else { art::blend(pal.weak, pix::TOOL_BG, 0.25) };
+        let r = pill(ui, "RELEVO", art::ARROW, fg);
+        let r = if ready { r.on_hover_cursor(egui::CursorIcon::PointingHand) } else { r };
+        if r.on_hover_text(self.relay_tip(info)).clicked() {
             self.start_relay(&self.cost_model(info));
         }
-        if pill(ui, "COMPACTAR…").on_hover_text("Compactar con instrucciones (/compact)").clicked() {
+        if pill(ui, "COMPACTAR", art::PRESS, pal.weak).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Compactar con instrucciones (/compact)").clicked() {
             self.open_compact();
         }
         let auto = autocompact_label(&self.savings);
-        let r = pill(ui, &format!("AUTO {}", auto.to_uppercase())).on_hover_text("--autocompact: se aplica al arrancar claude");
+        let r = pill(ui, &format!("AUTO {}", auto.to_uppercase()), art::LOOP, pal.weak).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("--autocompact: se aplica al arrancar claude");
         let current = self.savings;
         if let Some(Some(v)) = pixel_popup(&r, |ui| AUTOCOMPACT.iter().find(|(label, v)| ui.selectable_label(current.autocompact == *v, label.to_uppercase()).clicked()).map(|o| o.1)) {
             self.savings.autocompact = v;
@@ -2389,7 +2667,8 @@ impl ChatPane {
                 Some((_, true)) => (meter, rgb(look.accent)),
                 _ => (meter, dim),
             };
-            ui.add(Label::new(item(format!("CTX {meter}"), color)).selectable(false));
+            let r = ui.add(Label::new(item(format!("CTX {meter}"), color)).sense(egui::Sense::click()).selectable(false));
+            self.context_pill(r, out);
             self.savings_pills(ui, info, dim, item);
         }
         let r = ui.add(Label::new(item("[ ]".into(), dim)).sense(egui::Sense::click()).selectable(false));
@@ -2483,7 +2762,9 @@ impl ChatPane {
     fn pixel_pills(&mut self, ui: &mut egui::Ui, pal: &Palette, info: &ChatInfo, out: &mut Vec<ChatAction>) {
         use crate::conversation_view::pix;
         let model = if self.state.model.is_empty() { "MODELO".to_string() } else { chat_state::model_label(&self.state.model).to_uppercase() };
-        let r = character_pill(ui, &model, (&self.state.model, ""), pal.weak).on_hover_text("Cambiar el modelo");
+        use crate::pixel_art as art;
+        let plain = (pix::TOOL_BORDER, pix::TEXT, pix::TOOL_BG);
+        let r = icon_pill(ui, &model, plain, |c, at| crate::mascot::head(c, at, &self.state.model)).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Cambiar el modelo");
         let mut chosen = None;
         let current = self.state.model.clone();
         let models = self.model_choices();
@@ -2502,19 +2783,19 @@ impl ChatPane {
             self.set_model(&m);
         }
         let mode = self.state.mode.clone();
-        let (label, border) = match mode.as_str() {
-            "" => ("MODO".to_string(), pix::TOOL_BORDER),
-            "auto" => ("AUTO".to_string(), pix::GREEN),
-            m => (m.to_uppercase(), pal.wait),
+        let (label, sprite, color) = match mode.as_str() {
+            "" => ("MODO".to_string(), art::SHIELD, pal.weak),
+            "auto" => ("AUTO".to_string(), art::BOLT, pix::GOOD),
+            m => (m.to_uppercase(), art::SHIELD, pal.wait),
         };
-        let fg = if mode == "auto" { egui::Color32::from_rgb(0x6d, 0xff, 0xa0) } else { pal.weak };
-        if pixel_pill(ui, &label, border, fg, pix::TOOL_BG).on_hover_text("Cambiar el modo de permisos (Shift+Tab)").clicked() {
+        let border = art::blend(pix::TOOL_BORDER, color, if mode.is_empty() { 0.0 } else { 0.55 });
+        if icon_pill(ui, &label, (border, color, pix::TOOL_BG), |c, at| art::icon(c, at, sprite, color)).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Cambiar el modo de permisos (Shift+Tab)").clicked() {
             self.cycle_mode();
         }
         // Esfuerzo: el muñeco levanta más peso cuanto más esfuerzo (`mascot::paint_character`). Con Codex no sale.
         if !self.acp() {
             let text = if self.effort.is_empty() { "ESFUERZO".to_string() } else { self.effort.to_uppercase() };
-            let r = character_pill(ui, &text, ("", &self.effort), pal.weak).on_hover_text("Cambiar el esfuerzo (/effort)");
+            let r = icon_pill(ui, &text, plain, |c, at| art::icon(c, at, art::WEIGHT, pix::DIM)).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Cambiar el esfuerzo (/effort)");
             let mut effort = None;
             let current = self.effort.clone();
             let model = self.state.model.clone();
@@ -2532,28 +2813,30 @@ impl ChatPane {
             }
         }
         if let Some(a) = info.account {
-            pixel_pill(ui, &a.to_uppercase(), pix::TOOL_BORDER, pal.weak, pix::TOOL_BG);
+            icon_pill(ui, &a.to_uppercase(), plain, |c, at| art::icon(c, at, art::PERSON, pix::DIM));
         }
         if !self.acp() {
             if let Some(c) = info.context {
-                // Desde `CONTEXT_WARN`, borde de aviso.
-                let (text, high) = context_label(c);
-                let border = if high { pal.wait } else { pix::TOOL_BORDER };
-                pixel_pill(ui, &text.to_uppercase(), border, pal.weak, pix::TOOL_BG);
+                let r = context_pill(ui, c);
+                self.context_pill(r, out);
             }
             self.pixel_savings_pills(ui, info, pal);
         }
         let busy = self.state.busy;
-        let (text, fill) = if busy { ("PARAR", pix::RED) } else { ("ENVIAR", pix::GREEN) };
+        let (text, fill, sprite) = if busy { ("PARAR", pix::RED, art::STOP) } else { ("ENVIAR", pix::GREEN, art::PLAY) };
         // Si «ENVIAR», «?» y «Copiar» (del ancho de «?») no caben a la derecha de las pastillas, bajan a otra línea en
         // vez de taparlas.
-        if ui.available_size_before_wrap().x < pixel_pill_w(text) + pixel_pill_w("?") * 2.0 + S2 * 3.0 {
+        if ui.available_size_before_wrap().x < PILL_ICON + pixel_pill_w(text) + pixel_pill_w("?") * 2.0 + S2 * 3.0 {
             ui.end_row();
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let empty = self.input.trim().is_empty() && self.attachments.is_empty();
             // La mano solo si el clic hace algo: parar un turno o enviar un mensaje que no está vacío.
-            let r = pixel_pill_box(ui, text, fill, egui::Color32::WHITE, fill);
+            let live = busy || !empty;
+            let fill = if live { fill } else { art::blend(fill, pix::TOOL_BG, 0.72) };
+            let fg = if live { art::ink(fill) } else { pal.weak };
+            ui.add_space(crate::skins::PIXEL_SHADOW);
+            let r = icon_pill(ui, text, (art::blend(fill, egui::Color32::WHITE, 0.3), fg, fill), |c, at| art::icon(c, at, sprite, fg));
             let r = if busy || !empty { r.on_hover_cursor(egui::CursorIcon::PointingHand) } else { r };
             let r = r.on_hover_text(if busy { "Detener la respuesta (Esc)" } else { "Enviar (Enter)" });
             if r.clicked() {
@@ -2572,14 +2855,99 @@ impl ChatPane {
             if r.on_hover_text(COPY_TIP).clicked() {
                 out.push(ChatAction::QuickCopy);
             }
-            let s = crate::skins::PIXEL_PX;
-            let help = "/ ÓRDENES · @ FICHEROS";
-            // Solo si cabe: en un panel estrecho taparía las pastillas.
-            if ui.available_width() > crate::pixel_font::width(help, s) + S2 {
-                let (rect, _) = ui.allocate_exact_size(vec2(crate::pixel_font::width(help, s), crate::pixel_font::height(s)), egui::Sense::hover());
-                crate::pixel_font::paint(ui.painter(), rect.min, help, s, pal.weak);
+            // Solo si cabe en lo que queda de la fila: en un panel estrecho taparía las pastillas.
+            let help = ui.painter().layout_no_wrap("/ órdenes · @ ficheros".into(), egui::FontId::monospace(SMALL), pal.weak);
+            if ui.available_size_before_wrap().x > help.size().x + S3 {
+                ui.add_space(S1);
+                ui.add(Label::new(help).selectable(false));
             }
         });
+    }
+
+    /// Alto del suelo de «Píxel»: el muñeco con su pesa, lo que salta y la hierba.
+    fn ground_h(&self) -> f32 {
+        let (model, effort) = &self.view.character;
+        crate::mascot::height(model, effort, GROUND_SCALE) + GROUND_SCALE * 4.0 + TURF
+    }
+
+    /// El suelo de «Píxel» sobre el cuadro de escribir: colinas, hierba y, por ella, el muñeco: anda mientras Claude trabaja,
+    /// salta con «!» si espera un permiso, celebra el fin del turno con chispas y, sin nada que hacer, se sienta o duerme. A la
+    /// izquierda, qué hace y cuánto lleva; el muñeco no pasa por encima. `scene`: el hueco de la lista de formas detrás de todo.
+    fn pixel_ground(&mut self, ui: &mut egui::Ui, scene: egui::layers::ShapeIdx, now: std::time::Instant, max_input: f32) {
+        use crate::conversation_view::pix;
+        use crate::mascot::{self, Pose};
+        use crate::pixel_art as art;
+        const SCALE: f32 = GROUND_SCALE;
+        let pose = self.view.pose;
+        let who = self.view.character.clone();
+        let who = (who.0.as_str(), who.1.as_str());
+        let text = match (pose, self.busy_since) {
+            (Pose::Waiting, _) => Some(("TE ESPERA".to_string(), pix::AMBER)),
+            (_, Some(since)) => {
+                let secs = now.saturating_duration_since(since).as_secs();
+                Some((format!("{}… {secs} S", working_verb(secs).to_uppercase()), pix::ACCENT))
+            }
+            _ => None,
+        };
+        // En un panel muy bajo no hay escenario: solo el texto.
+        let low = max_input < GROUND_MIN_H;
+        if low && text.is_none() {
+            return;
+        }
+        let h = if low { S2 * 3.0 } else { self.ground_h() };
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), h), egui::Sense::hover());
+        let grass = (rect.bottom() - TURF).round();
+        let sky = if low { rect } else { rect.with_max_y(grass) };
+        // El sitio del texto se reserva siempre: así el muñeco no cambia de sitio al empezar ni al acabar un turno.
+        // En un panel donde no cabrían los dos, el muñeco solo sale cuando no hay texto.
+        let room = crate::pixel_font::width("ELUCUBRANDO… 100 S", crate::skins::PIXEL_PX) + S3;
+        let from = rect.left() + if text.is_none() && rect.width() < room + GROUND_SCALE * 50.0 { 0.0 } else { room };
+        if let Some((text, color)) = &text {
+            let line = egui::Rect::from_center_size(sky.center(), vec2(sky.width(), S2 * 2.0));
+            art::text_in(&ui.painter().with_clip_rect(rect), line, rect.left() + 2.0, text, *color, Some(pix::INK));
+        }
+        if low {
+            return;
+        }
+        let bottom = ui.max_rect().bottom() + S2;
+        let wide = rect.x_range().expand(S3);
+        let all = egui::Rect::from_x_y_ranges(wide, ui.clip_rect().top().min(grass - 100.0)..=bottom.max(rect.bottom()));
+        ui.painter().with_clip_rect(all).set(scene, art::ground(ui.ctx(), wide, grass, all.bottom()));
+        // El muñeco va y viene entre el texto y el borde; su sitio sale de lo andado, así que al parar se queda donde está.
+        let walking = pose == Pose::Thinking;
+        if walking {
+            self.walk.0 += self.walk.1.map_or(0.0, |at| now.saturating_duration_since(at).as_secs_f32().min(0.1) * WALK_SPEED);
+        }
+        self.walk.1 = walking.then_some(now);
+        let half = 20.0 * SCALE;
+        let (a, b) = (from + half, rect.right() - half - S2);
+        if b <= a {
+            return;
+        }
+        let (x, flip) = walk_at(self.walk.0, b - a);
+        let feet = egui::pos2(a + (x / SCALE).round() * SCALE, grass).round();
+        let mut c = art::Canvas::default();
+        // Sombra en la hierba.
+        c.rect(feet.x - 14.0, grass, 28.0, 2.0, pix::INK.gamma_multiply(0.45));
+        let t = ui.input(|i| i.time);
+        match pose {
+            Pose::Idle => {
+                let asleep = self.ended_at.is_none_or(|at| now.saturating_duration_since(at) > NAP_AFTER);
+                mascot::resting(&mut c, feet, SCALE, who, asleep);
+            }
+            _ => mascot::character(&mut c, feet, SCALE, flip, who, pose, t),
+        }
+        if walking && (t * 6.0) as i64 % 2 == 0 {
+            // Polvo detrás de los pies.
+            let back = if flip { 16.0 } else { -20.0 };
+            c.rect(feet.x + back, grass - 4.0, 4.0, 2.0, pix::DIM.gamma_multiply(0.5));
+            c.rect(feet.x + back * 1.3, grass - 6.0, 2.0, 2.0, pix::DIM.gamma_multiply(0.35));
+        }
+        if let (Pose::Done, Some(at)) = (pose, self.ended_at) {
+            let age = now.saturating_duration_since(at).as_secs_f32() / mascot::DONE_FOR.as_secs_f32();
+            art::sparks(&mut c, feet - vec2(0.0, 14.0), h - 26.0, age);
+        }
+        c.paint(&ui.painter().with_clip_rect(rect.expand2(vec2(S3, 0.0))));
     }
 
     fn permission_card(&mut self, ui: &mut egui::Ui, p: &Permission, (theme, pal, look): (&Theme, &Palette, &Look), digit: Option<u8>, out: &mut Vec<ChatAction>) {
@@ -2612,6 +2980,7 @@ impl ChatPane {
                 Skin::Pixel => (Some((pix::GREEN, egui::Color32::WHITE)), Some((pix::RED, egui::Color32::WHITE))),
                 _ => (None, None),
             };
+            let ready = self.card_ready(&p.id);
             // Con un agente ACP, un botón por opción del agente, en su orden y con su nombre; 1, 2, 3… las eligen.
             if self.acp() {
                 let options = acp::options(p);
@@ -2623,27 +2992,29 @@ impl ChatPane {
                             Some(false) => no,
                             None => None,
                         };
-                        if button_with(ui, look, &format!("{}  {}", k + 1, o.name), true, fill).clicked() {
+                        if button_with(ui, look, &format!("{}  {}", k + 1, o.name), true, fill).clicked() && ready {
                             chosen = Some(o.id.clone());
                         }
                     }
                 });
                 if let Some(id) = chosen {
-                    self.answer(Answer::Select(id), out);
+                    self.answer(&p.id, Answer::Select(id), out);
                 }
                 return;
             }
+            // `default_to_no`: las teclas 1 y 2 no aprueban, solo el clic.
+            let digit = digit.filter(|d| !p.default_no || *d == 3);
             ui.horizontal_wrapped(|ui| {
-                if button_with(ui, look, "1  Permitir", true, yes).clicked() || digit == Some(1) {
-                    self.answer(Answer::Allow { input: p.input.clone(), permissions: None }, out);
+                if button_with(ui, look, "1  Permitir", true, yes).clicked() && ready || digit == Some(1) {
+                    self.answer(&p.id, Answer::Allow { input: p.input.clone(), permissions: None }, out);
                 }
-                let always = p.suggestions.as_array().is_some_and(|a| !a.is_empty());
-                if always && (button(ui, look, "2  Permitir siempre en esta sesión", true).clicked() || digit == Some(2)) {
-                    self.answer(Answer::Allow { input: p.input.clone(), permissions: Some(p.suggestions.clone()) }, out);
+                let always = !p.no_always && p.suggestions.as_array().is_some_and(|a| !a.is_empty());
+                if always && (button(ui, look, "2  Permitir siempre en esta sesión", true).clicked() && ready || digit == Some(2)) {
+                    self.answer(&p.id, Answer::Allow { input: p.input.clone(), permissions: Some(p.suggestions.clone()) }, out);
                 }
-                if button_with(ui, look, "3  Denegar", true, no).clicked() || digit == Some(3) {
+                if button_with(ui, look, "3  Denegar", true, no).clicked() && ready || digit == Some(3) {
                     let message = if self.deny.trim().is_empty() { "El usuario lo ha denegado".to_string() } else { self.deny.clone() };
-                    self.answer(Answer::Deny { message }, out);
+                    self.answer(&p.id, Answer::Deny { message }, out);
                 }
             });
             ui.add(TextEdit::singleline(&mut self.deny).hint_text("Qué hacer en su lugar (al denegar)").desired_width(f32::INFINITY));
@@ -2660,6 +3031,7 @@ impl ChatPane {
         }
         let Some(mut q) = self.question.take() else { return };
         let mut send = false;
+        let live = self.card_ready(&p.id);
         let color = match look.skin {
             Skin::Retro => rgb(look.accent),
             Skin::Pixel => crate::conversation_view::pix::USER_BORDER,
@@ -2681,7 +3053,7 @@ impl ChatPane {
                     let label = opt["label"].as_str().unwrap_or_default();
                     let chosen = q.picks[k].contains(&n);
                     let key = target == Some(k) && digit == Some(n as u8 + 1);
-                    if ui.selectable_label(chosen, RichText::new(format!("{}  {label}", n + 1)).size(TEXT)).clicked() || key {
+                    if ui.selectable_label(chosen, RichText::new(format!("{}  {label}", n + 1)).size(TEXT)).clicked() && live || key {
                         q.pick(k, n, multi);
                         send |= questions.len() == 1 && !multi;
                     }
@@ -2701,15 +3073,15 @@ impl ChatPane {
             ui.add_space(S1);
             ui.horizontal(|ui| {
                 let ready = (0..questions.len()).all(|k| !q.picks[k].is_empty() || !q.other[k].trim().is_empty());
-                send |= button(ui, look, "Responder", ready).clicked();
-                if button(ui, look, "No contestar", true).clicked() {
-                    self.answer(Answer::Deny { message: "El usuario no ha contestado la pregunta".into() }, out);
+                send |= button(ui, look, "Responder", ready).clicked() && live;
+                if button(ui, look, "No contestar", true).clicked() && live {
+                    self.answer(&p.id, Answer::Deny { message: "El usuario no ha contestado la pregunta".into() }, out);
                 }
             });
         });
-        if send && self.state.permission.is_some() {
+        if send {
             let picks = q.answers(&questions);
-            self.answer(Answer::Allow { input: chat_state::question_answer(&p.input, &picks), permissions: None }, out);
+            self.answer(&p.id, Answer::Allow { input: chat_state::question_answer(&p.input, &picks), permissions: None }, out);
         } else if self.state.permission.is_some() {
             self.question = Some(q);
         }
@@ -2895,7 +3267,9 @@ pub(crate) fn card<R>(ui: &mut egui::Ui, (theme, pal, look): (&Theme, &Palette, 
     });
     let rect = r.response.rect;
     let shape = if look.skin == Skin::Pixel {
-        crate::skins::pixel_box(rect, crate::conversation_view::pix::CLAUDE_BG, border, true)
+        let mut c = crate::pixel_art::Canvas::default();
+        crate::pixel_art::boxed(&mut c, rect, crate::conversation_view::pix::CLAUDE_BG, border, crate::pixel_art::Level::High);
+        c.shape()
     } else {
         // `border: 3px double` del boceto: dos rayas de 1 px con 1 px entre ellas.
         let line = |r| egui::Shape::rect_stroke(r, 0.0, Stroke::new(LINE, border), egui::StrokeKind::Inside);
@@ -2909,13 +3283,19 @@ pub(crate) fn card<R>(ui: &mut egui::Ui, (theme, pal, look): (&Theme, &Palette, 
 fn card_title(ui: &mut egui::Ui, look: &Look, text: &str, color: egui::Color32) {
     if matches!(look.skin, Skin::Retro | Skin::Pixel) {
         title_ui(ui, look, text, color);
+        if look.skin == Skin::Pixel && ui.layout().is_vertical() {
+            let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), S2), egui::Sense::hover());
+            let mut c = crate::pixel_art::Canvas::default();
+            crate::conversation_view::dots_h(&mut c, r.left(), r.right(), r.top() + 1.0, color.gamma_multiply(0.6));
+            c.paint(ui.painter());
+        }
     } else {
         ui.label(RichText::new(text).strong().size(TEXT).color(color));
     }
 }
 
 /// Botón pequeño con una ✕ dibujada con líneas (las fuentes de egui no la tienen).
-fn close_button(ui: &mut egui::Ui, pal: &Palette) -> egui::Response {
+pub(crate) fn close_button(ui: &mut egui::Ui, pal: &Palette) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(SMALL + LINE * 2.0), egui::Sense::click());
     let color = if resp.hovered() { pal.alert } else { pal.weak };
     let r = rect.shrink(S1);
@@ -2964,6 +3344,12 @@ mod tests {
     }
 
     #[test]
+    fn el_muneco_va_y_viene() {
+        use super::walk_at;
+        assert_eq!([0.0, 30.0, 100.0, 130.0, 200.0].map(|w| walk_at(w, 100.0)), [(0.0, false), (30.0, false), (100.0, true), (70.0, true), (0.0, false)]);
+    }
+
+    #[test]
     fn el_verbo_cambia_cada_pocos_segundos() {
         use super::{VERB_SECS, WORKING_VERBS, working_verb};
         assert_eq!(working_verb(0), "Pensando");
@@ -2991,7 +3377,7 @@ mod tests {
     }
 
     /// Un chat sin proceso `claude` con el historial `items` inyectado (sin leer disco).
-    fn pane_with_history(items: Vec<crate::conversation::Item>) -> (ChatPane, std::sync::mpsc::Sender<(crate::conversation::Update, crate::conversation::Reader)>) {
+    pub(super) fn pane_with_history(items: Vec<crate::conversation::Item>) -> (ChatPane, std::sync::mpsc::Sender<(crate::conversation::Update, crate::conversation::Reader)>) {
         let mut pane = ChatPane::new("no-existe-0003".into(), String::new(), launch(None, false), || {});
         let (tx, rx) = std::sync::mpsc::channel();
         pane.history = Some(rx);
@@ -3274,6 +3660,103 @@ mod tests {
         assert!(a.windows(2).any(|w| w == ["--resume", "base-1"]) && a.iter().any(|x| x == "--fork-session"));
     }
 
+    /// Un programa que hace de `claude`: `body` es un guion de sh.
+    #[cfg(unix)]
+    fn pane_running(name: &str, body: &str) -> (std::path::PathBuf, ChatPane) {
+        let dir = std::env::temp_dir().join(format!("arusty-chat-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("claude");
+        std::fs::write(&script, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let mut pane = ChatPane::new("s1".into(), String::new(), Launch { program: script.display().to_string(), ..launch(None, false) }, || {});
+        new_history(&mut pane);
+        pane.view.margin.claude = true;
+        (dir, pane)
+    }
+
+    /// El historial de una sesión sin transcript, ya leído.
+    #[cfg(unix)]
+    fn new_history(pane: &mut ChatPane) {
+        let (tx, rx) = mpsc::channel();
+        tx.send((Update::default(), Reader::new(stats::Agent::Claude))).unwrap();
+        pane.history = Some(rx);
+    }
+
+    #[cfg(unix)]
+    fn background_task() -> serde_json::Value {
+        serde_json::json!({"subtype": "task_started", "task_id": "a0", "description": "Agente", "task_type": "local_agent", "is_backgrounded": true})
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn una_pregunta_al_margen_no_crea_la_sesion() {
+        let (dir, mut pane) = pane_running("margen", "exec cat >/dev/null");
+        pane.margin_btw("uno", &mut vec![]);
+        pane.poll();
+        assert!(pane.engine.is_some() && !pane.session_exists(), "sin mensajes no hay transcript que reanudar en la consola");
+        pane.send_text("hola");
+        assert!(pane.session_exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// La base puede estar en `bypassPermissions`: la copia nunca hereda su modo, tampoco si hay que hacerla dos veces.
+    #[cfg(unix)]
+    #[test]
+    fn una_copia_que_se_vuelve_a_hacer_conserva_su_modo_de_permisos() {
+        let (dir, mut pane) = pane_running("copia", "exec cat >/dev/null");
+        pane.start_from_base("base-1".into(), "claude-opus-5-6", 90_000);
+        new_history(&mut pane);
+        pane.margin_btw("uno", &mut vec![]);
+        pane.poll();
+        assert!(pane.engine.is_some() && pane.pending_mode.is_none(), "ya se lo ha pedido a este proceso");
+        pane.engine_gone("Claude Code se ha cerrado", &mut vec![]);
+        assert_eq!(pane.launch.fork.as_deref(), Some("base-1"), "sin mensajes, la copia se hará otra vez");
+        assert_eq!((pane.pending_mode.as_deref(), pane.pending_model.as_deref()), (Some(pane.launch.mode), Some("claude-opus-5-6")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn el_relevo_cierra_lo_que_esperaba_de_la_sesion_vieja() {
+        let (dir, mut pane) = pane_running("relevo", "exec cat >/dev/null");
+        let mut out = vec![];
+        pane.margin_btw("uno", &mut out);
+        pane.poll();
+        pane.send_text("hola");
+        pane.state.busy = false;
+        assert!(pane.can_relay() && pane.asks.values().any(|a| *a == Ask::Margin(1)));
+        pane.activity_event(&background_task());
+        assert!(!pane.can_relay(), "el relevo cortaría el agente");
+        assert!(pane.relay_tip(&ChatInfo::default()).starts_with("Hay una tarea en segundo plano"));
+        pane.relay_to("x".into(), None, &mut out);
+        assert!(pane.asks.is_empty() && pane.view.margin.notes.is_empty(), "las notas eran de la otra sesión");
+        assert!(!pane.activity.ticking(), "nada queda en marcha para siempre");
+        new_history(&mut pane);
+        pane.margin_btw("dos", &mut out);
+        pane.poll();
+        assert!(pane.asks.values().any(|a| *a == Ask::Margin(2)), "la nota de la sesión nueva sale");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn un_mensaje_a_un_proceso_muerto_vuelve_a_la_cola() {
+        let (dir, mut pane) = pane_running("muerto", "exit 1");
+        pane.margin_btw("uno", &mut vec![]);
+        pane.poll();
+        pane.activity_event(&background_task());
+        // Escribe hasta que el proceso ha cerrado su entrada; `poll` no corre: aún no ha leído `Exited`.
+        let t = std::time::Instant::now();
+        while pane.engine.is_some() && t.elapsed() < std::time::Duration::from_secs(10) {
+            pane.state.busy = false;
+            pane.send_text("mi mensaje");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(pane.state.queue.last(), Some(&Outgoing::Text("mi mensaje".into())), "no se pierde");
+        assert!(pane.state.exited.is_some() && pane.asks.is_empty() && pane.activity.tasks_running() == 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn el_relevo_conserva_el_modo_y_no_ejecuta_ordenes() {
         for base in [None, Some("base-1".to_string())] {
@@ -3363,8 +3846,8 @@ mod tests {
             input,
             description: Some("Lista la carpeta".into()),
             suggestions: serde_json::json!([{"type": "addRules"}]),
-            tool_use_id: None,
             reason: Some("Guardia: terraform".into()),
+            ..Default::default()
         };
         let question = serde_json::json!({"questions": [{"header": "Color", "question": "¿Qué color?", "multiSelect": false,
             "options": [{"label": "Rojo", "description": "Cálido"}, {"label": "Azul", "description": "Frío"}]}]});
@@ -3432,12 +3915,12 @@ mod tests {
         assert!(pane.runs.is_empty(), "«!» no lanza fish");
         assert!(!acts.iter().any(|a| matches!(a, ChatAction::ToConsole)), "«/clear» no pasa a la consola");
         assert!(pane.modal.is_none(), "«/config» no abre su ventana");
-        // Los tres van a Claude como bloques de texto: el primero espera al motor y los otros, a que acabe el turno.
+        // Los tres van a Claude como bloques de texto: el primero empieza el turno y los otros entran en él.
         let text = |o: &Outgoing| match o {
             Outgoing::Blocks(b) => b[0]["text"].as_str().map(String::from),
             Outgoing::Text(_) => None,
         };
-        let sent: Vec<Option<String>> = pane.outbox.iter().chain(&pane.state.queue).map(text).collect();
+        let sent: Vec<Option<String>> = pane.outbox.iter().chain(pane.steer_box.iter().map(|s| &s.what)).map(text).collect();
         assert_eq!(sent, [Some("!rm x".into()), Some("/clear".into()), Some("/config".into())]);
     }
 
@@ -3446,7 +3929,7 @@ mod tests {
         frame_in(crate::skins::Skin::Clasico, ctx, pane, info, events)
     }
 
-    fn frame_in(skin: crate::skins::Skin, ctx: &egui::Context, pane: &mut ChatPane, info: &ChatInfo, events: Vec<egui::Event>) -> (Vec<(String, egui::Rect)>, Vec<ChatAction>) {
+    pub(super) fn frame_in(skin: crate::skins::Skin, ctx: &egui::Context, pane: &mut ChatPane, info: &ChatInfo, events: Vec<egui::Event>) -> (Vec<(String, egui::Rect)>, Vec<ChatAction>) {
         let theme = crate::config::Theme::default();
         let look = crate::skins::look(skin, &theme, &crate::themes::palette(&theme));
         let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(500.0, 600.0))), events, ..Default::default() };
@@ -3463,6 +3946,41 @@ mod tests {
         }
         out.shapes.iter().for_each(|c| walk(&c.shape, &mut texts));
         (texts, acts)
+    }
+
+    /// Los botones de contestar por puntos escriben en el cuadro sin enviar nada, en las cuatro skins; con un turno en marcha
+    /// o con un mensaje detrás de la respuesta no salen.
+    #[test]
+    fn contestar_por_puntos_escribe_y_no_envia() {
+        use crate::conversation::{Item, Update};
+        for skin in crate::skins::ALL {
+            let ctx = egui::Context::default();
+            let (mut pane, _tx) = pane_with_history(vec![]);
+            let info = ChatInfo::default();
+            pane.view.push(Update { appended: vec![Item::Reply { text: "Dudas:\n\n1. ¿Uno?\n2. ¿Dos?\n".into(), at_ms: 0 }], ..Default::default() });
+            pane.input = "Va".into();
+            for _ in 0..4 {
+                frame_in(skin, &ctx, &mut pane, &info, vec![]);
+            }
+            let buttons = |texts: &[(String, egui::Rect)], label: &str| -> Vec<egui::Pos2> { texts.iter().filter(|t| t.0.trim_matches(['[', ']']).eq_ignore_ascii_case(label)).map(|t| t.1.center()).collect() };
+            for (label, k, want) in [("no", 1, "Va\n2: no"), ("otra cosa", 0, "Va\n1:  · 2: no")] {
+                let pos = buttons(&frame_in(skin, &ctx, &mut pane, &info, vec![]).0, label)[k];
+                let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+                frame_in(skin, &ctx, &mut pane, &info, vec![egui::Event::PointerMoved(pos), button(true)]);
+                let (_, acts) = frame_in(skin, &ctx, &mut pane, &info, vec![button(false)]);
+                assert_eq!((pane.input.as_str(), acts.len()), (want, 0), "{skin:?}");
+            }
+            assert!(!pane.state.busy && pane.state.pending.is_empty(), "no envía");
+            // El cursor queda detrás de «1: »: lo que se escribe va ahí.
+            frame_in(skin, &ctx, &mut pane, &info, vec![]);
+            frame_in(skin, &ctx, &mut pane, &info, vec![egui::Event::Text("tal vez".into())]);
+            assert_eq!(pane.input, "Va\n1: tal vez · 2: no", "{skin:?}");
+            pane.state.busy = true;
+            assert!(buttons(&frame_in(skin, &ctx, &mut pane, &info, vec![]).0, "otra cosa").is_empty(), "{skin:?}: con un turno en marcha");
+            pane.state.busy = false;
+            pane.view.push(Update { appended: vec![Item::User { text: "vale".into(), at_ms: 0 }], ..Default::default() });
+            assert!(buttons(&frame_in(skin, &ctx, &mut pane, &info, vec![]).0, "otra cosa").is_empty(), "{skin:?}: ya contestada");
+        }
     }
 
     #[test]
@@ -3551,13 +4069,49 @@ mod tests {
             run(&mut pane, vec![egui::Event::PointerMoved(b)]);
             run(&mut pane, vec![egui::Event::PointerMoved(b), press(b, false)]);
             let (_, copied) = run(&mut pane, vec![egui::Event::Copy]);
+            // La barra que sale bajo el texto marcado tapa el principio del arrastre siguiente.
+            pane.escape();
+            run(&mut pane, vec![]);
             assert_eq!(copied.as_deref(), Some(want), "de «{from}» a «{to}»");
         }
     }
 
-    fn click(at: egui::Pos2, pressed: bool) -> Vec<egui::Event> {
+    pub(super) fn click(at: egui::Pos2, pressed: bool) -> Vec<egui::Event> {
         let button = egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
         vec![egui::Event::PointerMoved(at), button]
+    }
+
+    /// Dos permisos a la vez: el segundo ocupa el sitio del primero, y el clic que contestó el primero (o su doble) no
+    /// puede aprobar el segundo sin que dé tiempo a leerlo.
+    #[test]
+    fn un_doble_clic_no_aprueba_el_permiso_siguiente() {
+        let (mut pane, _tx) = pane_with_history(vec![]);
+        let ctx = egui::Context::default();
+        let info = ChatInfo::default();
+        let ask = |id: &str, cmd: &str| Permission { id: id.into(), tool: "Bash".into(), input: serde_json::json!({ "command": cmd }), ..Default::default() };
+        pane.state.on_event(Event::Permission(ask("p1", "ls")));
+        pane.state.on_event(Event::Permission(ask("p2", "rm x")));
+        frame(&ctx, &mut pane, &info, vec![]);
+        pane.deny = "usa otra carpeta".into();
+        let (texts, _) = frame(&ctx, &mut pane, &info, vec![]);
+        let allow = texts.iter().find(|(t, _)| t == "1  Permitir").expect("botón").1.center();
+        let press = |pane: &mut ChatPane| {
+            frame(&ctx, pane, &info, click(allow, true));
+            frame(&ctx, pane, &info, click(allow, false));
+        };
+        let old = std::time::Instant::now() - std::time::Duration::from_secs(5);
+        pane.card_shown = Some(("p1".into(), old));
+        press(&mut pane);
+        assert_eq!(pane.state.permission.as_ref().map(|p| p.id.as_str()), Some("p2"), "el primero queda contestado");
+        frame(&ctx, &mut pane, &info, vec![]);
+        assert!(pane.deny.is_empty(), "lo escrito para el primero no pasa al segundo");
+        // La tarjeta del segundo acaba de aparecer: el segundo clic no cuenta.
+        pane.card_shown = Some(("p2".into(), std::time::Instant::now() + std::time::Duration::from_secs(3600)));
+        press(&mut pane);
+        assert!(pane.state.permission.is_some(), "un doble clic no aprueba el segundo");
+        pane.card_shown = Some(("p2".into(), old));
+        press(&mut pane);
+        assert!(pane.state.permission.is_none(), "ya leída, el clic la contesta");
     }
 
     #[test]
@@ -3755,8 +4309,7 @@ mod tests {
                 input: serde_json::Value::Null,
                 description: Some("Editar /tmp/a.txt".into()),
                 suggestions: options.clone(),
-                tool_use_id: None,
-                reason: None,
+                ..Default::default()
             });
             let text = pinta(&mut pane, skin);
             let mut want = vec!["Editar /tmp/a.txt"];

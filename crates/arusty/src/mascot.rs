@@ -3,6 +3,8 @@
 
 use std::time::{Duration, Instant};
 
+use crate::pixel_art::Canvas;
+
 /// Cuánto dura la celebración al acabar un turno.
 pub const DONE_FOR: Duration = Duration::from_millis(1500);
 
@@ -115,9 +117,52 @@ fn top(f: Family, effort: &str) -> f32 {
     t
 }
 
-/// Columnas que ocupa cualquier muñeco: de -6 (rayas de Haiku) a 19 (discos de «max»).
-const LEFT: f32 = -6.0;
-const WIDTH: f32 = 25.0;
+/// Primera columna y ancho del muñeco de `f`: el cuerpo (columnas 0 a 13) y su accesorio o, con pesa, de las rayas de Haiku
+/// (-6) a los discos de «max» (19).
+fn span(f: Family, effort: &str) -> (f32, f32) {
+    match f {
+        _ if !effort.is_empty() => (-6.0, 25.0),
+        Family::Haiku => (-6.0, 20.0),
+        Family::Other => (0.0, 14.0),
+        _ => (0.0, 17.0),
+    }
+}
+
+const fn hex(v: u32) -> egui::Color32 {
+    egui::Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8)
+}
+
+const BODY: egui::Color32 = hex(0xd97757);
+const BODY_DARK: egui::Color32 = hex(0xb4583a);
+const BODY_LIGHT: egui::Color32 = hex(0xf2a382);
+const WHITE: egui::Color32 = hex(0xf4f0e8);
+const BLACK: egui::Color32 = hex(0x161320);
+const GRAY: egui::Color32 = hex(0x9a98b0);
+const DARK: egui::Color32 = hex(0x55536e);
+const RED: egui::Color32 = hex(0xd9455a);
+const BLUE: egui::Color32 = hex(0x6cc6ff);
+const STEEL: egui::Color32 = hex(0xd8d6e8);
+/// Pajarita de Opus: en rojo, sobre el naranja, parecía una boca.
+const BOW: egui::Color32 = hex(0x3b4fd8);
+const BOW_KNOT: egui::Color32 = hex(0x20297c);
+const PURPLE: egui::Color32 = hex(0x7d5fff);
+const GOLD: egui::Color32 = hex(0xffd35c);
+
+/// Un lienzo con el origen y la escala del muñeco. `flip` lo refleja: mira hacia la izquierda.
+struct Pen<'a> {
+    c: &'a mut Canvas,
+    o: egui::Pos2,
+    s: f32,
+    flip: bool,
+}
+
+impl Pen<'_> {
+    fn px(&mut self, x: f32, y: f32, w: f32, h: f32, color: egui::Color32) {
+        // El cuerpo ocupa las columnas 0 a 13: ese es el eje del reflejo.
+        let x = if self.flip { 14.0 - x - w } else { x };
+        self.c.rect(self.o.x + x * self.s, self.o.y + y * self.s, w * self.s, h * self.s, color);
+    }
+}
 
 /// El muñeco de «Píxel» de un modelo y un esfuerzo, encajado en `rect` (centrado, con los pies abajo).
 /// Modelo: Haiku pequeño, con zapatillas y rayas de velocidad; Sonnet con gafas y pluma; Opus con pajarita y
@@ -125,108 +170,396 @@ const WIDTH: f32 = 25.0;
 /// más grande; `high` barra sobre la cabeza y una gota de sudor; `xhigh` discos mayores, colorado y temblando;
 /// `max` la barra se dobla y echa vapor. Con `t = 0` no se mueve nada (para no redibujar).
 pub fn paint_character(p: &egui::Painter, rect: egui::Rect, model: &str, effort: &str, pose: Pose, t: f64) {
+    // Píxeles de un número entero de puntos: con 1,5 unas columnas saldrían más anchas que otras.
+    let f = family(model);
+    let (left, width) = span(f, effort);
+    let s = (rect.width() / width).min(rect.height() / (10.0 - top(f, effort))).floor().max(1.0);
+    let feet = egui::pos2(rect.center().x - (left + width / 2.0 - 7.0) * s, rect.bottom());
+    let mut c = Canvas::default();
+    character(&mut c, feet.round(), s, false, (model, effort), pose, t);
+    c.paint(p);
+}
+
+/// Alto en puntos del muñeco con píxeles de `s`, con su pesa y sus accesorios.
+pub fn height(model: &str, effort: &str, s: f32) -> f32 {
+    (10.0 - top(family(model), effort)) * s
+}
+
+/// El muñeco con los pies en `feet` (el centro del cuerpo).
+pub fn character(c: &mut Canvas, feet: egui::Pos2, s: f32, flip: bool, (model, effort): (&str, &str), pose: Pose, t: f64) {
     let f = family(model);
     let level = if effort.is_empty() { None } else { Some(strength(effort)) };
-    let high = 10.0 - top(f, effort);
-    let mut s = (rect.width() / WIDTH).min(rect.height() / high);
-    if f == Family::Haiku {
-        s *= 0.85;
-    }
-    let shake = if t != 0.0 && level >= Some(3) { (t * 40.0).sin() as f32 * 0.4 * s } else { 0.0 };
-    let o = egui::pos2(rect.center().x - (LEFT + WIDTH / 2.0) * s + shake, rect.bottom() - 10.0 * s);
-    let c = |r, g, b| egui::Color32::from_rgb(r, g, b);
-    let (white, black, gray, dark, red, blue) =
-        (c(0xf4, 0xf0, 0xe8), c(0x16, 0x13, 0x20), c(0x9a, 0x98, 0xb0), c(0x55, 0x53, 0x6e), c(0xd9, 0x45, 0x5a), c(0x6c, 0xc6, 0xff));
-    let px = |x: f32, y: f32, w: f32, h: f32, col| p.rect_filled(egui::Rect::from_min_size(o + egui::vec2(x * s, y * s), egui::vec2(w * s, h * s)), 0.0, col);
-    let wave = if t != 0.0 { (t * 6.0).sin() as f32 } else { 0.0 };
-
-    paint_sprite(p, o, s, pose, t);
+    // «xhigh» y «max» tiemblan un píxel de la pantalla.
+    let shake = if t != 0.0 && level >= Some(3) { ((t * 40.0).sin() as f32).round() } else { 0.0 };
+    let jump = match pose {
+        Pose::Waiting | Pose::Done if t != 0.0 => ((t * 8.0).sin().abs() as f32 * 2.0).round() * s,
+        _ => 0.0,
+    };
+    let o = egui::pos2(feet.x - 7.0 * s + shake, feet.y - 9.0 * s - jump);
+    let wave = if t != 0.0 { ((t * 6.0).sin() as f32).round() } else { 0.0 };
+    let mut pen = Pen { c, o, s, flip };
+    body(&mut pen, pose == Pose::Thinking && (t * 6.0) as i64 % 2 == 1);
+    let mut px = |x, y, w, h, color| pen.px(x, y, w, h, color);
     match f {
         Family::Haiku => {
             for x in [1.0, 8.0] {
-                px(x, 9.0, 4.0, 1.0, white);
-                px(x + 3.0, 9.0, 1.0, 1.0, red);
+                px(x, 9.0, 4.0, 1.0, WHITE);
+                px(x + 3.0, 9.0, 1.0, 1.0, RED);
             }
             for (y, x, w) in [(3.0, -6.0, 4.0), (5.0, -5.0, 3.0), (7.0, -6.0, 4.0)] {
-                px(x - wave.abs(), y, w, 1.0, gray);
+                px(x - wave.abs(), y, w, 1.0, GRAY);
             }
         }
         Family::Sonnet => {
             for x in [3.0, 8.0] {
-                px(x, 1.0, 3.0, 1.0, black);
-                px(x, 3.0, 3.0, 1.0, black);
-                px(x, 1.0, 1.0, 3.0, black);
-                px(x + 2.0, 1.0, 1.0, 3.0, black);
+                px(x, 1.0, 3.0, 1.0, BLACK);
+                px(x, 3.0, 3.0, 1.0, BLACK);
+                px(x, 1.0, 1.0, 3.0, BLACK);
+                px(x + 2.0, 1.0, 1.0, 3.0, BLACK);
             }
-            px(6.0, 2.0, 2.0, 1.0, black);
-            px(15.0, -3.0, 1.0, 1.0, white);
-            px(14.0, -2.0, 2.0, 3.0, white);
-            px(14.0, 1.0, 1.0, 3.0, dark);
+            px(6.0, 2.0, 2.0, 1.0, BLACK);
+            px(15.0, -3.0, 1.0, 1.0, WHITE);
+            px(14.0, -2.0, 2.0, 3.0, WHITE);
+            px(14.0, 1.0, 1.0, 3.0, DARK);
         }
         Family::Opus => {
-            px(5.0, 3.0, 1.0, 2.0, black);
-            px(6.0, 3.5, 2.0, 1.0, red);
-            px(8.0, 3.0, 1.0, 2.0, black);
+            px(5.0, 4.0, 1.0, 2.0, BOW);
+            px(6.0, 4.0, 2.0, 1.0, BOW_KNOT);
+            px(8.0, 4.0, 1.0, 2.0, BOW);
             // Batuta: se mueve dirigiendo mientras Claude piensa.
-            px(14.0, 3.0, 1.0, 1.0, c(0xd9, 0x77, 0x57));
-            px(15.0 + wave * 0.5, -2.0, 1.0, 5.0, white);
+            px(14.0, 3.0, 1.0, 1.0, BODY);
+            px(15.0 + wave.max(0.0), -2.0, 1.0, 5.0, WHITE);
         }
         Family::Fable => {
-            let purple = c(0x7d, 0x5f, 0xff);
             for (y, x, w) in [(-1.0, 2.0, 10.0), (-2.0, 4.0, 6.0), (-3.0, 5.0, 4.0), (-4.0, 6.0, 2.0), (-5.0, 7.0, 1.0)] {
-                px(x, y, w, 1.0, purple);
+                px(x, y, w, 1.0, PURPLE);
             }
-            px(6.0, -3.0, 1.0, 1.0, c(0xff, 0xd3, 0x5c));
-            px(14.0, 3.0, 3.0, 4.0, c(0x8a, 0x5a, 0x2b));
-            px(15.0, 4.0, 1.0, 2.0, white);
+            px(6.0, -3.0, 1.0, 1.0, GOLD);
+            px(14.0, 3.0, 3.0, 4.0, hex(0x8a5a2b));
+            px(15.0, 4.0, 1.0, 2.0, WHITE);
         }
         Family::Other => {}
     }
     match level.map(|l| (l, bar(f, l))) {
         // Mancuerna en las manos, a la altura de la cadera.
         Some((0, _)) => {
-            let bar = c(0xd8, 0xd6, 0xe8);
-            px(3.0, 5.0, 8.0, 1.0, bar);
-            px(2.0, 4.0, 2.0, 3.0, black);
-            px(10.0, 4.0, 2.0, 3.0, black);
+            px(3.0, 5.0, 8.0, 1.0, STEEL);
+            px(2.0, 4.0, 2.0, 3.0, BLACK);
+            px(10.0, 4.0, 2.0, 3.0, BLACK);
         }
         Some((1, _)) => {
-            let bar = c(0xd8, 0xd6, 0xe8);
-            px(1.0, 5.0, 12.0, 1.0, bar);
-            px(-1.0, 3.0, 3.0, 5.0, dark);
-            px(12.0, 3.0, 3.0, 5.0, dark);
-            px(-1.0, 3.0, 3.0, 1.0, gray);
-            px(12.0, 3.0, 3.0, 1.0, gray);
+            px(1.0, 5.0, 12.0, 1.0, STEEL);
+            px(-1.0, 3.0, 3.0, 5.0, DARK);
+            px(12.0, 3.0, 3.0, 5.0, DARK);
+            px(-1.0, 3.0, 3.0, 1.0, GRAY);
+            px(12.0, 3.0, 3.0, 1.0, GRAY);
         }
         Some((l, Some((by, dw, half)))) => {
             // Brazos arriba, de los hombros a la barra.
-            px(0.0, by + 1.0, 1.0, 2.0 - by, c(0xd9, 0x77, 0x57));
-            px(13.0, by + 1.0, 1.0, 2.0 - by, c(0xd9, 0x77, 0x57));
+            px(0.0, by + 1.0, 1.0, 2.0 - by, BODY);
+            px(13.0, by + 1.0, 1.0, 2.0 - by, BODY);
             // En «max» la barra se dobla: las puntas caen una fila.
             let sag = if l >= 4 { 1.0 } else { 0.0 };
-            px(2.0, by, 10.0, 1.0, gray);
-            px(-2.0, by + sag, 4.0, 1.0, gray);
-            px(12.0, by + sag, 4.0, 1.0, gray);
+            px(2.0, by, 10.0, 1.0, STEEL);
+            px(-2.0, by + sag, 4.0, 1.0, STEEL);
+            px(12.0, by + sag, 4.0, 1.0, STEEL);
             let cy = by + sag;
             for x in [-2.0 - dw, 16.0] {
-                px(x, cy - half, dw, 2.0 * half + 1.0, dark);
-                px(x, cy - half, dw, 1.0, gray);
+                px(x, cy - half, dw, 2.0 * half + 1.0, DARK);
+                px(x, cy - half, dw, 1.0, GRAY);
             }
-            px(-2.0, 1.0, 1.0, 2.0, blue);
+            px(-2.0, 1.0, 1.0, 2.0, BLUE);
             if l >= 3 {
-                px(-3.0, 4.0, 1.0, 1.0, blue);
-                px(2.0, 4.0, 2.0, 1.0, red);
-                px(10.0, 4.0, 2.0, 1.0, red);
+                px(-3.0, 4.0, 1.0, 1.0, BLUE);
+                px(2.0, 4.0, 2.0, 1.0, RED);
+                px(10.0, 4.0, 2.0, 1.0, RED);
             }
             if l >= 4 {
                 let up = wave.abs();
                 for x in [-2.0 - dw, 16.0] {
-                    px(x + 0.5, cy - half - 2.0 - up, 1.0, 1.0, gray);
-                    px(x + 1.5, cy - half - 3.0 - up, 1.0, 1.0, gray);
+                    px(x + 1.0, cy - half - 2.0 - up, 1.0, 1.0, GRAY);
+                    px(x + 2.0, cy - half - 3.0 - up, 1.0, 1.0, GRAY);
                 }
             }
         }
         _ => {}
+    }
+    if pose == Pose::Waiting {
+        exclamation(c, o + egui::vec2(16.0 * s, -4.0 * s), s);
+    }
+}
+
+/// «!» ámbar con borde oscuro (3×7 píxeles más el borde).
+fn exclamation(c: &mut Canvas, at: egui::Pos2, s: f32) {
+    c.rect(at.x - s, at.y - s, s * 4.0, s * 9.0, BLACK);
+    c.rect(at.x, at.y, s * 2.0, s * 4.0, GOLD);
+    c.rect(at.x, at.y + s * 5.0, s * 2.0, s * 2.0, GOLD);
+}
+
+/// El cuerpo: 14×9 píxeles. `step`: el paso en que las patas van juntas.
+fn body(pen: &mut Pen, step: bool) {
+    pen.px(2.0, 0.0, 10.0, 7.0, BODY);
+    pen.px(0.0, 3.0, 14.0, 2.0, BODY);
+    pen.px(2.0, 0.0, 10.0, 1.0, BODY_LIGHT);
+    pen.px(2.0, 1.0, 1.0, 2.0, BODY_LIGHT);
+    pen.px(2.0, 5.0, 10.0, 2.0, BODY_DARK);
+    pen.px(4.0, 2.0, 1.0, 1.0, BLACK);
+    pen.px(9.0, 2.0, 1.0, 1.0, BLACK);
+    for x in if step { [3.0, 5.0, 8.0, 10.0] } else { [2.0, 4.0, 9.0, 11.0] } {
+        pen.px(x, 7.0, 1.0, 2.0, BODY_DARK);
+    }
+}
+
+/// El muñeco sin nada que hacer, sentado con la pesa al lado o, con `asleep`, tumbado y con «z». No se mueve.
+pub fn resting(c: &mut Canvas, feet: egui::Pos2, s: f32, (model, effort): (&str, &str), asleep: bool) {
+    let f = family(model);
+    let down = if asleep { 4.0 } else { 2.0 };
+    let mut pen = Pen { c, o: egui::pos2(feet.x - 7.0 * s, feet.y - (9.0 - down) * s), s, flip: false };
+    let mut px = |x, y, w, h, color| pen.px(x, y, w, h, color);
+    let rows = 7.0 - (down - 2.0);
+    px(2.0, 0.0, 10.0, rows, BODY);
+    px(2.0, 0.0, 10.0, 1.0, BODY_LIGHT);
+    px(2.0, rows - 2.0, 10.0, 2.0, BODY_DARK);
+    px(0.0, rows - 2.0, 2.0, 2.0, BODY);
+    px(12.0, rows - 2.0, 2.0, 2.0, BODY);
+    if asleep {
+        px(4.0, 2.0, 2.0, 1.0, BLACK);
+        px(8.0, 2.0, 2.0, 1.0, BLACK);
+    } else {
+        // Sentado: las patas por delante.
+        for x in [3.0, 5.0, 8.0, 10.0] {
+            px(x, rows - 1.0, 1.0, 1.0, BODY_LIGHT);
+        }
+        px(4.0, 2.0, 1.0, 1.0, BLACK);
+        px(9.0, 2.0, 1.0, 1.0, BLACK);
+    }
+    match f {
+        Family::Sonnet if !asleep => {
+            for x in [3.0, 8.0] {
+                px(x, 1.0, 3.0, 1.0, BLACK);
+                px(x, 3.0, 3.0, 1.0, BLACK);
+                px(x, 2.0, 1.0, 1.0, BLACK);
+                px(x + 2.0, 2.0, 1.0, 1.0, BLACK);
+            }
+            px(6.0, 2.0, 2.0, 1.0, BLACK);
+        }
+        Family::Opus if !asleep => {
+            px(5.0, 4.0, 1.0, 1.0, BOW);
+            px(6.0, 4.0, 2.0, 1.0, BOW_KNOT);
+            px(8.0, 4.0, 1.0, 1.0, BOW);
+        }
+        Family::Fable => {
+            for (y, x, w) in [(-1.0, 2.0, 10.0), (-2.0, 4.0, 6.0), (-3.0, 5.0, 4.0), (-4.0, 6.0, 2.0), (-5.0, 7.0, 1.0)] {
+                px(x, y, w, 1.0, PURPLE);
+            }
+            px(6.0, -3.0, 1.0, 1.0, GOLD);
+        }
+        _ => {}
+    }
+    // La pesa en el suelo, tan grande como el esfuerzo.
+    if !effort.is_empty() {
+        let half = 2.0 + (strength(effort) as f32 / 2.0).floor();
+        let base = 9.0 - down;
+        px(18.0, base - half - 1.0, 7.0, 1.0, STEEL);
+        for x in [17.0, 24.0] {
+            px(x, base - half * 2.0 - 1.0, 2.0, half * 2.0 + 1.0, DARK);
+            px(x, base - half * 2.0 - 1.0, 2.0, 1.0, GRAY);
+        }
+    }
+    if asleep {
+        zeds(c, egui::pos2(feet.x + 6.0 * s, feet.y - 9.0 * s), s, hex(0xb4a6ff));
+    }
+}
+
+/// Una «z» pequeña y otra mayor más arriba.
+fn zeds(c: &mut Canvas, at: egui::Pos2, s: f32, color: egui::Color32) {
+    c.sprite(at, s, &["###", ".#.", "###"], |b| (b == b'#').then_some(color));
+    c.sprite(at + egui::vec2(4.0 * s, -5.0 * s), s, &["####", "..#.", ".#..", "####"], |b| (b == b'#').then_some(color));
+}
+
+/// Lo que hace el muñeco en miniatura de una fila de la barra lateral.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mini {
+    /// Corre: anda (`step` cambia dos veces por segundo).
+    Walks { step: bool },
+    /// Pide permiso o falló: «!».
+    Asks,
+    /// Tu turno: quieto con un punto verde.
+    Ready,
+    /// Cerrada: duerme, en gris.
+    Sleeps,
+    /// Sin datos.
+    Still,
+}
+
+/// Tamaño de `mini` en puntos, con el hueco de su marca a la derecha y arriba.
+pub const MINI: egui::Vec2 = egui::vec2(26.0, 22.0);
+
+/// El muñeco en miniatura (10×8 píxeles de 2 puntos) con su esquina de arriba a la izquierda en `at`, del color del agente.
+pub fn mini(c: &mut Canvas, at: egui::Pos2, color: egui::Color32, what: Mini) {
+    use crate::pixel_art::{P, blend};
+    let (at, asleep) = (at.round(), what == Mini::Sleeps);
+    let color = if asleep { blend(color, GRAY, 0.75) } else { color };
+    let color = if asleep { blend(color, BLACK, 0.35) } else { color };
+    let (light, dark) = (blend(color, WHITE, 0.4), blend(color, BLACK, 0.35));
+    let legs: &[&str] = match what {
+        Mini::Walks { step: true } => &["..d.dd.d..", "..d.dd.d.."],
+        Mini::Sleeps => &["..........", ".........."],
+        _ => &[".d.d..d.d.", ".d.d..d.d."],
+    };
+    let feet = at + egui::vec2(0.0, 6.0 + if asleep { P * 2.0 } else { 0.0 });
+    let eyes = if asleep { ".hoooooooo." } else { ".oxooooxo." };
+    let eyes = if asleep { &eyes[..10] } else { eyes };
+    let rows = [".hhhhhhhh.", eyes, if asleep { ".xxooooxx." } else { ".oooooooo." }, "oooooooooo", "oddddddddo", ".dddddddd."];
+    let rows = if asleep { rows } else { [rows[0], rows[1], rows[2], rows[3], "oooooooooo", ".dddddddd."] };
+    let paint = |b| match b {
+        b'h' => Some(light),
+        b'o' => Some(color),
+        b'd' => Some(dark),
+        b'x' => Some(BLACK),
+        _ => None,
+    };
+    c.sprite(feet, P, &rows, paint);
+    c.sprite(feet + egui::vec2(0.0, 6.0 * P), P, legs, paint);
+    match what {
+        Mini::Asks => {
+            c.rect(at.x + 18.0, at.y - 2.0, 8.0, 16.0, BLACK);
+            c.rect(at.x + 20.0, at.y, 4.0, 6.0, GOLD);
+            c.rect(at.x + 20.0, at.y + 8.0, 4.0, 4.0, GOLD);
+        }
+        Mini::Ready => {
+            c.rect(at.x + 16.0, at.y + 2.0, 8.0, 8.0, BLACK);
+            c.rect(at.x + 18.0, at.y + 4.0, 4.0, 4.0, crate::conversation_view::pix::GOOD);
+        }
+        Mini::Sleeps => c.sprite(at + egui::vec2(17.0, 0.0), P, &["####", "..#.", ".#..", "####"], |b| (b == b'#').then_some(hex(0xb4a6ff))),
+        Mini::Walks { .. } | Mini::Still => {}
+    }
+}
+
+/// La cabeza del muñeco (9×9 píxeles de 2 puntos) con el accesorio de `model`, para la pastilla del modelo.
+pub fn head(c: &mut Canvas, center: egui::Pos2, model: &str) {
+    use crate::pixel_art::{HEAD, P, icon, sprite_size};
+    icon(c, center, HEAD, BODY);
+    let at = (center - sprite_size(HEAD) / 2.0).round();
+    let mut px = |x: f32, y: f32, w: f32, color| c.rect(at.x + x * P, at.y + y * P, w * P, P, color);
+    match family(model) {
+        Family::Haiku => px(1.0, 2.0, 7.0, RED),
+        Family::Sonnet => {
+            px(1.0, 3.0, 3.0, BLACK);
+            px(5.0, 3.0, 3.0, BLACK);
+        }
+        Family::Opus => {
+            px(3.0, 6.0, 1.0, BOW);
+            px(4.0, 6.0, 1.0, BOW_KNOT);
+            px(5.0, 6.0, 1.0, BOW);
+        }
+        Family::Fable => {
+            px(3.0, 0.0, 3.0, PURPLE);
+            px(0.0, 1.0, 9.0, PURPLE);
+        }
+        Family::Other => {}
+    }
+}
+
+/// Lado del dibujo de `portrait`, en puntos (18 píxeles de 2).
+pub const PORTRAIT: f32 = 36.0;
+
+/// Retrato del muñeco para la columna de las respuestas: la cara de cerca con el accesorio del modelo y, abajo, cinco
+/// rayas con el esfuerzo. Con `t` distinto de 0 (Claude escribe) mueve la boca y parpadea.
+pub fn portrait(c: &mut Canvas, at: egui::Pos2, (model, effort): (&str, &str), t: f64) {
+    use crate::pixel_art::P;
+    const FACE: [&str; 14] = [
+        "...hhhhhhhhhhhh...",
+        "..hhoooooooooood..",
+        "..hooooooooooood..",
+        "..hoowxoooowxood..",
+        "..hooxxooooxxood..",
+        "..hooxxooooxxood..",
+        "..hooooooooooood..",
+        "hhooooooooooooooho",
+        "hooooooooooooooood",
+        "ddoooooooooooooodd",
+        "..oooooooooooodd..",
+        "..oooooooooooodd..",
+        "..dddddddddddddd..",
+        "...ddd......ddd...",
+    ];
+    let at = at.round();
+    let glow = [hex(0x3d3470), hex(0x342c62), hex(0x2c2553)];
+    for (k, color) in glow.into_iter().enumerate() {
+        c.rect(at.x, at.y + k as f32 * 12.0, PORTRAIT, 12.0, color);
+    }
+    // El paso entre bandas, tramado.
+    for (k, color) in [(1, glow[0]), (2, glow[1])] {
+        for x in 0..9 {
+            c.rect(at.x + x as f32 * 4.0, at.y + k as f32 * 12.0, P, P, color);
+        }
+    }
+    let blink = t != 0.0 && t % 3.1 < 0.14;
+    let face = at + egui::vec2(0.0, 2.0 * P);
+    c.sprite(face, P, &FACE, |b| match b {
+        b'h' => Some(BODY_LIGHT),
+        b'o' => Some(BODY),
+        b'd' => Some(BODY_DARK),
+        b'x' => Some(if blink { BODY } else { BLACK }),
+        b'w' => Some(if blink { BODY } else { WHITE }),
+        _ => None,
+    });
+    let mut px = |x: f32, y: f32, w: f32, h: f32, color| c.rect(at.x + x * P, at.y + y * P, w * P, h * P, color);
+    if blink {
+        px(5.0, 7.0, 2.0, 1.0, BLACK);
+        px(11.0, 7.0, 2.0, 1.0, BLACK);
+    }
+    // La boca, solo cuando habla.
+    if t != 0.0 && (t * 7.0) as i64 % 2 == 0 {
+        px(8.0, 9.0, 2.0, 1.0, BLACK);
+    }
+    match family(model) {
+        Family::Haiku => {
+            px(2.0, 3.0, 14.0, 1.0, RED);
+            px(16.0, 3.0, 2.0, 1.0, RED);
+            px(16.0, 4.0, 1.0, 2.0, RED);
+        }
+        Family::Sonnet => {
+            for x in [4.0, 10.0] {
+                px(x, 4.0, 4.0, 1.0, BLACK);
+                px(x, 8.0, 4.0, 1.0, BLACK);
+                px(x, 5.0, 1.0, 3.0, BLACK);
+                px(x + 3.0, 5.0, 1.0, 3.0, BLACK);
+            }
+            px(8.0, 6.0, 2.0, 1.0, BLACK);
+        }
+        Family::Opus => {
+            // Pajarita: dos lazos que se abren hacia fuera y el nudo.
+            for (y, half) in [(11.0, 2.0), (12.0, 3.0), (13.0, 3.0), (14.0, 2.0)] {
+                px(4.0, y, half, 1.0, BOW);
+                px(14.0 - half, y, half, 1.0, BOW);
+            }
+            px(7.0, 12.0, 4.0, 2.0, BOW_KNOT);
+        }
+        Family::Fable => {
+            for (y, x, w) in [(0.0, 7.0, 4.0), (1.0, 5.0, 8.0), (2.0, 1.0, 16.0)] {
+                px(x, y, w, 1.0, PURPLE);
+            }
+            px(8.0, 1.0, 2.0, 1.0, GOLD);
+        }
+        Family::Other => {}
+    }
+    if !effort.is_empty() {
+        let level = strength(effort);
+        if level >= 2 {
+            px(16.0, 4.0, 1.0, 1.0, BLUE);
+            px(16.0, 5.0, 1.0, 1.0, BLUE);
+        }
+        if level >= 3 {
+            px(3.0, 8.0, 2.0, 1.0, RED);
+            px(13.0, 8.0, 2.0, 1.0, RED);
+        }
+        px(0.0, 15.0, 18.0, 3.0, BLACK);
+        for k in 0..5u8 {
+            let color = if k > level { DARK } else if level >= 3 { hex(0xff7b5c) } else { GOLD };
+            px(2.0 + k as f32 * 3.0, 16.0, 2.0, 1.0, color);
+        }
     }
 }
 
@@ -243,47 +576,19 @@ pub fn gallery(ctx: &egui::Context) {
             let cell = egui::Rect::from_min_size(rect.min + egui::vec2(6.0 * 90.0 + 8.0, row as f32 * 80.0 + 8.0), egui::vec2(80.0, 64.0));
             paint_character(ui.painter(), cell, model, "max", Pose::Thinking, 0.4);
         }
-    });
-}
-
-/// El muñeco de la skin «Píxel» (14×9 píxeles de `s` puntos) con su esquina de arriba a la izquierda en `pos`. Piensa:
-/// mueve las patas; espera: salta con un «!»; acaba: da saltos. `t`: segundos de egui.
-pub fn paint_sprite(p: &egui::Painter, pos: egui::Pos2, s: f32, pose: Pose, t: f64) {
-    const ROWS: [&str; 7] = ["..hooooooooo..", "..oooooooooo..", "..oooooooooo..", "oooooooooooooo", "oooooooooooooo", "..dddddddddd..", "..dddddddddd.."];
-    let c = |r, g, b| egui::Color32::from_rgb(r, g, b);
-    let jump = match pose {
-        Pose::Waiting | Pose::Done => (t * 8.0).sin().abs() as f32 * 2.0 * s,
-        _ => 0.0,
-    };
-    let at = pos - egui::vec2(0.0, jump);
-    let px = |x: f32, y: f32, w: f32, h: f32, col| p.rect_filled(egui::Rect::from_min_size(at + egui::vec2(x * s, y * s), egui::vec2(w * s, h * s)), 0.0, col);
-    // Cada tramo seguido del mismo color, un rectángulo: a escala pequeña egui casi no pinta los de 1×1 px.
-    for (y, row) in ROWS.iter().enumerate() {
-        let row = row.as_bytes();
-        let mut x = 0;
-        while x < row.len() {
-            let run = row[x..].iter().take_while(|&&b| b == row[x]).count();
-            let col = match row[x] {
-                b'o' => Some(c(0xd9, 0x77, 0x57)),
-                b'd' => Some(c(0xb4, 0x58, 0x3a)),
-                b'h' => Some(c(0xf2, 0xa3, 0x82)),
-                _ => None,
-            };
-            if let Some(col) = col {
-                px(x as f32, y as f32, run as f32, 1.0, col);
-            }
-            x += run;
+        // Debajo: retratos, sentado, dormido y las miniaturas de la barra.
+        let mut c = Canvas::default();
+        for (k, (model, effort)) in [("haiku", "low"), ("sonnet", "medium"), ("opus", "high"), ("fable", "xhigh"), ("default", "max")].into_iter().enumerate() {
+            let at = rect.left_bottom() + egui::vec2(10.0 + 50.0 * k as f32, 10.0);
+            portrait(&mut c, at, (model, effort), 0.0);
+            resting(&mut c, at + egui::vec2(20.0 + 40.0 * k as f32, 100.0), 2.0, (model, effort), k % 2 == 1);
         }
-    }
-    px(4.0, 2.0, 1.0, 1.0, c(0x16, 0x13, 0x20));
-    px(9.0, 2.0, 1.0, 1.0, c(0x16, 0x13, 0x20));
-    let step = pose == Pose::Thinking && (t * 6.0) as i64 % 2 == 1;
-    for x in if step { [3.0, 5.0, 8.0, 10.0] } else { [2.0, 4.0, 9.0, 11.0] } {
-        px(x, 7.0, 1.0, 2.0, c(0xb4, 0x58, 0x3a));
-    }
-    if pose == Pose::Waiting {
-        crate::pixel_font::paint(p, at + egui::vec2(14.5 * s, -3.0 * s), "!", s * 0.7, c(0xff, 0xd3, 0x5c));
-    }
+        for (k, what) in [Mini::Walks { step: true }, Mini::Walks { step: false }, Mini::Asks, Mini::Ready, Mini::Sleeps, Mini::Still].into_iter().enumerate() {
+            mini(&mut c, rect.left_bottom() + egui::vec2(290.0 + 40.0 * k as f32, 14.0), BODY, what);
+        }
+        ui.painter().rect_filled(egui::Rect::from_min_size(rect.left_bottom(), egui::vec2(rect.width(), 120.0)), 0.0, hex(0x1d1b2e));
+        c.paint(ui.painter());
+    });
 }
 
 /// La mascota de la skin «Retro CRT»: un sol low poly de radio `r` centrado en `center`. Piensa: los rayos giran;

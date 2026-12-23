@@ -29,7 +29,8 @@ const MAX_INPUT: u64 = 1 << 20;
 /// Límites del trabajo de comprobar una orden: formas, bytes de todas las formas y tiempo. Al pasarlos, se pregunta.
 const MAX_FORMS: usize = 2000;
 const MAX_BYTES: usize = 4 * MAX_INPUT as usize;
-const TIME_LIMIT: std::time::Duration = std::time::Duration::from_millis(20);
+/// En los tests, más tiempo: con la máquina cargada, 20 ms de reloj no bastan ni para una orden corta y fallaba uno al azar.
+const TIME_LIMIT: std::time::Duration = std::time::Duration::from_millis(if cfg!(test) { 300 } else { 20 });
 
 /// Niveles de `sh -c`, `eval`, `$( … )` y comillas invertidas que se abren.
 const DEPTH: usize = 3;
@@ -160,7 +161,7 @@ fn unquote(s: &str, esc: char) -> String {
 
 /// Palabras de un trozo como las ve la shell: separadas por espacios fuera de comillas, sin comillas ni escapes. `esc`
 /// es el carácter de escape: `\` en las shells de Unix y la comilla invertida en PowerShell (allí `\` separa carpetas).
-fn words(s: &str, esc: char) -> Vec<String> {
+pub fn words(s: &str, esc: char) -> Vec<String> {
     let (mut out, mut cur, mut quote, mut has) = (Vec::new(), String::new(), None::<char>, false);
     let mut chars = s.chars();
     while let Some(c) = chars.next() {

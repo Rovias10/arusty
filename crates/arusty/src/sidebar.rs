@@ -6,7 +6,8 @@ use crate::sessions::{CacheInfo, Discovery, Roots, Session};
 use crate::live::{LiveStates, Status, WaitReason};
 use crate::store::Store;
 use crate::conversation_view::pix;
-use crate::skins::{Chrome, Skin, PIXEL_BLOCK, PIXEL_BLOCK_GAP, PIXEL_BORDER, PIXEL_PX, PIXEL_SHADOW};
+use crate::pixel_art as art;
+use crate::skins::{Chrome, Skin, PIXEL_BORDER, PIXEL_PX, PIXEL_SHADOW};
 use crate::themes::scale::{DOT, LINE, RADIUS, S1, S2, S3, SMALL, TEXT};
 use crate::themes::Palette;
 use crate::usage::PlanUsage;
@@ -502,7 +503,7 @@ impl Sidebar {
         let codex = rgb(c.codex);
         let pal = &match c.skin {
             Skin::Retro => Palette { weak: rgb(c.weak), claude: rgb(c.accent), codex, ok: rgb(c.fg), wait: rgb(c.wait), alert: rgb(c.accent), ..*pal },
-            Skin::Pixel => Palette { weak: rgb(c.weak), claude: rgb(c.accent), codex, ok: pix::GREEN, wait: rgb(c.wait), alert: pix::RED, ..*pal },
+            Skin::Pixel => Palette { weak: rgb(c.weak), claude: rgb(c.accent), codex, ok: pix::GOOD, wait: rgb(c.wait), alert: pix::BAD, ..*pal },
             _ => Palette { codex, ..*pal },
         };
         if let Some(c) = retro.or(pixel) {
@@ -550,13 +551,12 @@ impl Sidebar {
         match c.skin {
             // «Píxel»: un botón de borde grueso morado con sombra.
             Skin::Pixel => {
-                let (slot, response) = pixel_slot(ui, PIXEL_BORDER * 2.0 + S2 * 2.0 + TEXT, egui::Sense::click());
+                let (slot, response) = pixel_slot(ui, PIXEL_BORDER * 2.0 + S2 * 2.0 + TEXT + S1, egui::Sense::click());
                 let r = pixel_rect(slot);
-                let fill = if response.hovered() { pix::BUTTON.gamma_multiply(1.2) } else { pix::BUTTON };
-                crate::skins::paint_pixel_box(ui.painter(), r, fill, pix::USER_BORDER, true);
+                let face = art::button_box(ui.painter(), r, pix::BUTTON, pix::USER_BORDER, &response, true);
                 let text = "+ NUEVA SESIÓN";
-                let at = r.center() - egui::vec2(crate::pixel_font::width(text, PIXEL_PX) / 2.0, PIXEL_PX * 4.0);
-                crate::pixel_font::paint(ui.painter(), at, text, PIXEL_PX, egui::Color32::WHITE);
+                let x = face.center().x - crate::pixel_font::width(text, PIXEL_PX) / 2.0;
+                art::text_in(ui.painter(), face, x, text, egui::Color32::WHITE, Some(art::blend(pix::BUTTON, pix::INK, 0.75)));
                 if response.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Claude Code en uno de tus proyectos").clicked() {
                     self.new_menu = !self.new_menu;
                 }
@@ -585,7 +585,11 @@ impl Sidebar {
                 let (slot, _) = pixel_slot(ui, PIXEL_BORDER * 2.0 + S1 * 2.0 + ui.spacing().interact_size.y, egui::Sense::hover());
                 let r = pixel_rect(slot);
                 let border = if ui.memory(|m| m.has_focus(id)) { pix::USER_BORDER } else { pix::TOOL_BORDER };
-                crate::skins::paint_pixel_box(ui.painter(), r, rgb(c.band_bg), border, true);
+                let mut lens = art::Canvas::default();
+                art::boxed(&mut lens, r, pix::INK, border, art::Level::Mid);
+                art::icon(&mut lens, egui::pos2(r.left() + S2 + 11.0, r.center().y), art::LENS, pix::DIM);
+                lens.paint(ui.painter());
+                let r = r.with_min_x(r.left() + S2 + S3).translate(egui::vec2(0.0, 2.0));
                 let edit = egui::TextEdit::singleline(&mut self.query).id(id).frame(egui::Frame::NONE).hint_text("buscar… ^K").desired_width(f32::INFINITY);
                 ui.put(r.shrink2(egui::vec2(PIXEL_BORDER + S2, PIXEL_BORDER + S1)), edit)
             }
@@ -624,6 +628,7 @@ impl Sidebar {
         ui.add_space(S1);
 
         let footer = egui::Panel::bottom("pie-barra")
+            .show_separator_line(c.skin != Skin::Pixel)
             .exact_size(if c.skin == Skin::Clasico { CLASSIC_FOOTER_H } else { TERMINAL_FOOTER_H })
             // «Retro» y «Píxel» sin fondo: dejan ver las líneas de barrido y los puntos.
             .frame(egui::Frame::NONE.fill(if matches!(c.skin, Skin::Retro | Skin::Pixel) { egui::Color32::TRANSPARENT } else { rgb(c.side_bg) }))
@@ -1125,10 +1130,13 @@ impl Sidebar {
         let retro = c.skin == Skin::Retro;
         let pixel = c.skin == Skin::Pixel;
         // «Píxel»: la fila es una caja de borde grueso con sombra; el contenido va dentro de ella.
-        let body = if pixel { pixel_rect(rect) } else { rect };
+        // Bajo el ratón se levanta un píxel.
+        let body = if pixel { pixel_rect(rect).translate(egui::vec2(0.0, if pointer_in { -art::P } else { 0.0 })) } else { rect };
         if pixel {
+            let asks = matches!(self.status.get(&s.id), Some(Status::Waiting(WaitReason::Permission(_) | WaitReason::Failed(_))));
             let border = match (focused, pointer_in || open) {
                 (true, _) => pix::USER_BORDER,
+                _ if asks => art::blend(pix::TOOL_BORDER, pix::AMBER, 0.6),
                 (_, true) => pix::INPUT_BORDER,
                 _ => pix::TOOL_BORDER,
             };
@@ -1181,23 +1189,33 @@ impl Sidebar {
             first.min.x = tag.max.x + S1;
             second.min.x = first.min.x;
         } else if pixel {
-            // «Píxel»: un cuadrado del color del estado delante del título; el título y la segunda línea empiezan después.
-            let square = egui::Rect::from_min_size(egui::pos2(first.min.x, first.center().y - S2 / 2.0), egui::Vec2::splat(S2));
-            let color = match &status {
+            // «Píxel»: el muñeco en miniatura del color del agente, que hace lo que hace la sesión; los textos empiezan después.
+            use crate::mascot::{MINI, Mini, mini};
+            let what = match &status {
                 Status::Running { .. } => {
                     ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
-                    running.gamma_multiply(crate::themes::pulse(ui.input(|i| i.time)))
+                    Mini::Walks { step: (ui.input(|i| i.time) * 2.0) as i64 % 2 == 1 }
                 }
-                Status::Waiting(_) => waiting,
-                Status::Closed => closed,
-                Status::NoData => no_data,
+                Status::Waiting(WaitReason::YourTurn) => Mini::Ready,
+                Status::Waiting(_) => Mini::Asks,
+                Status::Closed => Mini::Sleeps,
+                Status::NoData => Mini::Still,
             };
-            ui.painter().rect_filled(square, 0.0, color);
-            // «Sin ver»: un marco claro alrededor del cuadrado, el borde de las cajas con foco.
+            let mut art = art::Canvas::default();
+            mini(&mut art, egui::pos2(first.min.x, body.center().y - MINI.y / 2.0 - 2.0), rgb(if s.agent == Agent::Codex { c.codex } else { c.accent }), what);
+            // «Sin ver»: una raya clara en el borde de la izquierda.
             if unseen {
-                ui.painter().rect_stroke(square.expand(S1 / 2.0), 0.0, egui::Stroke::new(LINE, pix::USER_BORDER), egui::StrokeKind::Outside);
+                art.rect(body.min.x.round() + 2.0, body.min.y.round() + 4.0, 4.0, body.height().round() - 8.0, pix::USER_BORDER);
             }
-            first.min.x = square.max.x + S1;
+            // El contexto usado, en una barra fina al pie.
+            if let Some(tokens) = s.cache.as_ref().map(|c| c.context).filter(|&t| t > 0) {
+                let at = egui::pos2(first.min.x + MINI.x + S1, body.max.y - S2 - 2.0);
+                let cells = ((right - at.x - art::P) / 8.0).max(4.0) as usize;
+                art::bar(&mut art, at, egui::vec2(right - at.x, 6.0), cells, tokens as f32 / crate::app::CONTEXT_MAX as f32, art::context_color(tokens));
+                second.max.y -= S1;
+            }
+            art.paint(ui.painter());
+            first.min.x += MINI.x + S1;
             second.min.x = first.min.x;
         } else {
             match &status {
@@ -1707,15 +1725,17 @@ fn launcher_color(c: &Chrome, agent: Option<Agent>) -> Rgb {
     }
 }
 
+/// Alto de `pixel_chip`.
+const CHIP_H: f32 = 26.0;
+
 /// Caja pequeña de «Píxel» con `text` en `SMALL` mayúsculas y letra monoespaciada (el pie no tiene ancho para la letra de
 /// píxeles), con la mano al pasar el ratón. Sin sombra.
 fn pixel_chip(ui: &mut egui::Ui, text: String, color: Rgb, hint: &str) -> egui::Response {
     let font = egui::FontId::monospace(SMALL);
     let galley = ui.painter().layout_no_wrap(text, font, rgb(color));
-    let (rect, response) = ui.allocate_exact_size(galley.size() + egui::vec2(S2 + PIXEL_BORDER * 2.0, S1 + PIXEL_BORDER * 2.0), egui::Sense::click());
-    let border = if response.hovered() { pix::USER_BORDER } else { pix::TOOL_BORDER };
-    crate::skins::paint_pixel_box(ui.painter(), rect, pix::TOOL_BG, border, false);
-    ui.painter().galley(rect.center() - galley.size() / 2.0, galley, rgb(color));
+    let (rect, response) = ui.allocate_exact_size(egui::vec2((galley.size().x + S2 * 2.0).round(), CHIP_H), egui::Sense::click());
+    let face = art::button_box(ui.painter(), rect, pix::TOOL_BG, pix::TOOL_BORDER, &response, true);
+    ui.painter().galley((face.center() - galley.size() / 2.0).round(), galley, rgb(color));
     response.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(hint)
 }
 
@@ -1730,23 +1750,42 @@ fn pixel_rect(slot: egui::Rect) -> egui::Rect {
     egui::Rect::from_min_max(slot.min + egui::vec2(S2, 0.0), slot.max - egui::vec2(S2 + PIXEL_SHADOW, PIXEL_SHADOW + S1))
 }
 
-/// Cabecera de sección de «Píxel»: flecha, rótulo y `· n`. Los rótulos fijos van en la letra de píxeles; el nombre de un
-/// proyecto (`active`), que puede llevar cualquier carácter, en monoespaciada y recortado con «…».
+/// Cabecera de sección de «Píxel»: flecha, rótulo, cuántas hay y una raya de puntos. Los rótulos fijos van en la letra de
+/// píxeles; el nombre de un proyecto (`active`), que puede llevar cualquier carácter, en monoespaciada y recortado con «…»,
+/// sobre un letrero.
 fn pixel_header(p: &egui::Painter, rect: egui::Rect, c: &Chrome, label: &str, n: usize, open: bool, active: bool) {
     let color = rgb(c.band_fg);
-    let top = |h: f32| rect.center().y - h / 2.0;
-    arrow_in(p, egui::pos2(rect.min.x + S3, rect.center().y), open, color);
-    let count = if n == 0 { String::new() } else { format!("· {n}") };
-    let x = rect.min.x + S3 + S2;
-    let end = if active {
-        let galley = cut_to_width(p, label.to_string(), egui::FontId::monospace(TEXT), color, (rect.max.x - S2 - S2 - crate::pixel_font::width(&count, PIXEL_PX) - x).max(0.0));
-        p.galley(egui::pos2(x, top(galley.size().y)), galley.clone(), color);
-        x + galley.size().x
-    } else {
-        x + crate::pixel_font::paint(p, egui::pos2(x, top(crate::pixel_font::height(PIXEL_PX))), label, PIXEL_PX, color)
-    };
-    crate::pixel_font::paint(p, egui::pos2(end + S2, top(crate::pixel_font::height(PIXEL_PX))), &count, PIXEL_PX, rgb(c.weak));
+    let count = if n == 0 { String::new() } else { n.to_string() };
+    let count_w = crate::pixel_font::width(&count, PIXEL_PX);
+    let mut canvas = art::Canvas::default();
+    if active {
+        // Un proyecto: letrero de madera con su poste.
+        let ink = rgb(SIGN_TEXT);
+        let left = rect.min.x + S2;
+        let room = rect.width() - S2 * 5.0 - PIXEL_SHADOW - S3 - if n == 0 { 0.0 } else { count_w + S2 };
+        let galley = cut_to_width(p, label.to_string(), egui::FontId::monospace(TEXT), ink, room.max(0.0));
+        let board = egui::Rect::from_min_size(egui::pos2(left, rect.min.y + 1.0).round(), egui::vec2((galley.size().x + S2 * 2.0 + S3).round(), rect.height() - S2));
+        canvas.rect(board.left() + S3, board.bottom(), 4.0, S2 - 1.0, rgb(SIGN_POST));
+        art::boxed(&mut canvas, board, rgb(SIGN), rgb(SIGN_EDGE), art::Level::Mid);
+        art::chevron(&mut canvas, egui::pos2(board.left() + S2 + 3.0, board.center().y), open, ink);
+        canvas.paint(p);
+        p.galley(egui::pos2(board.left() + S2 + S3, board.center().y - galley.size().y / 2.0).round(), galley, ink);
+        art::text_in(p, board, board.right() + S2 + 2.0, &count, rgb(c.weak), None);
+        return;
+    }
+    let x = rect.min.x + S3 * 2.0;
+    art::chevron(&mut canvas, egui::pos2(rect.min.x + S3 + 1.0, rect.center().y), open, color);
+    let end = x + art::text_in(p, rect, x, label, color, Some(pix::INK));
+    let end = end + S2 + art::text_in(p, rect, end + S2, &count, rgb(c.weak), Some(pix::INK));
+    crate::conversation_view::dots_h(&mut canvas, end + S2, rect.max.x - S3, rect.center().y - 1.0, pix::TOOL_BORDER);
+    canvas.paint(p);
 }
+
+/// Madera del letrero de un proyecto en «Píxel»: tabla, borde, poste y letras.
+const SIGN: Rgb = [0x4b, 0x33, 0x30];
+const SIGN_EDGE: Rgb = [0x96, 0x63, 0x48];
+const SIGN_POST: Rgb = [0x5e, 0x3f, 0x36];
+const SIGN_TEXT: Rgb = [0xff, 0xe3, 0xbd];
 
 /// Enlace discreto a «Estadísticas de uso» al final de «Cuenta y uso», en el estilo del pie de cada skin: texto en
 /// «Clásico», `[estadísticas]` en «Terminal», mayúsculas en «Retro» y una caja pequeña en «Píxel».
@@ -1964,9 +2003,9 @@ fn retro_usage_line(ui: &mut egui::Ui, c: &Chrome, lines: [(&str, Option<&crate:
 }
 
 /// «Cuenta y uso» plegado de «Píxel»: una caja con, por límite, `5H · 48 %` en la letra de píxeles y debajo una barra de
-/// vida de `PIXEL_CELLS` bloques. Los llenos llevan el color de gravedad y los vacíos el borde de las cajas.
+/// vida de `PIXEL_CELLS` bloques. Los llenos llevan el color de gravedad.
 fn pixel_usage_line(ui: &mut egui::Ui, c: &Chrome, lines: [(&str, Option<&crate::usage::Limit>); 2], now: SystemTime, pal: &Palette) -> egui::Response {
-    let line_h = crate::pixel_font::height(PIXEL_PX) + S1 + PIXEL_BLOCK.y;
+    let line_h = crate::pixel_font::height(PIXEL_PX) + S1 + USAGE_BAR_H;
     let shown: Vec<_> = lines.into_iter().filter_map(|(label, l)| Some((label, l?))).collect();
     let h = PIXEL_BORDER * 2.0 + S2 * 2.0 + line_h * shown.len() as f32 + S2 * shown.len().saturating_sub(1) as f32;
     let (slot, response) = pixel_slot(ui, h, egui::Sense::click());
@@ -1978,18 +2017,18 @@ fn pixel_usage_line(ui: &mut egui::Ui, c: &Chrome, lines: [(&str, Option<&crate:
         let text = format!("{label} · {}", limit_percent(l, now).replace('—', "-"));
         crate::pixel_font::paint(ui.painter(), egui::pos2(x, y), &text, PIXEL_PX, rgb(c.weak));
         y += crate::pixel_font::height(PIXEL_PX) + S1;
-        let (full, _) = meter(if expired(l, now) { 0.0 } else { l.percent }, PIXEL_CELLS);
-        for i in 0..PIXEL_CELLS {
-            let at = egui::pos2(x + (PIXEL_BLOCK.x + PIXEL_BLOCK_GAP) * i as f32, y);
-            ui.painter().rect_filled(egui::Rect::from_min_size(at, PIXEL_BLOCK), 0.0, if i < full { gravity(l.percent, pal) } else { pix::TOOL_BORDER });
-        }
-        y += PIXEL_BLOCK.y + S2;
+        let mut canvas = art::Canvas::default();
+        let value = if expired(l, now) { 0.0 } else { l.percent / 100.0 };
+        art::bar(&mut canvas, egui::pos2(x, y), egui::vec2(r.width() - (PIXEL_BORDER + S2) * 2.0, USAGE_BAR_H), PIXEL_CELLS, value, gravity(l.percent, pal));
+        canvas.paint(ui.painter());
+        y += USAGE_BAR_H + S2;
     }
     response
 }
 
-/// Bloques de cada barra de vida de «Píxel».
+/// Bloques de cada barra de vida de «Píxel» y su alto.
 const PIXEL_CELLS: usize = 10;
+const USAGE_BAR_H: f32 = 12.0;
 
 /// Celdas de cada medidor de «Retro».
 const RETRO_CELLS: usize = 8;

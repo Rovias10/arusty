@@ -1,9 +1,17 @@
 //! `arusty contexto`: hook `SessionStart` de Claude Code. Si el proceso lleva `ARUSTY_ENTORNO` (el panel usa un entorno
-//! de `entornos.toml`), le dice a Claude en qué entorno trabaja (`additionalContext`). Sin entorno, sin salida. Siempre
-//! sale con 0.
+//! de `entornos.toml`), le dice a Claude en qué entorno trabaja (`additionalContext`). Si lleva `ARUSTY_VIGILA` (lo lanzó
+//! el chat) y hay `gh`, le dice que no espere a las pruebas de GitHub. Sin nada de eso, sin salida. Siempre sale con 0.
 
 use serde_json::json;
 use std::io::Read;
+
+/// Variable que pone el chat al lanzar `claude`: la franja «En marcha» vigila GitHub tras un push (`ci.rs`).
+pub const WATCH: &str = "ARUSTY_VIGILA";
+
+/// Lo que se le dice a Claude con `WATCH`.
+pub fn watch_text() -> &'static str {
+    "Arusty vigila las pruebas de GitHub después de un git push o un gh pr create en el repositorio de esta sesión, y el usuario te pasará el resultado si algo falla. Ahí no hace falta que esperes con sleep ni que consultes gh cada poco."
+}
 
 /// «Este panel usa el entorno prod (AWS_PROFILE=prod-admin, región eu-west-1). <aviso>». `profile` y `region` salen
 /// de las variables del proceso (las que valen de verdad); `aviso`, de la clave `aviso` de ese entorno en
@@ -44,10 +52,16 @@ pub fn run() -> ! {
         // El JSON del hook no hace falta, pero se lee para que Claude Code no escriba en una tubería cerrada.
         let _ = std::io::stdin().take(1 << 20).read_to_end(&mut Vec::new());
         let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
-        let Some(name) = crate::envs::current() else { return };
-        let file = std::fs::read_to_string(crate::config_path().with_file_name("entornos.toml")).unwrap_or_default();
-        let region = var("AWS_REGION").or_else(|| var("AWS_DEFAULT_REGION"));
-        println!("{}", output(&text(&name, var("AWS_PROFILE").as_deref(), region.as_deref(), aviso(&file, &name).as_deref())));
+        let env = crate::envs::current().map(|name| {
+            let file = std::fs::read_to_string(crate::config_path().with_file_name("entornos.toml")).unwrap_or_default();
+            let region = var("AWS_REGION").or_else(|| var("AWS_DEFAULT_REGION"));
+            text(&name, var("AWS_PROFILE").as_deref(), region.as_deref(), aviso(&file, &name).as_deref())
+        });
+        let watch = (var(WATCH).is_some() && crate::plataforma::find_program("gh").is_some()).then(|| watch_text().to_string());
+        let parts: Vec<String> = env.into_iter().chain(watch).collect();
+        if !parts.is_empty() {
+            println!("{}", output(&parts.join(" ")));
+        }
     });
     std::process::exit(0)
 }

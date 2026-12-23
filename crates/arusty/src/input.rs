@@ -148,13 +148,15 @@ pub fn accept_osc52(from: u64, focused_pane: Option<u64>, window_focused: bool, 
 /// (`Ctrl+Shift+C`, y `Ctrl+C` si hay texto seleccionado: `selection`) y los modificadores sueltos,
 /// que se pulsan antes que la tecla. Las demás (`Esc`, `Tab`, letras, `Ctrl+C` sin selección) le quitan
 /// el foco al visor y van al panel con foco: así `Esc` y `Ctrl+C` siguen parando al agente.
-pub fn viewer_keeps(key: &Key, mods: Mods, selection: bool) -> bool {
+/// Con los cambios agrupados a la vista (`groups`), también `J` y `K`, que pasan de grupo.
+pub fn viewer_keeps(key: &Key, mods: Mods, selection: bool, groups: bool) -> bool {
     use NamedKey::*;
     match key {
         Key::Named(n) => matches!(
             n,
             ArrowUp | ArrowDown | ArrowLeft | ArrowRight | PageUp | PageDown | Home | End | Control | Shift | Alt | AltGraph | Super
         ),
+        Key::Character(c) if groups && !mods.ctrl && !mods.alt && (c.eq_ignore_ascii_case("j") || c.eq_ignore_ascii_case("k")) => true,
         Key::Character(c) => mods.ctrl && !mods.alt && c.eq_ignore_ascii_case("c") && (mods.shift || selection),
         _ => false,
     }
@@ -327,11 +329,11 @@ mod tests {
     fn teclas_que_se_quedan_en_el_visor() {
         let ch = |c: &str| Key::Character(c.into());
         for k in [NamedKey::ArrowUp, NamedKey::PageDown, NamedKey::Home, NamedKey::End, NamedKey::Control, NamedKey::Shift] {
-            assert!(viewer_keeps(&Key::Named(k), NONE, false), "{k:?}");
+            assert!(viewer_keeps(&Key::Named(k), NONE, false, false), "{k:?}");
         }
-        assert!(viewer_keeps(&ch("c"), CTRL, true), "Ctrl+C con selección la copia");
-        assert!(!viewer_keeps(&ch("c"), CTRL, false), "Ctrl+C sin selección va al agente");
-        assert!(viewer_keeps(&ch("C"), Mods { shift: true, ..CTRL }, false), "Ctrl+Shift+C copia siempre");
+        assert!(viewer_keeps(&ch("c"), CTRL, true, false), "Ctrl+C con selección la copia");
+        assert!(!viewer_keeps(&ch("c"), CTRL, false, false), "Ctrl+C sin selección va al agente");
+        assert!(viewer_keeps(&ch("C"), Mods { shift: true, ..CTRL }, false, false), "Ctrl+Shift+C copia siempre");
     }
 
     #[test]
@@ -341,11 +343,13 @@ mod tests {
         assert!(!egui_pane_copies(&ch("c"), CTRL, false, true), "en una consola, Ctrl+C va al programa");
         assert!(!egui_pane_copies(&ch("c"), NONE, true, true), "una «c» suelta no copia");
         for k in [NamedKey::Escape, NamedKey::Tab, NamedKey::Enter, NamedKey::Backspace] {
-            assert!(!viewer_keeps(&Key::Named(k), NONE, true), "{k:?} va al panel");
+            assert!(!viewer_keeps(&Key::Named(k), NONE, true, false), "{k:?} va al panel");
         }
-        assert!(!viewer_keeps(&ch("c"), NONE, true), "una letra va al panel");
-        assert!(!viewer_keeps(&ch("d"), CTRL, true));
-        assert!(!viewer_keeps(&ch("c"), Mods { alt: true, ..CTRL }, true));
+        assert!(!viewer_keeps(&ch("c"), NONE, true, false), "una letra va al panel");
+        assert!(!viewer_keeps(&ch("d"), CTRL, true, false));
+        assert!(viewer_keeps(&ch("j"), NONE, false, true) && viewer_keeps(&ch("K"), NONE, false, true), "J y K pasan de grupo");
+        assert!(!viewer_keeps(&ch("j"), NONE, false, false) && !viewer_keeps(&ch("j"), CTRL, false, true), "sin grupos o con Ctrl van al panel");
+        assert!(!viewer_keeps(&ch("c"), Mods { alt: true, ..CTRL }, true, false));
     }
 
     #[test]

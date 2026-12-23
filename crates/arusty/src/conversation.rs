@@ -19,7 +19,7 @@ const SUMMARY_MAX: usize = 120;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToolKind {
     Plain,
-    /// `Edit`, `MultiEdit` y `Write`: enlazan con el modo Cambios.
+    /// `Edit`, `MultiEdit`, `Write` y una orden de Bash que cambió ficheros: enlazan con el modo Cambios.
     Edit,
     /// `Agent` y `Task`: enlazan con el mapa de agentes.
     Subagent,
@@ -28,12 +28,14 @@ pub enum ToolKind {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Item {
     User { text: String, at_ms: u64 },
+    /// Lo que la persona escribió con un turno en marcha: Claude lo lee entre dos herramientas y el turno sigue.
+    Steer { text: String, at_ms: u64 },
     Reply { text: String, at_ms: u64 },
     Note { text: String, author: Option<String>, at_ms: u64 },
     Thinking { text: String },
     /// El usuario interrumpió al agente (`[Request interrupted by user]`): el turno acaba sin respuesta.
     Interrupted,
-    /// `edit`: líneas añadidas y quitadas, y el cambio, de `Edit`, `MultiEdit` y `Write` (`edit_diff`).
+    /// `edit`: líneas añadidas y quitadas, y el cambio, de `Edit`, `MultiEdit` y `Write` (`edit_diff`) y de Bash (`bash_diff`).
     Tool { id: String, name: String, summary: String, kind: ToolKind, result: Option<String>, error: bool, edit: Option<Box<Edit>> },
 }
 
@@ -77,6 +79,33 @@ pub fn edit_diff(name: &str, input: &Value) -> Option<Edit> {
         }
     }
     Some(e)
+}
+
+/// Lo que cambió una orden de Bash, según `bashEditDiff` en su resultado: el nombre de cada fichero y su diff debajo.
+/// `None` si no cambió ninguno. `result` es `toolUseResult` (transcript) o `tool_use_result` (`stream-json`).
+fn bash_diff(result: &Value) -> Option<Edit> {
+    let edits = crate::changes::bash_edits(&result["bashEditDiff"]);
+    if edits.is_empty() {
+        return None;
+    }
+    let mut out = Edit { added: 0, removed: 0, diff: String::new() };
+    for e in &edits {
+        if out.diff.len() < TEXT_MAX {
+            out.diff.push_str(&format!("{}{}\n", e.path.display(), if e.unsaved { " (sin diff guardado)" } else { "" }));
+        }
+        for l in e.hunks.iter().flat_map(|h| &h.lines) {
+            let Some(mark) = l.chars().next().filter(|c| matches!(c, '+' | '-' | ' ')) else { continue };
+            match mark {
+                '+' => out.added += 1,
+                '-' => out.removed += 1,
+                _ => {}
+            }
+            if out.diff.len() < TEXT_MAX {
+                out.diff.push_str(&format!("{mark} {}\n", l[1..].trim_end()));
+            }
+        }
+    }
+    Some(out)
 }
 
 /// Tramos de dos o más lecturas o búsquedas seguidas (`Read`, `Grep`, `Glob`): el chat los enseña como una sola línea.
@@ -195,7 +224,7 @@ fn kind_of(name: &str) -> ToolKind {
 }
 
 /// Texto de un `tool_result.content`: una cadena o un array de bloques `text`.
-fn result_text(content: &Value) -> String {
+pub(crate) fn result_text(content: &Value) -> String {
     match content {
         Value::String(s) => s.clone(),
         Value::Array(blocks) => {
@@ -265,11 +294,21 @@ pub struct Reader {
     pending: HashMap<String, (usize, Item)>,
     /// Último `Note` sin autor del turno abierto: pasa a `Reply` con el siguiente `User`.
     open_note: Option<(usize, Item)>,
+    /// El mensaje de la persona que se está leyendo llegó con un turno en marcha.
+    mid_turn: bool,
 }
 
 impl Reader {
     pub fn new(agent: stats::Agent) -> Reader {
-        Reader { agent, n: 0, seen: HashSet::new(), pending: HashMap::new(), open_note: None }
+        Reader { agent, n: 0, seen: HashSet::new(), pending: HashMap::new(), open_note: None, mid_turn: false }
+    }
+
+    /// `feed_value` de un mensaje de la persona que Claude leyó con un turno en marcha (`Item::Steer`).
+    pub fn feed_mid_turn(&mut self, v: &Value) -> Update {
+        self.mid_turn = true;
+        let u = self.feed_value(v);
+        self.mid_turn = false;
+        u
     }
 
     /// Procesa una línea completa del transcript. Una línea que no es JSON se ignora.
@@ -287,6 +326,11 @@ impl Reader {
         match v["type"].as_str() {
             Some("user") => self.user(v, &mut u),
             Some("assistant") => self.assistant(v, &mut u),
+            // En el transcript, lo escrito con un turno en marcha no es un mensaje `user` sino un adjunto.
+            Some("attachment") if v["attachment"]["type"] == "queued_command" && v["attachment"]["commandMode"] == "prompt" => {
+                let a = &v["attachment"];
+                return self.feed_mid_turn(&serde_json::json!({"type": "user", "timestamp": v["timestamp"], "origin": a["origin"], "message": {"content": a["prompt"]}}));
+            }
             _ => {}
         }
         u
@@ -313,12 +357,17 @@ impl Reader {
         self.pending.insert(id, (idx, item));
     }
 
-    /// Pone el resultado a la herramienta `id`. Si no hay ninguna abierta con ese id, no hace nada.
-    fn close_tool(&mut self, u: &mut Update, id: Option<&str>, content: &Value, error: bool) {
+    /// Pone el resultado a la herramienta `id`; `bash` es lo que cambió, si es una orden de Bash. Si no hay ninguna abierta con ese id, no hace nada.
+    fn close_tool(&mut self, u: &mut Update, id: Option<&str>, content: &Value, error: bool, bash: Option<Edit>) {
         let Some((idx, Item::Tool { id, name, summary, kind, edit, .. })) = id.and_then(|id| self.pending.remove(id)) else {
             return;
         };
         let result = Some(clip(&result_text(content), RESULT_MAX));
+        // Una orden de Bash que cambió ficheros se enseña como una edición: enlaza con el modo Cambios.
+        let (kind, edit) = match bash {
+            Some(e) => (ToolKind::Edit, Some(Box::new(e))),
+            None => (kind, edit),
+        };
         self.change(u, idx, Item::Tool { id, name, summary, kind, result, error, edit });
     }
 
@@ -369,7 +418,7 @@ impl Reader {
                 self.open_tool(u, id, name, &input);
             }
             Some("function_call_output") | Some("custom_tool_call_output") => {
-                self.close_tool(u, p["call_id"].as_str(), &p["output"], false);
+                self.close_tool(u, p["call_id"].as_str(), &p["output"], false, None);
             }
             Some("agent_message") => {
                 let text = join_text(&p["content"]);
@@ -398,8 +447,13 @@ impl Reader {
         }
     }
 
-    /// Añade un mensaje del usuario; el último comentario del turno anterior pasa a respuesta.
+    /// Añade un mensaje del usuario; el último comentario del turno anterior pasa a respuesta. Uno escrito con el turno
+    /// en marcha no cierra nada.
     fn push_user(&mut self, u: &mut Update, text: String, at_ms: u64) {
+        if self.mid_turn {
+            self.push(u, Item::Steer { text, at_ms });
+            return;
+        }
         if let Some((idx, Item::Note { text, at_ms, .. })) = self.open_note.take() {
             self.change(u, idx, Item::Reply { text, at_ms });
         }
@@ -424,6 +478,7 @@ impl Reader {
         // Los textos y las imágenes de un mismo mensaje van en un solo `Item::User`. Cada imagen se guarda en la caché
         // de Arusty y entra como `![imagen](ruta)`: el chat pinta su miniatura (también al reabrir la sesión).
         let mut parts: Vec<String> = vec![];
+        let mut bash = bash_diff(&v["toolUseResult"]).or_else(|| bash_diff(&v["tool_use_result"]));
         for (plain, block) in texts {
             let text = plain.or_else(|| (block["type"] == "text").then(|| block["text"].as_str()).flatten());
             if let Some(text) = text {
@@ -438,7 +493,7 @@ impl Reader {
                 }
             } else if block["type"] == "tool_result" {
                 let error = block["is_error"].as_bool().unwrap_or(false);
-                self.close_tool(u, block["tool_use_id"].as_str(), &block["content"], error);
+                self.close_tool(u, block["tool_use_id"].as_str(), &block["content"], error, bash.take());
             } else if block["type"] == "image" && !foreign {
                 let src = &block["source"];
                 let cached = (src["type"] == "base64")
@@ -565,6 +620,28 @@ mod tests {
 
     fn tool(name: &str) -> Item {
         Item::Tool { id: "t".into(), name: name.into(), summary: String::new(), kind: ToolKind::Plain, result: None, error: false, edit: None }
+    }
+
+    /// Lo escrito a mitad de turno (en el transcript, un adjunto `queued_command`) sale en su sitio al reabrir la sesión y
+    /// no cierra el turno: el comentario de antes sigue siendo un comentario. Los avisos de tareas no son de la persona.
+    #[test]
+    fn un_mensaje_a_mitad_de_turno_no_cierra_el_turno() {
+        let mut r = Reader::new(stats::Agent::Claude);
+        let mut items = vec![];
+        for line in [
+            r#"{"type":"user","message":{"role":"user","content":"lee las notas"}}"#,
+            r#"{"type":"assistant","message":{"id":"m1","content":[{"type":"text","text":"Voy."}]}}"#,
+            r#"{"type":"attachment","attachment":{"type":"queued_command","prompt":"solo la primera","commandMode":"prompt","source_uuid":"u1"}}"#,
+            r#"{"type":"attachment","attachment":{"type":"queued_command","prompt":[{"type":"text","text":"y rápido"}],"commandMode":"prompt","origin":{"kind":"human"}}}"#,
+            r#"{"type":"attachment","attachment":{"type":"queued_command","prompt":"<task-notification>x</task-notification>","commandMode":"task-notification","origin":{"kind":"task-notification"}}}"#,
+            r#"{"type":"assistant","message":{"id":"m2","content":[{"type":"text","text":"Hecho."}]}}"#,
+        ] {
+            apply(&mut items, r.feed(line));
+        }
+        let steer = |t: &str| Item::Steer { text: t.into(), at_ms: 0 };
+        let note = |t: &str| Item::Note { text: t.into(), author: None, at_ms: 0 };
+        assert_eq!(items, [Item::User { text: "lee las notas".into(), at_ms: 0 }, note("Voy."), steer("solo la primera"), steer("y rápido"), note("Hecho.")]);
+        assert!(close_turn(&mut items) && matches!(items.last(), Some(Item::Reply { .. })), "la respuesta es la del final");
     }
 
     #[test]
@@ -1040,5 +1117,27 @@ mod tests {
         apply(&mut items, batch);
         assert!(matches!(&items[0], Item::Tool { result: Some(r), .. } if r == "uno"));
         assert!(matches!(&items[1], Item::Tool { result: Some(r), .. } if r == "dos"));
+    }
+
+    #[test]
+    fn una_orden_de_bash_que_cambia_ficheros() {
+        let diff = serde_json::json!({"files": [{"filePath": "/r/a.rs", "hunks": [{"oldStart": 1, "oldLines": 2, "newStart": 1, "newLines": 3, "lines": [" x", "-y", "+z", "+w"]}]}],
+            "changedFiles": ["/r/a.rs", "/r/b.rs"], "moreFiles": 1});
+        // `tool_use_result` en `stream-json`, `toolUseResult` en el transcript.
+        for field in ["tool_use_result", "toolUseResult"] {
+            let mut r = Reader::new(stats::Agent::Claude);
+            let mut items = vec![];
+            for v in [
+                serde_json::json!({"type": "assistant", "message": {"id": "m", "content": [{"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "sed -i s/y/z/ a.rs"}}, {"type": "tool_use", "id": "t2", "name": "Bash", "input": {"command": "ls"}}]}}),
+                serde_json::json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t1", "content": "salida"}]}, field: {"stdout": "salida", "bashEditDiff": diff.clone()}}),
+                serde_json::json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t2", "content": "a.rs"}]}, field: {"stdout": "a.rs", "bashEditDiff": {"files": [], "moreFiles": 0}}}),
+            ] {
+                apply(&mut items, r.feed_value(&v));
+            }
+            let Item::Tool { kind: ToolKind::Edit, result, edit: Some(e), .. } = &items[0] else { panic!("{:?}", items[0]) };
+            assert_eq!((e.added, e.removed, result.as_deref()), (2, 1, Some("salida")));
+            assert_eq!(e.diff, "/r/a.rs\n  x\n- y\n+ z\n+ w\n/r/b.rs (sin diff guardado)\n");
+            assert!(matches!(&items[1], Item::Tool { kind: ToolKind::Plain, edit: None, .. }), "{:?}", items[1]);
+        }
     }
 }

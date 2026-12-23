@@ -188,7 +188,7 @@ pub fn parse_op(req: &Request) -> Result<Op, String> {
 fn item_json(item: &crate::conversation::Item) -> Option<Value> {
     use crate::conversation::Item;
     let (tipo, texto, at_ms) = match item {
-        Item::User { text, at_ms } => ("usuario", text.clone(), *at_ms),
+        Item::User { text, at_ms } | Item::Steer { text, at_ms } => ("usuario", text.clone(), *at_ms),
         Item::Reply { text, at_ms } => ("respuesta", text.clone(), *at_ms),
         Item::Note { text, at_ms, .. } => ("nota", text.clone(), *at_ms),
         Item::Interrupted => ("nota", "Interrumpido por el usuario".into(), 0),

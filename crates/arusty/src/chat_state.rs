@@ -3,12 +3,40 @@
 
 use crate::chat::{Event, Permission};
 use crate::conversation::Update;
+use std::collections::VecDeque;
 
 /// Lo que se envía a Claude: texto, o bloques (imágenes, la salida de un `!-comando`).
 #[derive(Clone, Debug, PartialEq)]
 pub enum Outgoing {
     Text(String),
     Blocks(serde_json::Value),
+}
+
+/// Un mensaje enviado con un turno en marcha que Claude aún no ha leído: lo lee en cuanto acaba la herramienta en curso
+/// (`chat::steer_line`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Steer {
+    /// `uuid` del mensaje: con él llega su estado (`Event::Command`) y se puede retirar.
+    pub uuid: String,
+    pub what: Outgoing,
+}
+
+impl Outgoing {
+    /// El mensaje como `content` de `stream-json`.
+    pub fn content(&self) -> serde_json::Value {
+        match self {
+            Outgoing::Text(t) => serde_json::json!(t),
+            Outgoing::Blocks(b) => b.clone(),
+        }
+    }
+
+    /// Lo que se enseña de él mientras espera.
+    pub fn label(&self) -> String {
+        match self {
+            Outgoing::Text(t) => t.clone(),
+            Outgoing::Blocks(b) => blocks_text(b).unwrap_or_else(|| "[salida de un comando]".into()),
+        }
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -21,8 +49,12 @@ pub enum Effect {
     Linked(String),
     /// Claude pide permiso: estado «permiso» y notificación.
     Asked(Permission),
+    /// La tarjeta de permiso en pantalla ya no vale (Claude Code la retiró).
+    Unasked,
     /// Enviar al motor.
     Send(Outgoing),
+    /// Enviar al motor para el turno en marcha.
+    Steer(Steer),
     /// Cambió `draft`.
     Draft,
     /// Una orden `/` que solo funciona en la consola: el panel cambia a la consola (como `Ctrl+Shift+J`).
@@ -35,6 +67,8 @@ pub enum Effect {
     Usage(Vec<crate::usage::Limit>),
     /// `/usage`, `/config` o `/mcp`: abrir la ventana de esa orden.
     OpenModal(&'static str),
+    /// `/btw <pregunta>`: abrir una nota al margen con ella.
+    Aside(String),
     /// El turno se paró por un error de la API (`Event::Failed`): estado y notificación, como el hook `StopFailure`.
     Failed(String),
 }
@@ -75,6 +109,8 @@ pub enum Slash {
     Plan(Option<String>),
     /// `/usage`, `/config` (o `/settings`) y `/mcp` sin argumentos: el chat abre su propia ventana, como el plugin.
     Modal(&'static str),
+    /// `/btw <pregunta>`: el chat la contesta en una nota. Sin pregunta, la consola.
+    Aside(String),
     /// Cualquier otra (`/compact`, `/clear`, las del usuario, las skills): va al agente. Con un agente ACP, todas.
     Claude,
 }
@@ -184,6 +220,7 @@ pub fn slash(text: &str) -> Option<Slash> {
         "config" | "settings" if arg.is_empty() => Slash::Modal("config"),
         "mcp" if arg.is_empty() => Slash::Modal("mcp"),
         "config" | "settings" => Slash::Claude,
+        "btw" if !arg.is_empty() => Slash::Aside(arg.to_string()),
         n if CONSOLE_ONLY.contains(&n) => Slash::Console,
         "model" => Slash::Model((!arg.is_empty()).then(|| arg.to_string())),
         "plan" => Slash::Plan((!arg.is_empty()).then(|| arg.to_string())),
@@ -193,7 +230,7 @@ pub fn slash(text: &str) -> Option<Slash> {
 
 /// El mensaje es una orden que resuelve el chat o la consola (no va a Claude): con adjuntos también.
 pub fn is_local_command(text: &str) -> bool {
-    matches!(slash(text), Some(Slash::Console | Slash::Model(Some(_)) | Slash::Plan(None) | Slash::Modal(_)))
+    matches!(slash(text), Some(Slash::Console | Slash::Model(Some(_)) | Slash::Plan(None) | Slash::Modal(_) | Slash::Aside(_)))
 }
 
 /// Modos de permisos en el orden en que los recorre `Shift+Tab`.
@@ -235,7 +272,12 @@ pub struct ChatState {
     /// Hay un turno en curso: lo que se escriba va a la cola.
     pub busy: bool,
     pub queue: Vec<Outgoing>,
+    /// Mensajes del turno en marcha que Claude aún no ha leído.
+    pub steering: Vec<Steer>,
+    /// Permiso en pantalla.
     pub permission: Option<Permission>,
+    /// Permisos que llegaron con otro en pantalla (agentes en paralelo): salen, en orden, al contestar el anterior.
+    pub waiting: VecDeque<Permission>,
     /// Texto que el modelo está escribiendo.
     pub draft: String,
     /// El proceso salió: el final de su stderr.
@@ -266,6 +308,11 @@ impl ChatState {
                     out.push(Effect::Linked(session));
                 }
                 (self.model, self.mode, self.commands) = (model, mode, commands);
+                // Claude Code también empieza turnos solo: con lo escrito en el anterior o al acabar un agente. Un agente ACP
+                // manda su `Init` al abrir la sesión, sin turno.
+                if !self.acp {
+                    (self.busy, self.exited) = (true, None);
+                }
             }
             Event::Items(u) => {
                 self.remember(&u);
@@ -274,6 +321,12 @@ impl ChatState {
                         && let Some(i) = self.pending.iter().position(|p| plain(p) == plain(text))
                     {
                         self.pending.remove(i);
+                    }
+                    // Sin `Event::Command` (un Claude Code antiguo), el mensaje que vuelve ya está leído.
+                    if let crate::conversation::Item::User { text, .. } | crate::conversation::Item::Steer { text, .. } = item
+                        && let Some(i) = self.steering.iter().position(|s| plain(&s.what.label()) == plain(text))
+                    {
+                        self.steering.remove(i);
                     }
                 }
                 out.push(Effect::Show(u));
@@ -284,15 +337,38 @@ impl ChatState {
                 out.push(Effect::Draft);
             }
             Event::Permission(p) => {
-                self.permission = Some(p.clone());
+                match self.permission {
+                    Some(_) => self.waiting.push_back(p.clone()),
+                    None => self.permission = Some(p.clone()),
+                }
                 out.push(Effect::Asked(p));
             }
+            Event::PermissionGone(id) => {
+                self.waiting.retain(|p| p.id != id);
+                if self.permission.as_ref().is_some_and(|p| p.id == id) {
+                    self.permission = self.waiting.pop_front();
+                    out.push(Effect::Unasked);
+                }
+            }
+            // `queued`: sigue esperando. Con cualquier otro estado, Claude ya lo leyó o Claude Code lo descartó.
+            Event::Command { uuid, state } => {
+                if state != "queued" {
+                    self.steering.retain(|s| s.uuid != uuid);
+                }
+            }
             Event::TurnEnd { .. } => {
-                // Un permiso pendiente se pierde con el turno (Esc): su petición ya no existe.
-                (self.busy, self.permission) = (false, None);
+                // Un permiso del turno se pierde con él (Esc): su petición ya no existe. El de un agente en segundo plano
+                // sigue esperando; si ese agente acaba antes, Claude Code lo retira (`PermissionGone`).
+                self.waiting.retain(|p| p.agent);
+                if self.permission.as_ref().is_some_and(|p| !p.agent) {
+                    self.permission = self.waiting.pop_front();
+                    out.extend(self.permission.clone().map(Effect::Asked));
+                }
                 self.pending.clear();
                 self.clear_draft(&mut out);
-                if !self.queue.is_empty() {
+                // Con lo que quedó sin leer, Claude Code empieza solo el turno siguiente.
+                self.busy = !self.steering.is_empty();
+                if !self.busy && !self.queue.is_empty() {
                     let next = self.queue.remove(0);
                     out.push(self.send(next));
                 }
@@ -306,11 +382,15 @@ impl ChatState {
             Event::Exited { stderr } => {
                 self.exited = Some(stderr);
                 (self.busy, self.permission) = (false, None);
+                self.waiting.clear();
+                // Lo que no llegó a leer vuelve a la cola, delante: sale con el siguiente mensaje.
+                let unread = std::mem::take(&mut self.steering);
+                self.queue.splice(0..0, unread.into_iter().map(|s| s.what));
                 self.pending.clear();
                 self.clear_draft(&mut out);
             }
             Event::Failed(detail) => out.push(Effect::Failed(detail)),
-            Event::Control { .. } | Event::Unsupported(_) => {}
+            Event::Control { .. } | Event::Unsupported(_) | Event::Task(_) | Event::Pushed(_) => {}
         }
         out
     }
@@ -344,7 +424,7 @@ impl ChatState {
     pub fn remember(&mut self, u: &Update) {
         for item in &u.appended {
             // Sin las imágenes (`![imagen](ruta)`): ↑ recupera lo que se escribió; un mensaje solo con imagen no se guarda.
-            if let crate::conversation::Item::User { text, .. } = item {
+            if let crate::conversation::Item::User { text, .. } | crate::conversation::Item::Steer { text, .. } = item {
                 let text = text.trim().split("\n\n").filter(|p| !p.starts_with("![imagen](")).collect::<Vec<_>>().join("\n\n");
                 if !text.is_empty() && self.history.last() != Some(&text) {
                     self.history.push(text);
@@ -378,7 +458,8 @@ impl ChatState {
         }
     }
 
-    /// Texto del cuadro de escribir. Vacío o solo espacios: nada. Libre: `Send`. Trabajando: a la cola.
+    /// Texto del cuadro de escribir. Vacío o solo espacios: nada. Libre: `Send`. Trabajando: `Steer`, y Claude lo lee en
+    /// el siguiente paso; una orden `/` y un agente ACP esperan en la cola al final del turno.
     /// Con cola y libre (el proceso salió con mensajes en cola), se envía el primero de la cola y el texto espera.
     pub fn submit(&mut self, text: &str) -> Option<Effect> {
         if text.trim().is_empty() {
@@ -392,6 +473,7 @@ impl ChatState {
             Some(Slash::Model(Some(m))) => return Some(Effect::SetModel(m)),
             Some(Slash::Plan(_)) => return Some(Effect::SetMode("plan".into())),
             Some(Slash::Modal(kind)) => return Some(Effect::OpenModal(kind)),
+            Some(Slash::Aside(question)) => return Some(Effect::Aside(question)),
             _ => {}
         }
         self.enqueue(Outgoing::Text(text.to_string()))
@@ -410,8 +492,15 @@ impl ChatState {
         self.enqueue(Outgoing::Blocks(content))
     }
 
-    /// A la cola y, si Claude no trabaja, se envía el primero de la cola.
+    /// Con un turno en marcha, al turno (`Steer`); si no, a la cola, y se envía el primero de la cola. Detrás de algo que
+    /// ya espera en la cola, también a la cola: los mensajes llegan en el orden en que se escribieron.
     fn enqueue(&mut self, o: Outgoing) -> Option<Effect> {
+        let slash = matches!(&o, Outgoing::Text(t) if t.trim_start().starts_with('/'));
+        if self.busy && !self.acp && !slash && self.queue.is_empty() {
+            let s = Steer { uuid: crate::sidebar::new_session_id(), what: o };
+            self.steering.push(s.clone());
+            return Some(Effect::Steer(s));
+        }
         self.queue.push(o);
         if self.busy {
             return None;
@@ -420,9 +509,11 @@ impl ChatState {
         Some(self.send(next))
     }
 
-    /// Quita el permiso pendiente y devuelve su id; `None` si no había.
+    /// Quita el permiso en pantalla y devuelve su id; `None` si no había. El siguiente de `waiting` ocupa su sitio.
     pub fn answered(&mut self) -> Option<String> {
-        self.permission.take().map(|p| p.id)
+        let id = self.permission.take().map(|p| p.id)?;
+        self.permission = self.waiting.pop_front();
+        Some(id)
     }
 
     /// «Compactar…»: envía (o encola) `/compact <instrucciones>`, como cualquier mensaje. Nunca es automático.
@@ -514,7 +605,7 @@ jev: npx -y jev-mcp - ✘ Failed to connect\n";
     }
 
     fn perm() -> Permission {
-        Permission { id: "r1".into(), tool: "Write".into(), input: json!({}), description: None, suggestions: json!([]), tool_use_id: None, reason: None }
+        Permission { id: "r1".into(), tool: "Write".into(), input: json!({}), description: None, suggestions: json!([]), ..Default::default() }
     }
 
     #[test]
@@ -535,18 +626,114 @@ jev: npx -y jev-mcp - ✘ Failed to connect\n";
     fn encola_si_trabaja() {
         let mut s = ChatState::new("s".into());
         s.submit("a");
-        assert_eq!(s.submit("b"), None);
-        assert_eq!(s.queue.len(), 1);
-        assert!(s.on_event(turn_end(false)).contains(&Effect::Send(Outgoing::Text("b".into()))));
-        assert!(s.queue.is_empty() && s.busy);
+        assert_eq!(s.submit("/compact"), None, "una orden espera al final del turno");
+        assert_eq!(s.submit("b"), None, "detrás de lo que ya espera, también");
+        assert_eq!(s.queue.len(), 2);
+        assert!(s.on_event(turn_end(false)).contains(&Effect::Send(Outgoing::Text("/compact".into()))));
+        assert!(s.queue.len() == 1 && s.busy);
+        let mut acp = ChatState { acp: true, ..ChatState::new("s".into()) };
+        acp.submit("a");
+        assert_eq!(acp.submit("b"), None, "un agente ACP no lee a mitad de turno");
+    }
+
+    fn state_of(uuid: &str, state: &str) -> Event {
+        Event::Command { uuid: uuid.into(), state: state.into() }
+    }
+
+    /// Secuencia real de Claude Code 2.1.354: el mensaje sale al momento, Claude lo lee al acabar la herramienta y el
+    /// turno sigue.
+    #[test]
+    fn lo_escrito_con_un_turno_en_marcha_entra_en_el() {
+        let mut s = ChatState::new("s".into());
+        s.submit("a");
+        let Some(Effect::Steer(m)) = s.submit("b") else { panic!("tiene que salir ya") };
+        assert_eq!((m.what.label().as_str(), s.queue.len(), s.steering.len()), ("b", 0, 1));
+        assert_eq!(s.pending, ["a"], "aún no está en la lista: Claude no lo ha leído");
+        s.on_event(state_of(&m.uuid, "queued"));
+        assert_eq!(s.steering.len(), 1);
+        s.on_event(state_of(&m.uuid, "started"));
+        assert!(s.steering.is_empty() && s.busy);
+        s.on_event(turn_end(false));
+        assert!(!s.busy, "un solo turno");
+    }
+
+    /// Sin leer al acabar o al cortar el turno, Claude Code empieza otro con él: el chat sigue ocupado.
+    #[test]
+    fn lo_que_queda_sin_leer_empieza_el_turno_siguiente() {
+        for cut in [false, true] {
+            let mut s = ChatState::new("s".into());
+            s.submit("a");
+            let Some(Effect::Steer(m)) = s.submit("b") else { panic!() };
+            assert!(!s.on_event(turn_end(cut)).iter().any(|e| matches!(e, Effect::Send(_))), "no se envía dos veces");
+            assert!(s.busy);
+            s.on_event(state_of(&m.uuid, "started"));
+            s.on_event(Event::Init { session: "s".into(), model: "m".into(), mode: "auto".into(), commands: vec![] });
+            assert!(s.busy && s.steering.is_empty());
+            s.on_event(turn_end(false));
+            assert!(!s.busy);
+        }
+    }
+
+    #[test]
+    fn un_mensaje_retirado_o_devuelto_deja_de_esperar() {
+        let mut s = ChatState::new("s".into());
+        s.submit("a");
+        let Some(Effect::Steer(m)) = s.submit("b") else { panic!() };
+        s.on_event(state_of(&m.uuid, "cancelled"));
+        assert!(s.steering.is_empty());
+        s.submit("c");
+        s.on_event(user_items(&["c"]));
+        assert!(s.steering.is_empty(), "un Claude Code sin estados: vuelve el mensaje");
+    }
+
+    #[test]
+    fn si_el_proceso_sale_lo_no_leido_vuelve_a_la_cola() {
+        let mut s = ChatState::new("s".into());
+        s.submit("a");
+        s.submit("b");
+        s.on_event(Event::Exited { stderr: String::new() });
+        assert_eq!(s.queue, [Outgoing::Text("b".into())]);
+        assert!(s.steering.is_empty() && !s.busy);
+    }
+
+    #[test]
+    fn dos_permisos_a_la_vez_salen_uno_tras_otro() {
+        let other = Permission { id: "r2".into(), ..perm() };
+        let mut s = ChatState::new("s".into());
+        s.on_event(Event::Permission(perm()));
+        s.on_event(Event::Permission(other.clone()));
+        assert_eq!(s.permission.as_ref().map(|p| p.id.as_str()), Some("r1"), "el que estaba en pantalla sigue");
+        assert_eq!(s.answered(), Some("r1".into()));
+        assert_eq!(s.permission, Some(other), "el segundo no se pierde");
+        assert_eq!(s.answered(), Some("r2".into()));
+        assert_eq!(s.answered(), None);
+    }
+
+    #[test]
+    fn un_permiso_retirado_quita_su_tarjeta() {
+        let mut s = ChatState::new("s".into());
+        s.on_event(Event::Permission(perm()));
+        s.on_event(Event::Permission(Permission { id: "r2".into(), ..perm() }));
+        assert!(s.on_event(Event::PermissionGone("r2".into())).is_empty(), "el que esperaba se quita sin más");
+        assert_eq!(s.on_event(Event::PermissionGone("r1".into())), [Effect::Unasked]);
+        assert!(s.permission.is_none() && s.waiting.is_empty());
+    }
+
+    #[test]
+    fn un_turno_que_empieza_claude_solo_cuenta_como_trabajo() {
+        let mut s = ChatState::new("s".into());
+        s.on_event(Event::Init { session: "s".into(), model: "m".into(), mode: "auto".into(), commands: vec![] });
+        assert!(s.busy, "al acabar un agente en segundo plano, Claude sigue sin que nadie escriba");
+        s.on_event(turn_end(false));
+        assert!(!s.busy);
     }
 
     #[test]
     fn la_cola_sigue_tras_interrumpir() {
         let mut s = ChatState::new("s".into());
         s.submit("a");
-        s.submit("b");
-        assert!(s.on_event(turn_end(true)).contains(&Effect::Send(Outgoing::Text("b".into()))));
+        s.submit("/b");
+        assert!(s.on_event(turn_end(true)).contains(&Effect::Send(Outgoing::Text("/b".into()))));
         assert!(s.queue.is_empty() && s.busy);
         assert!(!s.on_event(turn_end(false)).iter().any(|e| matches!(e, Effect::Send(_))));
         assert!(!s.busy);
@@ -593,6 +780,23 @@ jev: npx -y jev-mcp - ✘ Failed to connect\n";
         assert!(s.permission.is_none(), "tras Esc la tarjeta no puede seguir");
     }
 
+    #[test]
+    fn el_permiso_de_un_agente_en_segundo_plano_sobrevive_al_turno() {
+        let of = |id: &str, agent| Permission { id: id.into(), agent, ..perm() };
+        let mut s = ChatState::new("s".into());
+        s.submit("lanza un agente");
+        for p in [of("turno", false), of("agente", true), of("otro del turno", false)] {
+            s.on_event(Event::Permission(p));
+        }
+        let out = s.on_event(turn_end(false));
+        assert_eq!(s.permission.as_ref().map(|p| p.id.as_str()), Some("agente"));
+        assert!(s.waiting.is_empty() && matches!(&out[..], [Effect::Asked(p)] if p.id == "agente"), "{out:?}");
+        assert!(s.on_event(turn_end(false)).is_empty(), "ya estaba en pantalla: no se vuelve a avisar");
+        assert_eq!(s.permission.as_ref().map(|p| p.id.as_str()), Some("agente"));
+        s.on_event(Event::PermissionGone("agente".into()));
+        assert!(s.permission.is_none(), "el agente acabó");
+    }
+
     fn user_items(texts: &[&str]) -> Event {
         Event::Items(Update { appended: texts.iter().map(|t| Item::User { text: t.to_string(), at_ms: 0 }).collect(), ..Default::default() })
     }
@@ -602,11 +806,10 @@ jev: npx -y jev-mcp - ✘ Failed to connect\n";
         let mut s = ChatState::new("s".into());
         s.submit("hola");
         assert_eq!(s.pending, ["hola"], "se pinta antes de que Claude lo devuelva");
-        s.submit("otro");
-        assert_eq!(s.pending, ["hola"], "el de la cola aún no se ha enviado");
         s.on_event(user_items(&["hola"]));
         assert!(s.pending.is_empty(), "al volver de Claude ya está en la lista");
         s.on_event(turn_end(false));
+        s.submit("otro");
         assert_eq!(s.pending, ["otro"]);
         s.on_event(Event::Exited { stderr: String::new() });
         assert!(s.pending.is_empty());
@@ -672,10 +875,10 @@ jev: npx -y jev-mcp - ✘ Failed to connect\n";
     fn quitar_de_la_cola() {
         let mut s = ChatState::new("s".into());
         s.submit("a");
-        s.submit("b");
-        s.submit("c");
+        s.submit("/b");
+        s.submit("/c");
         s.unqueue(0);
-        assert_eq!(s.queue, [Outgoing::Text("c".into())]);
+        assert_eq!(s.queue, [Outgoing::Text("/c".into())]);
         s.unqueue(5);
         assert_eq!(s.queue.len(), 1, "un índice que no existe no hace nada");
     }
@@ -721,8 +924,10 @@ jev: npx -y jev-mcp - ✘ Failed to connect\n";
         let content = json!([{"type": "text", "text": "mira"}]);
         assert_eq!(s.submit_blocks(content.clone()), Some(Effect::Send(Outgoing::Blocks(content.clone()))));
         assert!(s.busy);
-        assert_eq!(s.submit_blocks(content.clone()), None);
-        assert_eq!(s.queue, [Outgoing::Blocks(content)]);
+        assert!(matches!(s.submit_blocks(content.clone()), Some(Effect::Steer(m)) if m.what == Outgoing::Blocks(content.clone())), "también a mitad de turno");
+        let mut acp = ChatState { acp: true, busy: true, ..ChatState::new("s".into()) };
+        assert_eq!(acp.submit_blocks(content.clone()), None);
+        assert_eq!(acp.queue, [Outgoing::Blocks(content)]);
     }
 
     #[test]
@@ -733,6 +938,8 @@ jev: npx -y jev-mcp - ✘ Failed to connect\n";
         assert_eq!(slash("/plan"), Some(Slash::Plan(None)));
         assert_eq!(slash("/plan revisa el login"), Some(Slash::Plan(Some("revisa el login".into()))));
         assert_eq!(slash("/compact"), Some(Slash::Claude));
+        assert_eq!(slash("/btw ¿qué fichero era?"), Some(Slash::Aside("¿qué fichero era?".into())));
+        assert_eq!(slash("/btw"), Some(Slash::Console));
         assert_eq!(slash("  /memory  "), Some(Slash::Console));
         assert_eq!(slash("hola /config"), None);
         assert_eq!(slash("/"), Some(Slash::Claude), "una barra sola va a Claude, que la ignora o contesta");

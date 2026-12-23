@@ -785,7 +785,9 @@ pub(crate) fn title_ui(ui: &mut egui::Ui, look: &Look, t: &str, color: egui::Col
     if look.skin == Skin::Pixel {
         let w = crate::pixel_font::width(t, PIXEL_PX).min(ui.available_width());
         let (r, _) = ui.allocate_exact_size(egui::vec2(w, crate::pixel_font::height(PIXEL_PX)), egui::Sense::hover());
-        crate::pixel_font::paint(&ui.painter().with_clip_rect(r), r.min, t, PIXEL_PX, color);
+        let p = ui.painter().with_clip_rect(r.expand(PIXEL_PX));
+        crate::pixel_font::paint(&p, r.min + egui::Vec2::splat(PIXEL_PX), t, PIXEL_PX, crate::conversation_view::pix::INK);
+        crate::pixel_font::paint(&p, r.min, t, PIXEL_PX, color);
     } else {
         ui.label(egui::RichText::new(caption(look, t)).color(color));
     }
@@ -811,6 +813,16 @@ pub(crate) fn style(ui: &mut egui::Ui, look: &Look, chrome: &crate::skins::Chrom
         w.bg_stroke = egui::Stroke::new(crate::themes::scale::LINE, rgb(color));
         w.corner_radius = look.radius.into();
     }
+    if look.skin == Skin::Pixel {
+        // Campos hundidos con el borde de las cajas.
+        use crate::conversation_view::pix;
+        v.extreme_bg_color = pix::INK;
+        for (w, color) in [(&mut v.widgets.inactive, pix::TOOL_BORDER), (&mut v.widgets.hovered, pix::INPUT_BORDER), (&mut v.widgets.active, pix::USER_BORDER)] {
+            w.bg_stroke = egui::Stroke::new(crate::skins::PIXEL_LINE, color);
+        }
+        v.selection.stroke = egui::Stroke::new(crate::skins::PIXEL_BORDER, pix::USER_BORDER);
+        v.selection.bg_fill = pix::BUTTON;
+    }
 }
 
 /// Un botón con la skin: en «Píxel», una caja `paint_pixel_box` con la etiqueta en letra de píxeles; en las demás, un
@@ -822,7 +834,7 @@ pub(crate) fn button(ui: &mut egui::Ui, look: &Look, label: &str, enabled: bool)
 /// `button` con un relleno y un color de texto propios (`fill`), como «Permitir» en las tarjetas de permiso.
 pub(crate) fn button_with(ui: &mut egui::Ui, look: &Look, label: &str, enabled: bool, fill: Option<(egui::Color32, egui::Color32)>) -> egui::Response {
     use crate::conversation_view::pix;
-    use crate::skins::{PIXEL_BORDER, PIXEL_PX, PIXEL_SHADOW};
+    use crate::skins::{PIXEL_BORDER, PIXEL_PX};
     use crate::themes::scale::{S1, S2};
     if look.skin != Skin::Pixel {
         let button = match fill {
@@ -831,43 +843,57 @@ pub(crate) fn button_with(ui: &mut egui::Ui, look: &Look, label: &str, enabled: 
         };
         return ui.add_enabled(enabled, button);
     }
+    use crate::pixel_art as art;
     let (bg, fg) = match fill {
-        // Un relleno propio también se atenúa desactivado, como hace egui en las otras skins.
-        Some((bg, fg)) if !enabled => (bg.gamma_multiply(0.5), fg.gamma_multiply(0.5)),
-        Some(f) => f,
-        None => (pix::TOOL_BG, rgb(if enabled { look.fg } else { look.weak })),
+        // El texto, el que se lea sobre el relleno: el blanco no llega a 4,5:1 sobre el verde. Desactivado, se apaga.
+        Some((bg, _)) if !enabled => (art::blend(bg, pix::TOOL_BG, 0.72), rgb(look.weak)),
+        Some((bg, _)) => (bg, art::ink(bg)),
+        None => (pix::BUTTON_DIM, rgb(if enabled { look.fg } else { look.weak })),
     };
-    let pad = egui::vec2(PIXEL_BORDER + S2, PIXEL_BORDER + S1);
-    let size = egui::vec2(crate::pixel_font::width(label, PIXEL_PX), crate::pixel_font::height(PIXEL_PX)) + pad * 2.0;
+    let pad = PIXEL_BORDER + S2 + 1.0;
+    // Un rótulo que no cabe en la letra de píxeles va en la monoespaciada, más estrecha, y cortado si aun así no cabe: un botón
+    // más ancho que el panel ensancharía todo lo que hay debajo.
+    let room = (ui.max_rect().width() - pad * 2.0).max(0.0);
+    let small = (crate::pixel_font::width(label, PIXEL_PX) > room).then(|| {
+        let mut job = egui::text::LayoutJob::simple_singleline(label.to_string(), egui::FontId::monospace(crate::themes::scale::TEXT), fg);
+        job.wrap = egui::text::TextWrapping { max_width: room, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+        ui.painter().layout_job(job)
+    });
+    let text_w = small.as_ref().map_or_else(|| crate::pixel_font::width(label, PIXEL_PX), |g| g.size().x);
+    let size = egui::vec2((text_w + pad * 2.0).round(), BUTTON_H);
     let sense = if enabled { egui::Sense::click() } else { egui::Sense::hover() };
-    let (slot, response) = ui.allocate_exact_size(size + egui::Vec2::splat(PIXEL_SHADOW), sense);
+    let (slot, response) = ui.allocate_exact_size(size + egui::vec2(0.0, S1), sense);
     let rect = egui::Rect::from_min_size(slot.min, size);
-    let border = if enabled && response.hovered() { pix::USER_BORDER } else { pix::TOOL_BORDER };
-    crate::skins::paint_pixel_box(ui.painter(), rect, bg, border, true);
-    crate::pixel_font::paint(ui.painter(), rect.min + pad, label, PIXEL_PX, fg);
+    let border = if fill.is_some() { art::blend(bg, egui::Color32::WHITE, 0.3) } else { pix::TOOL_BORDER };
+    let face = art::button_box(ui.painter(), rect, bg, border, &response, enabled);
+    match small {
+        Some(g) => ui.painter().galley(egui::pos2(rect.left() + pad, face.center().y - g.size().y / 2.0).round(), g, fg),
+        None => {
+            art::text_in(ui.painter(), face, rect.left() + pad, label, fg, None);
+        }
+    }
     if enabled { response.on_hover_cursor(egui::CursorIcon::PointingHand) } else { response }
 }
+
+/// Alto de un botón de «Píxel», con su canto.
+const BUTTON_H: f32 = 30.0;
 
 /// Barra de un `value` (0–1) con `text` detrás, con los caracteres del medidor de uso de la barra lateral de cada skin:
 /// `[|||   ]` en «Clásico», `▮▮▯▯` en «Terminal», `██░░` en «Retro» y bloques en «Píxel». Llena el ancho de `ui`.
 fn bar_ui(ui: &mut egui::Ui, look: &Look, value: f32, text: Option<&str>, full_color: egui::Color32, weak: egui::Color32, fg: egui::Color32) {
-    use crate::skins::{PIXEL_BLOCK, PIXEL_BLOCK_GAP};
+    use crate::skins::PIXEL_BLOCK;
     use crate::themes::scale::{S2, TEXT};
     let font = egui::FontId::monospace(TEXT);
     let text = text.map(|t| format!(" {t}")).unwrap_or_default();
     if look.skin == Skin::Pixel {
         let galley = ui.painter().layout_no_wrap(text, font, fg);
-        let step = PIXEL_BLOCK.x + PIXEL_BLOCK_GAP;
-        let cells = ((ui.available_width() - galley.size().x - S2) / step).max(4.0) as usize;
+        let width = (ui.available_width() - galley.size().x - S2).max(PIXEL_BLOCK.x * 4.0);
         let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), galley.size().y.max(PIXEL_BLOCK.y)), egui::Sense::hover());
-        let (full, _) = crate::sidebar::meter(value * 100.0, cells);
-        let y = rect.center().y - PIXEL_BLOCK.y / 2.0;
-        for i in 0..cells {
-            let at = egui::pos2(rect.min.x + step * i as f32, y);
-            let color = if i < full { full_color } else { crate::conversation_view::pix::TOOL_BORDER };
-            ui.painter().rect_filled(egui::Rect::from_min_size(at, PIXEL_BLOCK), 0.0, color);
-        }
-        let x = rect.min.x + step * cells as f32;
+        let at = egui::pos2(rect.min.x, rect.center().y - PIXEL_BLOCK.y / 2.0);
+        let mut c = crate::pixel_art::Canvas::default();
+        crate::pixel_art::bar(&mut c, at, egui::vec2(width, PIXEL_BLOCK.y), (width / PIXEL_BLOCK.x) as usize, value, full_color);
+        c.paint(ui.painter());
+        let x = rect.min.x + width;
         ui.painter().galley(egui::pos2(x, rect.center().y - galley.size().y / 2.0), galley, fg);
         return;
     }

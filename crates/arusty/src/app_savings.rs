@@ -43,6 +43,18 @@ pub(super) fn base_context(base: &CacheInfo, model: &str, now: SystemTime) -> Op
     (base.model == model && base.remaining(now).is_some()).then_some(base.context)
 }
 
+/// Modelo con que Claude Code abriría una sesión nueva: `configured` (el `model` de `settings.json`) si es un id
+/// completo; si es un alias (`opus`, `sonnet`…) o no hay, el de la petición más reciente de esa familia. `recent`: los
+/// modelos de las sesiones, del más reciente al más antiguo. `None` si no se puede saber.
+/// ponytail: no mira el `settings.json` del proyecto ni `ANTHROPIC_MODEL`; con ellos, la sesión puede abrirse normal.
+pub(super) fn new_session_model<'a>(configured: &'a str, mut recent: impl Iterator<Item = &'a str>) -> Option<&'a str> {
+    let name = configured.split('[').next().unwrap_or("");
+    if name.starts_with("claude-") {
+        return Some(name);
+    }
+    recent.find(|m| matches!(name, "" | "default") || m.contains(name))
+}
+
 /// Avisar de que la caché caduca: queda menos de `COLD_WARN` y reescribirla cuesta (`COLD_CONTEXT`). Con el TTL de 5 min
 /// no se avisa: siempre quedaría menos.
 pub(super) fn cache_expiring(c: &CacheInfo, now: SystemTime) -> bool {
@@ -50,6 +62,47 @@ pub(super) fn cache_expiring(c: &CacheInfo, now: SystemTime) -> bool {
 }
 
 impl App {
+    /// «+ Nueva sesión», `Ctrl+Shift+N` y «Nueva sesión con esta cuenta»: un chat nuevo de Claude en `cwd`. Con el
+    /// interruptor de la ventana «Contexto» encendido y la caché de la sesión base viva, empieza como copia suya.
+    pub(super) fn new_claude_chat(&mut self, cwd: &Path, account: Option<u32>) {
+        let base = self.base_for_new(cwd, account);
+        if let Some(id) = self.open_chat(cwd, None, account, false, Agent::Claude)
+            && let Some((session, model, context)) = base
+            && let Some(chat) = self.panes.get_mut(&id).and_then(Pane::chat_mut)
+        {
+            chat.start_from_base(session, &model, context);
+        }
+    }
+
+    /// Sesión base de la que parte una sesión nueva de `cwd` y `account`, con su modelo y su contexto. `None` si el
+    /// interruptor está apagado, no hay base, su caché caducó o la sesión nueva usaría otro modelo.
+    fn base_for_new(&self, cwd: &Path, account: Option<u32>) -> Option<(String, String, u64)> {
+        let key = base_key(cwd, account);
+        let session = self.bases_auto.contains(&key).then(|| self.bases.get(&key))??;
+        let sb = self.sidebar.as_ref()?;
+        let cache = sb.session(session)?.cache.as_ref()?;
+        // Un fichero pequeño, leído una vez por clic.
+        let settings = std::env::home_dir().and_then(|h| std::fs::read_to_string(h.join(".claude/settings.json")).ok()).unwrap_or_default();
+        let configured = serde_json::from_str::<serde_json::Value>(&settings).ok().and_then(|v| v["model"].as_str().map(String::from)).unwrap_or_default();
+        let mut recent: Vec<_> = sb.sessions().iter().filter_map(|s| s.cache.as_ref()).collect();
+        recent.sort_by_key(|c| std::cmp::Reverse(c.last_request));
+        let model = new_session_model(&configured, recent.iter().map(|c| c.model.as_str()))?;
+        Some((session.clone(), cache.model.clone(), base_context(cache, model, SystemTime::now())?))
+    }
+
+    /// El interruptor de la ventana «Contexto» del panel `id`: las sesiones nuevas de su carpeta y su cuenta parten (o no)
+    /// de la sesión base.
+    pub(super) fn set_base_auto(&mut self, id: PaneId, on: bool) {
+        let Some(p) = self.panes.get(&id) else { return };
+        let key = base_key(p.session_cwd.as_deref().unwrap_or(&p.cwd), p.account_number);
+        if on {
+            self.bases_auto.insert(key);
+        } else {
+            self.bases_auto.remove(&key);
+        }
+        self.save_setting("bases_auto", &serde_json::to_string(&self.bases_auto).unwrap_or_default());
+    }
+
     /// La sesión pasa a ser la base de su carpeta y cuenta; si ya lo era, deja de serlo.
     pub(super) fn toggle_base(&mut self, session: &str, cwd: &Path) {
         let account = self.panes.values().find(|p| p.session_id.as_deref() == Some(session)).map_or_else(|| self.default_account(), |p| p.account_number);
@@ -197,6 +250,20 @@ mod tests {
     }
 
     #[test]
+    fn modelo_de_una_sesion_nueva() {
+        let recent = || ["claude-haiku-4-5", "claude-opus-5-6", "claude-opus-5-5"].into_iter();
+        assert_eq!(new_session_model("opus[1m]", recent()), Some("claude-opus-5-6"), "el alias es el último de su familia");
+        assert_eq!(new_session_model("claude-opus-5-5[1m]", recent()), Some("claude-opus-5-5"));
+        assert_eq!(new_session_model("", recent()), Some("claude-haiku-4-5"), "sin ajuste, el último usado");
+        assert_eq!(new_session_model("opusplan", recent()), None, "un alias desconocido no abre la base");
+        // La base se usa solo si además su caché es de ese modelo.
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        let base = cache(60, 3600, 90_000);
+        assert_eq!(base_context(&base, new_session_model("opus", recent()).unwrap(), now), None, "la base es de otro Opus");
+        assert_eq!(base_context(&base, new_session_model("claude-opus-5-5", recent()).unwrap(), now), Some(90_000));
+    }
+
+    #[test]
     fn tarjeta_fria_solo_con_la_cache_caducada_y_contexto_grande() {
         let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
         assert_eq!(cold_context(Some(&cache(7200, 3600, 269_000)), now, false), Some(269_000));
@@ -209,8 +276,8 @@ mod tests {
 
     #[test]
     fn ficheros_cambiados_sin_repetir_y_relativos() {
-        let edit = |p: &str| Edit { path: PathBuf::from(p), tool_use_id: String::new(), at_ms: 0, hunks: vec![], original: None, created: None };
-        let turn = |edits| Turn { number: 1, at_ms: 0, prompt: String::new(), edits };
+        let edit = |p: &str| Edit { path: PathBuf::from(p), ..Edit::default() };
+        let turn = |edits| Turn { number: 1, edits, ..Turn::default() };
         let turns = [turn(vec![edit("/repo/src/a.rs"), edit("/otro/b.rs")]), turn(vec![edit("/repo/src/a.rs"), edit("/repo/c.md")])];
         assert_eq!(changed_files(&turns, Path::new("/repo")), ["src/a.rs", "/otro/b.rs", "c.md"]);
     }

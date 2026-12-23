@@ -18,9 +18,12 @@ one that needs you. It runs locally, with no network of its own and no telemetry
 |---|---|
 | Sessions sidebar | Claude Code and Codex sessions by project, with live state (running, asking permission, your turn), prompt cache, RAM and CPU per pane |
 | Notifications | A notification when a session asks for permission or ends its turn; its «Ir» (Go) button takes you to it |
-| Chat mode | Claude Code without the console, with four skins that also paint the sidebar and the tabs |
+| Chat mode | Claude Code without the console, with four skins that also paint the sidebar and the tabs. What you write during a turn reaches Claude at its next step, without interrupting it. Tables, folded details and simple `mermaid` diagrams are drawn |
+| Side questions | Select a piece of an answer and ask about it, or type `/btw`: the answer goes to a note and never enters the conversation |
+| Running strip | Every background agent and command of the session, with a stop button, and the GitHub checks after a push (read with your own `gh`) |
+| Context window | What fills the context of the session, and what each MCP server costs, with a button to switch it off in that project |
 | Handoff | «relevo» in the chat: Claude writes the prompt that continues the work in a new, smaller session; you review it before sending. The new session can start from a copy of a base session whose prompt cache is still alive |
-| Viewers | Files, the changes of a session, its conversation, and a map of its subagents |
+| Viewers | Files, the changes of a session (also the ones made with shell commands, with review findings on their line and which tests ran after them), its conversation, and a map of its subagents |
 | Modules | Your own panels: live numbers, bars and tables from a command, and buttons that run commands |
 | Terminal | Tabs and split panes, text rendered on the GPU, history search, command palette |
 | Phone bridge | Follow and write to your sessions from your phone's browser; off until you turn it on, and the first access is accepted on the computer (Linux) |
@@ -193,9 +196,12 @@ necesita. Funciona en local, sin red propia y sin telemetría.
 |---|---|
 | Barra de sesiones | Sesiones de Claude Code y Codex por proyecto, con su estado en vivo (corriendo, pide permiso, tu turno), la caché de prompts y la RAM y CPU de cada panel |
 | Notificaciones | Avisa cuando una sesión pide permiso o acaba su turno; «Ir» lleva a ella |
-| Modo chat | Claude Code sin consola, con cuatro skins que pintan también la barra lateral y las pestañas |
+| Modo chat | Claude Code sin consola, con cuatro skins que pintan también la barra lateral y las pestañas. Lo que escribes durante un turno le llega a Claude en su siguiente paso, sin cortarlo. Las tablas, los detalles plegados y los diagramas `mermaid` sencillos salen dibujados |
+| Al margen | Marca un trozo de una respuesta y pregunta por él, o escribe `/btw`: la contestación va a una nota y no entra en la conversación |
+| En marcha | Los agentes y comandos en segundo plano de la sesión, con un botón para pararlos, y las pruebas de GitHub tras un push (leídas con tu `gh`) |
+| Ventana de contexto | Qué ocupa el contexto de la sesión y cuánto cuesta cada servidor MCP, con un botón para apagarlo en ese proyecto |
 | Relevo | «relevo» en el chat: Claude escribe el prompt con que una sesión nueva y más pequeña sigue el trabajo, y lo revisas antes de enviarlo. La sesión nueva puede partir de una copia de una sesión base con la caché de prompts viva |
-| Visores | Ficheros, los cambios de una sesión, su conversación y el mapa de sus subagentes |
+| Visores | Ficheros, los cambios de una sesión (también los hechos con comandos, con los avisos de revisión sobre su línea y qué pruebas se ejecutaron después), su conversación y el mapa de sus subagentes |
 | Módulos | Tus propios paneles: cifras, barras y tablas en vivo desde un comando, y botones que ejecutan comandos |
 | Terminal | Pestañas y paneles divididos, letra pintada en la GPU, búsqueda en el historial y paleta de órdenes |
 | Puente del móvil | Seguir y escribir a tus sesiones desde el navegador del móvil; apagado hasta que lo enciendes, y el primer acceso se acepta en el ordenador (Linux) |

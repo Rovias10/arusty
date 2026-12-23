@@ -34,6 +34,9 @@ pub struct Config {
     pub cache_notice: bool,
     /// Dónde escucha el puente del móvil (`[movil] escuchar`, «ip:puerto»). Lo valida `arusty-movil` al arrancar.
     pub movil_listen: String,
+    /// Carpeta con los `review.json` cuyos avisos pinta el modo Cambios (`[revision] avisos`, admite `~/`; ver
+    /// `findings.rs`). `None`: no se busca ninguno.
+    pub review_dir: Option<std::path::PathBuf>,
 }
 
 #[derive(Clone, Debug)]
@@ -92,6 +95,7 @@ impl Default for Config {
             long_command: 10,
             cache_notice: false,
             movil_listen: "127.0.0.1:8765".into(),
+            review_dir: None,
         }
     }
 }
@@ -112,6 +116,13 @@ struct Raw {
     movil: RawMovil,
     #[serde(default)]
     ahorro: RawAhorro,
+    #[serde(default)]
+    revision: RawRevision,
+}
+
+#[derive(Deserialize, Default)]
+struct RawRevision {
+    avisos: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -176,6 +187,9 @@ impl Config {
         c.cache_notice = raw.ahorro.aviso_caducidad;
         if let Some(a) = raw.movil.escuchar.filter(|a| !a.trim().is_empty()) {
             c.movil_listen = a.trim().to_string();
+        }
+        if let Some(d) = raw.revision.avisos.filter(|d| !d.trim().is_empty()) {
+            c.review_dir = Some(crate::modules::expand(d.trim(), &std::env::home_dir().unwrap_or_default()).into());
         }
         for (key, value) in raw.theme {
             let Some(rgb) = parse_hex(&value) else {
@@ -287,6 +301,13 @@ mod tests {
         assert_eq!(Config::default().movil_listen, "127.0.0.1:8765");
         assert_eq!(Config::load(&temp_file("movil", "[movil]\nescuchar = \"100.64.0.7:9000\"\n")).movil_listen, "100.64.0.7:9000");
         assert_eq!(Config::load(&temp_file("movil-vacia", "[movil]\nescuchar = \"\"\n")).movil_listen, "127.0.0.1:8765");
+    }
+
+    #[test]
+    fn carpeta_de_avisos_de_revision() {
+        assert_eq!(Config::default().review_dir, None);
+        assert_eq!(Config::load(&temp_file("avisos", "[revision]\navisos = \"/tmp/avisos\"\n")).review_dir.as_deref(), Some(Path::new("/tmp/avisos")));
+        assert_eq!(Config::load(&temp_file("avisos-vacia", "[revision]\navisos = \"\"\n")).review_dir, None);
     }
 
     #[test]

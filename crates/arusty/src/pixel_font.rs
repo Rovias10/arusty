@@ -41,6 +41,7 @@ pub const GLYPHS: &[(char, [u8; 7])] = &[
     ('9', [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100]),
     (':', [0b00000, 0b00100, 0b00100, 0b00000, 0b00100, 0b00100, 0b00000]),
     ('.', [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b01100, 0b01100]),
+    ('…', [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b10101]),
     ('·', [0b00000, 0b00000, 0b00000, 0b00100, 0b00000, 0b00000, 0b00000]),
     ('-', [0b00000, 0b00000, 0b00000, 0b11111, 0b00000, 0b00000, 0b00000]),
     ('!', [0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00000, 0b00100]),
@@ -103,11 +104,11 @@ pub fn width(text: &str, px: f32) -> f32 {
 }
 
 /// Pinta `text` en mayúsculas desde `pos` (esquina de arriba a la izquierda; la fila 0 es la de los acentos) y devuelve
-/// su ancho.
+/// su ancho. Todo el texto es una sola malla, sin suavizar.
 pub fn paint(painter: &egui::Painter, pos: egui::Pos2, text: &str, px: f32, color: egui::Color32) -> f32 {
-    let dot = |x: f32, y: f32, w: f32| {
-        painter.rect_filled(egui::Rect::from_min_size(pos + egui::vec2(x * px, y * px), egui::vec2(w * px, px)), 0.0, color);
-    };
+    let mut c = crate::pixel_art::Canvas::default();
+    let pos = pos.round();
+    let mut dot = |x: f32, y: f32, w: f32| c.rect(pos.x + x * px, pos.y + y * px, w * px, px, color);
     let mut x = 0.0;
     for c in text.chars() {
         let Some(rows) = glyph(c) else {
@@ -115,10 +116,13 @@ pub fn paint(painter: &egui::Painter, pos: egui::Pos2, text: &str, px: f32, colo
             continue;
         };
         for (y, bits) in rows.iter().enumerate() {
-            for i in 0..5 {
-                if bits & (1 << (4 - i)) != 0 {
-                    dot(x + i as f32, y as f32 + 1.0, 1.0);
+            let mut i = 0;
+            while i < 5 {
+                let run = (i..5).take_while(|k| bits & (1 << (4 - k)) != 0).count();
+                if run > 0 {
+                    dot(x + i as f32, y as f32 + 1.0, run as f32);
                 }
+                i += run + 1;
             }
         }
         match c.to_uppercase().next().and_then(|u| ACCENTS.iter().find(|a| a.0 == u)).map(|a| a.2) {
@@ -128,6 +132,7 @@ pub fn paint(painter: &egui::Painter, pos: egui::Pos2, text: &str, px: f32, colo
         }
         x += 6.0;
     }
+    c.paint(painter);
     (x - 1.0).max(0.0) * px
 }
 

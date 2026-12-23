@@ -1,5 +1,5 @@
 //! Markdown a bloques para el visor: `parse` convierte el texto en `Vec<Block>` sin tocar la GPU
-//! (se ejecuta en un hilo). El HTML en línea o en bloque se descarta.
+//! (se ejecuta en un hilo). Del HTML solo se leen los `<details>` con su `<summary>`; el resto se descarta.
 
 use std::path::Path;
 
@@ -24,7 +24,21 @@ pub enum Block {
     Quote(Vec<Span>),
     Code { lang: String, text: String },
     Table { header: Vec<Vec<Span>>, rows: Vec<Vec<Vec<Span>>> },
+    /// `<details>`: el título de su `<summary>` y lo de dentro, que se pinta plegado.
+    Details { summary: Vec<Span>, blocks: Vec<Block> },
     Rule,
+}
+
+/// `<details>` unos dentro de otros. Los de más adentro no abren nivel: analizarlos, pintarlos y soltarlos es recursivo, y un
+/// texto con miles desbordaría la pila.
+const MAX_DETAILS: usize = 16;
+
+/// Lo que rodea a un `<details>` abierto: se repone al cerrarlo.
+struct Outer {
+    out: Vec<Block>,
+    summary: Vec<Span>,
+    lists: usize,
+    quote: u32,
 }
 
 /// Estado del recorrido: los eventos de pulldown-cmark llegan en orden y cada `End` cierra un bloque.
@@ -48,6 +62,16 @@ struct State {
     header: Vec<Vec<Span>>,
     rows: Vec<Vec<Vec<Span>>>,
     row: Vec<Vec<Span>>,
+    table: bool,
+    /// Los `<details>` abiertos, del de fuera al de dentro.
+    details: Vec<Outer>,
+    /// Los abiertos por encima de `MAX_DETAILS`: sus cierres también se saltan.
+    skipped: usize,
+    /// Listas y citas que ya estaban abiertas al empezar el `<details>`: lo de dentro no es suyo.
+    lists_out: usize,
+    quote_out: u32,
+    /// Texto de un bloque de HTML que se está leyendo.
+    html: Option<String>,
 }
 
 impl State {
@@ -78,15 +102,127 @@ impl State {
     /// Cierra el párrafo (o ítem, o cita) que se estaba acumulando.
     fn flush_text(&mut self) {
         let spans = std::mem::take(&mut self.spans);
-        if !self.lists.is_empty() {
+        let depth = self.lists.len().saturating_sub(self.lists_out);
+        if depth > 0 {
             if !spans.is_empty() || self.marker.is_some() {
                 let marker = self.marker.take().unwrap_or_default();
-                self.out.push(Block::Item { depth: (self.lists.len() - 1) as u8, marker, spans });
+                self.out.push(Block::Item { depth: (depth - 1) as u8, marker, spans });
             }
         } else if !spans.is_empty() {
-            self.out.push(if self.quote > 0 { Block::Quote(spans) } else { Block::Para(spans) });
+            self.out.push(if self.quote > self.quote_out { Block::Quote(spans) } else { Block::Para(spans) });
         }
     }
+
+    /// Una etiqueta de `<details>` o `<summary>`.
+    fn tag(&mut self, tag: DetailsTag) {
+        match tag {
+            // Pasado el tope, el título y lo de dentro se quedan en el nivel actual.
+            DetailsTag::Open if self.details.len() >= MAX_DETAILS => {
+                self.flush_text();
+                self.skipped += 1;
+            }
+            DetailsTag::Close if self.skipped > 0 => {
+                self.flush_text();
+                self.skipped -= 1;
+            }
+            DetailsTag::SummaryEnd if self.skipped > 0 => self.flush_text(),
+            DetailsTag::Open => {
+                self.flush_text();
+                let outer = Outer { out: std::mem::take(&mut self.out), summary: vec![], lists: self.lists_out, quote: self.quote_out };
+                self.details.push(outer);
+                (self.lists_out, self.quote_out) = (self.lists.len(), self.quote);
+            }
+            DetailsTag::Close => {
+                self.flush_text();
+                let Some(o) = self.details.pop() else { return };
+                let blocks = std::mem::replace(&mut self.out, o.out);
+                (self.lists_out, self.quote_out) = (o.lists, o.quote);
+                let summary = if o.summary.is_empty() { vec![Span { text: "Detalles".into(), ..Default::default() }] } else { o.summary };
+                self.out.push(Block::Details { summary, blocks });
+            }
+            DetailsTag::Summary => self.flush_text(),
+            DetailsTag::SummaryEnd => {
+                let spans = std::mem::take(&mut self.spans);
+                if let Some(o) = self.details.last_mut() {
+                    o.summary = spans;
+                }
+            }
+        }
+    }
+
+    /// Un bloque de HTML: se descarta salvo que abra o cierre un `<details>`. Lo que va entre sus etiquetas es Markdown
+    /// (sin una línea en blanco delante, pulldown-cmark lo da como HTML).
+    fn html_block(&mut self, html: &str) {
+        if html.trim_start().starts_with("<!--") || details_tag(html).is_none() {
+            return;
+        }
+        self.flush_text(); // en un ítem ajustado, su texto sale antes
+        let (mut rest, mut in_summary) = (html, false);
+        loop {
+            let found = details_tag(rest);
+            let text = &rest[..found.as_ref().map_or(rest.len(), |f| f.0.start)];
+            if in_summary {
+                self.spans = inline(text);
+            } else if !text.trim().is_empty() {
+                self.out.extend(parse(text.trim()));
+            }
+            let Some((range, tag)) = found else { break };
+            in_summary = tag == DetailsTag::Summary;
+            self.tag(tag);
+            rest = &rest[range.end..];
+        }
+        // Un `<summary>` que aún está llegando.
+        if in_summary {
+            self.tag(DetailsTag::SummaryEnd);
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum DetailsTag {
+    Open,
+    Close,
+    Summary,
+    SummaryEnd,
+}
+
+/// La primera etiqueta de `<details>` o `<summary>` de `html` y dónde está.
+fn details_tag(html: &str) -> Option<(std::ops::Range<usize>, DetailsTag)> {
+    const TAGS: [(&str, DetailsTag); 4] = [("<details", DetailsTag::Open), ("</details", DetailsTag::Close), ("<summary", DetailsTag::Summary), ("</summary", DetailsTag::SummaryEnd)];
+    for (at, _) in html.match_indices('<') {
+        let rest = &html[at..];
+        let found = TAGS.into_iter().find(|(name, _)| {
+            rest.get(..name.len()).is_some_and(|r| r.eq_ignore_ascii_case(name)) && rest[name.len()..].starts_with(|c: char| c == '>' || c.is_whitespace())
+        });
+        if let Some((_, tag)) = found {
+            // Sin un `>` detrás de esta, tampoco lo hay detrás de las siguientes.
+            return rest.find('>').map(|end| (at..at + end + 1, tag));
+        }
+    }
+    None
+}
+
+/// El texto de un `<summary>` en una línea. Un título en HTML (`<h3>x</h3>`) se queda sin sus etiquetas.
+fn inline(text: &str) -> Vec<Span> {
+    let spans = |t: &str| match parse(t.trim()).into_iter().next() {
+        Some(Block::Para(s) | Block::Heading(_, s) | Block::Quote(s) | Block::Item { spans: s, .. }) => s,
+        _ => vec![],
+    };
+    let found = spans(text);
+    if !found.is_empty() {
+        return found;
+    }
+    let mut out = String::new();
+    let mut tag = false;
+    for c in text.chars() {
+        match c {
+            '<' => tag = true,
+            '>' if tag => tag = false,
+            c if !tag => out.push(c),
+            _ => {}
+        }
+    }
+    spans(&out)
 }
 
 pub fn parse(text: &str) -> Vec<Block> {
@@ -125,7 +261,11 @@ pub fn parse(text: &str) -> Vec<Block> {
                     };
                     st.code = Some((lang, String::new()));
                 }
-                Tag::Table(_) => st.flush_text(),
+                Tag::Table(_) => {
+                    st.flush_text();
+                    st.table = true;
+                }
+                Tag::HtmlBlock => st.html = Some(String::new()),
                 Tag::TableRow => st.row.clear(),
                 _ => {}
             },
@@ -167,6 +307,12 @@ pub fn parse(text: &str) -> Vec<Block> {
                 TagEnd::Table => {
                     let (header, rows) = (std::mem::take(&mut st.header), std::mem::take(&mut st.rows));
                     st.out.push(Block::Table { header, rows });
+                    st.table = false;
+                }
+                TagEnd::HtmlBlock => {
+                    if let Some(html) = st.html.take() {
+                        st.html_block(&html);
+                    }
                 }
                 _ => {}
             },
@@ -181,9 +327,24 @@ pub fn parse(text: &str) -> Vec<Block> {
             // `<br>` en línea es un salto que se ve como espacio; el resto del HTML se descarta.
             Event::InlineHtml(h) if h.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("<br")) => st.text(" ", false),
             Event::TaskListMarker(done) => st.marker = Some(if done { "☑" } else { "☐" }.to_string()),
-            // HTML (en bloque o en línea), notas y fórmulas: se descartan.
+            Event::Html(h) => {
+                if let Some(html) = &mut st.html {
+                    html.push_str(&h);
+                }
+            }
+            Event::InlineHtml(h) if !st.table && st.image.is_none() => {
+                if let Some((_, tag)) = details_tag(&h) {
+                    st.tag(tag);
+                }
+            }
+            // El resto del HTML, notas y fórmulas: se descartan.
             _ => {}
         }
+    }
+    // Sin su `</details>` (el texto aún está llegando), se cierra al final.
+    st.skipped = 0;
+    while !st.details.is_empty() {
+        st.tag(DetailsTag::Close);
     }
     st.out
 }
@@ -319,6 +480,83 @@ b
         let b = parse("| a |\n|---|\n| [x](https://y) |\n");
         let Block::Table { rows, .. } = &b[0] else { panic!("{b:?}") };
         assert_eq!(rows[0][0][0].link.as_deref(), Some("https://y"));
+    }
+
+    /// El título y los bloques del `<details>` que va en `b[i]`.
+    fn details(b: &[Block], i: usize) -> (String, &[Block]) {
+        match &b[i] {
+            Block::Details { summary, blocks } => (plain(summary), blocks),
+            x => panic!("{x:?}"),
+        }
+    }
+
+    #[test]
+    fn detalles_con_markdown_dentro() {
+        let b = parse("antes\n\n<details><summary>Cómo <b>lo</b> hice</summary>\n\nCon `x`.\n\n| a |\n|---|\n| 1 |\n\n```rust\nlet x;\n```\n\n- uno\n\n</details>\n\ndespués\n");
+        assert_eq!(b.len(), 3, "{b:?}");
+        let (title, inside) = details(&b, 1);
+        assert_eq!(title, "Cómo lo hice");
+        assert!(matches!(inside, [Block::Para(_), Block::Table { .. }, Block::Code { .. }, Block::Item { depth: 0, .. }]), "{inside:?}");
+        assert!(matches!(&b[2], Block::Para(s) if plain(s) == "después"));
+    }
+
+    #[test]
+    fn detalles_sin_lineas_en_blanco() {
+        let b = parse("<details>\n<summary><h3>Título</h3></summary>\ntexto **fuerte**\n</details>\nsigue\n");
+        assert_eq!(b.len(), 2, "{b:?}");
+        let (title, inside) = details(&b, 0);
+        assert_eq!(title, "Título");
+        assert!(matches!(inside, [Block::Para(s)] if plain(s) == "texto fuerte"), "{inside:?}");
+        assert!(matches!(&b[1], Block::Para(s) if plain(s) == "sigue"));
+    }
+
+    #[test]
+    fn detalles_anidados_y_sin_cerrar() {
+        let b = parse("<details><summary>A</summary>\n\nuno\n\n<details>\n<summary>B</summary>\n\ndos\n\n</details>\n\ntres\n\n</details>\n");
+        let (title, a) = details(&b, 0);
+        assert_eq!((title.as_str(), a.len(), b.len()), ("A", 3, 1), "{b:?}");
+        assert_eq!(details(a, 1).0, "B");
+        let b = parse("<details><summary>A</summary>\n\nuno\n\n<details><summary>B");
+        let (_, a) = details(&b, 0);
+        assert_eq!(details(a, 1), ("B".to_string(), &[][..]), "sin cerrar, se cierra al final: {b:?}");
+        assert_eq!(details(&parse("<details>\n\nx\n\n</details>"), 0).0, "Detalles", "sin título");
+    }
+
+    #[test]
+    fn detalles_sin_fin_no_desbordan_la_pila() {
+        fn depth(b: &[Block]) -> usize {
+            b.iter().map(|b| if let Block::Details { blocks, .. } = b { 1 + depth(blocks) } else { 0 }).max().unwrap_or(0)
+        }
+        for t in ["<details>", "<details>\n\n", "x <details> y ", "<details><summary>T</summary>"] {
+            assert_eq!(depth(&parse(&t.repeat(500_000 / t.len()))), MAX_DETAILS, "{t:?}");
+        }
+        assert_eq!(depth(&parse(&"<details>".repeat(500_000))), MAX_DETAILS);
+        assert_eq!(parse(&"<details ".repeat(500_000)).len(), 0, "sin cerrar la etiqueta");
+        // Los cierres de los ignorados no cierran los de fuera, y su contenido no se pierde.
+        let n = MAX_DETAILS + 3;
+        let b = parse(&format!("{}fondo\n\n{}fuera\n", "<details><summary>T</summary>\n\n".repeat(n), "</details>\n\n".repeat(n)));
+        assert_eq!((b.len(), depth(&b)), (2, MAX_DETAILS), "{b:?}");
+        let mut inside = &b[..];
+        for _ in 0..MAX_DETAILS {
+            inside = details(inside, 0).1;
+        }
+        let texts: Vec<_> = inside.iter().map(|b| if let Block::Para(s) = b { plain(s) } else { panic!("{b:?}") }).collect();
+        assert_eq!(texts, ["T", "T", "T", "fondo"]);
+    }
+
+    #[test]
+    fn detalles_en_una_lista_y_en_linea() {
+        let b = parse("- uno\n\n  <details><summary>T</summary>\n\n  - dentro\n\n  </details>\n\n- dos\n");
+        assert_eq!(b.len(), 3, "{b:?}");
+        let (title, inside) = details(&b, 1);
+        assert!(title == "T" && matches!(inside, [Block::Item { depth: 0, .. }]), "{inside:?}");
+        assert!(matches!(&b[2], Block::Item { depth: 0, spans, .. } if plain(spans) == "dos"));
+        let b = parse("ver <details><summary>T</summary>x</details> fin\n");
+        assert_eq!(details(&b, 1).0, "T");
+        // Lo que no es un `<details>` sigue como estaba: código, comentarios y otras etiquetas.
+        assert!(matches!(&parse("`<details>`")[..], [Block::Para(_)]));
+        assert!(parse("<!-- <details> -->\n").is_empty() && parse("<div>\nx\n</div>\n").is_empty());
+        assert_eq!(parse("</details>\n"), []);
     }
 
     #[test]

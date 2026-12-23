@@ -81,7 +81,7 @@ pub fn load_history(session: String, wake: impl Fn() + Send + 'static) -> mpsc::
 
 /// Claude pide permiso para usar una herramienta. `AskUserQuestion` también llega así: se contesta
 /// `Answer::Allow` con `answers` (pregunta → etiqueta elegida) añadido a `input`.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Permission {
     pub id: String,
     pub tool: String,
@@ -91,8 +91,14 @@ pub struct Permission {
     /// Reglas que Claude Code propone para no volver a preguntar (`permission_suggestions`).
     pub suggestions: Value,
     pub tool_use_id: Option<String>,
+    /// Lo pide un subagente (`agent_id`), que puede seguir en marcha al acabar el turno.
+    pub agent: bool,
     /// Por qué Claude Code pregunta (`decision_reason`): el `permissionDecisionReason` de un hook, como «Guardia: …».
     pub reason: Option<String>,
+    /// Claude Code pide no ofrecer «Permitir siempre» (`suppress_always_allow_rule`).
+    pub no_always: bool,
+    /// Claude Code pide que la respuesta por defecto sea «no» (`default_to_no`): ninguna tecla aprueba.
+    pub default_no: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -120,8 +126,19 @@ pub enum Event {
     /// Un trozo del texto que el modelo está escribiendo.
     Delta(String),
     Permission(Permission),
-    /// Respuesta a una petición nuestra (`interrupt`, `set_model`…); `error` si falló.
-    Control { id: String, error: Option<String> },
+    /// Claude Code retira el permiso con ese id (`control_cancel_request`): su tarjeta sobra.
+    PermissionGone(String),
+    /// Respuesta a una petición nuestra (`interrupt`, `set_model`…); `error` si falló. `data` es su contenido
+    /// (`response.response`), `Null` si no trae.
+    Control { id: String, error: Option<String>, data: Value },
+    /// Un mensaje enviado con `uuid` cambia de estado (`command_lifecycle`): `queued`, `started` (Claude lo ha leído),
+    /// `completed`, `cancelled`…
+    Command { uuid: String, state: String },
+    /// Algo cambió en los agentes y órdenes en segundo plano: la línea `system` tal cual (`TASK_EVENTS`), que lee
+    /// `activity::Activity`.
+    Task(Value),
+    /// Una orden de Claude o de un subagente acaba de subir algo a GitHub.
+    Pushed(crate::ci::Pushed),
     /// Fin del turno (`result`). `error` es falso si acabó bien; `reason` es `terminal_reason`; `usage`, los tokens del
     /// turno (nulo si no llegan). El `total_cost_usd` del `result` no se usa: en una copia suma el de la original.
     TurnEnd { error: bool, reason: String, usage: Value },
@@ -134,12 +151,20 @@ pub enum Event {
     Exited { stderr: String },
 }
 
-/// Traduce la salida de `claude` en `Event`. Los mensajes de subagentes (`parent_tool_use_id`) se ignoran:
-/// van en el mapa de agentes, no en la conversación principal.
+/// `subtype` de las líneas `system` sobre agentes y órdenes en segundo plano (`Event::Task`).
+pub const TASK_EVENTS: [&str; 5] = ["task_started", "task_progress", "task_updated", "task_notification", "background_tasks_changed"];
+
+/// Traduce la salida de `claude` en `Event`. Los mensajes de subagentes (`parent_tool_use_id`) no van en la conversación
+/// principal: de ellos solo sale lo que enseña la franja «En marcha» (`activity::agent_line`).
 pub struct Protocol {
     reader: Reader,
     /// Error de la API del último mensaje `assistant` (`Event::Failed`); el hilo lector lo envía tras su `Items`.
     pub failure: Option<String>,
+    /// El turno en marcha ya tiene su mensaje (o lo empezó Claude Code solo): el siguiente de la persona llegó a mitad.
+    in_turn: bool,
+    /// Órdenes que suben algo a GitHub, y lo que subió la que acaba de terminar bien (el hilo lector envía `Event::Pushed`).
+    pushes: crate::ci::Pushes,
+    pub pushed: Option<crate::ci::Pushed>,
 }
 
 impl Default for Protocol {
@@ -151,12 +176,22 @@ impl Default for Protocol {
 impl Protocol {
     /// Sigue con `reader`, el que ya leyó el historial (`load_history`).
     pub fn new(reader: Reader) -> Protocol {
-        Protocol { reader, failure: None }
+        Protocol { reader, failure: None, in_turn: false, pushes: Default::default(), pushed: None }
+    }
+
+    fn note_push(&mut self, v: &Value) {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        if let Some(p) = self.pushes.feed(v, now) {
+            self.pushed = Some(p);
+        }
     }
 
     pub fn feed(&mut self, line: &str) -> Option<Event> {
         let v: Value = serde_json::from_str(line).ok()?;
         let top = v["parent_tool_use_id"].is_null();
+        if v["type"] == "result" || v["type"] == "system" && v["subtype"] == "init" {
+            self.in_turn = false;
+        }
         match v["type"].as_str()? {
             "system" if v["subtype"] == "init" => Some(Event::Init {
                 session: v["session_id"].as_str()?.to_string(),
@@ -164,6 +199,9 @@ impl Protocol {
                 mode: v["permissionMode"].as_str().unwrap_or_default().to_string(),
                 commands: v["slash_commands"].as_array().map_or_else(Vec::new, |a| a.iter().filter_map(|c| Some(c.as_str()?.to_string())).collect()),
             }),
+            "system" if v["subtype"].as_str().is_some_and(|s| TASK_EVENTS.contains(&s)) => Some(Event::Task(v)),
+            "command_lifecycle" => Some(Event::Command { uuid: v["command_uuid"].as_str()?.to_string(), state: v["state"].as_str()?.to_string() }),
+            "control_cancel_request" => Some(Event::PermissionGone(v["request_id"].as_str()?.to_string())),
             "system" if v["subtype"] == "status" => v["permissionMode"].as_str().map(|m| Event::Mode(m.to_string())),
             // La conversación empieza de cero: los índices de `Update::changed` también.
             "rate_limit_event" => {
@@ -189,12 +227,19 @@ impl Protocol {
                 self.reader = Reader::new(stats::Agent::Claude);
                 Some(Event::Reset)
             }
-            "user" | "assistant" if top => {
+            "user" | "assistant" if !top => {
+                self.note_push(&v);
+                crate::activity::agent_line(&v).map(Event::Task)
+            }
+            "user" | "assistant" => {
+                self.note_push(&v);
                 if let Some(kind) = v["error"].as_str().filter(|_| v["type"] == "assistant") {
                     let text = v["message"]["content"][0]["text"].as_str().filter(|t| !t.is_empty());
                     self.failure = Some(text.map_or_else(|| kind.to_string(), |t| format!("{kind}: {t}")));
                 }
-                Some(self.reader.feed_value(&v)).filter(|u| !u.is_empty()).map(Event::Items)
+                let mid = std::mem::replace(&mut self.in_turn, true) && v["isReplay"] == true;
+                let u = if mid { self.reader.feed_mid_turn(&v) } else { self.reader.feed_value(&v) };
+                Some(u).filter(|u| !u.is_empty()).map(Event::Items)
             }
             "stream_event" if top => {
                 let d = &v["event"]["delta"];
@@ -213,7 +258,10 @@ impl Protocol {
                     description: r["description"].as_str().map(String::from),
                     suggestions: r["permission_suggestions"].clone(),
                     tool_use_id: r["tool_use_id"].as_str().map(String::from),
+                    agent: r["agent_id"].is_string(),
                     reason: r["decision_reason"].as_str().filter(|d| !d.is_empty()).map(String::from),
+                    no_always: r["suppress_always_allow_rule"] == true,
+                    default_no: r["default_to_no"] == true,
                 }))
             }
             "control_response" => {
@@ -221,6 +269,7 @@ impl Protocol {
                 Some(Event::Control {
                     id: r["request_id"].as_str()?.to_string(),
                     error: (r["subtype"] != "success").then(|| r["error"].as_str().unwrap_or("error").to_string()),
+                    data: r["response"].clone(),
                 })
             }
             "result" => Some(Event::TurnEnd {
@@ -242,6 +291,14 @@ pub fn user_line(text: &str) -> String {
 pub fn blocks_line(content: &Value) -> String {
     json!({"type": "user", "message": {"role": "user", "content": content}, "parent_tool_use_id": null, "session_id": ""})
         .to_string()
+}
+
+/// Línea de un mensaje escrito con un turno en marcha: Claude lo lee en cuanto acaba la herramienta en curso
+/// (`priority: next`). Con su `uuid`, Claude Code cuenta qué fue de él (`Event::Command`) y se puede retirar.
+pub fn steer_line(uuid: &str, content: &Value) -> String {
+    json!({"type": "user", "message": {"role": "user", "content": content}, "parent_tool_use_id": null, "session_id": "",
+        "uuid": uuid, "priority": "next"})
+    .to_string()
 }
 
 /// Línea que contesta el permiso `id`.
@@ -371,6 +428,12 @@ impl Chat {
                     }
                     wake();
                 }
+                if let Some(p) = protocol.pushed.take() {
+                    if tx.send(Event::Pushed(p)).is_err() {
+                        return;
+                    }
+                    wake();
+                }
                 line.clear();
             }
             let stderr = err_rx.recv_timeout(STDERR_WAIT).unwrap_or_default();
@@ -391,6 +454,11 @@ impl Chat {
     /// Mensaje con `content` como lista de bloques (texto e imágenes, o los de un `!-comando`).
     pub fn send_blocks(&self, content: &Value) -> io::Result<()> {
         write_line(&self.stdin, &blocks_line(content))
+    }
+
+    /// Mensaje para el turno en marcha (`steer_line`).
+    pub fn steer(&self, uuid: &str, content: &Value) -> io::Result<()> {
+        write_line(&self.stdin, &steer_line(uuid, content))
     }
 
     /// Cambia el modo de permisos; el nuevo llega como `Event::Mode`.
@@ -591,7 +659,36 @@ mod tests {
         assert_eq!(items(p.feed(cut)), [Item::Interrupted]);
         assert!(matches!(p.feed(RESULT_CUT), Some(Event::TurnEnd { error: true, .. })));
         let ack = r#"{"type":"control_response","response":{"subtype":"success","request_id":"arusty-1","response":{"still_queued":[]}}}"#;
-        assert_eq!(p.feed(ack), Some(Event::Control { id: "arusty-1".into(), error: None }));
+        assert_eq!(p.feed(ack), Some(Event::Control { id: "arusty-1".into(), error: None, data: json!({"still_queued": []}) }));
+    }
+
+    /// Líneas de Claude Code 2.1.354: estado de un mensaje, tareas en segundo plano y permiso retirado.
+    #[test]
+    fn estados_de_un_mensaje_tareas_y_permiso_retirado() {
+        let mut p = Protocol::default();
+        let life = r#"{"type":"command_lifecycle","command_uuid":"u9","state":"started","uuid":"x"}"#;
+        assert_eq!(p.feed(life), Some(Event::Command { uuid: "u9".into(), state: "started".into() }));
+        let task = r#"{"type":"system","subtype":"task_started","task_id":"a1","description":"Auditar"}"#;
+        assert!(matches!(p.feed(task), Some(Event::Task(v)) if v["task_id"] == "a1"));
+        assert_eq!(p.feed(r#"{"type":"control_cancel_request","request_id":"r1"}"#), Some(Event::PermissionGone("r1".into())));
+        let ask = r#"{"type":"control_request","request_id":"r2","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{},"suppress_always_allow_rule":true,"default_to_no":true}}"#;
+        assert!(matches!(p.feed(ask), Some(Event::Permission(p)) if p.no_always && p.default_no));
+        let line: Value = serde_json::from_str(&steer_line("u9", &json!("hola"))).unwrap();
+        assert_eq!((line["priority"].as_str(), line["uuid"].as_str(), line["message"]["content"].as_str()), (Some("next"), Some("u9"), Some("hola")));
+    }
+
+    /// Secuencia real de la 2.1.354: el segundo mensaje que devuelve antes del `result` llegó a mitad de turno.
+    #[test]
+    fn el_segundo_mensaje_de_un_turno_llega_a_mitad() {
+        let mut p = Protocol::default();
+        let user = |t: &str| format!(r#"{{"type":"user","message":{{"role":"user","content":"{t}"}},"parent_tool_use_id":null,"isReplay":true,"uuid":"{t}"}}"#);
+        let (init, result) = (r#"{"type":"system","subtype":"init","session_id":"s","model":"m"}"#, r#"{"type":"result","subtype":"success"}"#);
+        p.feed(init);
+        assert!(matches!(&items(p.feed(&user("a")))[..], [Item::User { .. }]));
+        assert!(matches!(&items(p.feed(&user("b")))[..], [Item::Steer { .. }]));
+        p.feed(result);
+        p.feed(init);
+        assert!(matches!(&items(p.feed(&user("c")))[..], [Item::User { .. }]), "el turno siguiente empieza con el suyo");
     }
 
     #[test]

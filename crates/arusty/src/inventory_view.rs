@@ -47,7 +47,7 @@ impl InventoryView {
         let (cwd, tx, wake) = (self.cwd.clone(), self.tx.clone(), self.wake.clone());
         let home = PathBuf::from(std::env::home_dir().map(std::path::PathBuf::into_os_string).unwrap_or_default());
         let spawned = std::thread::Builder::new().name("arusty-inventario".into()).spawn(move || {
-            if tx.send(crate::inventory::scan(&home, &cwd)).is_ok() {
+            if tx.send(crate::inventory::scan(&home, &cwd, crate::context_view::recent(&cwd).as_deref())).is_ok() {
                 wake();
             }
         });
@@ -116,7 +116,8 @@ impl InventoryView {
         }
         ui.add_space(S2);
         let Some(inv) = &self.data else { return open };
-        let mut summary = format!("≈ {} tokens en cada petición (estimado por bytes)", tokens(inv.per_turn()));
+        let how = if inv.items.iter().any(|i| i.exact) { "sin «≈», contado por Claude Code; el resto, estimado por bytes" } else { "estimado por bytes" };
+        let mut summary = format!("≈ {} tokens en cada petición ({how})", tokens(inv.per_turn()));
         if let Some(real) = inv.median_first() {
             summary += &format!(" · primera petición real: {} (mediana de {} sesiones)", tokens(real), inv.first_requests.len());
         }
@@ -143,7 +144,7 @@ impl InventoryView {
             crate::links::open(crate::links::Target::File { path, line: None, col: None }, self.editor.clone());
         }
         ui.add_space(S1);
-        let note = "Los CLAUDE.md de subcarpetas solo entran al leer ficheros de ellas. MCP y plugins: sin estimar, y solo los de la cuenta por defecto (~/.claude.json); cada cuenta de cswap tiene los suyos.";
+        let note = "Los CLAUDE.md de subcarpetas solo entran al leer ficheros de ellas. Los tokens de cada servidor MCP salen en la ventana «Contexto» del chat (pastilla «ctx»). MCP y plugins: solo los de la cuenta por defecto (~/.claude.json); cada cuenta de cswap tiene los suyos.";
         ui.label(RichText::new(caption(look, note)).size(SMALL).color(weak));
         open
     }
@@ -172,7 +173,7 @@ fn row(ui: &mut egui::Ui, look: &Look, item: &Item, max: u64, now: i64) -> bool 
             false
         }
     };
-    ui.label(RichText::new(item.tokens.map_or("?".into(), |t| format!("≈ {}", tokens(t)))).monospace().color(dim));
+    ui.label(RichText::new(item.tokens.map_or("?".into(), |t| format!("{}{}", if item.exact { "" } else { "≈ " }, tokens(t)))).monospace().color(dim));
     let pct = item.tokens.map_or(0.0, |t| t as f32 / max as f32 * 100.0);
     ui.label(RichText::new(meter_text(look.skin, pct)).monospace().color(rgb(look.accent)));
     ui.label(RichText::new(item.last_used.map_or("—".into(), |t| ago(now - t))).size(SMALL).color(weak));

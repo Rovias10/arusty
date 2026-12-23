@@ -18,6 +18,7 @@ use crate::conversation_view::{ConvAction, ConversationView};
 use crate::highlight::{self, Highlighter, Tok};
 use crate::links::Target;
 use crate::markdown::{self, Block, Span};
+use crate::review::{Review, Row, Slot};
 use crate::skins::Skin;
 use crate::themes::{Palette, mix, scale::{RADIUS, S1, S2, S3}};
 
@@ -67,6 +68,8 @@ pub enum ViewerAction {
     AgentMap,
     /// Modo Cambios: comentarios para la sesión de los cambios (`review::message`).
     SendReview(String),
+    /// Modo Cambios: preguntar a Claude, al margen, cómo se agrupan los ficheros del turno (`groups::question`).
+    Group(String),
     /// Botón «Seguir» de la cabecera: activa o desactiva «Seguir al agente».
     ToggleFollow,
     /// Modo Módulos (`module_list.rs`) y su botón en la cabecera de los otros modos.
@@ -189,15 +192,15 @@ pub fn load_changes(session: &str, roots: &[PathBuf], before_root: Option<&Path>
     };
     // El mismo saneado que usa `live::save_before` al guardar las copias.
     let dir = before_root.map(|r| r.join(crate::live::sanitize(session)));
-    let mut toks = vec![];
-    let turns: Vec<_> = crate::changes::read_turns(&main)
+    let mut turns: Vec<_> = crate::changes::read_turns(&main)
         .into_iter()
         .map(|t| {
-            let mut diffs = crate::changes::file_diffs(&t, |e| crate::changes::before_of(e, dir.as_deref()?));
-            toks.push(diffs.iter_mut().map(|d| prepare_diff(d, hl)).collect());
+            let diffs = crate::changes::file_diffs(&t, |e| crate::changes::before_of(e, dir.as_deref()?));
             (t, diffs)
         })
         .collect();
+    crate::changes::fill_unsaved(turns.iter_mut().flat_map(|(_, d)| d));
+    let toks = turns.iter_mut().map(|(_, d)| d.iter_mut().map(|d| prepare_diff(d, hl)).collect()).collect();
     Content::Changes { turn: turns.len().saturating_sub(1), file: 0, turns, toks }
 }
 
@@ -208,6 +211,7 @@ fn prepare_diff(d: &mut FileDiff, hl: Option<&Highlighter>) -> Vec<Toks> {
     let (path, lines): (&Path, Vec<&mut DiffLine>) = match d {
         FileDiff::Whole { path, lines, .. } => (path, lines.iter_mut().collect()),
         FileDiff::Separate { path, edits, .. } => (path, edits.iter_mut().flatten().collect()),
+        FileDiff::Unsaved { path, lines } => (path, lines.iter_mut().collect()),
     };
     let hl = hl.filter(|_| !markdown::is_markdown(path));
     let text: String = lines.iter().map(|l| format!("{}\n", l.text)).collect();
@@ -218,12 +222,12 @@ fn prepare_diff(d: &mut FileDiff, hl: Option<&Highlighter>) -> Vec<Toks> {
     toks
 }
 
-/// El evento del hook puede haber cambiado los cambios de su sesión: el fin de una herramienta que escribe
-/// ficheros, o el fin del turno (`Stop`), por si el último resultado tardó en escribirse.
+/// El evento del hook puede haber cambiado los cambios de su sesión o su recibo: el fin de una herramienta que escribe
+/// ficheros o ejecuta órdenes, o el fin del turno (`Stop`), por si el último resultado tardó en escribirse.
 pub fn rereads_changes(e: &crate::live::HookEvent) -> bool {
     use crate::live::Kind;
     match e.kind {
-        Kind::ToolDone => matches!(e.detail.as_deref(), Some("Edit" | "MultiEdit" | "Write")),
+        Kind::ToolDone => matches!(e.detail.as_deref(), Some("Edit" | "MultiEdit" | "Write" | "Bash" | "PowerShell")),
         Kind::Stop => true,
         _ => false,
     }
@@ -376,7 +380,7 @@ pub struct Viewer {
     /// La conversación desde la que se abrió Cambios: sigue viva y la flecha «←» vuelve a ella.
     parked: Option<ConversationView>,
     /// Modo Cambios: comentarios sobre el diff y ficheros revisados de la sesión.
-    pub review: crate::review::Review,
+    pub review: Review,
     /// «Seguir al agente» activado (`settings.follow_agent`): la cabecera del modo Fichero lo enseña. Lo pone `App`.
     pub follow: bool,
     /// Con `ARUSTY_PROFILE`: cuándo empezó la última carga, para imprimir en stderr cuánto tardó en llegar.
@@ -524,6 +528,11 @@ impl Viewer {
         self.changes
     }
 
+    /// El turno a la vista del modo Cambios está agrupado: `J` y `K` pasan de grupo (`input::viewer_keeps`).
+    pub fn grouped(&self) -> bool {
+        matches!(&self.content, Content::Changes { turns, turn, .. } if self.changes && turns.get(*turn).is_some_and(|(t, _)| self.review.groups.has(t.number)))
+    }
+
     /// Relee los cambios en un hilo, tras `RELOAD_DELAY`, conservando el turno y el fichero elegidos (ver `keep_selection`).
     /// Con una carga en marcha, espera a que termine: así una ráfaga de eventos no lanza un hilo por evento.
     pub fn reload_changes(&mut self) {
@@ -643,6 +652,10 @@ impl Viewer {
                         None => self.edit_missing = true,
                     }
                 }
+                if let Content::Changes { turns, .. } = &self.content {
+                    let files = turns.iter().flat_map(|(_, d)| d.iter().map(|d| d.path().to_path_buf())).collect();
+                    self.review.load_findings(files, self.wake.clone());
+                }
                 self.mtime = mtime;
                 self.md_heights.clear();
                 if let Some(t) = self.load_started {
@@ -688,13 +701,15 @@ impl Viewer {
             ui.ctx().request_repaint();
         }
         if let Some(c) = self.conversation.as_mut() {
-            let from_conversation = c.ui(ui, theme, pal, keys).map(|a| match a {
+            let from_conversation = c.ui(ui, theme, pal, keys).and_then(|a| Some(match a {
                 ConvAction::OpenChanges { tool_use_id } => ViewerAction::OpenChangesAt(tool_use_id),
                 ConvAction::AgentMap => ViewerAction::AgentMap,
                 ConvAction::OpenUrl(url) => ViewerAction::OpenUrl(url),
                 ConvAction::ShowInFolder(path) => ViewerAction::ShowInFolder(path),
                 ConvAction::OpenFile(path, line) => ViewerAction::OpenFile(path, line),
-            });
+                // Los botones de contestar solo salen en el chat.
+                ConvAction::Answer(..) => return None,
+            }));
             return from_conversation.or(action);
         }
         let jump = if matches!(self.content, Content::Loading) { None } else { self.jump.take() };
@@ -723,7 +738,7 @@ impl Viewer {
                 if self.edit_missing {
                     ui.colored_label(rgb(theme.ansi[3]), "Esta edición no tiene cambios guardados");
                 }
-                if let Some(a) = changes_ui(ui, turns, toks, turn, file, &self.session_cwd, keys, &font, theme, &mut self.review) {
+                if let Some(a) = changes_ui(ui, turns, toks, turn, file, &self.session_cwd, keys, focused, &font, (theme, pal), &mut self.review) {
                     action = Some(a);
                 }
             }
@@ -841,14 +856,19 @@ fn back_button(ui: &mut egui::Ui) -> egui::Response {
     r
 }
 
-/// Modo Cambios: desplegable de turnos, lista de ficheros del turno y diff del fichero elegido.
+/// Parte del alto que ocupa como mucho la lista de ficheros o de grupos: el resto es para el diff.
+const LIST_SHARE: f32 = 0.3;
+
+/// Modo Cambios: desplegable de turnos, ficheros del turno (o sus grupos por intención, `groups.rs`) y diff del fichero
+/// elegido con los avisos de revisión bajo su línea. `focused`: el visor tiene el teclado.
 #[allow(clippy::too_many_arguments)]
-fn changes_ui(ui: &mut egui::Ui, turns: &[(Turn, Vec<FileDiff>)], toks: &[Vec<Vec<Toks>>], turn: &mut usize, file: &mut usize, cwd: &Path, keys: Vec2, font: &FontId, theme: &Theme, review: &mut crate::review::Review) -> Option<ViewerAction> {
+fn changes_ui(ui: &mut egui::Ui, turns: &[(Turn, Vec<FileDiff>)], toks: &[Vec<Vec<Toks>>], turn: &mut usize, file: &mut usize, cwd: &Path, keys: Vec2, focused: bool, font: &FontId, (theme, pal): (&Theme, &Palette), review: &mut Review) -> Option<ViewerAction> {
     let Some((t, diffs)) = turns.get(*turn) else {
-        ui.weak("Esta sesión no ha cambiado ficheros con Edit, MultiEdit ni Write.");
-        ui.weak("No incluye cambios hechos con Bash");
+        ui.weak("Esta sesión no ha cambiado ficheros.");
         return None;
     };
+    let look = review.look.unwrap_or_else(|| crate::skins::look(Skin::Clasico, theme, pal));
+    let skin = (theme, pal, &look);
     let mut action = None;
     let now = SystemTime::now();
     let before = *turn;
@@ -861,66 +881,254 @@ fn changes_ui(ui: &mut egui::Ui, turns: &[(Turn, Vec<FileDiff>)], toks: &[Vec<Ve
     if *turn != before {
         *file = 0;
     }
-    let (_, diffs) = &turns[*turn];
-    ui.add(Label::new(RichText::new(&turns[*turn].0.prompt).weak()).truncate());
-    let (add, del) = (rgb(theme.ansi[2]), rgb(theme.ansi[1]));
-    ScrollArea::vertical().id_salt("visor-ficheros").max_height(ui.available_height() * 0.3).show(ui, |ui| {
-        for (i, d) in diffs.iter().enumerate() {
-            let (a, r) = d.counts();
-            let shown = d.path().strip_prefix(cwd).unwrap_or(d.path());
-            // De derecha a izquierda: los contadores se ven siempre y la ruta se corta con «…».
-            let resp = ui
-                .horizontal(|ui| {
-                    ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.colored_label(del, format!("−{r}"));
-                        ui.colored_label(add, format!("+{a}"));
-                        // Un fichero revisado en este turno sale tachado.
-                        let mut name = RichText::new(shown.to_string_lossy());
-                        if review.is_reviewed(turns[*turn].0.number, d.path()) {
-                            name = name.strikethrough().weak();
-                        }
-                        ui.with_layout(Layout::left_to_right(egui::Align::Center), |ui| ui.add(egui::Button::selectable(i == *file, name).truncate())).inner
-                    })
-                    .inner
-                })
-                .inner
-                .on_hover_text(format!("{}\nDoble clic: abrir", d.path().display()));
-            if resp.clicked() {
-                *file = i;
+    let (t, diffs) = &turns[*turn];
+    let number = t.number;
+    let shown = |d: &FileDiff| crate::review::shown_path(d.path(), cwd);
+    ui.add(Label::new(RichText::new(&t.prompt).weak()).truncate());
+    if !t.edits.is_empty() {
+        crate::receipt::ui(ui, &t.receipt, theme);
+    }
+    let views = review.groups.view(number, diffs.len(), || diffs.iter().map(shown).collect());
+    if let Some(a) = group_button(ui, t, diffs, views.as_deref(), cwd, review) {
+        action = Some(a);
+    }
+    let mut moved = false;
+    if let Some(v) = views.as_deref().filter(|_| focused) {
+        let by = ui.input(|i| i.key_pressed(egui::Key::J) as isize - i.key_pressed(egui::Key::K) as isize);
+        if by != 0 && let Some(f) = crate::groups::step(v, *file, by) {
+            (*file, moved) = (f, true);
+        }
+    }
+    ScrollArea::vertical().id_salt("visor-ficheros").max_height(ui.available_height() * LIST_SHARE).show(ui, |ui| match views.as_deref() {
+        None => {
+            for i in 0..diffs.len() {
+                action = file_row(ui, diffs, i, file, t, &shown(&diffs[i]), theme, review).or(action.take());
             }
-            if resp.double_clicked() {
-                action = Some(ViewerAction::OpenFile(d.path().to_path_buf(), None));
+        }
+        Some(views) => {
+            for (n, g) in views.iter().enumerate() {
+                let selected = g.files.contains(file);
+                let seen = g.files.iter().all(|&i| review.is_seen(number, diffs[i].path()));
+                let sum = g.files.iter().filter_map(|&i| diffs[i].counts()).reduce(|a, c| (a.0 + c.0, a.1 + c.1));
+                let warned = g.files.iter().map(|&i| review.findings_of(diffs[i].path()).len()).sum::<usize>();
+                let r = crate::review::group_row(ui, skin, n + 1, g, selected, seen, (warned, sum));
+                if r.clicked() && !selected {
+                    *file = g.files[0];
+                }
+                if selected {
+                    if moved {
+                        r.scroll_to_me(None);
+                    }
+                    ui.indent(("visor-grupo", n), |ui| {
+                        for &i in &g.files {
+                            action = file_row(ui, diffs, i, file, t, &shown(&diffs[i]), theme, review).or(action.take());
+                        }
+                    });
+                }
             }
         }
     });
-    ui.weak("No incluye cambios hechos con Bash");
+    if let Some(text) = t.lost.notice() {
+        ui.add(Label::new(RichText::new(text).color(rgb(theme.ansi[3]))).wrap());
+    }
+    if let Some(a) = other_findings(ui, diffs, number, cwd, theme, review) {
+        action = Some(a);
+    }
+    if review.has_footer(views.is_some()) {
+        let sent = egui::Panel::bottom("visor-pie").frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(0, S1 as i8))).show(ui, |ui| review.footer(ui, (theme, &look), views.is_some()));
+        if let Some(text) = sent.inner {
+            action = Some(ViewerAction::SendReview(text));
+        }
+    }
     ui.separator();
     let Some(d) = diffs.get(*file) else { return action };
-    let number = turns[*turn].0.number;
-    if let Some(text) = review.ui(ui, number, d.path(), rgb(theme.ansi[1])) {
-        action = Some(ViewerAction::SendReview(text));
-    }
+    review.see(number, d.path());
+    review.ui(ui, number, d.path());
     let toks = toks.get(*turn).and_then(|t| t.get(*file)).map_or(&[][..], |t| &t[..]);
     let blocks: Vec<&[DiffLine]> = match d {
         FileDiff::Whole { lines, .. } => vec![&lines[..]],
         FileDiff::Separate { edits, .. } => edits.iter().map(|e| &e[..]).collect(),
+        FileDiff::Unsaved { lines, .. } => vec![&lines[..]],
     };
+    let findings = review.findings_of(d.path()).to_vec();
     if matches!(d, FileDiff::Whole { lines, .. } if lines.is_empty()) {
         ui.weak("Sin diferencias");
-        return action;
+        if findings.is_empty() {
+            return action;
+        }
+    }
+    if let FileDiff::Unsaved { lines, .. } = d {
+        ui.weak("Claude Code no guardó el diff de este fichero.");
+        if lines.is_empty() && findings.is_empty() {
+            return action;
+        }
+        if !lines.is_empty() {
+            ui.weak("Lo que cambia desde el último commit, también en otros turnos (no lo dice el transcript):");
+        }
     }
     if matches!(d, FileDiff::Separate { .. }) {
         ui.colored_label(rgb(theme.ansi[3]), "Sin copia de antes del turno: cambios por separado");
     }
     // La captura espera a la carpeta de la sesión (la pone `App` cuando la barra lateral la conoce).
-    if !cwd.as_os_str().is_empty() {
-        review.run_demo(crate::review::shown_path(d.path(), cwd), number, blocks[0]);
+    if !cwd.as_os_str().is_empty() && let Some(b) = blocks.first() {
+        review.run_demo(shown(d), number, b);
     }
+    // Cada aviso, bajo la última de sus líneas que está en el diff; los demás, arriba del todo. Si un turno posterior cambió el
+    // fichero, las líneas del aviso no son las de este diff: van todos arriba.
+    let changed_later = !findings.is_empty() && turns[*turn + 1..].iter().any(|(_, ds)| ds.iter().any(|x| x.path() == d.path()));
+    let (indent, width) = crate::review::card_x(ui.available_width());
+    let row_h = ui.fonts_mut(|f| f.row_height(font));
+    let mut cards: Vec<_> = findings
+        .iter()
+        .map(|f| {
+            let at = f.lines.filter(|_| !changed_later).and_then(|l| crate::review::anchor(&blocks, l));
+            let rows = ((review.card_height(ui, skin, f, width, at.is_some()) + 2.0 * S1) / row_h).ceil() as usize;
+            (at, f, Slot { at: at.map_or(0, |a| row_of(&blocks, a) + 1), rows })
+        })
+        .collect();
+    cards.sort_by_key(|(_, _, s)| s.at);
+    let slots: Vec<Slot> = cards.iter().map(|(_, _, s)| *s).collect();
+    let mut chosen = None;
+    let spacing = ui.spacing().clone();
+    let clicked = diff_rows(ui, &blocks, toks, (*turn, *file), keys, font, theme, &slots, |ui, k, top| {
+        let (at, f, slot) = &cards[k];
+        let rect = egui::Rect::from_min_size(egui::pos2(ui.clip_rect().left() + indent, top + S1), vec2(width, slot.rows as f32 * row_h));
+        // Con su propio id: al desplazar, la tarjeta puede empezar a pintarse desde otra de sus filas.
+        let id = egui::Id::unique(("visor-aviso", &f.key));
+        let mut child = ui.new_child(egui::UiBuilder::new().scope_id(id).max_rect(rect).layout(Layout::top_down(egui::Align::Min)));
+        *child.spacing_mut() = spacing.clone();
+        if let Some(c) = crate::review::finding_card(&mut child, skin, f, review.state_of(f), at.is_some()) {
+            chosen = Some((c, k));
+        }
+    });
     // Un clic en una línea abre su comentario (`review::Review::start`).
-    if let Some((b, i)) = diff_rows(ui, &blocks, toks, (*turn, *file), keys, font, theme) {
-        review.start(crate::review::shown_path(d.path(), cwd), number, blocks[b], i);
+    if let Some((b, i)) = clicked {
+        review.start(shown(d), number, blocks[b], i);
+    }
+    if let Some((choice, k)) = chosen {
+        let (at, f, _) = &cards[k];
+        let snippet = at.map(|(b, i)| crate::review::snippet(blocks[b], i)).unwrap_or_default();
+        review.choose(choice, f, shown(d), number, snippet);
     }
     action
+}
+
+/// «Agrupar los cambios (≈0,06 $)», con más de un fichero y sin grupos (o con ficheros sin agrupar). Devuelve la
+/// pregunta que hay que hacer a la sesión.
+fn group_button(ui: &mut egui::Ui, t: &Turn, diffs: &[FileDiff], views: Option<&[crate::groups::View]>, cwd: &Path, review: &mut Review) -> Option<ViewerAction> {
+    let loose = views.is_none_or(|v| v.last().is_some_and(|g| g.title == crate::groups::LOOSE));
+    if diffs.len() < 2 || !loose {
+        return None;
+    }
+    let mut ask = std::mem::take(&mut review.groups.demo);
+    if review.groups.waiting == Some(t.number) {
+        ui.weak("Claude está agrupando los cambios…");
+        return None;
+    }
+    let what = if views.is_some() { "Agrupar otra vez" } else { "Agrupar los cambios" };
+    let label = review.groups.cost.map_or_else(|| what.to_string(), |c| format!("{what} ({})", crate::savings::approx(c)));
+    let help = "Pregunta a Claude al margen qué ficheros cambian por el mismo motivo y cuáles hay que mirar con calma. No entra en la conversación.";
+    ask |= ui.add_enabled(review.groups.waiting.is_none(), egui::Button::new(label)).on_hover_text(help).clicked();
+    if let Some(e) = &review.groups.error {
+        ui.colored_label(ui.visuals().error_fg_color, e.as_str());
+    }
+    if !ask {
+        return None;
+    }
+    (review.groups.waiting, review.groups.error) = (Some(t.number), None);
+    let files: Vec<_> = diffs.iter().map(|d| (crate::review::shown_path(d.path(), cwd), d.counts())).collect();
+    Some(ViewerAction::Group(crate::groups::question(&t.prompt, &files)))
+}
+
+/// Fila del fichero `i`: su ruta (`shown`, tachada si está revisado), cuántos avisos tiene y sus líneas. Un clic lo elige.
+#[allow(clippy::too_many_arguments)]
+fn file_row(ui: &mut egui::Ui, diffs: &[FileDiff], i: usize, file: &mut usize, turn: &Turn, shown: &str, theme: &Theme, review: &Review) -> Option<ViewerAction> {
+    let d = &diffs[i];
+    // De derecha a izquierda: los contadores se ven siempre y la ruta se corta con «…».
+    let resp = ui
+        .horizontal(|ui| {
+            ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+                // Un fichero sin diff guardado no tiene cifras.
+                if let Some((a, r)) = d.counts() {
+                    ui.colored_label(rgb(theme.ansi[1]), format!("−{r}"));
+                    ui.colored_label(rgb(theme.ansi[2]), format!("+{a}"));
+                }
+                if turn.by_bash(d.path()) {
+                    ui.weak("con Bash");
+                }
+                let n = review.findings_of(d.path()).len();
+                if n > 0 {
+                    ui.colored_label(rgb(theme.ansi[3]), count(n, "aviso"));
+                }
+                // Un fichero revisado en este turno sale tachado.
+                let mut name = RichText::new(shown);
+                if review.is_reviewed(turn.number, d.path()) {
+                    name = name.strikethrough().weak();
+                }
+                ui.with_layout(Layout::left_to_right(egui::Align::Center), |ui| ui.add(egui::Button::selectable(i == *file, name).truncate())).inner
+            })
+            .inner
+        })
+        .inner
+        .on_hover_text(format!("{}\nDoble clic: abrir", d.path().display()));
+    if resp.clicked() {
+        *file = i;
+    }
+    resp.double_clicked().then(|| ViewerAction::OpenFile(d.path().to_path_buf(), None))
+}
+
+/// «1 aviso», «3 avisos».
+pub(crate) fn count(n: usize, what: &str) -> String {
+    format!("{n} {what}{}", if n == 1 { "" } else { "s" })
+}
+
+/// «N avisos en otros ficheros», los que el turno no cambió: se despliega, y un clic en uno abre su fichero en su línea.
+fn other_findings(ui: &mut egui::Ui, diffs: &[FileDiff], turn: usize, cwd: &Path, theme: &Theme, review: &mut Review) -> Option<ViewerAction> {
+    let here: usize = diffs.iter().map(|d| review.findings_of(d.path()).len()).sum();
+    let n = review.finding_count() - here;
+    if n == 0 {
+        return None;
+    }
+    let mut action = None;
+    let title = RichText::new(format!("{} en otros ficheros", count(n, "aviso"))).color(rgb(theme.ansi[3]));
+    let open = std::mem::take(&mut review.demo_others).then_some(true);
+    egui::CollapsingHeader::new(title).id_salt("visor-otros-avisos").open(open).show(ui, |ui| {
+        let others = review.findings_outside(diffs.iter().map(FileDiff::path).collect());
+        let mut chosen = None;
+        ScrollArea::vertical().id_salt("visor-otros").max_height(crate::review::LIST_MAX_H).show(ui, |ui| {
+            for f in &others {
+                let path = crate::review::shown_path(&f.path, cwd);
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("Descartar").clicked() {
+                            chosen = Some((crate::review::Choice::Dismiss, f, path.clone()));
+                        }
+                        let open = review.state_of(f) == crate::review::State::Open;
+                        if ui.add_enabled(open, egui::Button::new(if open { "Arreglar" } else { "En la lista" }).small()).clicked() {
+                            chosen = Some((crate::review::Choice::Fix, f, path.clone()));
+                        }
+                        ui.with_layout(Layout::left_to_right(egui::Align::Center), |ui| {
+                            let at = f.lines.map(|(a, _)| format!(":{a}")).unwrap_or_default();
+                            let r = ui.add(egui::Button::selectable(false, format!("{path}{at} · {}", f.title)).truncate());
+                            if r.on_hover_text(format!("{}: {}\n{}\n{}", f.severity.label(), f.title, f.detail, f.source)).clicked() {
+                                action = Some(ViewerAction::OpenFile(f.path.clone(), f.lines.map(|(a, _)| a)));
+                            }
+                        });
+                    });
+                });
+            }
+        });
+        if let Some((choice, f, path)) = chosen {
+            review.choose(choice, f, path, turn, String::new());
+        }
+    });
+    action
+}
+
+/// Fila de la línea `(bloque, línea)` en el diff. Con más de un bloque, cada uno lleva delante la de su título.
+fn row_of(blocks: &[&[DiffLine]], (b, i): (usize, usize)) -> usize {
+    let titled = (blocks.len() > 1) as usize;
+    blocks[..b].iter().map(|l| l.len() + titled).sum::<usize>() + titled + i
 }
 
 /// Número (en el fichero de después) de la primera línea añadida del diff.
@@ -928,6 +1136,7 @@ fn first_added(d: &FileDiff) -> Option<u32> {
     let lines: Box<dyn Iterator<Item = &DiffLine>> = match d {
         FileDiff::Whole { lines, .. } => Box::new(lines.iter()),
         FileDiff::Separate { edits, .. } => Box::new(edits.iter().flatten()),
+        FileDiff::Unsaved { lines, .. } => Box::new(lines.iter()),
     };
     lines.filter(|l| l.kind == LineKind::Add).find_map(|l| l.new)
 }
@@ -935,11 +1144,16 @@ fn first_added(d: &FileDiff) -> Option<u32> {
 /// Filas de un diff: dos columnas de números (antigua y nueva), la marca `+`/`-` y el texto resaltado.
 /// Con más de un bloque (`Separate`), cada uno lleva antes la fila «cambio i de n». `toks` va por línea,
 /// con los bloques seguidos. Solo se maquetan las filas visibles. Devuelve la línea pulsada: (bloque, línea).
-fn diff_rows(ui: &mut egui::Ui, blocks: &[&[DiffLine]], toks: &[Toks], salt: (usize, usize), keys: Vec2, font: &FontId, theme: &Theme) -> Option<(usize, usize)> {
+/// `slots`: filas reservadas para tarjetas; `card(ui, k, y)` pinta la `k` desde la altura `y`, que queda por encima de
+/// la vista si su primera fila ya ha salido de ella.
+#[allow(clippy::too_many_arguments)]
+fn diff_rows(ui: &mut egui::Ui, blocks: &[&[DiffLine]], toks: &[Toks], salt: (usize, usize), keys: Vec2, font: &FontId, theme: &Theme, slots: &[Slot], mut card: impl FnMut(&mut egui::Ui, usize, f32)) -> Option<(usize, usize)> {
     let mut clicked = None;
     let row_h = ui.fonts_mut(|f| f.row_height(font));
     let titled = blocks.len() > 1;
-    let rows = blocks.iter().map(|b| b.len() + titled as usize).sum();
+    let rows = blocks.iter().map(|b| b.len() + titled as usize).sum::<usize>() + slots.iter().map(|s| s.rows).sum::<usize>();
+    // La última tarjeta pintada en este frame: sus demás filas solo ocupan su sitio.
+    let mut painted = None;
     let number = rgb(mix(theme.background, theme.foreground, 0.4));
     let num = |n: Option<u32>| n.map_or_else(|| " ".repeat(5), |n| format!("{n:>5}"));
     ui.scope(|ui| {
@@ -947,6 +1161,19 @@ fn diff_rows(ui: &mut egui::Ui, blocks: &[&[DiffLine]], toks: &[Toks], salt: (us
         ui.spacing_mut().interact_size.y = row_h;
         let area = ScrollArea::both().id_salt(("visor-diff", salt)).auto_shrink(false);
         selectable_rows(ui, area, row_h, rows, keys, |ui, row| {
+            let row = match crate::review::row_at(row, slots) {
+                Row::Diff(row) => row,
+                Row::Card(k, i) => {
+                    let top = ui.cursor().min.y - i as f32 * row_h;
+                    ui.horizontal(|ui| {
+                        ui.allocate_space(vec2(0.0, row_h));
+                        if painted.replace(k) != Some(k) {
+                            card(ui, k, top);
+                        }
+                    });
+                    return;
+                }
+            };
             // Fila → (bloque, línea dentro del bloque; `None` en la fila del título) e índice en `toks`.
             let (mut rest, mut first) = (row, 0);
             let mut at = None;
@@ -1142,15 +1369,33 @@ fn code_rows(ui: &mut egui::Ui, lines: &[String], toks: &[Toks], mark: Option<u3
 }
 
 /// Pinta los tramos de un párrafo seguidos; con `wrap`, parte líneas donde haga falta. Devuelve el enlace pulsado.
-fn spans_ui(ui: &mut egui::Ui, spans: &[Span], size: f32, strong: bool, wrap: bool, theme: &Theme) -> Option<String> {
+pub(crate) fn spans_ui(ui: &mut egui::Ui, spans: &[Span], size: f32, strong: bool, wrap: bool, theme: &Theme) -> Option<String> {
+    let (job, links) = spans_job(ui, spans, size, strong, theme);
+    let label = egui::Label::new(job).sense(egui::Sense::click());
+    let (pos, galley, response) = if wrap { label.wrap() } else { label.extend() }.layout_in_ui(ui);
+    let link_at = |p: egui::Pos2| {
+        let c = galley.cursor_from_pos(p - pos).index.0;
+        links.iter().find(|(r, _)| r.contains(&c)).map(|(_, url)| url.to_string())
+    };
+    let hovered = response.hover_pos().and_then(link_at);
+    egui::text_selection::LabelSelectionState::label_text_selection(ui, &response, pos, galley.clone(), rgb(theme.foreground), egui::Stroke::NONE);
+    let clicked = response.clicked().then(|| response.interact_pointer_pos().and_then(link_at)).flatten();
+    if let Some(url) = hovered {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(url);
+    }
+    clicked
+}
+
+/// El texto con formato de un párrafo y los caracteres que ocupa cada enlace en él, para saber cuál hay bajo el ratón.
+#[allow(clippy::type_complexity)]
+pub(crate) fn spans_job<'a>(ui: &egui::Ui, spans: &'a [Span], size: f32, strong: bool, theme: &Theme) -> (LayoutJob, Vec<(Range<usize>, &'a str)>) {
     // Una sola etiqueta para todo el párrafo, con un formato por trozo. Con una etiqueta por trozo, soltar el arrastre
     // pasado el final de una ruta copiaba el trozo de antes: egui daba el puntero a otra etiqueta.
     let (bg, fg) = (theme.background, theme.foreground);
     let family = egui::TextStyle::Body.resolve(ui.style()).family;
     let link_color = ui.visuals().hyperlink_color;
-    let mut job = egui::text::LayoutJob::default();
-    // Caracteres de cada enlace dentro del párrafo, para saber cuál hay bajo el ratón.
-    let mut links: Vec<(std::ops::Range<usize>, &str)> = Vec::new();
+    let mut job = LayoutJob::default();
+    let mut links = Vec::new();
     let mut at = 0;
     for s in spans {
         let font = if s.code { egui::FontId::monospace(size) } else { egui::FontId::new(size, family.clone()) };
@@ -1160,30 +1405,19 @@ fn spans_ui(ui: &mut egui::Ui, spans: &[Span], size: f32, strong: bool, wrap: bo
         if s.code {
             format.background = rgb(mix(bg, fg, 0.1));
         }
+        format.line_height = crate::skins::line_height(ui, size);
         format.italics = s.italic;
         if s.strike {
             format.strikethrough = egui::Stroke::new(1.0, color);
         }
         let n = s.text.chars().count();
         if let Some(url) = &s.link {
-            links.push((at..at + n, url));
+            links.push((at..at + n, url.as_str()));
         }
         job.append(&s.text, 0.0, format);
         at += n;
     }
-    let label = egui::Label::new(job).sense(egui::Sense::click());
-    let (pos, galley, response) = if wrap { label.wrap() } else { label.extend() }.layout_in_ui(ui);
-    let link_at = |p: egui::Pos2| {
-        let c = galley.cursor_from_pos(p - pos).index.0;
-        links.iter().find(|(r, _)| r.contains(&c)).map(|(_, url)| url.to_string())
-    };
-    let hovered = response.hover_pos().and_then(link_at);
-    egui::text_selection::LabelSelectionState::label_text_selection(ui, &response, pos, galley.clone(), rgb(fg), egui::Stroke::NONE);
-    let clicked = response.clicked().then(|| response.interact_pointer_pos().and_then(link_at)).flatten();
-    if let Some(url) = hovered {
-        response.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(url);
-    }
-    clicked
+    (job, links)
 }
 
 /// Alto aproximado de un bloque antes de pintarlo por primera vez, en puntos, con su separación.
@@ -1195,10 +1429,14 @@ fn estimate_height(block: &Block, size: f32, width: f32) -> f32 {
     let h = match block {
         Block::Heading(..) => row * 2.0,
         Block::Para(s) | Block::Quote(s) | Block::Item { spans: s, .. } => row * wrapped(chars(s)),
-        // Una fila más: la del botón de copiar.
+        // Una fila más: la del lenguaje y el botón de copiar.
         Block::Code { text, .. } => row * (text.lines().count() + 1) as f32 + S2 * 2.0,
-        Block::Table { rows, .. } => row * (rows.len() + 1) as f32,
-        Block::Rule => row,
+        // Cada fila, la de su celda más larga en su parte del ancho; debajo, los botones de copiar.
+        Block::Table { header, rows } => {
+            let col = |s: &[Span]| (chars(s) * size * 0.55 * header.len().max(1) as f32 / width.max(50.0)).ceil().max(1.0);
+            rows.iter().map(|r| row * r.iter().map(|c| col(c)).fold(1.0, f32::max) + size * 0.4).sum::<f32>() + row * 3.0
+        }
+        Block::Details { .. } | Block::Rule => row,
     };
     h + size * 0.4
 }
@@ -1206,8 +1444,82 @@ fn estimate_height(block: &Block, size: f32, width: f32) -> f32 {
 /// Segundos que «Copiar» dice «Copiado» tras el clic.
 const COPIED_SECS: f64 = 1.5;
 
+/// `label` como lo escribe la skin en un botón: `[copiar]` en «Terminal», `[COPIAR]` en «Retro CRT» y `COPIAR` en «Píxel».
+fn skin_label(label: &str, skin: Option<Skin>) -> String {
+    match skin {
+        Some(Skin::Terminal) => format!("[{}]", label.to_lowercase()),
+        Some(Skin::Retro) => format!("[{}]", label.to_uppercase()),
+        _ => label.to_string(),
+    }
+}
+
+/// Botón pequeño y discreto de los mensajes («Copiar tabla», «ver código», «Sí»), con la letra y el borde de la skin.
+/// `tint`: color de lo que contesta (el relleno en «Píxel», el texto en las demás). `on`: es lo elegido, en vídeo inverso o
+/// con el borde claro. `min`: texto más ancho que va a llevar, para que no cambie de tamaño.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn small_button(ui: &mut egui::Ui, label: &str, min: &str, size: f32, theme: &Theme, skin: Option<Skin>, tint: Option<Color32>, on: bool) -> egui::Response {
+    let (bg, fg) = (rgb(theme.background), rgb(theme.foreground));
+    let font = if skin.is_some() { FontId::monospace(size) } else { FontId::proportional(size) };
+    let width = |ui: &egui::Ui, t: &str| ui.fonts_mut(|f| f.layout_no_wrap(skin_label(t, skin), font.clone(), fg).size());
+    let text = width(ui, label).max(width(ui, min));
+    let brackets = matches!(skin, Some(Skin::Terminal | Skin::Retro));
+    let pad = if brackets { vec2(2.0, 2.0) } else if skin == Some(Skin::Pixel) { vec2(S2 + 2.0, S1 + 2.0) } else { vec2(S2, S1) };
+    let size = text + pad * 2.0;
+    let (rect, r) = ui.allocate_exact_size(if skin == Some(Skin::Pixel) { size.round() } else { size }, Sense::click());
+    let r = r.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let weak = rgb(mix(theme.background, theme.foreground, 0.75));
+    let line = rgb(mix(theme.background, theme.foreground, 0.3));
+    let p = ui.painter();
+    let color = if skin == Some(Skin::Pixel) {
+        use crate::conversation_view::pix;
+        let border = if on { Color32::WHITE } else { tint.map_or(pix::TOOL_BORDER, |t| crate::pixel_art::blend(t, Color32::WHITE, 0.3)) };
+        let fill = tint.unwrap_or(pix::BUTTON_DIM);
+        let mut c = crate::pixel_art::Canvas::default();
+        let face = crate::pixel_art::button_edge(&mut c, rect, fill, border, &r, true, 2.0);
+        c.paint(p);
+        p.text(face.center().round(), egui::Align2::CENTER_CENTER, label, font, crate::pixel_art::ink(fill));
+        r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, label));
+        return r;
+    } else {
+        let color = tint.unwrap_or(weak);
+        let radius = if skin.is_none() { RADIUS } else { 0.0 };
+        if on {
+            p.rect_filled(rect, radius, color);
+        } else if r.hovered() {
+            p.rect_filled(rect, radius, fg.gamma_multiply(0.12));
+        }
+        if !brackets {
+            p.rect_stroke(rect, radius, Stroke::new(1.0, if on { color } else { line }), egui::StrokeKind::Inside);
+        }
+        if on { bg } else { color }
+    };
+    p.text(rect.center(), egui::Align2::CENTER_CENTER, skin_label(label, skin), font, color);
+    r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, label));
+    r
+}
+
+/// Un `small_button` que copia lo que da `text` y dice «Copiado» un rato. `id` tiene que ser estable.
+pub(crate) fn small_copy_button(ui: &mut egui::Ui, id: egui::Id, label: &str, text: impl FnOnce() -> String, size: f32, theme: &Theme, skin: Option<Skin>) {
+    let copied = just_copied(ui, id);
+    if small_button(ui, if copied { "Copiado" } else { label }, label, size, theme, skin, None, false).clicked() {
+        ui.ctx().copy_text(text());
+        ui.ctx().data_mut(|d| d.insert_temp(id, ui.input(|i| i.time)));
+        ui.ctx().request_repaint();
+    }
+}
+
+/// Se copió con el botón `id` hace menos de `COPIED_SECS`. Pide un solo repintado, al acabar el aviso.
+fn just_copied(ui: &egui::Ui, id: egui::Id) -> bool {
+    let now = ui.input(|i| i.time);
+    let left = ui.ctx().data(|d| d.get_temp::<f64>(id)).map_or(0.0, |t| COPIED_SECS - (now - t));
+    if left > 0.0 {
+        ui.ctx().request_repaint_after(Duration::from_secs_f64(left));
+    }
+    left > 0.0
+}
+
 /// Texto del botón de copiar con la skin del chat (`None`: el visor), como en los bocetos: «Copiar», `[copiar]`
-/// («Terminal»), `[COPIAR]` («Retro») o `COPIAR` («Píxel»); dice «Copiado» durante `COPIED_SECS` desde el clic
+/// («Terminal») o `[COPIAR]` («Retro»); dice «Copiado» durante `COPIED_SECS` desde el clic
 /// (`clicked_at`, segundos de egui).
 fn copy_label(clicked_at: Option<f64>, now: f64, skin: Option<Skin>) -> &'static str {
     let copied = clicked_at.is_some_and(|t| now - t < COPIED_SECS);
@@ -1216,27 +1528,20 @@ fn copy_label(clicked_at: Option<f64>, now: f64, skin: Option<Skin>) -> &'static
         (Some(Skin::Terminal), true) => "[copiado]",
         (Some(Skin::Retro), false) => "[COPIAR]",
         (Some(Skin::Retro), true) => "[COPIADO]",
-        (Some(Skin::Pixel), false) => "COPIAR",
-        (Some(Skin::Pixel), true) => "COPIADO",
         (_, false) => "Copiar",
         (_, true) => "Copiado",
     }
 }
 
 /// Botón de copiar de un bloque de código: texto con clic, sin marco (no cambia de tamaño al pasar el ratón; un botón
-/// sí, y la fila temblaba), monoespaciado con una skin del chat y, en «Píxel», en su letra sobre una caja. Tras el
+/// sí, y la fila temblaba), monoespaciado con una skin del chat y, en «Píxel», un `small_button`. Tras el
 /// clic copia `text` y dice «Copiado» un rato. `id` tiene que ser estable para ese bloque.
-fn copy_button(ui: &mut egui::Ui, id: egui::Id, text: &str, size: f32, color: Color32, skin: Option<Skin>) -> egui::Response {
+fn copy_button(ui: &mut egui::Ui, id: egui::Id, text: &str, size: f32, color: Color32, theme: &Theme, skin: Option<Skin>) -> egui::Response {
     let now = ui.input(|i| i.time);
     let at = ui.ctx().data(|d| d.get_temp::<f64>(id));
     let label = copy_label(at, now, skin);
     let r = if skin == Some(Skin::Pixel) {
-        let px = crate::skins::PIXEL_PX;
-        let pad = Vec2::splat(S1);
-        let (rect, r) = ui.allocate_exact_size(vec2(crate::pixel_font::width(label, px), crate::pixel_font::height(px)) + pad * 2.0, Sense::click());
-        ui.painter().rect_filled(rect, 0.0, crate::conversation_view::pix::COPY_BG);
-        crate::pixel_font::paint(ui.painter(), rect.min + pad, label, px, Color32::WHITE);
-        r
+        small_button(ui, label, "Copiado", size, theme, skin, None, false)
     } else {
         let t = RichText::new(label).size(size).color(color);
         ui.add(Label::new(if skin.is_some() { t.monospace() } else { t }).sense(Sense::click()).selectable(false))
@@ -1295,15 +1600,51 @@ pub(crate) fn block_ui(ui: &mut egui::Ui, i: usize, block: &Block, code: Option<
             ui.painter().vline(r.response.rect.left() + 2.0, r.response.rect.y_range(), Stroke::new(3.0, rgb(mix(bg, fg, 0.3))));
             r.inner
         }
-        Block::Code { text, .. } => {
-            let base = egui::Frame::NONE.inner_margin(S2 as i8);
-            let base = if matches!(skin, Some(Skin::Clasico | Skin::Retro)) { base.stroke(Stroke::new(1.0, rgb(mix(bg, fg, 0.25)))) } else { base.fill(rgb(mix(bg, fg, 0.06))).corner_radius(RADIUS) };
+        Block::Code { lang, text } => {
             let id = ui.scope_id().with(("copiar-bloque", i));
+            let pixel = skin == Some(Skin::Pixel);
+            // «Píxel»: la caja de la skin, pintada detrás del código cuando se sabe su alto.
+            let back = pixel.then(|| ui.painter().add(egui::Shape::Noop));
+            let base = egui::Frame::NONE.inner_margin(S2 as i8);
+            let (base, fill) = match skin {
+                Some(Skin::Pixel) => (base, crate::conversation_view::pix::INK),
+                Some(Skin::Clasico | Skin::Retro) => (base.stroke(Stroke::new(1.0, rgb(mix(bg, fg, 0.25)))), rgb(bg)),
+                _ => {
+                    let fill = rgb(mix(bg, fg, 0.06));
+                    (base.fill(fill).corner_radius(RADIUS), fill)
+                }
+            };
             let weak = ui.visuals().weak_text_color();
-            base.show(ui, |ui| {
+            let r = base.show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
-                // El botón de copiar va en su propia fila, arriba a la derecha: el código nunca queda debajo.
-                ui.with_layout(Layout::right_to_left(egui::Align::Min), |ui| copy_button(ui, id, text, size * 0.85, weak, skin));
+                let see = id.with("ver-codigo");
+                let mut source = ui.data(|d| d.get_temp::<bool>(see)).unwrap_or(false);
+                let diagram = if lang == "mermaid" { crate::diagram::cached(ui, id.with("diagrama"), text, size * 0.92) } else { None };
+                // En su propia fila, encima del código: el lenguaje a la izquierda y los botones a la derecha.
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+                        copy_button(ui, id, text, size * 0.85, weak, theme, skin);
+                        if diagram.is_some() {
+                            let (code, drawn) = ("ver código", "ver diagrama");
+                            if small_button(ui, if source { drawn } else { code }, drawn, size * 0.85, theme, skin, None, false).clicked() {
+                                source = !source;
+                                ui.data_mut(|d| d.insert_temp(see, source));
+                                ui.ctx().request_repaint();
+                            }
+                        }
+                        // El lenguaje, en lo que dejan los botones: en un panel estrecho se corta él.
+                        if !lang.is_empty() {
+                            ui.with_layout(Layout::left_to_right(egui::Align::Center), |ui| {
+                                ui.add(Label::new(RichText::new(lang).monospace().size(size * 0.85).color(weak)).truncate().selectable(false));
+                            });
+                        }
+                    });
+                });
+                if let Some(d) = diagram.filter(|_| !source) {
+                    ui.add_space(S1);
+                    d.show(ui, id.with("ancho"), theme, skin, fill);
+                    return;
+                }
                 let mut job = LayoutJob::default();
                 let plain;
                 let (lines, toks) = match code {
@@ -1326,29 +1667,69 @@ pub(crate) fn block_ui(ui: &mut egui::Ui, i: usize, block: &Block, code: Option<
                     ui.label(job);
                 }
             });
+            if let Some(back) = back {
+                ui.painter().set(back, crate::skins::pixel_box(r.response.rect, fill, crate::conversation_view::pix::TOOL_BORDER, false));
+            }
             None
         }
-        Block::Table { header, rows } => {
-            let mut clicked = None;
-            // Las celdas no parten líneas: una tabla más ancha que el visor se desplaza en horizontal.
-            ScrollArea::horizontal().id_salt(("visor-tabla", i)).show(ui, |ui| {
-                egui::Grid::new(("visor-tabla", i)).striped(true).spacing(vec2(size, size * 0.3)).show(ui, |ui| {
-                    for (cells, strong) in std::iter::once((header, true)).chain(rows.iter().map(|r| (r, false))) {
-                        for cell in cells {
-                            clicked = spans_ui(ui, cell, size, strong, false, theme).or(clicked.take());
-                        }
-                        ui.end_row();
-                    }
-                });
-            });
-            clicked
-        }
+        Block::Table { header, rows } => crate::table::table_ui(ui, i, header, rows, size, theme, skin),
+        Block::Details { summary, blocks } => details_ui(ui, i, summary, blocks, size, theme, wrap, skin),
         Block::Rule => {
             ui.separator();
             None
         }
 
     }
+}
+
+/// Pruebas: `ARUSTY_DETALLES=1` enseña abiertos los `<details>`, para capturarlos.
+static DETAILS_OPEN: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("ARUSTY_DETALLES").is_some());
+
+/// Un `<details>`: una línea con su flecha y su título, que un clic en cualquier punto pliega y despliega, y debajo sus
+/// bloques. Empieza plegado. Devuelve el enlace pulsado dentro.
+#[allow(clippy::too_many_arguments)]
+fn details_ui(ui: &mut egui::Ui, i: usize, summary: &[Span], blocks: &[Block], size: f32, theme: &Theme, wrap: bool, skin: Option<Skin>) -> Option<String> {
+    let id = ui.scope_id().with(("detalles", i));
+    let mut open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(*DETAILS_OPEN);
+    let width = ui.available_width();
+    let back = ui.painter().add(egui::Shape::Noop);
+    let line = ui
+        .horizontal_top(|ui| {
+            ui.set_min_width(width);
+            ui.spacing_mut().item_spacing.x = S1;
+            // La fuente monoespaciada es la única de egui con `▸` y `▾`.
+            ui.add(Label::new(RichText::new(if open { "▾" } else { "▸" }).monospace().size(size).color(rgb(theme.foreground))).selectable(false));
+            spans_ui(ui, summary, size, true, true, theme);
+        })
+        .response
+        .rect;
+    // Encima del título solo pide el clic: arrastrar sigue seleccionando su texto.
+    let hit = ui.interact(line, id.with("plegar"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+    if hit.hovered() {
+        ui.painter().set(back, egui::Shape::rect_filled(line, 0.0, rgb(theme.foreground).gamma_multiply(0.08)));
+    }
+    if hit.clicked() {
+        open = !open;
+        ui.data_mut(|d| d.insert_temp(id, open));
+        ui.ctx().request_repaint();
+    }
+    if !open {
+        return None;
+    }
+    let mut link = None;
+    let r = egui::Frame::NONE.inner_margin(egui::Margin { left: S3 as i8, top: S1 as i8, ..Default::default() }).show(ui, |ui| {
+        ui.scope_builder(egui::UiBuilder::new().scope_id(id), |ui| {
+            for (k, block) in blocks.iter().enumerate() {
+                if k > 0 {
+                    ui.add_space(S1);
+                }
+                link = block_ui(ui, k, block, None, size, theme, wrap, skin).or(link.take());
+            }
+        });
+    });
+    let rect = r.response.rect;
+    ui.painter().vline(rect.left() + 3.0, rect.y_range(), Stroke::new(2.0, rgb(mix(theme.background, theme.foreground, 0.3))));
+    link
 }
 
 /// Markdown formateado. Solo pinta los bloques que se ven: los demás ocupan su alto de `heights`
@@ -1518,7 +1899,7 @@ mod tests {
         assert_eq!(copy_label(Some(10.0), 10.5, None), "Copiado");
         assert_eq!(copy_label(Some(10.0), 10.0 + COPIED_SECS, None), "Copiar");
         assert_eq!(copy_label(None, 10.0, Some(Skin::Retro)), "[COPIAR]");
-        assert_eq!(copy_label(Some(10.0), 10.5, Some(Skin::Pixel)), "COPIADO");
+        assert_eq!(copy_label(Some(10.0), 10.5, Some(Skin::Pixel)), "Copiado");
     }
 
     /// El botón de copiar de un bloque de código va en su fila, encima del código, en el visor y en las cuatro skins:
@@ -1541,7 +1922,6 @@ mod tests {
                     match &s.shape {
                         egui::Shape::Text(t) if t.galley.text().to_lowercase().contains("copiar") => copy = Some(s.shape.visual_bounding_rect()),
                         egui::Shape::Text(t) if t.galley.text() == text => code = Some(s.shape.visual_bounding_rect()),
-                        egui::Shape::Rect(r) if r.fill == crate::conversation_view::pix::COPY_BG => copy = Some(r.rect),
                         _ => {}
                     }
                 }
@@ -1549,6 +1929,42 @@ mod tests {
                 assert!(code.height() > 14.0 * 1.5, "{skin:?}: el código ocupa varias líneas (la larga, partida): {code:?}");
                 assert!(copy.max.y <= code.min.y, "{skin:?}: el botón ({copy:?}) queda encima del código ({code:?})");
             }
+        }
+    }
+
+    /// Un `<details>` empieza plegado, un clic en cualquier punto de su línea lo abre y otro lo cierra. Un `mermaid` que se
+    /// entiende sale dibujado y «ver código» enseña su texto; uno que no se entiende sale como código.
+    #[test]
+    fn detalles_y_diagramas_con_un_clic() {
+        let theme = Theme::default();
+        let blocks = markdown::parse("<details><summary>Título</summary>\n\ndentro\n\n</details>\n\n```mermaid\ngraph LR\nA[uno] --> B[dos]\n```\n\n```mermaid\npie\n```\n");
+        for skin in [None, Some(Skin::Clasico), Some(Skin::Terminal), Some(Skin::Retro), Some(Skin::Pixel)] {
+            let ctx = egui::Context::default();
+            let run = |events: Vec<egui::Event>| {
+                let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(500.0, 600.0))), events, ..Default::default() };
+                let mut out = ctx.run_ui(input, |ui| blocks.iter().enumerate().for_each(|(i, b)| drop(block_ui(ui, i, b, None, 13.0, &theme, true, skin))));
+                out.textures_delta.clear();
+                out.shapes.iter().filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some((t.galley.text().to_string(), s.shape.visual_bounding_rect())),
+                    _ => None,
+                }).collect::<Vec<_>>()
+            };
+            let find = |texts: &[(String, egui::Rect)], t: &str| texts.iter().find(|x| x.0.to_lowercase().contains(t)).map(|x| x.1);
+            let click = |pos: egui::Pos2| {
+                let b = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+                run(vec![egui::Event::PointerMoved(pos), b(true)]);
+                run(vec![b(false)]);
+                run(vec![])
+            };
+            run(vec![]);
+            let t = run(vec![]);
+            assert!(find(&t, "dentro").is_none() && find(&t, "uno").is_some() && find(&t, "graph lr").is_none() && find(&t, "pie").is_some(), "{skin:?}: {t:?}");
+            let line = egui::pos2(480.0, find(&t, "título").unwrap().center().y);
+            assert!(find(&click(line), "dentro").is_some(), "{skin:?}: se abre");
+            let t = click(line);
+            assert!(find(&t, "dentro").is_none(), "{skin:?}: se cierra");
+            let t = click(find(&t, "ver código").unwrap().center());
+            assert!(find(&t, "graph lr").is_some() && find(&t, "ver diagrama").is_some(), "{skin:?}: {t:?}");
         }
     }
 
@@ -1695,13 +2111,13 @@ mod tests {
     }
 
     fn turno(number: usize, paths: &[&str]) -> (Turn, Vec<FileDiff>) {
-        let t = Turn { number, at_ms: 0, prompt: String::new(), edits: vec![] };
+        let t = Turn { number, ..Turn::default() };
         (t, paths.iter().map(|p| FileDiff::Whole { path: PathBuf::from(p), added: 0, removed: 0, lines: vec![] }).collect())
     }
 
     #[test]
     fn turno_de_cambios() {
-        let edit = |id: &str, path: &str| crate::changes::Edit { path: PathBuf::from(path), tool_use_id: id.into(), at_ms: 0, hunks: vec![], original: None, created: None };
+        let edit = |id: &str, path: &str| crate::changes::Edit { path: PathBuf::from(path), tool_use_id: id.into(), ..Default::default() };
         let mut turns = vec![turno(1, &["a.rs"]), turno(2, &["b.rs", "c.rs"]), turno(3, &[])];
         turns[0].0.edits = vec![edit("toolu_1", "a.rs")];
         turns[1].0.edits = vec![edit("toolu_2", "b.rs"), edit("toolu_3", "c.rs")];
@@ -1726,11 +2142,11 @@ mod tests {
             file: None,
         };
         use crate::live::Kind::*;
-        for tool in ["Edit", "MultiEdit", "Write"] {
+        for tool in ["Edit", "MultiEdit", "Write", "Bash"] {
             assert!(rereads_changes(&e(ToolDone, Some(tool))), "{tool}");
         }
         assert!(rereads_changes(&e(Stop, None)));
-        for (kind, tool) in [(ToolDone, Some("Read")), (ToolDone, Some("Bash")), (ToolDone, None), (Tool, Some("Edit")), (Prompt, None)] {
+        for (kind, tool) in [(ToolDone, Some("Read")), (ToolDone, None), (Tool, Some("Edit")), (Prompt, None)] {
             assert!(!rereads_changes(&e(kind, tool)), "{kind:?} {tool:?}");
         }
     }
@@ -1901,6 +2317,41 @@ mod tests {
         assert_eq!(keep_selection(&old, 0, 0, &[]), (0, 0));
     }
 
+    /// La tarjeta de un aviso se pinta una vez, desde su primera fila, aunque esa fila ya haya salido de la vista, y las
+    /// líneas de detrás bajan lo que ocupa.
+    #[test]
+    fn la_tarjeta_se_pinta_con_su_primera_fila_fuera_de_la_vista() {
+        let (theme, font) = (Theme::default(), FontId::monospace(14.0));
+        let lines: Vec<DiffLine> = (1..=40).map(|n| DiffLine { kind: LineKind::Ctx, old: Some(n), new: Some(n), text: format!("linea{n}") }).collect();
+        let slots = [Slot { at: 2, rows: 6 }];
+        let ctx = egui::Context::default();
+        let run = |down: f32| {
+            let (mut cards, mut row_h) = (vec![], 0.0);
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 200.0))), ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| {
+                row_h = ui.fonts_mut(|f| f.row_height(&font));
+                diff_rows(ui, &[&lines], &[], (0, 0), vec2(0.0, -down * row_h), &font, &theme, &slots, |ui, k, y| cards.push((k, y - ui.clip_rect().top())));
+            });
+            out.textures_delta.clear();
+            let mut ys = std::collections::HashMap::new();
+            for c in out.shapes {
+                if let egui::Shape::Text(t) = c.shape {
+                    ys.insert(t.galley.text().to_string(), t.pos.y);
+                }
+            }
+            (cards, row_h, ys)
+        };
+        let (cards, row_h, ys) = run(0.0);
+        assert!(matches!(cards[..], [(0, y)] if (y - 2.0 * row_h).abs() < 1.0), "{cards:?}");
+        assert!((ys["linea3"] - ys["linea2"] - 7.0 * row_h).abs() < 1.0, "la línea 3 va detrás de las 6 filas");
+        // Cuatro filas más abajo: las dos primeras líneas y las dos primeras filas de la tarjeta ya no se ven.
+        run(4.0);
+        run(0.0);
+        let (cards, row_h, ys) = run(0.0);
+        assert!(matches!(cards[..], [(0, y)] if (y + 2.0 * row_h).abs() < 1.0), "{cards:?}");
+        assert!(!ys.contains_key("linea2") && ys.contains_key("linea3"));
+    }
+
     #[test]
     fn carga_los_cambios_de_una_sesion() {
         use serde_json::json;
@@ -1972,5 +2423,56 @@ mod tests {
         v.open_changes("sesion-x".into(), String::new());
         assert_eq!(v.parked_session(), None);
         assert!(!v.restore_conversation());
+    }
+
+    /// Lo que se lee en el modo Cambios con un aviso en la línea 3 de `/p/a.rs` y los `diffs` de cada turno, con el turno `turn` a la vista.
+    fn textos_de_cambios(turns: Vec<(Turn, Vec<FileDiff>)>, mut turn: usize) -> Vec<String> {
+        let (theme, font) = (Theme::default(), FontId::monospace(14.0));
+        let pal = crate::themes::palette(&theme);
+        let mut review = Review::default();
+        review.put_finding(crate::findings::Finding {
+            key: "k".into(),
+            severity: crate::findings::Severity::Critical,
+            title: "Se pierde".into(),
+            detail: String::new(),
+            fix: String::new(),
+            source: "revisor".into(),
+            path: "/p/a.rs".into(),
+            lines: Some((3, 3)),
+        });
+        let toks: Vec<Vec<Vec<Toks>>> = turns.iter().map(|(_, d)| d.iter().map(|_| vec![]).collect()).collect();
+        let ctx = egui::Context::default();
+        let mut texts = vec![];
+        for _ in 0..2 {
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(700.0, 600.0))), ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| {
+                changes_ui(ui, &turns, &toks, &mut turn, &mut 0, Path::new("/p"), Vec2::ZERO, false, &font, (&theme, &pal), &mut review);
+            });
+            out.textures_delta.clear();
+            texts = out.shapes.iter().filter_map(|s| if let egui::Shape::Text(t) = &s.shape { Some(t.galley.text().to_string()) } else { None }).collect();
+        }
+        texts
+    }
+
+    #[test]
+    fn un_aviso_se_lee_aunque_no_haya_diff() {
+        let texts = textos_de_cambios(vec![(Turn { number: 1, ..Turn::default() }, vec![FileDiff::Unsaved { path: "/p/a.rs".into(), lines: vec![] }])], 0);
+        assert!(texts.iter().any(|t| t.contains("Se pierde")), "{texts:?}");
+    }
+
+    #[test]
+    fn un_aviso_solo_va_bajo_su_linea_en_el_ultimo_turno_que_toca_el_fichero() {
+        let diff = || FileDiff::Whole { path: "/p/a.rs".into(), added: 1, removed: 0, lines: vec![DiffLine { kind: LineKind::Add, old: None, new: Some(3), text: "x".into() }] };
+        let turns = || vec![(Turn { number: 1, ..Turn::default() }, vec![diff()]), (Turn { number: 2, ..Turn::default() }, vec![diff()])];
+        // Fuera de su línea, la tarjeta dice cuál es.
+        let loose = |turn| textos_de_cambios(turns(), turn).iter().any(|t| t.contains("línea 3 · revisor"));
+        assert_eq!((loose(0), loose(1)), (true, false));
+    }
+
+    #[test]
+    fn un_turno_del_que_solo_se_sabe_que_falta_algo() {
+        let lost = crate::changes::Lost { orders: true, ..Default::default() };
+        let texts = textos_de_cambios(vec![(Turn { number: 1, lost, ..Turn::default() }, vec![])], 0);
+        assert!(texts.iter().any(|t| t == "Puede faltar lo que cambió una orden de Bash") && !texts.iter().any(|t| t.contains("comprobado")), "{texts:?}");
     }
 }

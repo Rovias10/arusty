@@ -10,7 +10,7 @@
 //! - `turn_cost(totals, ttl, price) -> f64`: un turno (o un subagente) con sus tokens sumados; la escritura va al
 //!   precio de `ttl` (1 h en el agente principal, 5 min en subagentes). Solo usa `input`, `cache_read`,
 //!   `cache_write` y `output` de `stats::Totals`.
-//! - `approx(usd) -> String`: «≈2,15 $».
+//! - `approx(usd) -> String`: «≈2,15 $», o «menos de 0,01 $».
 //!
 //! Los `ttl` son los de `sessions::CacheInfo::ttl`: 1 h o más usa la escritura de 1 h; menos, la de 5 min.
 
@@ -96,7 +96,7 @@ pub fn relay_payback(context: u64, base: Option<u64>, warm: bool, price: &Price)
 
 /// «≈2,15 $»: dos decimales con coma.
 pub fn approx(usd: f64) -> String {
-    format!("≈{usd:.2} $").replace('.', ",")
+    if usd < 0.01 { "menos de 0,01 $".into() } else { format!("≈{usd:.2} $").replace('.', ",") }
 }
 
 #[cfg(test)]
@@ -115,6 +115,7 @@ mod tests {
         let p = opus();
         assert_eq!(approx(rewrite_cost(269_000, HOUR, &p)), "≈2,15 $");
         assert_eq!(approx(read_cost(269_000, &p)), "≈0,05 $");
+        assert_eq!(approx(0.004), "menos de 0,01 $");
         assert_eq!(approx(rewrite_cost(269_000, FIVE_MIN, &p)), "≈1,34 $", "5 min: 5 $ por millón");
     }
 

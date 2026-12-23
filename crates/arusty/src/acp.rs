@@ -595,7 +595,7 @@ impl AcpProtocol {
             description: title,
             suggestions: params["options"].clone(),
             tool_use_id: tc["toolCallId"].as_str().map(String::from),
-            reason: None,
+            ..Default::default()
         };
         self.permissions.insert(key, options(&p));
         self.emit(ev, Event::Permission(p));
@@ -665,7 +665,7 @@ impl AcpProtocol {
                     self.mode = mode.clone();
                     self.emit(ev, Event::Mode(mode));
                 }
-                self.emit(ev, Event::Control { id: id.to_string(), error });
+                self.emit(ev, Event::Control { id: id.to_string(), error, data: Value::Null });
             }
             Req::SetConfig => {
                 let error = (!err.is_null()).then(|| message.clone());
@@ -673,7 +673,7 @@ impl AcpProtocol {
                     self.read_config(&r["configOptions"]);
                     self.init(ev);
                 }
-                self.emit(ev, Event::Control { id: id.to_string(), error });
+                self.emit(ev, Event::Control { id: id.to_string(), error, data: Value::Null });
             }
         }
     }
@@ -1102,7 +1102,7 @@ mod tests {
         let id = p.set_mode("read-only").unwrap();
         assert_eq!(line(&p.take_out()[0])["params"]["modeId"], "read-only");
         let ev = p.feed(&format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{{}}}}"#));
-        assert_eq!(ev, [Event::Mode("read-only".into()), Event::Control { id, error: None }]);
+        assert_eq!(ev, [Event::Mode("read-only".into()), Event::Control { id, error: None, data: Value::Null }]);
         let ev = p.feed(&update(r#"{"sessionUpdate":"current_mode_update","currentModeId":"auto"}"#));
         assert_eq!(ev, [Event::Mode("auto".into())]);
     }
