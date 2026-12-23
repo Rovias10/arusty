@@ -1,6 +1,6 @@
 //! Tablas de los mensajes y del visor: el ancho de cada columna sale de su contenido y las celdas bajan de línea. Un clic
-//! en una cabecera ordena las filas sin tocar el Markdown. Dos botones la copian para Slack o para una hoja de cálculo y, si
-//! lleva números, otro la enseña como gráfica (`chart::from_table`), sin gastar tokens. En el chat, un clic en una celda la cita.
+//! en una cabecera ordena las filas sin tocar el Markdown. Un botón la copia para una hoja de cálculo y, si lleva
+//! números, otro la enseña como gráfica (`chart::from_table`), sin gastar tokens. En el chat, un clic en una celda la cita.
 
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -286,28 +286,6 @@ pub(crate) fn order_texts(texts: Vec<String>, desc: bool) -> Vec<usize> {
     out
 }
 
-/// Ancho máximo de una columna de `slack`, en caracteres: una celda más larga se sale en vez de ensanchar las demás.
-const MAX_PAD: usize = 200;
-
-/// La tabla alineada con espacios dentro de una valla: Slack no tiene tablas y así las columnas cuadran.
-fn slack(header: &[Cell], rows: &[Vec<Cell>], order: &[usize]) -> String {
-    let line = |r: &[Cell]| -> Vec<String> { (0..header.len()).map(|c| r.get(c).map(|c| plain(c).replace("```", "'''")).unwrap_or_default()).collect() };
-    let lines: Vec<Vec<String>> = std::iter::once(line(header)).chain(order.iter().map(|&r| line(&rows[r]))).collect();
-    let width: Vec<usize> = (0..header.len()).map(|c| lines.iter().map(|l| l[c].chars().count()).max().unwrap_or(0).min(MAX_PAD)).collect();
-    let mut out = String::from("```\n");
-    for (n, l) in lines.iter().enumerate() {
-        // A mano: `format!("{t:<w$}")` entra en pánico con anchos de más de 65.535.
-        let text = l.iter().zip(&width).map(|(t, &w)| t.clone() + &" ".repeat(w.saturating_sub(t.chars().count()))).collect::<Vec<_>>().join("  ");
-        out.push_str(text.trim_end());
-        out.push('\n');
-        if n == 0 {
-            out.push_str(&width.iter().map(|&w| "-".repeat(w)).collect::<Vec<_>>().join("  "));
-            out.push('\n');
-        }
-    }
-    out + "```"
-}
-
 /// `text` para una hoja de cálculo: con `'` delante si al pegarla sería una fórmula. Un número con signo (`-3`, `+2 %`) no lo es,
 /// ni una raya sola. Con comillas va entera entre comillas y las suyas, dobles: la hoja las quitaría al leerla, y
 /// `"=1+1"` quedaría como una fórmula.
@@ -533,7 +511,6 @@ pub fn table_ui(ui: &mut egui::Ui, i: usize, header: &[Cell], rows: &[Vec<Cell>]
                 ui.ctx().request_repaint();
             }
         }
-        small_copy_button(ui, id.with("slack"), "Copiar para Slack", || slack(header, rows, &m.order), SMALL, theme, skin);
         small_copy_button(ui, id.with("hoja"), "Copiar tabla", || tabs(header, rows, &m.order), SMALL, theme, skin);
     });
     clicked
@@ -601,10 +578,9 @@ mod tests {
     }
 
     #[test]
-    fn copia_para_slack_y_para_una_hoja() {
+    fn copia_para_una_hoja() {
         let (h, r) = table("| Opción | Qué |\n|---|---|\n| A | `uno` y **dos** |\n| Bé | x |\n");
         let o = [1, 0];
-        assert_eq!(slack(&h, &r, &o), "```\nOpción  Qué\n------  ---------\nBé      x\nA       uno y dos\n```");
         assert_eq!(tabs(&h, &r, &o), "Opción\tQué\nBé\tx\nA\tuno y dos");
     }
 
@@ -631,17 +607,6 @@ mod tests {
         assert_eq!(n("1 d 1 h 1 min 1 s"), Some(90060.0), "tres partes como mucho");
         assert_eq!((n("5 min 1 h"), n("1 h 1 h"), n("1 h 20")), (Some(300.0), Some(3600.0), Some(3600.0)), "solo unidades menores");
         assert_eq!((n(&"9".repeat(64)).is_some(), n(&"9".repeat(65)), n(&"1 h ".repeat(200_000))), (true, None, None));
-    }
-
-    #[test]
-    fn slack_con_una_celda_enorme() {
-        let long = "x".repeat(100_000);
-        let (h, r) = table(&format!("| a | b |\n|---|---|\n| {long} | 1 |\n| y | 2 |\n"));
-        let t = slack(&h, &r, &[0, 1]);
-        let lines: Vec<&str> = t.lines().collect();
-        assert_eq!(lines[1].len(), MAX_PAD + 3);
-        assert_eq!(lines[3], format!("{long}  1"), "la celda larga sale entera");
-        assert_eq!(lines[4], format!("y{}2", " ".repeat(MAX_PAD + 1)));
     }
 
     /// Una tabla de cinco columnas con una ruta cabe en 420 puntos en todas las skins y en el visor, un clic en la cabecera
@@ -689,15 +654,13 @@ mod tests {
             run(vec![button(b, false)]);
             let (_, copied) = run(vec![Event::Copy]);
             assert_eq!(copied.as_deref(), Some("Ninguno"), "{skin:?}");
-            // Los botones de copiar: pulsarlos bloqueaba Arusty.
-            for (label, start) in [("Copiar tabla", "Id\tQué cambia"), ("Copiar para Slack", "```")] {
-                let (texts, _) = run(vec![]);
-                let p = texts.iter().find(|t| t.0.to_lowercase().contains(&label.to_lowercase())).unwrap_or_else(|| panic!("{skin:?}: falta {label}")).1.center();
-                run(vec![Event::PointerMoved(p), button(p, true)]);
-                let (_, copied) = run(vec![button(p, false)]);
-                assert!(copied.as_deref().is_some_and(|c| c.starts_with(start)), "{skin:?}: {label}: {copied:?}");
-                assert!(run(vec![]).0.iter().any(|t| t.0.to_lowercase().contains("copiado")), "{skin:?}: {label} dice que se ha copiado");
-            }
+            // El botón de copiar: pulsarlo bloqueaba Arusty.
+            let (texts, _) = run(vec![]);
+            let p = texts.iter().find(|t| t.0.to_lowercase().contains("copiar tabla")).unwrap_or_else(|| panic!("{skin:?}: falta el botón")).1.center();
+            run(vec![Event::PointerMoved(p), button(p, true)]);
+            let (_, copied) = run(vec![button(p, false)]);
+            assert!(copied.as_deref().is_some_and(|c| c.starts_with("Id\tQué cambia")), "{skin:?}: {copied:?}");
+            assert!(run(vec![]).0.iter().any(|t| t.0.to_lowercase().contains("copiado")), "{skin:?}: dice que se ha copiado");
         }
     }
 

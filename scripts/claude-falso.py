@@ -853,9 +853,7 @@ def control(m):
         wait = 1.2
         text = str(q.get("question", ""))
         data = {"response": "El **TTL** es el tiempo que la caché sigue viva. En esta sesión es de `1 h`: pasado ese tiempo, tu siguiente mensaje vuelve a pagar el contexto entero.", "synthetic": False}
-        if "Slack" in text:
-            data["response"] = "*Aviso de caché duplicado: arreglado*\n\n• Causa: no se guardaba qué petición ya había avisado\n• Cambio: `app_savings.rs` recuerda la última\n• Sin impacto en datos"
-        elif "mitad de texto" in text:
+        if "mitad de texto" in text:
             data["response"] = "El aviso se repite porque nadie apunta que ya salió. Guardo el id de la petición avisada."
         if "con un dibujo" in text:
             data["response"] = "El aviso se repite porque nadie apunta que ya salió.\n\n```comparar\n# Antes\n- pregunta cada 2 s\n- avisa cada vez\n# Con el arreglo\n- pregunta cada 2 s\n- avisa solo la primera\n```"

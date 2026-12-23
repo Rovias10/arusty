@@ -116,7 +116,7 @@ fn bar_button(ui: &mut egui::Ui, theme: &Theme, look: &Look, label: &str) -> egu
     if look.skin.is_pixel() { crate::viewer::small_button(ui, label, label, SMALL, theme, Some(look.skin), None, false) } else { button(ui, look, label, true) }
 }
 
-/// «Más corto», «Para tontos» y «Para Slack» bajo la respuesta `text` (el ítem `i`).
+/// Los botones de `REWRITE` bajo la respuesta `text` (el ítem `i`).
 pub fn rewrite_ui(ui: &mut egui::Ui, parts: Parts, margin: &mut Aside, i: usize, text: &str) {
     let pixel = parts.2.skin.is_pixel();
     if pixel {
@@ -127,7 +127,7 @@ pub fn rewrite_ui(ui: &mut egui::Ui, parts: Parts, margin: &mut Aside, i: usize,
         dress(ui, parts);
         ui.spacing_mut().item_spacing = Vec2::splat(S2);
         for (k, (label, _)) in REWRITE.iter().enumerate() {
-            if bar_button(ui, parts.0, parts.2, label).on_hover_ui(|ui| drop(ui.label(tip(if k == DRAW { "Explica esta respuesta con un dibujo, en una nota" } else { "Reescribe esta respuesta en una nota" }, margin.cost)))).clicked() {
+            if bar_button(ui, parts.0, parts.2, label).on_hover_ui(|ui| drop(ui.label(tip(if *label == DRAW { "Explica esta respuesta con un dibujo, en una nota" } else { "Reescribe esta respuesta en una nota" }, margin.cost)))).clicked() {
                 margin.rewrite(i, text, k);
             }
         }
@@ -756,10 +756,10 @@ mod tests {
         assert_eq!(last_reply(&items[..3], &none), None, "un mensaje sin contestar");
         assert_eq!(last_reply(&items, &[2, 3].into()), Some(1), "la salida oculta de una orden no cuenta");
         let mut b = chat();
-        assert!(b.shows("Para Slack"));
+        assert!(b.shows("Más sencillo"));
         b.pane.state.busy = true;
         b.frame(vec![]);
-        assert!(!b.shows("Para Slack"));
+        assert!(!b.shows("Más sencillo"));
         b.pane.state.busy = false;
         b.frame(vec![]);
         b.click("Más corto");
@@ -769,7 +769,7 @@ mod tests {
         b.pane.margin_answer(*id, Err("Unsupported control request subtype: side_question".into()));
         b.frame(vec![]);
         b.frame(vec![]);
-        assert!(!b.shows("Para Slack") && b.shows("Este Claude Code no admite preguntas al margen"));
+        assert!(!b.shows("Más sencillo") && b.shows("Este Claude Code no admite preguntas al margen"));
     }
 
     #[test]

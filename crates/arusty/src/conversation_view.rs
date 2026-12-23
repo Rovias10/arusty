@@ -3385,7 +3385,7 @@ mod tests {
         assert!(matches!(&b[4], Block::Notice { blocks, .. } if runs(&blocks[0]) == Some((true, false))));
         assert!(matches!(&blocks(&v, 2)[0], Block::Code { .. }), "una enorme es código");
         // Lo de «Dibújalo», al margen, igual.
-        v.margin.rewrite(1, "x", crate::margin::DRAW);
+        v.margin.rewrite(1, "x", crate::margin::REWRITE.len() - 1);
         let id = v.margin.notes[0].id;
         v.margin.answer(id, Ok(serde_json::json!({ "response": text })), std::time::Instant::now());
         v.live_note(id);

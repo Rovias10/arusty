@@ -2,7 +2,7 @@
 //! Claude Code contesta con todo el contexto de la sesión, también con un turno en marcha, y no guarda nada. La petición
 //! no está documentada: si no existe, las notas dejan de ofrecerse (`Margin::offered`). Se manda una cada vez.
 
-use crate::markdown::{self, Block, Span};
+use crate::markdown::{self, Block};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -10,21 +10,19 @@ use std::time::{Duration, Instant};
 /// Botones sobre el texto marcado: rótulo y encargo.
 pub const ABOUT: [(&str, &str); 4] = [
     ("¿Qué es esto?", "¿Qué es esto? Contesta en dos o tres frases y solo con lo que hace falta para entenderlo aquí."),
-    ("Para tontos", "Explícamelo sin jerga, como a alguien que no programa, con un ejemplo cotidiano. Cuatro frases como mucho."),
+    ("Más sencillo", "Explícamelo sin jerga, como a alguien que no programa, con un ejemplo cotidiano. Cuatro frases como mucho."),
     ("¿Seguro?", "¿Seguro? Separa lo que has comprobado de lo que estás suponiendo. En cada cosa comprobada, di el fichero o la orden que lo demuestra. Sé breve."),
-    ("Dibújalo", "Explícamelo con un dibujo: el bloque que mejor lo enseñe y, como mucho, dos frases sin jerga."),
+    (DRAW, "Explícamelo con un dibujo: el bloque que mejor lo enseñe y, como mucho, dos frases sin jerga."),
 ];
 
-/// Botones bajo la última respuesta: rótulo y encargo. El último pide el formato de Slack (`SLACK`).
-pub const REWRITE: [(&str, &str); 4] = [
+/// Botones bajo la última respuesta: rótulo y encargo.
+pub const REWRITE: [(&str, &str); 3] = [
     ("Más corto", "Reescríbela en la mitad de texto o menos. Conserva las cifras, las rutas y lo que tengo que decidir."),
-    ("Para tontos", "Reescríbela sin jerga, como a alguien que no programa, con un ejemplo cotidiano."),
-    ("Para Slack", "Reescríbela como un mensaje corto de Slack para mi equipo. Formato de Slack: *negrita* con un solo asterisco, viñetas con • y `código` entre comillas invertidas. Sin tablas ni encabezados."),
-    ("Dibújalo", "Explica lo mismo con un dibujo: el bloque que mejor lo enseñe y, como mucho, dos frases sin jerga."),
+    ("Más sencillo", "Reescríbela sin jerga, como a alguien que no programa, con un ejemplo cotidiano."),
+    (DRAW, "Explica lo mismo con un dibujo: el bloque que mejor lo enseñe y, como mucho, dos frases sin jerga."),
 ];
-const SLACK: usize = 2;
-/// «Dibújalo» en `ABOUT` y en `REWRITE`: su encargo lleva detrás la lista de bloques, por si la sesión no la conoce.
-pub const DRAW: usize = 3;
+/// El botón de `ABOUT` y de `REWRITE` que pide un dibujo: su encargo lleva detrás la lista de bloques, por si la sesión no la conoce.
+pub const DRAW: &str = "Dibújalo";
 
 /// Caracteres del texto marcado que van en la pregunta: de uno más largo, el principio y el final.
 const QUOTE_MAX: usize = 2000;
@@ -47,8 +45,6 @@ pub struct Turn {
     pub label: String,
     /// Lo que recibe Claude.
     prompt: String,
-    /// La contestación se enseña tal cual, línea a línea: en el formato de Slack, `*negrita*` no es Markdown.
-    raw: bool,
     /// Coste estimado de la pregunta en $; `None` si no se conoce el precio del modelo o el contexto.
     cost: Option<f64>,
     /// `None` mientras llega; `Err`, por qué no hay contestación.
@@ -129,9 +125,9 @@ fn short(text: &str, max: usize) -> String {
     if line.chars().count() <= max { line } else { format!("{}…", line.chars().take(max).collect::<String>().trim_end()) }
 }
 
-/// El encargo del botón `k`: «Dibújalo» lleva los bloques que se pueden usar.
-fn with_blocks(k: usize, order: &str) -> String {
-    if k == DRAW { format!("{order}\n{}\n", crate::context::VISUAL_TEXT) } else { order.to_string() }
+/// El encargo del botón `label`: el de dibujar lleva los bloques que se pueden usar.
+fn with_blocks(label: &str, order: &str) -> String {
+    if label == DRAW { format!("{order}\n{}\n", crate::context::VISUAL_TEXT) } else { order.to_string() }
 }
 
 /// El texto marcado entre `<cita>` y `</cita>`, con `QUOTE_MAX` caracteres como mucho.
@@ -158,9 +154,9 @@ impl Margin {
         self.notes.iter().any(|n| n.last_answer().is_some())
     }
 
-    fn open(&mut self, after: usize, label: String, prompt: String, raw: bool) {
+    fn open(&mut self, after: usize, label: String, prompt: String) {
         self.last_id += 1;
-        let turn = Turn { label, prompt, raw, cost: self.cost, answer: None };
+        let turn = Turn { label, prompt, cost: self.cost, answer: None };
         self.notes.push(Note { id: self.last_id, after, turns: vec![turn], draft: String::new(), seen: false, copied_at: None });
         self.queue.push_back(self.last_id);
     }
@@ -168,7 +164,7 @@ impl Margin {
     /// Pregunta sobre el texto marcado `quote`: el botón `k` de `ABOUT`.
     pub fn about(&mut self, after: usize, quote: &str, k: usize) {
         let (label, order) = ABOUT[k];
-        self.about_with(after, quote, label, &with_blocks(k, order));
+        self.about_with(after, quote, label, &with_blocks(label, order));
     }
 
     /// Pregunta escrita en «Preguntar…» sobre el texto marcado.
@@ -178,19 +174,19 @@ impl Margin {
 
     fn about_with(&mut self, after: usize, quote: &str, label: &str, order: &str) {
         let prompt = format!("He marcado este trozo de lo que me has escrito:\n{}\n{order}", quoted(quote));
-        self.open(after, format!("{} · {label}", short(quote, TITLE_MAX)), prompt, false);
+        self.open(after, format!("{} · {label}", short(quote, TITLE_MAX)), prompt);
     }
 
     /// Reescribe la respuesta `text` (el ítem `after`): el botón `k` de `REWRITE`.
     pub fn rewrite(&mut self, after: usize, text: &str, k: usize) {
         let (label, order) = REWRITE[k];
-        let prompt = format!("Coge tu respuesta que empieza por «{}». {} Devuelve solo {}.", short(text, 80), with_blocks(k, order), if k == DRAW { "la explicación" } else { "el texto" });
-        self.open(after, label.to_string(), prompt, k == SLACK);
+        let prompt = format!("Coge tu respuesta que empieza por «{}». {} Devuelve solo {}.", short(text, 80), with_blocks(label, order), if label == DRAW { "la explicación" } else { "el texto" });
+        self.open(after, label.to_string(), prompt);
     }
 
     /// `/btw <pregunta>`.
     pub fn btw(&mut self, after: usize, question: &str) {
-        self.open(after, question.to_string(), question.to_string(), false);
+        self.open(after, question.to_string(), question.to_string());
     }
 
     /// Manda lo escrito en «Sigue preguntando» de la nota `id`.
@@ -198,7 +194,7 @@ impl Margin {
         let cost = self.cost;
         let Some(n) = self.notes.iter_mut().find(|n| n.id == id && !n.waiting() && !n.draft.trim().is_empty()) else { return };
         let q = std::mem::take(&mut n.draft).trim().to_string();
-        n.turns.push(Turn { label: q.clone(), prompt: q, raw: false, cost, answer: None });
+        n.turns.push(Turn { label: q.clone(), prompt: q, cost, answer: None });
         self.queue.push_back(id);
     }
 
@@ -257,16 +253,10 @@ impl Margin {
         let rest = if self.missing { std::mem::take(&mut self.queue) } else { VecDeque::new() };
         for n in self.notes.iter_mut().filter(|n| n.id == id || rest.contains(&n.id)) {
             let Some(turn) = n.turns.last_mut().filter(|t| t.answer.is_none()) else { continue };
-            let blocks = |t: &String| if turn.raw { raw_blocks(t) } else { markdown::parse(t) };
-            turn.answer = Some(text.as_ref().map(|t| Answer { blocks: blocks(t), text: t.clone() }).map_err(String::clone));
+            turn.answer = Some(text.as_ref().map(|t| Answer { blocks: markdown::parse(t), text: t.clone() }).map_err(String::clone));
             n.seen = false;
         }
     }
-}
-
-/// Cada línea de `text` como un párrafo, sin leer Markdown.
-fn raw_blocks(text: &str) -> Vec<Block> {
-    text.lines().filter(|l| !l.trim().is_empty()).map(|l| Block::Para(vec![Span { text: l.to_string(), ..Default::default() }])).collect()
 }
 
 #[cfg(test)]
@@ -374,9 +364,8 @@ mod tests {
     #[test]
     fn dibujalo_dice_que_bloques_hay_y_se_pinta() {
         let (mut m, now) = (margin(), Instant::now());
-        assert!(ABOUT[DRAW].0 == "Dibújalo" && REWRITE[DRAW].0 == "Dibújalo");
-        m.rewrite(0, "El aviso sale dos veces.", DRAW);
-        m.about(0, "TTL", DRAW);
+        m.rewrite(0, "El aviso sale dos veces.", REWRITE.iter().position(|b| b.0 == DRAW).unwrap());
+        m.about(0, "TTL", ABOUT.iter().position(|b| b.0 == DRAW).unwrap());
         for _ in 0..2 {
             let (id, req) = m.next(now).unwrap();
             assert!(req["question"].as_str().unwrap().contains(crate::context::VISUAL_TEXT), "{req}");
@@ -384,18 +373,5 @@ mod tests {
         }
         assert!(m.notes.iter().all(|n| matches!(&n.turns[0].answer, Some(Ok(a)) if matches!(&a.blocks[1], Block::Code { lang, .. } if lang == "pasos"))));
         assert_eq!(m.notes[0].cost(), Some(0.06), "con su precio, como los demás");
-    }
-
-    #[test]
-    fn slack_se_ensena_tal_cual_y_se_pasa_entero() {
-        let (mut m, now) = (margin(), Instant::now());
-        m.rewrite(0, "El aviso sale dos veces.", SLACK);
-        let (id, req) = m.next(now).unwrap();
-        assert!(req["question"].as_str().unwrap().contains("«El aviso sale dos veces.»"), "{req}");
-        m.answer(id, ok("*Aviso arreglado*\n\n• causa\n• cambio"), now);
-        let Some(Ok(a)) = &m.notes[0].turns[0].answer else { panic!() };
-        let lines: Vec<&str> = a.blocks.iter().map(|b| if let Block::Para(s) = b { s[0].text.as_str() } else { "" }).collect();
-        assert_eq!(lines, ["*Aviso arreglado*", "• causa", "• cambio"]);
-        assert!(m.notes[0].as_message().contains("«Para Slack»: *Aviso arreglado*\n\n• causa"));
     }
 }
