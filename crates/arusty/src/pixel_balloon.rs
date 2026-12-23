@@ -158,7 +158,8 @@ const PUFF: i32 = 8;
 fn puffs(r: Rect) -> Vec<Pos2> {
     let core = r.shrink(PUFF as f32 * P);
     let split = |from: f32, to: f32| {
-        let n = ((to - from) / 28.0).round().max(1.0) as usize;
+        // Hacia arriba: más separados, los bultos no se tocan y el borde se abre.
+        let n = ((to - from) / 28.0).ceil().max(1.0) as usize;
         (0..=n).map(move |k| from + (to - from) * k as f32 / n as f32)
     };
     let mut out: Vec<Pos2> = split(core.left(), core.right()).flat_map(|x| [pos2(x, core.top()), pos2(x, core.bottom())]).collect();
