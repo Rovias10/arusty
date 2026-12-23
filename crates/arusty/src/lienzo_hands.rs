@@ -352,14 +352,17 @@ impl Work {
         }
     }
 
+    /// En una misión nadie contesta permisos: una página que se abrió antes con internet no se usa.
+    fn offline_in_mission(&self, page: &Page) -> Result<(), String> {
+        if self.rules.mission && !page.offline() { Err("En una misión, el Lienzo va sin internet: abre otra vez la dirección con abrir.".into()) } else { Ok(()) }
+    }
+
     fn may_look(&self, page: &Page, url: &str) -> Result<(), String> {
         let now = site(url, &self.root);
         if let Verdict::No(why) = gate(Act::Look, &now, None, &self.rules) {
             return Err(why);
         }
-        if self.rules.mission && !page.offline() {
-            return Err("En una misión, el Lienzo va sin internet: abre otra vez la dirección con abrir.".into());
-        }
+        self.offline_in_mission(page)?;
         // Un fichero puede llevar dentro imágenes o marcos con otros: también tienen que ser de la carpeta.
         if now == Site::File {
             let (tx, rx) = channel();
@@ -607,6 +610,8 @@ impl Work {
     }
 
     fn answer_dialog(&self, page: &Page, d: &chrome::Dialog, url: &str) -> Outcome {
+        // Aquí no se llega por `ready`, y `may_look` entero no vale: con el aviso abierto, la página no contesta.
+        self.offline_in_mission(page)?;
         let yes = match self.text("elemento").to_lowercase().as_str() {
             "aceptar" | "ok" | "sí" | "si" => true,
             "cancelar" | "no" => false,

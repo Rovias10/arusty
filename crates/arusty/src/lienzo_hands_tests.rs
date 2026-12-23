@@ -549,7 +549,7 @@ fn una_pagina_bloqueada_o_un_navegador_muerto_contestan() {
 }
 
 /// Contestar a un aviso de la página (`confirm`): la herramienta se quedaba con los datos de la página cogidos, y la ventana, al ir a
-/// pintarla, se bloqueaba para siempre.
+/// pintarla, se bloqueaba para siempre. En una misión, a una página abierta con internet no se le contesta.
 #[test]
 fn claude_contesta_a_un_aviso_de_la_pagina() {
     let Some(_turn) = chrome::testable() else { return };
@@ -562,6 +562,9 @@ fn claude_contesta_a_un_aviso_de_la_pagina() {
         for (answer, after) in [("cancelar", "Sigue ahí"), ("aceptar", "Borrado")] {
             let t = text(b.auto(Tool::Press, json!({ "elemento": "Borrar" })));
             assert!(t.contains("la página pregunta: ¿Lo borro?"), "{t}");
+            let r = b.call(Tool::Press, json!({ "elemento": answer }), Rules { mode: "auto".into(), mission: true, ..Default::default() });
+            assert!(r.as_ref().is_err_and(|e| e.contains("sin internet")), "{r:?}");
+            assert!(b.lienzo.page.as_ref().unwrap().state().dialog.is_some(), "el aviso sigue abierto");
             let t = text(b.auto(Tool::Press, json!({ "elemento": answer })));
             assert!(t.contains(after), "{t}");
         }
