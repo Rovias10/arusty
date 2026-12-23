@@ -548,6 +548,28 @@ fn una_pagina_bloqueada_o_un_navegador_muerto_contestan() {
     }
 }
 
+/// Contestar a un aviso de la página (`confirm`): la herramienta se quedaba con los datos de la página cogidos, y la ventana, al ir a
+/// pintarla, se bloqueaba para siempre.
+#[test]
+fn claude_contesta_a_un_aviso_de_la_pagina() {
+    let Some(_turn) = chrome::testable() else { return };
+    let port = server("<meta charset=utf-8><title>Avisos</title><button onclick=\"que.textContent = confirm('¿Lo borro?') ? 'Borrado' : 'Sigue ahí'\">Borrar</button><p id=que>");
+    // En otro hilo: si se bloquea, el test falla en vez de quedarse esperando.
+    let (tx, rx) = channel();
+    std::thread::spawn(move || {
+        let mut b = Bench::new(&std::env::temp_dir());
+        text(b.auto(Tool::Open, json!({ "direccion": port.to_string() })));
+        for (answer, after) in [("cancelar", "Sigue ahí"), ("aceptar", "Borrado")] {
+            let t = text(b.auto(Tool::Press, json!({ "elemento": "Borrar" })));
+            assert!(t.contains("la página pregunta: ¿Lo borro?"), "{t}");
+            let t = text(b.auto(Tool::Press, json!({ "elemento": answer })));
+            assert!(t.contains(after), "{t}");
+        }
+        let _ = tx.send(());
+    });
+    rx.recv_timeout(Duration::from_secs(60)).expect("contesta sin bloquearse");
+}
+
 /// Las versiones llegan con la ventana sin pintar, y una página que se recarga sola (el servidor de desarrollo) no las pierde.
 #[test]
 fn las_versiones_avanzan_sin_pintar_y_aguantan_una_recarga() {

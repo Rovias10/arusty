@@ -571,7 +571,11 @@ impl Work {
     }
 
     fn press(&self) -> Outcome {
-        let ask = self.page.as_ref().and_then(|p| Some((p.clone(), p.state().dialog.clone()?, p.state().url.clone())));
+        // Una sola vez `state()`: dos en la misma expresión son dos cierres del mismo cerrojo, y el segundo espera para siempre.
+        let ask = self.page.as_ref().and_then(|p| {
+            let s = p.state();
+            Some((p.clone(), s.dialog.clone()?, s.url.clone()))
+        });
         if let Some((page, d, url)) = ask {
             return self.answer_dialog(&page, &d, &url);
         }
