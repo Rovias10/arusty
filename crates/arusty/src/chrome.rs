@@ -2315,7 +2315,10 @@ fn quiet(profile: &Path) -> std::io::Result<()> {
         return Ok(());
     }
     std::fs::create_dir_all(profile.join("Default"))?;
-    std::fs::write(file, all.to_string())
+    // De una vez: a medias, el navegador tiraría todos los ajustes. Y si es un enlace, no se escribe al otro lado.
+    let new = file.with_extension("nuevo");
+    std::fs::write(&new, all.to_string())?;
+    std::fs::rename(new, file)
 }
 
 fn launch(program: &Path, n: u64, tx: &Sender<Msg>) -> std::io::Result<Proc> {
@@ -2542,6 +2545,34 @@ mod tests {
         assert!(profile_dir(&root).unwrap().0.ends_with("navegador-1"));
         t.join().unwrap();
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Los ajustes que ya había se quedan, un fichero roto se rehace y lo que hay detrás de un enlace no se toca.
+    #[test]
+    fn los_ajustes_del_navegador_no_pierden_lo_que_habia() {
+        let dir = std::env::temp_dir().join(format!("arusty-ajustes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = dir.join("Default/Preferences");
+        let read = || serde_json::from_slice::<Value>(&std::fs::read(&file).unwrap()).unwrap();
+        let off = |v: &Value| v["profile"]["password_manager_leak_detection"] == json!(false) && v["alternate_error_pages"]["enabled"] == json!(false);
+        quiet(&dir).unwrap();
+        assert!(off(&read()), "con un perfil nuevo");
+        std::fs::write(&file, r#"{"profile":{"name":"Ana","password_manager_leak_detection":true},"spellcheck":3}"#).unwrap();
+        quiet(&dir).unwrap();
+        assert!(off(&read()) && read()["profile"]["name"] == "Ana", "{}", read());
+        std::fs::write(&file, r#"{"profile":{"na"#).unwrap();
+        quiet(&dir).unwrap();
+        assert!(off(&read()), "a medio escribir");
+        #[cfg(unix)]
+        {
+            let other = dir.join("ajeno.txt");
+            std::fs::write(&other, "del usuario").unwrap();
+            std::fs::remove_file(&file).unwrap();
+            std::os::unix::fs::symlink(&other, &file).unwrap();
+            quiet(&dir).unwrap();
+            assert!(off(&read()) && std::fs::read_to_string(&other).unwrap() == "del usuario");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Chrome habla con Google por su cuenta: al arrancar, al escribir en un campo, al entrar con una contraseña y con una dirección que no
