@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::conversation::Item;
+use crate::module_view::row_button;
 use crate::margin::{ABOUT, Margin as Aside, Note, REWRITE};
 use crate::themes::mix;
 use egui::{Pos2, Rect, Shape, pos2};
@@ -237,16 +238,16 @@ fn note_ui(ui: &mut egui::Ui, (theme, pal, look): Parts, n: &mut Note, offered: 
         ui.horizontal_wrapped(|ui| {
             if let Some(text) = n.last_answer() {
                 let copied = n.copied_at.is_some_and(|t| now - t < COPIED_SECS);
-                if button(ui, look, if copied { "Copiado" } else { "Copiar" }, true).clicked() {
+                if row_button(ui, look, if copied { "Copiado" } else { "Copiar" }, true, None).clicked() {
                     ui.ctx().copy_text(text.to_string());
                     n.copied_at = Some(now);
                     ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(COPIED_SECS));
                 }
-                if button(ui, look, "Pasar a la conversación", true).on_hover_text("Lo deja en el cuadro de escribir. No lo envía").clicked() {
+                if row_button(ui, look, "Pasar a la conversación", true, None).on_hover_text("Lo deja en el cuadro de escribir. No lo envía").clicked() {
                     click = Some(Click::Pass);
                 }
             }
-            if button(ui, look, "Cerrar", true).clicked() {
+            if row_button(ui, look, "Cerrar", true, None).clicked() {
                 click = Some(Click::Close);
             }
         });

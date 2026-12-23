@@ -1579,6 +1579,7 @@ pub(crate) fn block_ui(ui: &mut egui::Ui, i: usize, block: &Block, code: Option<
             spans_ui(ui, spans, size * k, true, true, theme)
         }
         Block::Para(spans) => spans_ui(ui, spans, size, false, true, theme),
+        Block::Item { depth, marker, spans } if skin == Some(Skin::Pixel) => crate::conversation_view::pixel_item(ui, *depth, marker, spans, size, theme),
         Block::Item { depth, marker, spans } => {
             ui.horizontal(|ui| {
                 ui.add_space(*depth as f32 * size * 1.5);
@@ -1682,8 +1683,8 @@ pub(crate) fn block_ui(ui: &mut egui::Ui, i: usize, block: &Block, code: Option<
     }
 }
 
-/// Pruebas: `ARUSTY_DETALLES=1` enseña abiertos los `<details>`, para capturarlos.
-static DETAILS_OPEN: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("ARUSTY_DETALLES").is_some());
+/// Pruebas: `ARUSTY_DETALLES=1` enseña abiertos los `<details>` y lo que Claude pensó, para capturarlos.
+pub(crate) static DETAILS_OPEN: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("ARUSTY_DETALLES").is_some());
 
 /// Un `<details>`: una línea con su flecha y su título, que un clic en cualquier punto pliega y despliega, y debajo sus
 /// bloques. Empieza plegado. Devuelve el enlace pulsado dentro.
@@ -1697,8 +1698,12 @@ fn details_ui(ui: &mut egui::Ui, i: usize, summary: &[Span], blocks: &[Block], s
         .horizontal_top(|ui| {
             ui.set_min_width(width);
             ui.spacing_mut().item_spacing.x = S1;
-            // La fuente monoespaciada es la única de egui con `▸` y `▾`.
-            ui.add(Label::new(RichText::new(if open { "▾" } else { "▸" }).monospace().size(size).color(rgb(theme.foreground))).selectable(false));
+            if skin == Some(Skin::Pixel) {
+                crate::conversation_view::pixel_chevron(ui, open, size, rgb(theme.foreground));
+            } else {
+                // La fuente monoespaciada es la única de egui con `▸` y `▾`.
+                ui.add(Label::new(RichText::new(if open { "▾" } else { "▸" }).monospace().size(size).color(rgb(theme.foreground))).selectable(false));
+            }
             spans_ui(ui, summary, size, true, true, theme);
         })
         .response

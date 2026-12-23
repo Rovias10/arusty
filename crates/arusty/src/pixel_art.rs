@@ -200,6 +200,8 @@ pub const GEAR: Sprite = &["...###...", ".#.###.#.", "..#####..", "###+++###", "
 pub const THOUGHT: Sprite = &["..#####..", ".#######.", "#########", "##+#+#+##", "#########", ".#######.", "..#####..", ".##......", "#........"];
 
 pub const CHECK: Sprite = &["......#", ".....##", "#...##.", "##.##..", ".###...", "..#...."];
+/// La ✓ de una casilla.
+pub const TICK: Sprite = &[".....#", "#...##", "##.##.", ".###..", "..#..."];
 pub const CROSS: Sprite = &["#....#", "##..##", ".####.", ".####.", "##..##", "#....#"];
 const SAND: [Sprite; 3] = [
     &["#######", ".#ooo#.", ".#ooo#.", "..#o#..", ".#...#.", ".#...#.", "#######"],
@@ -577,7 +579,7 @@ mod tests {
     /// Las filas de cada dibujo miden lo mismo: una de más o de menos lo descuadra.
     #[test]
     fn dibujos_rectangulares() {
-        for s in [TERMINAL, LENS, PENCIL, HEAD, GLOBE, PLUG, GEAR, THOUGHT, CHECK, CROSS, BOLT, SHIELD, HEART, ARROW, PRESS, LOOP, PERSON, WEIGHT, PLAY, STOP, CLIPBOARD, BOOK, SAND[0], SAND[1], SAND[2], RIGHT, DOWN] {
+        for s in [TERMINAL, LENS, PENCIL, HEAD, GLOBE, PLUG, GEAR, THOUGHT, CHECK, TICK, CROSS, BOLT, SHIELD, HEART, ARROW, PRESS, LOOP, PERSON, WEIGHT, PLAY, STOP, CLIPBOARD, BOOK, SAND[0], SAND[1], SAND[2], RIGHT, DOWN] {
             assert!(s.iter().all(|r| r.len() == s[0].len()), "{s:?}");
         }
     }

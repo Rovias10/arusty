@@ -1098,7 +1098,7 @@ fn answer_buttons(ui: &mut egui::Ui, ctx: &Ctx, on: Option<Answer>) -> Option<An
     let mut out = None;
     ui.horizontal(|ui| {
         // Bajo el texto del punto, no bajo su número.
-        ui.add_space(TEXT * 2.4);
+        ui.add_space(if skin == Some(crate::skins::Skin::Pixel) { ITEM_COLUMN } else { TEXT * 2.4 });
         ui.spacing_mut().item_spacing.x = S2;
         for (label, a, tint) in [("Sí", Answer::Yes, Some(ok)), ("No", Answer::No, Some(bad)), ("Otra cosa", Answer::Other, None)] {
             if crate::viewer::small_button(ui, label, label, SMALL, ctx.theme, skin, tint, on == Some(a)).clicked() {
@@ -1133,7 +1133,7 @@ fn pixel_block(ui: &mut egui::Ui, ctx: &Ctx, id: usize, block: &Block) -> Option
             link
         }
         // Una tarea: la casilla, del color de los bordes y sin apagar (egui la pinta desactivada).
-        Block::Item { marker, .. } if matches!(marker.as_str(), "☐" | "☑") => {
+        Block::Item { marker, .. } if ctx.cosmic() && matches!(marker.as_str(), "☐" | "☑") => {
             ui.scope(|ui| {
                 let v = ui.visuals_mut();
                 v.disabled_alpha = 1.0;
@@ -1147,6 +1147,76 @@ fn pixel_block(ui: &mut egui::Ui, ctx: &Ctx, id: usize, block: &Block) -> Option
         }
         _ => block_ui(ui, id, block, None, TEXT, &theme, true, skin),
     }
+}
+
+/// Columna de la viñeta, la casilla o el número de un punto de lista de «Píxel»: el texto empieza siempre a la misma distancia.
+const ITEM_COLUMN: f32 = 28.0;
+
+/// Un punto de lista de «Píxel»: viñeta cuadrada (hueca en los niveles de dentro), casilla con su ✓ o número, todos acabados en
+/// la misma vertical y a la altura de la primera línea. Devuelve el enlace pulsado.
+pub(crate) fn pixel_item(ui: &mut egui::Ui, depth: u8, marker: &str, spans: &[markdown::Span], size: f32, theme: &Theme) -> Option<String> {
+    use crate::pixel_art as art;
+    let line = crate::skins::line_height(ui, size).unwrap_or(size * 1.4);
+    let color = rgb(mix(theme.foreground, theme.background, 0.25));
+    let done = marker == "☑";
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        ui.add_space(depth as f32 * ITEM_COLUMN * 0.8);
+        let number = (!matches!(marker, "☐" | "☑" | "•")).then(|| ui.painter().layout_no_wrap(marker.to_string(), FontId::monospace(size), color));
+        let column = number.as_ref().map_or(ITEM_COLUMN, |g| ITEM_COLUMN.max((g.size().x + S1).ceil()));
+        let (rect, _) = ui.allocate_exact_size(vec2(column, line), Sense::hover());
+        let (right, mid) = (rect.right() - S2, rect.center().y);
+        let mut c = art::Canvas::default();
+        match number {
+            Some(g) => drop(ui.painter().galley(egui::pos2(rect.right() - S1 - g.size().x, mid - g.size().y / 2.0).round(), g, color)),
+            None if marker == "•" => {
+                let r = art::snap(egui::Rect::from_center_size(egui::pos2(right - 5.0, mid), egui::Vec2::splat(if depth == 0 { 6.0 } else { 8.0 })));
+                if depth == 0 { c.rect(r.left(), r.top(), r.width(), r.height(), color) } else { art::ring(&mut c, r, &[0.0], [Some(color); 4]) }
+            }
+            None => {
+                let r = art::snap(egui::Rect::from_center_size(egui::pos2(right - 8.0, mid), egui::Vec2::splat(16.0)));
+                let (fill, border) = if done { (pix::YES, pix::GOOD) } else { (pix::INK, pix::INPUT_BORDER) };
+                art::boxed(&mut c, r, fill, border, art::Level::Low);
+                if done {
+                    art::icon(&mut c, r.center(), art::TICK, egui::Color32::WHITE);
+                }
+            }
+        }
+        c.paint(ui.painter());
+        // Lo ya hecho se lee menos que lo que falta.
+        let faded = done.then(|| Theme { foreground: mix(theme.foreground, theme.background, 0.25), ..theme.clone() });
+        ui.vertical(|ui| crate::viewer::spans_ui(ui, spans, size, false, true, faded.as_ref().unwrap_or(theme))).inner
+    })
+    .inner
+}
+
+/// La flecha de desplegar de «Píxel» en una línea de texto de `size` puntos.
+pub(crate) fn pixel_chevron(ui: &mut egui::Ui, open: bool, size: f32, color: egui::Color32) -> egui::Response {
+    let h = crate::skins::line_height(ui, size).unwrap_or(size * 1.3);
+    let (r, resp) = ui.allocate_exact_size(vec2(12.0, h), Sense::click());
+    let mut c = crate::pixel_art::Canvas::default();
+    crate::pixel_art::chevron(&mut c, r.center(), open, color);
+    c.paint(ui.painter());
+    resp
+}
+
+/// Una raya de puntos de lado a lado, entre dos secciones de «Píxel».
+pub(crate) fn pixel_rule(ui: &mut egui::Ui) {
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), S2), Sense::hover());
+    let mut c = crate::pixel_art::Canvas::default();
+    dots_h(&mut c, r.left(), r.right(), r.center().y - 1.0, pix::INPUT_BORDER);
+    c.paint(ui.painter());
+}
+
+/// Un hueco hundido a todo el ancho, como el de un bloque de código, con `add` dentro.
+pub(crate) fn pixel_inset<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let bg = ui.painter().add(egui::Shape::Noop);
+    let r = Frame::NONE.inner_margin(egui::Margin::symmetric(S2 as i8 + 2, S2 as i8)).show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        add(ui)
+    });
+    ui.painter().set(bg, crate::skins::pixel_box(r.response.rect, pix::INK, pix::tool_border(), false));
+    r.inner
 }
 
 /// Lo que va bajo el ítem `i` en el chat: los botones de reescribir, si es la última respuesta (`rewrite`), y sus notas al
@@ -2132,7 +2202,7 @@ fn paint_row(ui: &mut egui::Ui, ctx: &Ctx, i: usize, item: &Item, head: bool, ro
         }
         Item::Thinking { text } => {
             let can_open = !text.is_empty();
-            let shown = open.contains(&i);
+            let shown = open.contains(&i) || *crate::viewer::DETAILS_OPEN;
             let clicked = if ctx.pixel().is_some() {
                 step_row(ui, ctx, ("Pensó", "Pensó", ""), None, None, can_open.then_some(shown), "")
             } else {
@@ -2432,7 +2502,6 @@ fn line_row(ui: &mut egui::Ui, ctx: &Ctx, weak: bool, name: &str, summary: &str,
 mod tests {
     use super::*;
 
-    /// La caché de imágenes no guarda más de `THUMBS_MAX` texturas: suelta las más antiguas.
     /// El pico y el muñeco van arriba del globo; en uno largo que ha subido bajan con lo que se ve, sin salirse de él.
     #[test]
     fn el_muneco_sigue_a_la_vista_en_una_respuesta_larga() {
@@ -2444,6 +2513,27 @@ mod tests {
         assert_eq!(at(-50.0, 60.0), TAIL_Y);
     }
 
+    /// En una lista de «Píxel», el texto empieza a la misma distancia con viñeta, casilla o número de una o dos cifras.
+    #[test]
+    fn los_puntos_de_lista_quedan_alineados() {
+        let theme = Theme::default();
+        let spans = [markdown::Span { text: "punto".into(), bold: false, italic: false, strike: false, code: false, link: None }];
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            for marker in ["•", "☐", "☑", "1.", "10."] {
+                pixel_item(ui, 0, marker, &spans, TEXT, &theme);
+            }
+        });
+        out.textures_delta.clear();
+        let xs: Vec<f32> = out.shapes.iter().filter_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == "punto" => Some(t.pos.x),
+            _ => None,
+        }).collect();
+        assert_eq!(xs.len(), 5);
+        assert!(xs.iter().all(|x| *x == xs[0]), "{xs:?}");
+    }
+
+    /// La caché de imágenes no guarda más de `THUMBS_MAX` texturas: suelta las más antiguas.
     #[test]
     fn la_cache_de_imagenes_suelta_las_mas_antiguas() {
         let ctx = egui::Context::default();

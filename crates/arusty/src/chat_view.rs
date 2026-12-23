@@ -3008,7 +3008,12 @@ impl ChatPane {
             card_title(ui, look, &format!("{} pide permiso: {}", self.agent_name(), p.tool), color);
             let retro = look.skin == Skin::Retro;
             let summary = conversation::summary(&p.tool, &p.input);
-            if !summary.is_empty() {
+            if look.skin == Skin::Pixel && !summary.is_empty() {
+                // Lo que se va a ejecutar, hundido y en grande: es lo que hay que leer antes de permitir.
+                ui.add_space(S1);
+                crate::conversation_view::pixel_inset(ui, |ui| ui.add(Label::new(RichText::new(summary).monospace().size(TEXT).color(crate::conversation_view::pix::TEXT)).wrap()));
+                ui.add_space(S1);
+            } else if !summary.is_empty() {
                 let text = RichText::new(summary).monospace().size(SMALL);
                 ui.add(Label::new(if retro { text.color(crate::skins::retro::CMD) } else { text }).wrap());
             }

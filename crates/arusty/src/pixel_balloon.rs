@@ -152,13 +152,13 @@ fn disc(c: &mut Canvas, center: Pos2, radius: i32, color: Color32) {
 }
 
 /// Radio de los bultos de una nube, en píxeles.
-const PUFF: i32 = 6;
+const PUFF: i32 = 8;
 
 /// Los centros de los bultos de una nube: por el borde de `r`, a la misma distancia unos de otros.
 fn puffs(r: Rect) -> Vec<Pos2> {
     let core = r.shrink(PUFF as f32 * P);
     let split = |from: f32, to: f32| {
-        let n = ((to - from) / 20.0).round().max(1.0) as usize;
+        let n = ((to - from) / 28.0).round().max(1.0) as usize;
         (0..=n).map(move |k| from + (to - from) * k as f32 / n as f32)
     };
     let mut out: Vec<Pos2> = split(core.left(), core.right()).flat_map(|x| [pos2(x, core.top()), pos2(x, core.bottom())]).collect();

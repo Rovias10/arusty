@@ -6,7 +6,7 @@
 use crate::config::{Rgb, Theme};
 use crate::inventory::{AGENTS, BYTES_PER_TOKEN, Month, SKILLS, mcp_server};
 use crate::inventory_view::ago;
-use crate::module_view::{button, caption, title_ui};
+use crate::module_view::{button, caption, row_button, title_ui};
 use crate::savings::{approx, price, read_cost, rewrite_cost};
 use crate::skins::{Look, Skin};
 use crate::themes::Palette;
@@ -582,7 +582,11 @@ fn note(ui: &mut egui::Ui, look: &Look, text: &str) -> Option<Click> {
 /// Raya y título de una sección.
 fn section(ui: &mut egui::Ui, look: &Look, title: &str) {
     ui.add_space(S1);
-    ui.separator();
+    if look.skin == Skin::Pixel {
+        crate::conversation_view::pixel_rule(ui);
+    } else {
+        ui.separator();
+    }
     if look.skin.is_pixel() {
         title_ui(ui, look, &title.to_uppercase(), rgb(look.fg));
     } else {
@@ -596,10 +600,15 @@ fn fold(ui: &mut egui::Ui, look: &Look, id: &str, title: &str, add: impl FnOnce(
     let id = ui.scope_id().with(id);
     let mut open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
     let r = ui.horizontal_top(|ui| {
-        let (rect, arrow) = ui.allocate_exact_size(vec2(SWATCH, SMALL * 1.3), Sense::click());
-        let (c, h) = (rect.center(), SWATCH / 3.0);
-        let tips = if open { [vec2(-h, -h), vec2(h, -h), vec2(0.0, h)] } else { [vec2(-h, -h), vec2(h, 0.0), vec2(-h, h)] };
-        ui.painter().add(egui::Shape::convex_polygon(tips.map(|t| c + t).to_vec(), rgb(look.weak), egui::Stroke::NONE));
+        let arrow = if look.skin == Skin::Pixel {
+            crate::conversation_view::pixel_chevron(ui, open, SMALL, rgb(look.weak))
+        } else {
+            let (rect, arrow) = ui.allocate_exact_size(vec2(SWATCH, SMALL * 1.3), Sense::click());
+            let (c, h) = (rect.center(), SWATCH / 3.0);
+            let tips = if open { [vec2(-h, -h), vec2(h, -h), vec2(0.0, h)] } else { [vec2(-h, -h), vec2(h, 0.0), vec2(-h, h)] };
+            ui.painter().add(egui::Shape::convex_polygon(tips.map(|t| c + t).to_vec(), rgb(look.weak), egui::Stroke::NONE));
+            arrow
+        };
         arrow.union(ui.add(Label::new(RichText::new(caption(look, title)).size(SMALL).color(rgb(look.weak))).selectable(false).sense(Sense::click()).wrap()))
     });
     if r.inner.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
@@ -614,7 +623,7 @@ fn fold(ui: &mut egui::Ui, look: &Look, id: &str, title: &str, add: impl FnOnce(
 
 /// Una fila: nombre y datos, que se parten, y un botón a la derecha o, en menos de `NARROW`, debajo. `true` si se pulsa.
 fn row(ui: &mut egui::Ui, look: &Look, name: &str, text: &str, tip: &str, action: Option<(&str, bool)>) -> bool {
-    let press = |ui: &mut egui::Ui| action.is_some_and(|(label, enabled)| ui.push_id(name, |ui| button(ui, look, label, enabled)).inner.clicked() && enabled);
+    let press = |ui: &mut egui::Ui| action.is_some_and(|(label, enabled)| ui.push_id(name, |ui| row_button(ui, look, label, enabled, None)).inner.clicked() && enabled);
     let texts = |ui: &mut egui::Ui| {
         ui.spacing_mut().item_spacing.y = LINE;
         let r = ui.add(Label::new(RichText::new(name).size(TEXT).color(rgb(look.fg))).wrap());

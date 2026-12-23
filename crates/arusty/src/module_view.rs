@@ -831,6 +831,16 @@ pub(crate) fn button(ui: &mut egui::Ui, look: &Look, label: &str, enabled: bool)
     button_with(ui, look, label, enabled, None)
 }
 
+/// `button_with` para lo que se repite fila tras fila (parar un agente, apagar un servidor, una nota): en «Píxel», el botón
+/// pequeño de los mensajes, que deja leer la fila.
+pub(crate) fn row_button(ui: &mut egui::Ui, look: &Look, label: &str, enabled: bool, fill: Option<(egui::Color32, egui::Color32)>) -> egui::Response {
+    if look.skin != Skin::Pixel {
+        return button_with(ui, look, label, enabled, fill);
+    }
+    let theme = crate::config::Theme::default();
+    ui.add_enabled_ui(enabled, |ui| crate::viewer::small_button(ui, label, label, crate::themes::scale::SMALL, &theme, Some(look.skin), fill.map(|f| f.0), false)).inner
+}
+
 /// `button` con un relleno y un color de texto propios (`fill`), como «Permitir» en las tarjetas de permiso.
 pub(crate) fn button_with(ui: &mut egui::Ui, look: &Look, label: &str, enabled: bool, fill: Option<(egui::Color32, egui::Color32)>) -> egui::Response {
     use crate::conversation_view::pix;

@@ -4,6 +4,7 @@
 use super::*;
 use crate::activity::{Kind, State, clock};
 use crate::ci;
+use crate::module_view::row_button;
 use egui::{Align, Color32, FontId, Layout, Rect, Sense};
 use std::time::{Duration, Instant};
 
@@ -156,7 +157,7 @@ impl ChatPane {
                 if close_button(ui, parts.1).on_hover_text(if w.running() { "Dejar de vigilar" } else { "Quitar" }).clicked() {
                     return Some(Act::CloseCi);
                 }
-                let send = r.failed() && button_with(ui, parts.2, if narrow { "A Claude" } else { "Pasárselo a Claude" }, true, Some(accent(parts))).on_hover_text("Envía al chat las pruebas que fallan y el final de su registro").clicked();
+                let send = r.failed() && row_button(ui, parts.2, if narrow { "A Claude" } else { "Pasárselo a Claude" }, true, Some(accent(parts))).on_hover_text("Envía al chat las pruebas que fallan y el final de su registro").clicked();
                 send.then_some(Act::Send)
             };
             let detail = |ui: &mut egui::Ui| -> Option<Act> {
@@ -179,13 +180,14 @@ impl ChatPane {
                 if t.running() {
                     // En «Píxel», «Parar» es el botón rojo y la pregunta, ámbar; en las demás, el rojo sale al preguntar.
                     use crate::conversation_view::pix;
+                    let red_fill = if parts.2.skin == Skin::Pixel { pix::NO } else { pix::RED };
                     let (text, fill) = match (a.confirming(&t.id), parts.2.skin.is_pixel()) {
                         (true, false) => ("¿Seguro?", Some((red(parts), Color32::WHITE))),
                         (true, true) => ("¿Seguro?", Some((pix::AMBER, pix::INK))),
-                        (false, true) => ("Parar", Some((pix::RED, Color32::WHITE))),
+                        (false, true) => ("Parar", Some((red_fill, Color32::WHITE))),
                         (false, false) => ("Parar", None),
                     };
-                    return button_with(ui, parts.2, text, true, fill).clicked().then(|| Act::Stop(t.id.clone()));
+                    return row_button(ui, parts.2, text, true, fill).clicked().then(|| Act::Stop(t.id.clone()));
                 }
                 close_button(ui, parts.1).on_hover_text("Quitar").clicked().then(|| Act::Close(t.id.clone()))
             };
@@ -254,6 +256,10 @@ fn state_color((theme, pal, look): Parts, s: State) -> Color32 {
 fn header(ui: &mut egui::Ui, parts: Parts, n: usize, folded: bool, act: &mut Option<Act>) {
     let color = title_color(parts);
     let r = ui.horizontal(|ui| {
+        if parts.2.skin == Skin::Pixel {
+            crate::conversation_view::pixel_chevron(ui, !folded, TEXT, color);
+            return card_title(ui, parts.2, &format!("EN MARCHA · {n}"), color);
+        }
         let (rect, _) = ui.allocate_exact_size(Vec2::splat(SMALL), Sense::hover());
         let (c, d) = (rect.center(), S1);
         let tip = if folded { [vec2(-d * 0.6, -d), vec2(d, 0.0), vec2(-d * 0.6, d)] } else { [vec2(-d, -d * 0.6), vec2(d, -d * 0.6), vec2(0.0, d)] };
