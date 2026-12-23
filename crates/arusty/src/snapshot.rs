@@ -529,7 +529,9 @@ fn blocked(root: &Path, path: &str, back: bool, gone: &std::collections::HashSet
         }
         for e in std::fs::read_dir(&p).into_iter().flatten().flatten() {
             let dir = e.file_type().is_ok_and(|t| t.is_dir());
-            if !dir && !e.path().strip_prefix(root).ok().and_then(Path::to_str).is_some_and(|r| gone.contains(r)) {
+            // `gone` lleva las rutas como las da git, con «/»; en Windows, `read_dir` las da con «\».
+            let known = |p: &Path| p.to_str().is_some_and(|r| if cfg!(windows) { gone.contains(r.replace('\\', "/").as_str()) } else { gone.contains(r) });
+            if !dir && !e.path().strip_prefix(root).is_ok_and(known) {
                 return Some("en su sitio hay ahora una carpeta con más cosas");
             }
             if dir {

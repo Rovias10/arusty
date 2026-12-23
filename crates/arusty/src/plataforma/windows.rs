@@ -474,12 +474,31 @@ mod tests {
         Ok(())
     }
 
+    /// Quita a este proceso el permiso de depurar, que abre cualquier proceso diga lo que diga su lista. Solo lo tiene un administrador, y
+    /// PowerShell lo enciende y se lo pasa a lo que lanza: así corren los tests en GitHub.
+    fn drop_debug_privilege() {
+        use windows_sys::Win32::Security::{AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, SE_PRIVILEGE_REMOVED, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES};
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+        let name: Vec<u16> = "SeDebugPrivilege\0".encode_utf16().collect();
+        // SAFETY: los punteros son a variables vivas y el token se cierra una vez.
+        unsafe {
+            let mut token = std::ptr::null_mut();
+            assert_ne!(OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES, &mut token), 0);
+            let mut list = TOKEN_PRIVILEGES { PrivilegeCount: 1, Privileges: [LUID_AND_ATTRIBUTES { Luid: std::mem::zeroed(), Attributes: SE_PRIVILEGE_REMOVED }] };
+            assert_ne!(LookupPrivilegeValueW(std::ptr::null(), name.as_ptr(), &mut list.Privileges[0].Luid), 0);
+            // Sin ese permiso también contesta que sí: no hay nada que quitar.
+            AdjustTokenPrivileges(token, 0, &list, 0, std::ptr::null_mut(), std::ptr::null_mut());
+            CloseHandle(token);
+        }
+    }
+
     /// Tras `close_process`, otro programa del usuario no puede leer la memoria del proceso, copiar sus handles ni
     /// devolverse el permiso; sí verlo y matarlo.
     #[test]
     fn un_proceso_cerrado_no_deja_leer_su_memoria_ni_sus_handles() {
         use windows_sys::Win32::System::Threading::{PROCESS_CREATE_THREAD, PROCESS_DUP_HANDLE, PROCESS_TERMINATE, PROCESS_VM_READ, PROCESS_VM_WRITE};
         const WRITE_DAC: u32 = 0x0004_0000;
+        drop_debug_privilege();
         let mut child = no_window(std::process::Command::new("cmd").args(["/c", "pause"]).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null())).spawn().unwrap();
         let pid = child.id();
         let before = open(pid, PROCESS_VM_READ);
