@@ -40,8 +40,9 @@ const TERMINAL_FOOTER_H: f32 = 36.0;
 const FIRST_LINE_H: f32 = S3 + S2;
 /// Ancho máximo del tooltip de una sesión.
 const TOOLTIP_W: f32 = 420.0;
-/// Ancho del campo «Otra carpeta…» del menú «Nueva».
+/// Ancho del campo «Busca o escribe una ruta…» del menú «Nueva», y las carpetas que se ven sin desplazar la lista.
 const FOLDER_W: f32 = 170.0;
+const NEW_ROWS: f32 = 12.0;
 /// Ancho máximo de la ventana «¿Abrir esta sesión?».
 const CONFIRM_W: f32 = 380.0;
 /// Alto de la barra de un límite en «Cuenta y uso» desplegada.
@@ -170,6 +171,9 @@ pub struct Sidebar {
     /// El menú «Nueva» abre chats con Codex en vez de con Claude.
     new_codex: bool,
     folder: String,
+    /// Lo que ofrece el menú «Nueva» (`new_folders`) para el texto de `folder` con el que se calculó: mira el disco, así que
+    /// no se repite en cada frame. `None` con el menú cerrado o si han cambiado las sesiones o los proyectos visibles.
+    new_list: Option<(String, Vec<(String, PathBuf)>)>,
     /// Proyecto de la última sesión pulsada: los botones del pie lanzan ahí.
     selected_cwd: Option<PathBuf>,
     confirm: Option<Session>,
@@ -301,9 +305,11 @@ impl Sidebar {
             usage_ctl,
             default_account,
             usage_open,
-            new_menu: false,
+            // Depuración: `ARUSTY_NUEVA=1` arranca con el menú «Nueva» abierto (capturas).
+            new_menu: std::env::var_os("ARUSTY_NUEVA").is_some(),
             new_codex: false,
             folder: String::new(),
+            new_list: None,
             selected_cwd: None,
             confirm: None,
             focus_search: false,
@@ -372,6 +378,7 @@ impl Sidebar {
         while let Ok(list) = self.rx.try_recv() {
             self.costs = list.iter().filter_map(|s| Some((s.id.clone(), cost_text(s.cache.as_ref()?)))).collect();
             self.sessions = list;
+            self.new_list = None;
             self.sessions_version += 1;
             self.dirty = true;
         }
@@ -573,6 +580,9 @@ impl Sidebar {
             }
             Skin::Clasico => {}
         }
+        if !self.new_menu {
+            self.new_list = None;
+        }
         // «Clásico» lo abre junto a su tecla del pie (`classic_footer_ui`).
         if self.new_menu && c.skin != Skin::Clasico {
             let margin = egui::Margin::symmetric(S2 as i8, 0);
@@ -756,6 +766,7 @@ impl Sidebar {
 
     /// Enseña u oculta un proyecto. Ocultar uno con todos visibles deja elegidos todos los demás.
     fn set_shown(&mut self, project: &str, shown: bool) {
+        self.new_list = None;
         if !shown && self.shown.is_empty() {
             self.shown = self.projects().into_iter().filter(|p| p != project).collect();
             if let Some(store) = &self.store {
@@ -777,6 +788,7 @@ impl Sidebar {
             ui.strong("Proyectos visibles");
             if ui.small_button("Todos").on_hover_text("Enseñar todos los proyectos").clicked() {
                 self.shown.clear();
+                self.new_list = None;
                 if let Some(store) = &self.store {
                     store.clear_shown_projects();
                 }
@@ -1515,18 +1527,20 @@ impl Sidebar {
             ui.weak("En:");
             let (codex, account) = (self.new_codex, self.default_account);
             let new = |cwd: PathBuf| if codex { SidebarAction::NewCodexChat { cwd } } else { SidebarAction::New { cwd, agent: Agent::Claude, account } };
-            // Proyectos conocidos con el `cwd` de su sesión más reciente que todavía exista.
-            let mut seen = HashSet::new();
-            for s in self.sessions.iter().filter(|s| s.cwd.is_dir()) {
-                if seen.len() >= 12 || !seen.insert(s.project.clone()) {
-                    continue;
-                }
-                if ui.button(&s.project).on_hover_text(s.cwd.display().to_string()).clicked() {
-                    action = Some(new(s.cwd.clone()));
-                }
+            if self.new_list.as_ref().is_none_or(|(q, _)| *q != self.folder) {
+                self.new_list = Some((self.folder.clone(), new_folders(&self.sessions, &self.shown, &self.folder, Path::is_dir)));
             }
+            let list = self.new_list.as_ref().map_or(&[][..], |l| &l.1);
+            let row = ui.spacing().interact_size.y + ui.spacing().item_spacing.y;
+            egui::ScrollArea::vertical().id_salt("carpetas-nueva").max_height(NEW_ROWS * row).show(ui, |ui| {
+                for (project, cwd) in list {
+                    if ui.button(project).on_hover_text(cwd.display().to_string()).clicked() {
+                        action = Some(new(cwd.clone()));
+                    }
+                }
+            });
             ui.horizontal(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut self.folder).hint_text("Otra carpeta…").desired_width(FOLDER_W));
+                ui.add(egui::TextEdit::singleline(&mut self.folder).hint_text("Busca o escribe una ruta…").desired_width(FOLDER_W));
                 let dir = expand_home(&self.folder);
                 if ui.add_enabled(dir.is_dir(), egui::Button::new("Abrir")).clicked() {
                     action = Some(new(dir));
@@ -2173,6 +2187,22 @@ fn home() -> PathBuf {
     PathBuf::from(std::env::home_dir().map(std::path::PathBuf::into_os_string).unwrap_or_else(|| "/".into()))
 }
 
+/// Las carpetas que ofrece «Nueva»: los proyectos visibles, del más reciente al más antiguo, con el `cwd` de su última sesión
+/// que todavía exista. Sin ninguno elegido en «Proyectos visibles» son todos menos los de la carpeta temporal, que son
+/// pruebas y echaban a los de verdad. `text` filtra por nombre, salvo si es una ruta.
+fn new_folders(sessions: &[Session], shown: &HashSet<String>, text: &str, exists: impl Fn(&Path) -> bool) -> Vec<(String, PathBuf)> {
+    let query = if text.contains(['/', '\\', '~']) { String::new() } else { text.trim().to_lowercase() };
+    let temp = std::env::temp_dir();
+    let mut seen = HashSet::new();
+    let visible = |s: &&Session| if shown.is_empty() { !s.cwd.starts_with(&temp) } else { shown.contains(&s.project) };
+    sessions
+        .iter()
+        .filter(visible)
+        .filter(|s| s.project.to_lowercase().contains(&query) && !seen.contains(&s.project) && exists(&s.cwd) && seen.insert(s.project.clone()))
+        .map(|s| (s.project.clone(), s.cwd.clone()))
+        .collect()
+}
+
 fn expand_home(path: &str) -> PathBuf {
     match path.trim().strip_prefix("~") {
         Some(rest) => home().join(rest.trim_start_matches('/')),
@@ -2573,6 +2603,22 @@ fn expire_live_usage(live: &mut HashMap<u32, Vec<crate::usage::Limit>>, old: &[c
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nueva_ofrece_los_proyectos_visibles_que_existen() {
+        let at = |project: &str, cwd: PathBuf| Session { cwd, ..session("t", project) };
+        let temp = std::env::temp_dir().join("prueba-1");
+        let all = [at("prueba-1", temp.clone()), at("web", "/borrada".into()), at("web", "/w".into()), at("Tienda", "/t".into()), at("web", "/w2".into())];
+        let names = |shown: &[&str], text: &str| {
+            let shown = shown.iter().map(|s| s.to_string()).collect();
+            new_folders(&all, &shown, text, |p| p != Path::new("/borrada")).into_iter().map(|(n, d)| format!("{n} {}", d.display())).collect::<Vec<_>>()
+        };
+        assert_eq!(names(&[], ""), ["web /w", "Tienda /t"], "sin las carpetas temporales, una vez cada proyecto");
+        assert_eq!(names(&["Tienda"], ""), ["Tienda /t"], "solo los visibles");
+        assert_eq!(names(&["prueba-1"], ""), [format!("prueba-1 {}", temp.display())], "uno temporal, si se elige");
+        assert_eq!(names(&[], "tien"), ["Tienda /t"]);
+        assert_eq!(names(&[], "~/dev/x").len(), 2, "una ruta no filtra");
+    }
 
     #[test]
     fn los_lanzadores_llevan_codex_en_los_dos_sistemas() {
