@@ -1168,7 +1168,7 @@ pub(crate) fn pixel_item(ui: &mut egui::Ui, depth: u8, marker: &str, spans: &[ma
         let (right, mid) = (rect.right() - S2, rect.center().y);
         let mut c = art::Canvas::default();
         match number {
-            Some(g) => drop(ui.painter().galley(egui::pos2(rect.right() - S1 - g.size().x, mid - g.size().y / 2.0).round(), g, color)),
+            Some(g) => { ui.painter().galley(egui::pos2(rect.right() - S1 - g.size().x, mid - g.size().y / 2.0).round(), g, color); }
             None if marker == "•" => {
                 let r = art::snap(egui::Rect::from_center_size(egui::pos2(right - 5.0, mid), egui::Vec2::splat(if depth == 0 { 6.0 } else { 8.0 })));
                 if depth == 0 { c.rect(r.left(), r.top(), r.width(), r.height(), color) } else { art::ring(&mut c, r, &[0.0], [Some(color); 4]) }
