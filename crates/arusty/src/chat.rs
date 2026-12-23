@@ -99,6 +99,8 @@ pub struct Permission {
     pub no_always: bool,
     /// Claude Code pide que la respuesta por defecto sea «no» (`default_to_no`): ninguna tecla aprueba.
     pub default_no: bool,
+    /// Es de una herramienta del Lienzo servida por este Arusty (`mcp_server`), no de otro servidor con su nombre.
+    pub lienzo: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -151,6 +153,8 @@ pub enum Event {
     Total(f64),
     /// El plan se ha agotado y Claude Code sigue con uso que se paga aparte.
     ExtraUsage,
+    /// Un mensaje MCP para el servidor `lienzo`, que vive en este proceso (`chat_lienzo.rs`): la petición `id` espera la respuesta.
+    Mcp { id: String, message: Value },
     /// Petición de Claude que Arusty no atiende. `Chat` la contesta con error y no la reenvía.
     Unsupported(String),
     /// El proceso cerró su salida. `stderr` lleva el final de lo que escribió.
@@ -268,6 +272,9 @@ impl Protocol {
             }
             "control_request" => {
                 let (id, r) = (v["request_id"].as_str()?.to_string(), &v["request"]);
+                if r["subtype"] == "mcp_message" && r["server_name"] == crate::lienzo_tools::SERVER {
+                    return Some(Event::Mcp { id, message: r["message"].clone() });
+                }
                 if r["subtype"] != "can_use_tool" {
                     return Some(Event::Unsupported(id));
                 }
@@ -282,6 +289,7 @@ impl Protocol {
                     reason: r["decision_reason"].as_str().filter(|d| !d.is_empty()).map(String::from),
                     no_always: r["suppress_always_allow_rule"] == true,
                     default_no: r["default_to_no"] == true,
+                    lienzo: r["mcp_server"]["name"] == crate::lienzo_tools::SERVER && r["mcp_server"]["source"] == "sdk",
                 }))
             }
             "control_response" => {
@@ -499,6 +507,15 @@ impl Chat {
 
     pub fn answer(&self, id: &str, answer: &Answer) -> io::Result<()> {
         write_line(&self.stdin, &answer_line(id, answer))
+    }
+
+    /// Quien contesta el mensaje MCP de la petición `id`, desde cualquier hilo: una captura pesa y no se escribe en el de la interfaz.
+    pub fn mcp_replier(&self, id: &str) -> impl FnOnce(Value) + Send + 'static {
+        let (stdin, id) = (self.stdin.clone(), id.to_string());
+        move |r| {
+            let line = json!({"type": "control_response", "response": {"subtype": "success", "request_id": id, "response": {"mcp_response": r}}});
+            let _ = write_line(&stdin, &line.to_string());
+        }
     }
 
     /// Envía una petición nuestra y devuelve su id; la respuesta llega como `Event::Control`.
@@ -757,6 +774,18 @@ mod tests {
         assert_eq!(p.feed(dialog), Some(Event::Unsupported("r9".into())));
         let line: Value = serde_json::from_str(&unsupported_line("r9")).unwrap();
         assert_eq!((line["response"]["subtype"].as_str(), line["response"]["request_id"].as_str()), (Some("error"), Some("r9")));
+    }
+
+    /// Lo que manda la 2.1.354 al usar una herramienta de un servidor de Arusty.
+    #[test]
+    fn los_mensajes_del_lienzo_y_de_quien_es_un_permiso() {
+        let mut p = Protocol::default();
+        let m = r#"{"type":"control_request","request_id":"m1","request":{"subtype":"mcp_message","server_name":"lienzo","message":{"method":"tools/list","jsonrpc":"2.0","id":1}}}"#;
+        assert!(matches!(p.feed(m), Some(Event::Mcp { id, message }) if id == "m1" && message["method"] == "tools/list"));
+        assert_eq!(p.feed(&m.replace("lienzo", "otro")), Some(Event::Unsupported("m1".into())));
+        let ask = r#"{"type":"control_request","request_id":"r1","request":{"subtype":"can_use_tool","tool_name":"mcp__lienzo__pulsar","mcp_server":{"name":"lienzo","source":"sdk"},"input":{}}}"#;
+        assert!(matches!(p.feed(ask), Some(Event::Permission(p)) if p.lienzo));
+        assert!(matches!(p.feed(&ask.replace("sdk", "project")), Some(Event::Permission(p)) if !p.lienzo), "un .mcp.json con ese nombre no cuela");
     }
 
     #[test]

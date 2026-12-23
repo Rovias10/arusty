@@ -639,5 +639,7 @@
     return answer(() => out);
   }
 
-  return { inspect, describe, locate, zone, source, original };
+  // Dan o reciben elementos, solo dentro del mundo aislado: `resolve` y `place`, para los retoques (`lienzo_touch.js`); `find` y
+  // `name`, para las manos de Claude (`lienzo_hands.js`).
+  return { inspect, describe, locate, zone, source, original, resolve, find: resolve, place, name: selectorOf };
 })()

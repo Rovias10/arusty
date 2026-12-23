@@ -21,14 +21,17 @@ pub const VISUAL: &str = "ARUSTY_VISUAL";
 /// Lo que se le dice a Claude con `VISUAL`: qué bloques se pintan y cuándo usarlos. Cada chat lo paga una vez al arrancar.
 pub const VISUAL_TEXT: &str = "Este chat dibuja mermaid y estos bloques ```:
 grafica: «tipo: barras|lineas|area|anillo|puntos», filas «nombre | 12 MB»
-pasos: «[x] hecho», «[>] en curso», «[ ] pendiente», «[!] falla»
-arbol: rutas con sangría, «a.rs # nota»
-comparar: «# Antes», «- punto»…
-También > [!NOTE], TIP, WARNING.
-Úsalos solo si explican mejor que una frase.";
+pasos: [x] hecho, [>] en curso, [ ] pendiente, [!] falla
+arbol: rutas con sangría «a.rs # nota»
+comparar: «# Antes», «- punto»
+```html vivo: maqueta que se toca aquí, sin red; ```svg: dibujo
+recorrido: visita al código, «src/a.rs:10-20 | qué hace `nombre`»
+marcas: última imagen o «imagen: ruta», «10%,20% 30%x15% | recuadro», «50%,40% | punto», «10%,80% > 50%,40% | flecha»
+Y > [!NOTE], TIP, WARNING.
+Solo si explican mejor que una frase.";
 
-/// Lo que se enseña de su coste, por arriba: con Haiku 5.5, un texto parecido de 477 caracteres sumó unos 270 tokens; este tiene 334.
-pub const VISUAL_TOKENS: u64 = 200;
+/// Lo que cuesta, medido con Haiku 5.5 el 2026-12-23: 297 tokens, y 13 más que añade Claude Code por el aviso del hook.
+pub const VISUAL_TOKENS: u64 = 300;
 
 /// «Este panel usa el entorno prod (AWS_PROFILE=prod-admin, región eu-west-1). <aviso>». `profile` y `region` salen
 /// de las variables del proceso (las que valen de verdad); `aviso`, de la clave `aviso` de ese entorno en
@@ -127,9 +130,9 @@ env = { AWS_PROFILE = "prod-admin" }
 
     #[test]
     fn lo_que_se_le_dice_de_los_dibujos_es_corto_y_cierto() {
-        // Con Haiku 5.5, 477 caracteres sumaron unos 270 tokens: 340 no llegan a 200.
-        assert!(VISUAL_TEXT.chars().count() < 340, "{}", VISUAL_TEXT.chars().count());
-        for lang in ["mermaid", "grafica", "pasos", "arbol", "comparar"] {
+        // Sus 559 caracteres son 297 tokens (`VISUAL_TOKENS`): si cambia, se mide otra vez.
+        assert_eq!(VISUAL_TEXT.chars().count(), 559);
+        for lang in ["mermaid", "grafica", "pasos", "arbol", "comparar", "html vivo", "svg", "recorrido", "marcas"] {
             assert!(VISUAL_TEXT.contains(lang) && crate::figure::kind(lang).is_some());
         }
     }

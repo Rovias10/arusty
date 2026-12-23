@@ -26,11 +26,41 @@ pub enum Block {
     Table { header: Vec<Vec<Span>>, rows: Vec<Vec<Vec<Span>>> },
     /// Un `arbol` con el enlace de cada fichero que existe (`blocks::tree_links`): lo pone el chat, que sabe la carpeta.
     Tree { text: String, files: Vec<Option<String>> },
+    /// Uno de los que solo salen en el chat: lo pone él (`conversation_view::link_paths`).
+    Chat(InChat),
     /// `> [!NOTE]` y los suyos: lo que sigue en su misma línea y lo de dentro.
     Notice { kind: Notice, title: Vec<Span>, blocks: Vec<Block> },
     /// `<details>`: el título de su `<summary>` y lo de dentro, que se pinta plegado.
     Details { summary: Vec<Span>, blocks: Vec<Block> },
     Rule,
+}
+
+/// Los bloques que necesitan algo del chat: su carpeta, sus imágenes o el navegador. En los demás sitios son código.
+#[derive(Debug, Clone, PartialEq)]
+pub enum InChat {
+    /// `html` o `svg`. `runs`: se ve vivo sin pedirlo; si no, es código con un botón.
+    Mockup { text: String, svg: bool, runs: bool },
+    /// `at_ms`: cuándo se escribió el mensaje.
+    Tour { text: String, at_ms: u64 },
+    /// `shown`: las imágenes que había en la conversación.
+    Marks { text: String, cwd: std::path::PathBuf, shown: Vec<std::path::PathBuf> },
+}
+
+impl InChat {
+    pub fn text(&self) -> &str {
+        match self {
+            InChat::Mockup { text, .. } | InChat::Tour { text, .. } | InChat::Marks { text, .. } => text,
+        }
+    }
+
+    pub fn lang(&self) -> &'static str {
+        match self {
+            InChat::Mockup { svg: false, .. } => "html",
+            InChat::Mockup { .. } => "svg",
+            InChat::Tour { .. } => "recorrido",
+            InChat::Marks { .. } => "marcas",
+        }
+    }
 }
 
 /// Las cinco clases de aviso de GitHub.
@@ -345,6 +375,8 @@ pub fn parse(text: &str) -> Vec<Block> {
                             let (lang, rest) = info.trim().split_once(char::is_whitespace).unwrap_or((info.trim(), ""));
                             // ```` ```grafica barras ````: el tipo, detrás del lenguaje en vez de en su línea.
                             let chart = !rest.is_empty() && crate::figure::kind(lang) == Some("gráfica");
+                            // Y `html vivo` es una maqueta: se queda con las dos palabras.
+                            let lang = if crate::figure::kind(info.trim()) == Some("maqueta") { "html vivo" } else { lang };
                             st.code = Some((lang.to_string(), if chart { format!("tipo: {}\n", rest.trim_start_matches("tipo:").trim()) } else { String::new() }));
                             continue;
                         }

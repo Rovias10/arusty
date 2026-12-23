@@ -376,6 +376,11 @@ fn process_usage(pid: u32) -> Option<(u64, u64)> {
     }
 }
 
+/// La memoria privada de un proceso, en bytes.
+pub fn process_memory(pid: u32) -> Option<u64> {
+    process_usage(pid).map(|u| u.0)
+}
+
 /// Por cada raíz de `roots`, `(bytes privados, tiempo de CPU en µs)` sumados sobre ella y todos sus descendientes
 /// (RAM y CPU de un panel: el cgroup de Linux). `None` si la raíz ya no existe. Una instantánea por llamada.
 // ponytail: el árbol sale de los PID padre; un proceso que se desengancha de él (el padre muere antes) deja de

@@ -271,6 +271,13 @@ fn output_within(mut cmd: std::process::Command, max: Duration) -> std::io::Resu
     child.wait_with_output()
 }
 
+/// La memoria residente de un proceso, en bytes.
+pub fn process_memory(pid: u32) -> Option<u64> {
+    let pages: u64 = std::fs::read_to_string(format!("/proc/{pid}/statm")).ok()?.split(' ').nth(1)?.parse().ok()?;
+    // SAFETY: solo pregunta el tamaño de página.
+    Some(pages * unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(0) as u64)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

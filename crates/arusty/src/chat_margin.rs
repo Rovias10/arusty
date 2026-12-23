@@ -23,13 +23,13 @@ const FIELD_W: f32 = 260.0;
 impl ChatPane {
     /// Lo que las notas necesitan saber en este frame.
     pub(super) fn margin_before(&mut self, info: &ChatInfo) {
+        let used = self.just_used();
         let m = &mut self.view.margin;
         m.claude = !self.state.acp;
         let model = if self.state.model.is_empty() { info.model } else { self.state.model.as_str() };
         // Con la caché caducada, la primera pregunta escribe el contexto entero otra vez. `info.warm` sale del
         // transcript y llega algo después de acabar el turno.
-        let just_ended = self.ended_at.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(300));
-        let warm = info.warm || self.state.busy || just_ended || m.any_answer();
+        let warm = info.warm || used || m.any_answer();
         m.cost = info.context.and_then(|c| {
             cost(model, |p| if warm { crate::savings::read_cost(c, p) } else { crate::savings::rewrite_cost(c, std::time::Duration::from_secs(3600), p) })
         });
@@ -65,6 +65,7 @@ impl ChatPane {
     /// La contestación de la nota `n` (`Ask::Margin`).
     pub(super) fn margin_answer(&mut self, n: u64, result: Result<serde_json::Value, String>) {
         self.view.margin.answer(n, result, std::time::Instant::now());
+        self.view.live_note(n);
     }
 
     /// Depuración (`ARUSTY_CHAT_MARGEN`): marca `text` en la conversación con el ratón y abre su nota.

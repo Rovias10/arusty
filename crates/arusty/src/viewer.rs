@@ -13,7 +13,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use egui::text::LayoutJob;
-use egui::{Color32, FontId, Label, Layout, RichText, ScrollArea, Sense, Stroke, TextFormat, Vec2, vec2};
+use egui::{Color32, FontId, Label, Layout, RichText, ScrollArea, Sense, Stroke, TextFormat, Vec2, pos2, vec2};
 
 use crate::changes::{DiffLine, FileDiff, LineKind, Turn};
 use crate::config::{Rgb, Theme};
@@ -29,6 +29,7 @@ use crate::skins::{Chrome, Look, Skin};
 use crate::picture::Picture;
 use crate::sheet::{Sheet, SheetView};
 use crate::viewer_head::{self, Act, Head, Mode, Pick};
+use crate::tour::{Found, Step, Tour};
 use crate::viewer_kit::{self as kit, Tool};
 use crate::themes::{Palette, mix, scale::{RADIUS, S1, S2, S3}};
 
@@ -92,6 +93,8 @@ pub enum ViewerAction {
     Draft(String),
     /// Lienzo: lo señalado, en un mensaje con sus recortes en PNG.
     SendMarks { text: String, images: Vec<Vec<u8>> },
+    /// Encender o apagar el antes y después (`lienzo_views::switch`): se guarda.
+    Views(bool),
     /// Adjuntar un fichero o una carpeta al panel con foco.
     Attach(PathBuf),
     /// Abrir una carpeta en el gestor de ficheros.
@@ -324,7 +327,7 @@ fn keep_selection(old: &[(Turn, Vec<FileDiff>)], turn: usize, file: usize, new: 
 /// sola (`#título`), no hace nada: un enlace escrito por un agente no puede lanzar programas con `xdg-open`.
 fn link_action(url: &str, doc: &Path) -> Option<ViewerAction> {
     // El visor no tiene cuadro de escribir: no hay dónde citar.
-    if crate::figure::cited(url).is_some() {
+    if crate::figure::cited(url).is_some() || crate::figure::ordered(url).is_some() {
         return None;
     }
     let lower = url.to_ascii_lowercase();
@@ -475,6 +478,9 @@ pub struct Viewer {
     pub lienzo: Option<Lienzo>,
     /// Modo Lienzo a la vista.
     lienzo_open: bool,
+    /// El recorrido en marcha (`tour.rs`) y si acaba de empezar: entonces toma el teclado.
+    tour: Option<Tour>,
+    tour_new: bool,
 }
 
 /// Fichero que abre «Seguir al agente» con el evento `e`: el de su herramienta (`HookEvent::file`) si `e` es de
@@ -587,6 +593,8 @@ impl Viewer {
             stale: channel(),
             checking: None,
             lienzo: None,
+            tour: None,
+            tour_new: false,
             lienzo_open: false,
         }
     }
@@ -600,6 +608,7 @@ impl Viewer {
         self.parked = None;
         self.edit_missing = false;
         self.review.open(&session, self.wake.clone());
+        crate::lienzo_views::load_once(self.wake.clone());
         self.session = Some(session);
         self.title = title;
         self.session_cwd = PathBuf::new();
@@ -829,6 +838,7 @@ impl Viewer {
     pub fn keeps(&self) -> crate::input::Keeps {
         use crate::input::Keeps;
         match (self.mode(), self.explorer.as_ref()) {
+            (Mode::Files, _) if self.tour.is_some() => Keeps::Tour,
             (Mode::Files, Some(e)) if e.file().is_none() => Keeps::Folder { filtering: e.filtering() },
             (Mode::Files, _) if matches!(self.content, Content::Image(_)) => Keeps::Image,
             (Mode::Files, _) => Keeps::File,
@@ -915,7 +925,32 @@ impl Viewer {
         });
     }
 
+    /// Empieza el recorrido de un mensaje por su parada `stop`. `root`: la carpeta de la sesión; `at_ms`: cuándo se escribió.
+    pub fn start_tour(&mut self, text: &str, stop: usize, root: PathBuf, at_ms: u64) {
+        let since = (at_ms > 0).then(|| SystemTime::UNIX_EPOCH + Duration::from_millis(at_ms));
+        if self.mode() != Mode::Files {
+            self.open_files();
+        }
+        self.tour = Tour::new(text, stop, root, since);
+        self.tour_new = true;
+        self.tour_step(Step::To(stop));
+    }
+
+    pub fn end_tour(&mut self) {
+        self.tour = None;
+    }
+
+    fn tour_step(&mut self, step: Step) {
+        match (step, self.tour.as_mut()) {
+            (Step::To(n), Some(t)) => t.go(n, self.wake.clone()),
+            _ => self.tour = None,
+        }
+    }
+
     pub fn poll(&mut self) {
+        if let Some(Found::Here { path, lines, .. }) = self.tour.as_mut().and_then(Tour::poll) {
+            self.open_file(path, lines.map(|l| l.0));
+        }
         self.review.poll();
         self.finder.poll();
         while let Ok(path) = self.stale.1.try_recv() {
@@ -1044,7 +1079,7 @@ impl Viewer {
                 ConvAction::ShowInFolder(path) => ViewerAction::ShowInFolder(path),
                 ConvAction::OpenFile(path, line) => ViewerAction::OpenFile(path, line),
                 // Los botones de contestar solo salen en el chat.
-                ConvAction::Answer(..) | ConvAction::Quote(_) => return None,
+                ConvAction::Answer(..) | ConvAction::Quote(_) | ConvAction::OpenMockup(..) | ConvAction::Tour { .. } => return None,
             }));
             return from_conversation.or(action);
         }
@@ -1082,6 +1117,16 @@ impl Viewer {
     fn files_ui(&mut self, ui: &mut egui::Ui, p: Paint, focused: bool, font: &FontId, font_pt: f32) -> Option<ViewerAction> {
         let wake = self.wake.clone();
         let image = matches!(self.content, Content::Image(_));
+        if let Some(t) = &self.tour {
+            if std::mem::take(&mut self.tour_new) {
+                ui.memory_mut(|m| m.request_focus(focus_id()));
+            }
+            if let Some(step) = t.key(ui).filter(|_| focused) {
+                self.tour_step(step);
+                ui.ctx().request_repaint();
+            }
+        }
+        self.tour_top(ui, p);
         self.explorer_at(self.root.clone());
         let root = self.root.clone();
         let ex = self.explorer.as_mut()?;
@@ -1148,6 +1193,25 @@ impl Viewer {
             ui.ctx().request_repaint();
         }
         action
+    }
+
+    /// La tarjeta del recorrido va encima de sus líneas (`file_body`); si no hay líneas que marcar o se está mirando otra cosa, arriba.
+    fn tour_top(&mut self, ui: &mut egui::Ui, p: Paint) {
+        let file = self.shown.as_ref().filter(|s| self.explorer.as_ref().is_some_and(|e| e.file() == Some(*s))).map(|s| s.0.as_path());
+        // Casi todo llega enseguida: la tarjeta no salta de arriba a su sitio.
+        let soon = matches!(self.content, Content::Loading) && self.asked_at.elapsed() < explorer::QUIET;
+        let source = soon || matches!(self.content, Content::Code { .. }) || matches!(self.content, Content::Markdown { .. }) && (self.source || self.finder.open);
+        let Some(t) = self.tour.as_mut() else { return };
+        if source && file.is_some_and(|f| t.lines_in(f).is_some()) {
+            return;
+        }
+        let away = !t.is_at(file.unwrap_or(Path::new("")));
+        let at = egui::Rect::from_min_size(ui.cursor().min, vec2(ui.available_width().min(CARD_W), t.card_h));
+        let step = t.float(ui, at, p.look, p.chrome, p.theme, away);
+        ui.allocate_space(vec2(1.0, t.card_h + S2));
+        if let Some(step) = step {
+            self.tour_step(step);
+        }
     }
 
     /// Vuelve de un fichero a los cambios desde los que se abrió, y los relee: pudieron llegar turnos nuevos mientras tanto.
@@ -1327,7 +1391,14 @@ impl Viewer {
             ui.add(Label::new(RichText::new(text).color(rgb(theme.ansi[3]))).wrap());
         };
         let mut top = None;
+        let mut card = None;
         let mut action = None;
+        // Las líneas de la parada, y las filas en blanco que deja delante para la tarjeta.
+        let row_h = ui.fonts_mut(|f| f.row_height(font));
+        let stop = self.tour.as_ref().and_then(|t| Some((t.lines_in(&self.path)?, ((t.card_h + S2 * 2.0) / row_h).ceil() as usize)));
+        let mark = stop.map(|s| s.0).or(self.line.map(|l| (l, l)));
+        let gap = stop.map(|((a, _), rows)| (a as usize - 1, rows));
+        let view = ui.available_rect_before_wrap();
         match &mut self.content {
             Content::Loading | Content::Folder | Content::Changes { .. } => {
                 // Casi todo llega antes: el aviso sería un parpadeo.
@@ -1358,15 +1429,27 @@ impl Viewer {
                 if *cut {
                     notice(ui, "El fichero pasa de 5 MB: se ven los primeros 5 MB, sin resaltado.");
                 }
-                top = Some(code_rows(ui, lines, toks, self.line, to, keys, font, theme, (hits, marks)));
+                let (y, at) = code_rows(ui, lines, toks, (mark, gap), to, keys, font, theme, (hits, marks));
+                (top, card) = (Some(y), at);
             }
             // Lo encontrado se enseña en el texto tal cual: con formato no tiene línea.
-            Content::Markdown { source, .. } if self.source || self.finder.open => top = Some(code_rows(ui, source, &[], self.line, to, keys, font, theme, (hits, marks))),
+            Content::Markdown { source, .. } if self.source || self.finder.open => {
+                let (y, at) = code_rows(ui, source, &[], (mark, gap), to, keys, font, theme, (hits, marks));
+                (top, card) = (Some(y), at);
+            }
             Content::Markdown { blocks, code, .. } => {
                 let heights = &mut self.md_heights;
                 let read = egui::Frame::NONE.inner_margin(egui::Margin { left: S2 as i8, right: S1 as i8, ..Default::default() });
                 let (a, y) = read.show(ui, |ui| markdown_ui(ui, blocks, code, heights, &self.path, to, keys, font_pt, (theme, p.look.skin))).inner;
                 (action, top) = (a, Some(y));
+            }
+        }
+        if let (Some(y), Some(t)) = (card, self.tour.as_mut()) {
+            let at = egui::Rect::from_min_size(pos2(view.left() + S1, y + S2), vec2((view.width() - S3 - S1).min(CARD_W), t.card_h));
+            let mut over = ui.new_child(egui::UiBuilder::new().max_rect(view));
+            over.set_clip_rect(view.intersect(ui.clip_rect()));
+            if let Some(step) = t.float(&mut over, at, p.look, p.chrome, p.theme, false) {
+                self.tour_step(step);
             }
         }
         if let (Some(y), Some(e)) = (top, self.explorer.as_mut()) {
@@ -1523,6 +1606,11 @@ fn changes_ui(ui: &mut egui::Ui, turns: &[(Turn, Vec<FileDiff>)], toks: &[Vec<Ve
     if !t.edits.is_empty() {
         crate::receipt::ui(ui, &t.receipt, theme);
     }
+    let chrome = crate::skins::chrome(look.skin, theme, pal);
+    let session = review.session().to_string();
+    if let Some(a) = review.screens.strip(ui, &look, &chrome, &session, t.at_ms, turns.get(*turn + 1).map(|(t, _)| t.at_ms)) {
+        action = Some(a);
+    }
     let views = review.groups.view(number, diffs.len(), || diffs.iter().map(shown).collect());
     if let Some(a) = group_button(ui, t, diffs, views.as_deref(), cwd, review) {
         action = Some(a);
@@ -1534,6 +1622,7 @@ fn changes_ui(ui: &mut egui::Ui, turns: &[(Turn, Vec<FileDiff>)], toks: &[Vec<Ve
             (*file, moved) = (f, true);
         }
     }
+    let chosen_file = *file;
     ScrollArea::vertical().id_salt("visor-ficheros").max_height(ui.available_height() * LIST_SHARE).show(ui, |ui| match views.as_deref() {
         None => {
             for i in 0..diffs.len() {
@@ -1576,6 +1665,14 @@ fn changes_ui(ui: &mut egui::Ui, turns: &[(Turn, Vec<FileDiff>)], toks: &[Vec<Ve
         }
     }
     ui.separator();
+    // Elegir un fichero vuelve al código.
+    if *file != chosen_file {
+        review.screens.close();
+    }
+    if review.screens.is_open() {
+        review.screens.curtain(ui, &look, &chrome);
+        return action;
+    }
     let Some(d) = diffs.get(*file) else { return action };
     review.see(number, d.path());
     review.ui(ui, number, d.path());
@@ -1965,10 +2062,14 @@ fn append_line(job: &mut LayoutJob, line: &str, toks: Option<&Toks>, font: &Font
     }
 }
 
-/// Líneas con su número; solo se maquetan las visibles. `mark` es la línea marcada (desde 1). `hits`: lo encontrado, cuál es
-/// el elegido, y los colores de lo uno y lo otro. Devuelve cuánto queda desplazado.
+/// Ancho máximo de la tarjeta de un recorrido.
+const CARD_W: f32 = 640.0;
+
+/// Líneas con su número; solo se maquetan las visibles. `mark`: la primera y la última marcadas (desde 1). `gap`: tras cuántas líneas
+/// hay un hueco y de cuántas filas, para la tarjeta de un recorrido. `hits`: lo encontrado, cuál es
+/// el elegido, y los colores de lo uno y lo otro. Devuelve cuánto queda desplazado y, si se ve, dónde empieza el hueco.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-fn code_rows(ui: &mut egui::Ui, lines: &[String], toks: &[Toks], mark: Option<u32>, jump: Option<Jump>, keys: Vec2, font: &FontId, theme: &Theme, ((hits, at), (found, chosen)): ((&[Hit], usize), ((Color32, Color32), (Color32, Color32)))) -> f32 {
+fn code_rows(ui: &mut egui::Ui, lines: &[String], toks: &[Toks], (mark, gap): (Option<(u32, u32)>, Option<(usize, usize)>), jump: Option<Jump>, keys: Vec2, font: &FontId, theme: &Theme, ((hits, at), (found, chosen)): ((&[Hit], usize), ((Color32, Color32), (Color32, Color32)))) -> (f32, Option<f32>) {
     let row_h = ui.fonts_mut(|f| f.row_height(font));
     let digits = lines.len().max(1).ilog10() as usize + 1;
     let (bg, fg) = (theme.background, theme.foreground);
@@ -1977,18 +2078,36 @@ fn code_rows(ui: &mut egui::Ui, lines: &[String], toks: &[Toks], mark: Option<u3
     let mut area = ScrollArea::both().id_salt("visor-codigo").auto_shrink(false);
     match jump {
         // La línea pedida queda a un tercio de la altura.
-        Some(Jump::Line(line)) => area = area.vertical_scroll_offset((line.saturating_sub(1) as f32 * row_h - ui.available_height() / 3.0).max(0.0)),
+        Some(Jump::Line(line)) => {
+            let row = line.saturating_sub(1) as usize;
+            area = area.vertical_scroll_offset(match gap {
+                // La de un recorrido, con su tarjeta delante: arriba, con dos líneas de lo anterior.
+                Some((after, _)) if after == row => (row as f32 - 2.0) * row_h,
+                _ => (row + gap.filter(|g| row >= g.0).map_or(0, |g| g.1)) as f32 * row_h - ui.available_height() / 3.0,
+            }.max(0.0));
+        }
         Some(Jump::Top(y)) => area = area.vertical_scroll_offset(y),
         None => {}
     }
-    ui.scope(|ui| {
+    let mut hole = None;
+    let y = ui.scope(|ui| {
         // Filas pegadas y de alto fijo: `show_rows` calcula qué filas se ven con ese alto.
         ui.spacing_mut().item_spacing.y = 0.0;
         ui.spacing_mut().interact_size.y = row_h;
-        selectable_rows(ui, area, row_h, lines.len(), keys, |ui, i| {
-            if mark == Some(i as u32 + 1) {
+        selectable_rows(ui, area, row_h, lines.len() + gap.map_or(0, |g| g.1), keys, |ui, i| {
+            let i = match gap {
+                Some((after, n)) if i >= after && i < after + n => {
+                    hole = Some(ui.cursor().min.y - (i - after) as f32 * row_h);
+                    ui.allocate_space(vec2(1.0, row_h));
+                    return;
+                }
+                Some((after, n)) if i >= after + n => i - n,
+                _ => i,
+            };
+            if mark.is_some_and(|(a, b)| (a..=b).contains(&(i as u32 + 1))) {
                 let clip = ui.clip_rect();
-                let row = egui::Rect::from_min_size(egui::pos2(clip.left(), ui.cursor().min.y), vec2(clip.width(), row_h));
+                // Un punto más: el alto de una fila no es entero, y entre dos marcadas quedaría una raya.
+                let row = egui::Rect::from_min_size(egui::pos2(clip.left(), ui.cursor().min.y), vec2(clip.width(), row_h + 1.0));
                 ui.painter().rect_filled(row, 0.0, mark_bg);
             }
             ui.horizontal(|ui| {
@@ -2009,7 +2128,8 @@ fn code_rows(ui: &mut egui::Ui, lines: &[String], toks: &[Toks], mark: Option<u3
             });
         })
     })
-    .inner
+    .inner;
+    (y, hole)
 }
 
 /// Pinta los tramos de un párrafo seguidos; con `wrap`, parte líneas donde haga falta. Devuelve el enlace pulsado.
@@ -2080,6 +2200,8 @@ fn estimate_height(block: &Block, size: f32, width: f32) -> f32 {
             let col = |s: &[Span]| (chars(s) * size * 0.55 * header.len().max(1) as f32 / width.max(50.0)).ceil().max(1.0);
             rows.iter().map(|r| row * r.iter().map(|c| col(c)).fold(1.0, f32::max) + size * 0.4).sum::<f32>() + row * 3.0
         }
+        // La vista del visor no tiene de estos.
+        Block::Chat(_) => row * 8.0,
         Block::Tree { text, .. } => row * 1.4 * (text.lines().count() + 2) as f32,
         Block::Notice { title, blocks, .. } => row * (1.0 + wrapped(chars(title))) + S2 * 2.0 + blocks.iter().map(|b| estimate_height(b, size, (width - 50.0).max(50.0))).sum::<f32>(),
         Block::Details { .. } | Block::Rule => row,
@@ -2247,10 +2369,11 @@ pub(crate) fn block_ui(ui: &mut egui::Ui, i: usize, block: &Block, code: Option<
             ui.painter().vline(r.response.rect.left() + 2.0, r.response.rect.y_range(), Stroke::new(3.0, rgb(mix(bg, fg, 0.3))));
             r.inner
         }
-        Block::Code { .. } | Block::Tree { .. } => {
-            let (lang, text, files) = match block {
-                Block::Code { lang, text } => (lang.as_str(), text, &[][..]),
-                Block::Tree { text, files } => ("arbol", text, &files[..]),
+        Block::Code { .. } | Block::Tree { .. } | Block::Chat(_) => {
+            let (lang, text, files, chat) = match block {
+                Block::Code { lang, text } => (lang.as_str(), text.as_str(), &[][..], None),
+                Block::Tree { text, files } => ("arbol", text.as_str(), &files[..], None),
+                Block::Chat(c) => (c.lang(), c.text(), &[][..], Some(c)),
                 _ => return None,
             };
             let id = ui.scope_id().with(("copiar-bloque", i));
@@ -2272,10 +2395,24 @@ pub(crate) fn block_ui(ui: &mut egui::Ui, i: usize, block: &Block, code: Option<
                 ui.set_min_width(ui.available_width());
                 let see = id.with("ver-codigo");
                 let mut source = ui.data(|d| d.get_temp::<bool>(see)).unwrap_or(false);
-                let drawn = crate::figure::cached(ui, id.with("dibujo"), lang, text, files, size * 0.92);
+                let drawn = match chat {
+                    Some(c) => crate::blocks::in_chat(ui, id.with("dibujo"), c, size * 0.92),
+                    None => crate::figure::cached(ui, id.with("dibujo"), lang, text, files, size * 0.92).map(crate::blocks::Shown::Drawn),
+                };
                 // En su propia fila, encima del código: el lenguaje a la izquierda y los botones a la derecha.
-                let buttons = |ui: &mut egui::Ui, source: &mut bool| {
+                let buttons = |ui: &mut egui::Ui, source: &mut bool, go: &mut Option<String>| {
                     copy_button(ui, id, text, size * 0.85, weak, theme, skin);
+                    if let Some(crate::markdown::InChat::Mockup { svg, .. }) = chat
+                        && let Some(link) = crate::blocks::mockup_buttons(ui, id.with("dibujo"), text, *svg, drawn.is_some(), size * 0.85, theme, skin)
+                    {
+                        *go = Some(link);
+                    }
+                    if let Some(crate::markdown::InChat::Tour { at_ms, .. }) = chat
+                        && drawn.is_some()
+                        && small_button(ui, "Empezar", "", size * 0.85, theme, skin, None, false).on_hover_text("Lo recorre en el visor, parada a parada").clicked()
+                    {
+                        *go = Some(crate::tour::order(0, *at_ms, text));
+                    }
                     if drawn.is_some() {
                         let (code, picture) = ("ver código", "ver dibujo");
                         if small_button(ui, if *source { picture } else { code }, picture, size * 0.85, theme, skin, None, false).clicked() {
@@ -2287,15 +2424,16 @@ pub(crate) fn block_ui(ui: &mut egui::Ui, i: usize, block: &Block, code: Option<
                 };
                 if ui.available_width() < size * 18.0 && drawn.is_some() {
                     // Sin sitio para los dos en una línea, el segundo baja.
-                    ui.horizontal_wrapped(|ui| buttons(ui, &mut source));
+                    ui.horizontal_wrapped(|ui| buttons(ui, &mut source, &mut picked));
                 } else {
                     ui.horizontal(|ui| {
                         ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
-                            buttons(ui, &mut source);
+                            buttons(ui, &mut source, &mut picked);
                             // El lenguaje, en lo que dejan los botones: en un panel estrecho se corta él.
                             if !lang.is_empty() {
                                 ui.with_layout(Layout::left_to_right(egui::Align::Center), |ui| {
-                                    let name = crate::figure::kind(lang).filter(|_| drawn.is_some() && !source).unwrap_or(lang);
+                                    let named = if lang == "html" { Some("maqueta") } else { crate::figure::kind(lang) };
+                                    let name = named.filter(|_| drawn.is_some() && !source).unwrap_or(lang);
                                     ui.add(Label::new(RichText::new(name).monospace().size(size * 0.85).color(weak)).truncate().selectable(false));
                                 });
                             }
@@ -2304,8 +2442,14 @@ pub(crate) fn block_ui(ui: &mut egui::Ui, i: usize, block: &Block, code: Option<
                 }
                 if let Some(d) = drawn.filter(|_| !source) {
                     ui.add_space(S2);
-                    picked = d.show(ui, id.with("ancho"), theme, skin, fill);
+                    picked = d.show(ui, id.with("ancho"), theme, skin, fill).or(picked.take());
                     return;
+                }
+                if let Some(crate::markdown::InChat::Mockup { runs: true, .. }) = chat
+                    && let Some(why) = crate::mockup::missing(ui.ctx())
+                {
+                    let t = if why == crate::plataforma::BROWSER_HINT { format!("Para verla viva hace falta un navegador. {why}") } else { format!("No se puede ver viva. {why}") };
+                    ui.add(Label::new(RichText::new(t).size(size * 0.92).color(weak)).wrap());
                 }
                 let mut job = LayoutJob::default();
                 let plain;
@@ -2539,7 +2683,7 @@ mod tests {
             let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 800.0))), events, ..Default::default() };
             let mut out = ctx.run_ui(input, |ui| {
                 let list = egui::UiBuilder::new().max_rect(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 600.0)));
-                ui.scope_builder(list, |ui| code_rows(ui, &lines, &[], None, None, Vec2::ZERO, &font, &theme, ((&[], 0), Default::default())));
+                ui.scope_builder(list, |ui| code_rows(ui, &lines, &[], (None, None), None, Vec2::ZERO, &font, &theme, ((&[], 0), Default::default())));
             });
             out.textures_delta.clear();
             out.platform_output.commands.into_iter().find_map(|c| match c {
@@ -2708,7 +2852,7 @@ mod tests {
         let hits = [Hit { line: 0, a: 1, b: 3 }, Hit { line: 0, a: 4, b: 90 }, Hit { line: 7, a: 0, b: 1 }];
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             let c = (Color32::RED, Color32::WHITE);
-            code_rows(ui, &lines, &[], None, None, Vec2::ZERO, &FontId::monospace(12.0), &Theme::default(), ((&hits, 0), (c, c)));
+            code_rows(ui, &lines, &[], (None, None), None, Vec2::ZERO, &FontId::monospace(12.0), &Theme::default(), ((&hits, 0), (c, c)));
         });
         out.textures_delta.clear();
     }
@@ -2737,6 +2881,56 @@ mod tests {
         assert_eq!(frame(vec![egui::Event::Text("a".into())]), (true, true));
         let esc = egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
         assert_eq!(frame(vec![esc]), (false, true));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Un recorrido entero con el teclado: cada parada abre su fichero con sus líneas, y la que no está lo dice sin salir de él.
+    #[test]
+    fn un_recorrido_con_el_teclado() {
+        let dir = tmp("recorrido");
+        std::fs::create_dir_all(&dir).unwrap();
+        let lines: String = (1..=200).map(|n| format!("linea {n}\n")).collect();
+        std::fs::write(dir.join("a.rs"), &lines).unwrap();
+        std::fs::write(dir.join("b.rs"), &lines).unwrap();
+        let (theme, ctx) = (Theme::default(), egui::Context::default());
+        let pal = crate::themes::palette(&theme);
+        let mut v = Viewer::new(|| {});
+        v.set_place("s", dir.clone(), true);
+        v.start_tour("# Visita\na.rs:150-152 | Primero esto\nno.rs:1 | Ya no\nb.rs:1 | Y esto", 0, dir.clone(), 0);
+        let run = |v: &mut Viewer, key: Option<egui::Key>| {
+            let events = key.map(|key| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }).into_iter().collect();
+            let mut texts = vec![];
+            for (n, events) in std::iter::once(events).chain(std::iter::repeat_with(Vec::new).take(2000)).enumerate() {
+                v.poll();
+                texts = crate::figure::tests::frame(&ctx, 600.0, events, |ui| drop(v.ui(ui, &theme, &pal, 11.0)));
+                std::thread::sleep(Duration::from_millis(5));
+                if n > 30 && v.loaded == v.generation {
+                    break;
+                }
+            }
+            texts
+        };
+        let at = |t: &[(String, egui::Rect)], what: &str| t.iter().find(|t| t.0.contains(what)).unwrap_or_else(|| panic!("no está «{what}»: {t:?}")).1;
+        let t = run(&mut v, None);
+        assert_eq!(v.path, dir.join("a.rs"));
+        let (card, line, before) = (at(&t, "Primero esto"), at(&t, "linea 150"), at(&t, "linea 149"));
+        assert!(before.bottom() <= card.top() && card.bottom() < line.top(), "la explicación va justo encima de sus líneas: {before:?} {card:?} {line:?}");
+        at(&t, "1 de 3");
+        assert_eq!(v.keeps(), crate::input::Keeps::Tour);
+        let t = run(&mut v, Some(egui::Key::Enter));
+        at(&t, "Ese fichero ya no existe.");
+        run(&mut v, Some(egui::Key::J));
+        assert_eq!(v.path, dir.join("b.rs"));
+        run(&mut v, Some(egui::Key::K));
+        run(&mut v, Some(egui::Key::K));
+        assert_eq!(v.path, dir.join("a.rs"));
+        // Mirando otra cosa, la tarjeta ofrece volver.
+        v.open_file(dir.join("b.rs"), None);
+        let t = run(&mut v, None);
+        at(&t, "Primero esto");
+        assert!(t.iter().any(|t| t.0.to_lowercase().contains("volver a la parada")), "{t:?}");
+        run(&mut v, Some(egui::Key::Escape));
+        assert!(v.tour.is_none() && v.keeps() == crate::input::Keeps::File);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

@@ -834,7 +834,7 @@ pub(crate) fn button(ui: &mut egui::Ui, look: &Look, label: &str, enabled: bool)
 /// `button_with` para lo que se repite fila tras fila (parar un agente, apagar un servidor, una nota): en «Píxel», el botón
 /// pequeño de los mensajes, que deja leer la fila.
 pub(crate) fn row_button(ui: &mut egui::Ui, look: &Look, label: &str, enabled: bool, fill: Option<(egui::Color32, egui::Color32)>) -> egui::Response {
-    if look.skin != Skin::Pixel {
+    if !look.skin.is_pixel() {
         return button_with(ui, look, label, enabled, fill);
     }
     let theme = crate::config::Theme::default();

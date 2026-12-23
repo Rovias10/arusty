@@ -645,7 +645,7 @@ pub fn mood(text: &str) -> Mood {
     for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
         if let Some(lang) = line.strip_prefix("```") {
             code = !code;
-            drawn |= code && crate::figure::kind(lang.split_whitespace().next().unwrap_or_default()).is_some();
+            drawn |= code && crate::figure::kind(lang).is_some();
         } else if !code {
             said.push(line);
         }

@@ -30,11 +30,18 @@ pub enum ConvAction {
     ShowInFolder(std::path::PathBuf),
     /// Clic o `Ctrl+clic` en una ruta: el fichero en el visor, en la línea si la trae.
     OpenFile(std::path::PathBuf, Option<u32>),
+    /// «Abrir en el Lienzo» de una maqueta: si es un SVG y su texto.
+    OpenMockup(bool, String),
+    /// Una parada de un recorrido: por cuál se empieza, su texto y cuándo se escribió.
+    Tour { stop: usize, text: String, at_ms: u64 },
     /// Se señaló algo de un mensaje (un nodo, una barra, una celda…): el chat lo cita en su cuadro.
     Quote(String),
     /// «Sí», «No» u «Otra cosa» en un punto numerado de la última respuesta: el chat lo escribe en su cuadro.
     Answer(u64, Answer),
 }
+
+/// Una maqueta se ve viva sin pedirlo. Apagado hasta acabar de revisar su jaula: sale el código con «Verla viva».
+const AUTORUN: bool = cfg!(test);
 
 /// Lo que la vista sabe de cada `Item`, en el mismo orden.
 struct Row {
@@ -317,6 +324,20 @@ impl ConversationView {
         v
     }
 
+    /// Lo que se ha dicho y tocado desde el último mensaje del usuario, para saber de qué se habló: textos y resúmenes de las
+    /// herramientas, 20.000 caracteres como mucho.
+    pub fn last_turn_text(&self) -> String {
+        let from = self.items.iter().rposition(|i| matches!(i, Item::User { .. })).unwrap_or(0);
+        let mut out = String::new();
+        for i in &self.items[from..] {
+            if let Item::User { text, .. } | Item::Steer { text, .. } | Item::Reply { text, .. } | Item::Note { text, .. } | Item::Tool { summary: text, .. } = i {
+                out.extend(text.chars().take(20_000_usize.saturating_sub(out.len())));
+                out.push(' ');
+            }
+        }
+        out
+    }
+
     /// Vista sin hilo lector, para el chat: los mensajes llegan con `push`.
     pub fn detached(session: String, title: String) -> ConversationView {
         ConversationView {
@@ -560,7 +581,7 @@ impl ConversationView {
             ui.add_space(offsets[range.start]);
             for i in range.clone() {
                 let top = ui.cursor().min.y;
-                let ctx = Ctx { theme, pal, agent, bubbles, cwd, look, images, pose, character, time, ask, last };
+                let ctx = Ctx { theme, pal, agent, bubbles, cwd, look, images, pose, character, time, ask, last, items };
                 // Cada fila con un id fijo por ítem: egui guarda la selección de texto por el id de cada etiqueta, y
                 // los ids automáticos (también los de `push_id`) dependen de qué fila se pinta primero, que cambia al
                 // desplazar la lista. Con ellos, la selección saltaba de fila o se borraba al arrastrar.
@@ -647,7 +668,7 @@ impl ConversationView {
             } else if range.end == items.len() {
                 let before = *draft_h;
                 let top = ui.cursor().min.y;
-                let ctx = Ctx { theme, pal, agent, bubbles, cwd, look, images, pose, character, time, ask, last };
+                let ctx = Ctx { theme, pal, agent, bubbles, cwd, look, images, pose, character, time, ask, last, items };
                 for run in runs.iter_mut().filter(|r| r.before >= items.len()) {
                     paint_run(ui, &ctx, run);
                 }
@@ -725,6 +746,15 @@ impl ConversationView {
         action
     }
 
+    /// La contestación al margen que acaba de llegar («Dibújalo»): sus maquetas, recorridos y marcas funcionan como en una respuesta.
+    pub fn live_note(&mut self, id: u64) {
+        let Some(cwd) = self.cwd.as_deref().filter(|_| self.bubbles) else { return };
+        let turn = self.margin.notes.iter_mut().find(|n| n.id == id).and_then(|n| n.turns.last_mut());
+        if let Some(Ok(a)) = turn.and_then(|t| t.answer.as_mut()) {
+            in_chat(&mut a.blocks, cwd, crate::live::now_ms(), &self.items);
+        }
+    }
+
     /// Lleva la lista al ítem `i` en cuanto exista (la búsqueda global).
     pub fn jump_to_item(&mut self, i: usize) {
         self.jump_to = Some(i);
@@ -765,7 +795,7 @@ impl ConversationView {
                 };
                 let bg = ui.painter().add(egui::Shape::Noop);
                 let shown = frame.show(ui, |ui| {
-                    ui.set_width(list.width() - S2 * 2.0 - if pixel { crate::skins::PIXEL_SHADOW } else { 0.0 });
+                    ui.set_width((list.width() - S2 * 2.0 - if pixel { crate::skins::PIXEL_SHADOW } else { 0.0 }).max(0.0));
                     if pixel {
                         ui.horizontal(|ui| {
                             let w = crate::pixel_font::width("TÚ", crate::skins::PIXEL_PX);
@@ -852,6 +882,8 @@ struct Ctx<'a> {
     ask: Option<(usize, &'a [(u64, Answer)])>,
     /// La última respuesta: en «Píxel», la única cuyo muñeco se mueve.
     last: Option<usize>,
+    /// Todos los mensajes: un bloque `marcas` habla de una imagen de los de antes.
+    items: &'a [Item],
 }
 
 /// Una imagen leída en el hilo de `ImageCache`: su ruta, el tamaño de verdad si es la ampliada y la imagen (`None` si no se pudo leer).
@@ -1095,6 +1127,10 @@ fn markdown_body(ui: &mut egui::Ui, ctx: &Ctx, i: usize, text: &str, row: &mut R
         let mut blocks = markdown::parse(text);
         if let Some(cwd) = ctx.cwd {
             link_paths(&mut blocks, cwd);
+            // Solo lo que escribe Claude: un `html vivo` que pega el usuario es texto.
+            if let (Some(Item::Reply { at_ms, .. }), true) = (ctx.items.get(i), ctx.bubbles) {
+                in_chat(&mut blocks, cwd, *at_ms, &ctx.items[..i]);
+            }
         }
         row.images = image_paths(&blocks);
         // Lo señalado en el Lienzo: una tarjeta, y debajo solo los datos de la página, plegados.
@@ -1122,7 +1158,7 @@ fn markdown_body(ui: &mut egui::Ui, ctx: &Ctx, i: usize, text: &str, row: &mut R
             }
         } else {
             // Un bloque de código lleva aire arriba y abajo: si no, el párrafo siguiente se pega a su fondo.
-            let code = matches!(block, Block::Code { .. } | Block::Tree { .. } | Block::Notice { .. });
+            let code = matches!(block, Block::Code { .. } | Block::Tree { .. } | Block::Chat(_) | Block::Notice { .. });
             if code {
                 ui.add_space(S1);
             }
@@ -1309,6 +1345,17 @@ pub(crate) fn dots_h(c: &mut crate::pixel_art::Canvas, left: f32, right: f32, y:
 /// ruta (las de `link_paths`: absoluta, que existe, con `:línea` opcional): clic o `Ctrl+clic` la abre en el visor,
 /// como en la terminal, y `Shift+clic` abre su carpeta con el fichero seleccionado. Un enlace de Markdown que escribe el modelo (`-rf`, `smb://…`, `javascript:…`) no hace nada.
 fn link_action(url: &str, shift: bool) -> Option<ConvAction> {
+    if let Some((what, with)) = crate::figure::ordered(url) {
+        return match what {
+            "lienzo" => with.split_once(' ').map(|(kind, text)| ConvAction::OpenMockup(kind == "svg", text.to_string())),
+            "recorrido" => {
+                let (stop, rest) = with.split_once(' ')?;
+                let (at, text) = rest.split_once(' ')?;
+                Some(ConvAction::Tour { stop: stop.parse().ok()?, text: text.to_string(), at_ms: at.parse().ok()? })
+            }
+            _ => None,
+        };
+    }
     if let Some(what) = crate::figure::cited(url) {
         return Some(ConvAction::Quote(what.to_string()));
     }
@@ -1325,6 +1372,31 @@ fn link_action(url: &str, shift: bool) -> Option<ConvAction> {
     }
     let path = path.to_path_buf();
     Some(if shift { ConvAction::ShowInFolder(path) } else { ConvAction::OpenFile(path, line) })
+}
+
+/// Los bloques de una respuesta que necesitan algo del chat (`markdown::InChat`). `before`: los mensajes de antes.
+pub(crate) fn in_chat(blocks: &mut [Block], cwd: &std::path::Path, at_ms: u64, before: &[Item]) {
+    use crate::markdown::InChat;
+    let shown = || before.iter().filter_map(|i| if let Item::User { text, .. } | Item::Steer { text, .. } = i { Some(crate::callouts::images_in(text)) } else { None }).flatten().collect();
+    for b in blocks {
+        match b {
+            Block::Details { blocks, .. } | Block::Notice { blocks, .. } => in_chat(blocks, cwd, at_ms, before),
+            Block::Code { lang, text } => {
+                let html = lang.eq_ignore_ascii_case("html");
+                let kind = crate::figure::kind(lang);
+                if text.len() > crate::mockup::MAX_BYTES || !html && !crate::figure::in_chat(lang) {
+                    continue;
+                }
+                let text = std::mem::take(text);
+                *b = Block::Chat(match kind {
+                    Some("recorrido") => InChat::Tour { text, at_ms },
+                    Some("marcas") => InChat::Marks { text, cwd: cwd.to_path_buf(), shown: shown() },
+                    kind => InChat::Mockup { text, svg: kind == Some("dibujo"), runs: kind.is_some() && AUTORUN },
+                });
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Convierte en enlaces las rutas de fichero que existen (`links::paths_in`): el enlace es la ruta absoluta, con
@@ -1370,7 +1442,7 @@ fn link_paths(blocks: &mut [Block], cwd: &std::path::Path) {
                 let files = crate::blocks::tree_links(text, cwd);
                 *b = Block::Tree { text: std::mem::take(text), files };
             }
-            Block::Code { .. } | Block::Tree { .. } | Block::Rule => {}
+            Block::Code { .. } | Block::Tree { .. } | Block::Chat(_) | Block::Rule => {}
         }
     }
 }
@@ -1428,7 +1500,7 @@ fn image_paths(blocks: &[Block]) -> Vec<std::path::PathBuf> {
             Block::Heading(_, spans) | Block::Para(spans) | Block::Quote(spans) | Block::Item { spans, .. } => add(spans),
             Block::Table { header, rows } => header.iter().chain(rows.iter().flatten()).for_each(|c| add(c)),
             Block::Details { blocks, .. } | Block::Notice { blocks, .. } => inner.extend(image_paths(blocks)),
-            Block::Code { .. } | Block::Tree { .. } | Block::Rule => {}
+            Block::Code { .. } | Block::Tree { .. } | Block::Chat(_) | Block::Rule => {}
         }
     }
     for path in inner {
@@ -2423,7 +2495,8 @@ fn paint_row(ui: &mut egui::Ui, ctx: &Ctx, i: usize, item: &Item, head: bool, ro
             let click = if ctx.pixel().is_some() {
                 step_row(ui, ctx, (name, tool_name(name), plain), edit.as_deref().map(|e| (e.added, e.removed)), Some(mark), Some(shown), hint)
             } else {
-                line_row(ui, ctx, false, name, summary, Some(mark), Some(shown), true, hint)
+                let ours = name.starts_with(crate::lienzo_tools::PREFIX).then(|| format!("Lienzo: {}", tool_name(name)));
+                line_row(ui, ctx, false, ours.as_deref().unwrap_or(name), summary, Some(mark), Some(shown), true, hint)
             };
             let mut action = None;
             match (click, kind) {
@@ -2500,6 +2573,10 @@ const STEP_H: f32 = 32.0;
 
 /// Nombre corto de una herramienta en «Píxel»: de una de MCP (`mcp__servidor__orden`), la orden; las demás, como son.
 fn tool_name(name: &str) -> &str {
+    // La API no admite la eñe en un nombre.
+    if name == "mcp__lienzo__senalar" {
+        return "señalar";
+    }
     name.strip_prefix("mcp__").and_then(|n| n.split_once("__")).map_or(name, |(_, tool)| tool)
 }
 
@@ -3137,7 +3214,7 @@ mod tests {
                 ..Default::default()
             };
             let mut out = ctx.run_ui(input, |ui| {
-                let c = Ctx { theme: &theme, pal: &pal, agent: None, bubbles: true, cwd: Some(&repo), look: None, images: None, pose: crate::mascot::Pose::Idle, character: ("", ""), time: 0.0, ask: None, last: None };
+                let c = Ctx { theme: &theme, pal: &pal, agent: None, bubbles: true, cwd: Some(&repo), look: None, images: None, pose: crate::mascot::Pose::Idle, character: ("", ""), time: 0.0, ask: None, last: None, items: &[] };
                 if let Some(a) = markdown_body(ui, &c, 0, text, &mut row) {
                     action = Some(a);
                 }
@@ -3225,6 +3302,69 @@ mod tests {
         assert_eq!(v.items(), [Item::User { text: "hola!".into(), at_ms: 1 }]);
         v.clear();
         assert!(v.items().is_empty());
+    }
+
+    /// Solo se pone a funcionar lo que Claude marca como maqueta: ni un `html` para copiar ni lo que pega el usuario.
+    #[test]
+    fn solo_corre_lo_que_claude_marca_como_maqueta() {
+        use crate::conversation::Update;
+        use crate::markdown::InChat;
+        let text = "```html vivo\n<b>a</b>\n```\n```html\n<b>b</b>\n```\n```svg\n<svg/>\n```\n```recorrido\na.rs:1 | x\n```\n> [!NOTE]\n> ```html vivo\n> c\n> ```";
+        let mut v = ConversationView::detached("s".into(), String::new());
+        v.cwd = Some("/tmp".into());
+        let huge = format!("```html vivo\n{}\n```", "x".repeat(crate::mockup::MAX_BYTES));
+        v.push(Update { appended: vec![Item::User { text: text.into(), at_ms: 1 }, Item::Reply { text: text.into(), at_ms: 7 }, Item::Reply { text: huge, at_ms: 7 }], ..Default::default() });
+        // En el visor, ni eso.
+        frame(&egui::Context::default(), &mut v);
+        assert!(v.rows.iter().flat_map(|r| r.blocks.iter().flatten()).all(|b| !matches!(b, Block::Chat(_))));
+        v.rows.iter_mut().for_each(|r| r.blocks = None);
+        v.bubbles = true;
+        let blocks = |v: &ConversationView, i: usize| v.rows[i].blocks.clone().unwrap_or_default();
+        let ctx = egui::Context::default();
+        for i in 0..3 {
+            v.jump_to_item(i);
+            for _ in 0..8 {
+                frame(&ctx, &mut v);
+            }
+        }
+        assert!(blocks(&v, 0).iter().all(|b| !matches!(b, Block::Chat(_))), "lo del usuario es texto");
+        let b = blocks(&v, 1);
+        let runs = |b: &Block| if let Block::Chat(InChat::Mockup { runs, svg, .. }) = b { Some((*runs, *svg)) } else { None };
+        assert_eq!((runs(&b[0]), runs(&b[1]), runs(&b[2])), (Some((true, false)), Some((false, false)), Some((true, true))));
+        assert!(matches!(&b[3], Block::Chat(InChat::Tour { at_ms: 7, .. })));
+        assert!(matches!(&b[4], Block::Notice { blocks, .. } if runs(&blocks[0]) == Some((true, false))));
+        assert!(matches!(&blocks(&v, 2)[0], Block::Code { .. }), "una enorme es código");
+        // Lo de «Dibújalo», al margen, igual.
+        v.margin.rewrite(1, "x", crate::margin::DRAW);
+        let id = v.margin.notes[0].id;
+        v.margin.answer(id, Ok(serde_json::json!({ "response": text })), std::time::Instant::now());
+        v.live_note(id);
+        let Some(Ok(a)) = &v.margin.notes[0].turns[0].answer else { panic!() };
+        assert_eq!((runs(&a.blocks[0]), runs(&a.blocks[1])), (Some((true, false)), Some((false, false))));
+    }
+
+    /// Empezar a marcar texto en un mensaje no borra los dibujos de los demás.
+    #[test]
+    fn marcar_texto_no_borra_un_dibujo() {
+        use crate::conversation::Update;
+        let theme = Theme::default();
+        let pal = crate::themes::palette(&theme);
+        let (ctx, mut v) = (egui::Context::default(), ConversationView::detached("s".into(), String::new()));
+        (v.cwd, v.bubbles) = (Some("/tmp".into()), true);
+        v.look = Some(crate::skins::look(crate::skins::Skin::Pixel, &theme, &pal));
+        let reply = |text: &str| Item::Reply { text: text.into(), at_ms: 7 };
+        v.push(Update { appended: vec![reply("Primero"), reply("```recorrido\na.rs:1 | Una parada\nb.rs:2 | Otra parada\n```")], ..Default::default() });
+        let mut run = |events: Vec<egui::Event>| crate::figure::tests::frame(&ctx, 600.0, events, |ui| drop(v.ui(ui, &theme, &pal, Vec2::ZERO)));
+        let find = |t: &[(String, egui::Rect)], what: &str| t.iter().find(|t| t.0 == what).map(|t| t.1);
+        let t = (0..6).map(|_| run(vec![])).last().unwrap();
+        let (at, stop) = (find(&t, "Primero").unwrap().center(), find(&t, "Otra parada").unwrap());
+        run(vec![egui::Event::PointerMoved(at)]);
+        for pressed in [true, false] {
+            run(vec![crate::figure::tests::press(at, pressed)]);
+            for _ in 0..3 {
+                assert_eq!(find(&run(vec![]), "Otra parada"), Some(stop), "{pressed}");
+            }
+        }
     }
 
     #[test]

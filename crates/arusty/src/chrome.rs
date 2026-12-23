@@ -47,12 +47,70 @@ const LEAVE: &str = "(url, origin) => { if (location.origin === origin) location
 /// Compartir la pantalla abriría un diálogo que nadie ve y que deja la página sin ratón: se contesta que no.
 const NO_SCREEN: &str = "if (self.MediaDevices) MediaDevices.prototype.getDisplayMedia = async function getDisplayMedia() { throw new DOMException('Permission denied', 'NotAllowedError'); };";
 
+/// Una maqueta, sin WebRTC: ni siquiera pregunta por el nombre de un servidor.
+const NO_WEBRTC: &str = "delete self.RTCPeerConnection; delete self.webkitRTCPeerConnection;";
+
 /// El error de lo que se preguntó a un documento que ya no está.
 const MOVED: &str = "la página ha cambiado";
 
 const PAGE_JS: &str = include_str!("lienzo_page.js");
 /// `lienzo_inspect.js` es una expresión: un objeto con `inspect`, `describe`, `locate`, `zone`, `source` y `original`.
 pub const INSPECT_JS: &str = include_str!("lienzo_inspect.js");
+/// Lo que usa Claude (`lienzo_hands.rs`) y las versiones (`lienzo_versions.rs`).
+const HANDS_JS: &str = include_str!("lienzo_hands.js");
+
+/// Sin internet, todo va a un proxy que no existe menos lo de este equipo. `<-loopback>` quita las excepciones que Chrome añade por su
+/// cuenta, que incluyen `169.254.0.0/16`: ahí contestan las credenciales de una máquina de la nube.
+const NOWHERE: &str = "http://127.0.0.1:1";
+const HERE: &str = "<-loopback>;localhost;*.localhost;127.0.0.0/8;[::1]";
+
+/// Dónde vive una maqueta de un mensaje (`Page::open_sealed`). `.invalid` no existe en ninguna red: la contesta Arusty.
+pub const SEALED_URL: &str = "http://maqueta-del-chat.invalid/";
+
+/// Lo que puede hacer una maqueta: pintarse y ejecutar sus guiones. El origen es opaco (`sandbox` sin `allow-same-origin`), y sin
+/// los demás permisos de `sandbox` no abre ventanas, diálogos ni descargas. `allow-forms` es para que sus formularios avisen a su
+/// guion; mandarlos lo impide `form-action`. Chrome 159 no conoce `webrtc 'block'` y lo dice en la consola: está por si lo aprende, y
+/// mientras tanto WebRTC se quita (`NO_WEBRTC`). Sin `worker-src`, todo lo que ejecuta va en el hilo que se mide (`Meter`).
+const SEALED_CSP: &str = "sandbox allow-scripts allow-forms; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; worker-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'; webrtc 'block'";
+const SEALED_PERMISSIONS: &str = "accelerometer=(), autoplay=(), camera=(), clipboard-read=(), clipboard-write=(), display-capture=(), fullscreen=(), gamepad=(), geolocation=(), gyroscope=(), hid=(), idle-detection=(), local-fonts=(), magnetometer=(), microphone=(), midi=(), payment=(), picture-in-picture=(), screen-wake-lock=(), serial=(), usb=(), window-management=(), xr-spatial-tracking=()";
+/// Cada cuánto se mira lo que gasta una maqueta a la vista, qué parte de un núcleo puede usar, cuántas veces seguidas puede pasarse
+/// y cuánta memoria pueden ocupar sus guiones.
+const METER: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 2 });
+const CPU_MAX: f64 = 0.6;
+/// Lo mismo, escondida: si se ha congelado de verdad, no gasta nada.
+const CPU_HIDDEN: f64 = 0.05;
+const CPU_TIMES: u8 = 3;
+/// Memoria de su proceso entero: con la de Chrome para una página en blanco (unos 130 MB), y también sus lienzos y sus `ArrayBuffer`,
+/// que las cuentas de los guiones no ven.
+const MEMORY_MAX: u64 = 500 << 20;
+/// Veces que se vuelve a abrir una que se recarga sola.
+const REOPEN_MAX: u8 = 3;
+/// Por qué se cierra una de la que no se sabe el proceso: sin medir lo que gasta, no se deja correr.
+pub const UNMEASURED: &str = "No se puede medir lo que gasta.";
+/// Pruebas: abrir sin CSP, o como si Chrome no dijera sus procesos.
+#[cfg(test)]
+static NO_CSP: AtomicBool = AtomicBool::new(false);
+#[cfg(test)]
+static NO_PIDS: AtomicBool = AtomicBool::new(false);
+/// Maquetas con página a la vez en todo Arusty: las del chat (`mockup::LIVE_MAX`), la del Lienzo y sus versiones.
+const SEALED_MAX: usize = 8;
+/// Una maqueta a la vista que nadie toca en este tiempo se para: ni sus animaciones ni sus temporizadores gastan para nadie.
+const DOZE: Duration = Duration::from_secs(20);
+
+/// Con quién comparte una página cookies y almacenamiento, y a qué red llega.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Reach {
+    Shared,
+    /// En un contexto propio.
+    Isolated,
+    /// En un contexto propio y sin internet: solo llega a los servidores de este equipo.
+    Offline,
+    /// Una maqueta: ni internet, ni este equipo, ni ficheros.
+    Sealed,
+}
+
+/// Los retoques (`lienzo_touch.rs`): queda en `arustyTouch`, en el mundo aislado.
+const TOUCH_JS: &str = include_str!("lienzo_touch.js");
 
 /// Lo que recibe quien pide algo: el `result` de CDP o el error en texto. Se llama en el hilo del motor: no puede tardar.
 pub type Reply = Box<dyn FnOnce(Result<Value, String>) + Send>;
@@ -161,6 +219,16 @@ pub struct State {
     pub stuck: bool,
     /// La última imagen es la sin pérdida.
     pub sharp: bool,
+    /// Una maqueta parada por `DOZE`; `true`, si se estaba moviendo. `Page::show(true)` la despierta.
+    pub dozing: Option<bool>,
+    /// Se llegó enviando un formulario: recargarla lo enviaría otra vez.
+    pub by_form: bool,
+    /// Quién eligió esta dirección. Arusty solo la pide otra vez por su cuenta si fue el usuario.
+    pub chosen: Chosen,
+    /// No se ha podido abrir, y se puede volver a intentar sin preguntar (`Page::retry`).
+    pub retry: bool,
+    /// El navegador ha vuelto y esta dirección no la eligió el usuario: no se pide hasta que él lo diga (`Page::go`).
+    pub asks: bool,
     /// Píxeles por punto con los que Chrome dibuja (`View::density`).
     density: f32,
     patches: Vec<Patch>,
@@ -204,6 +272,8 @@ pub struct Page(Arc<Open>);
 struct Open {
     id: u64,
     shared: Arc<Shared>,
+    offline: bool,
+    html: Option<Arc<str>>,
 }
 
 /// Lo que el motor sabe de una página, con el navegador abierto o cerrado.
@@ -211,7 +281,7 @@ struct Live {
     shared: Arc<Shared>,
     url: String,
     view: View,
-    isolated: bool,
+    reach: Reach,
     shown: bool,
     target: String,
     /// Sesión de CDP; vacía hasta que la página está lista.
@@ -242,6 +312,219 @@ struct Live {
     origin: String,
     /// La ventana que ha pedido la página, hasta que Chrome la crea.
     popup: Option<Popup>,
+    /// Lo que ejecuta en cada documento antes que la página, en su mundo. Solo la lleva una copia (`Page::copy`).
+    boot: Option<String>,
+    /// Quién ha pedido la navegación que viene, y lo que dice la red de las que están en marcha, por su `requestId`.
+    cause: Option<Cause>,
+    trips: HashMap<String, Trip>,
+    /// La navegación que trajo el documento de ahora: lo que dice la red puede llegar después que él.
+    came: Option<Came>,
+    /// De quién son las direcciones ya vistas: para «atrás» y «recargar», que no dicen de dónde salieron.
+    own: HashMap<String, Chosen>,
+    guard: Option<Guarded>,
+    /// El documento entero de una maqueta.
+    html: Option<Arc<str>>,
+    /// Lo que gasta una maqueta: a la vista, siempre; escondida, hasta ver que ha parado.
+    meter: Option<Meter>,
+    /// Su proceso (`Engine::caging`), y los que había antes de abrirla.
+    pids: HashSet<u32>,
+    others: HashSet<u32>,
+    /// Ya se le ha dado su documento, y las veces que se ha vuelto a abrir sin que nadie lo pida.
+    served: bool,
+    reopened: u8,
+    /// Qué vez es: lo que se preguntó por una anterior ya no vale.
+    life: u64,
+    /// Cuándo llegó su última imagen.
+    moved: Instant,
+    /// Su dirección no se pudo abrir, y quién la había pedido (`Came::retry`).
+    retry: Option<Cause>,
+}
+
+struct Meter {
+    /// Cuándo se vuelve a mirar.
+    next: Instant,
+    /// Los segundos de CPU que llevaba y cuándo se miró.
+    last: Option<(Instant, f64)>,
+    /// Veces seguidas que se ha pasado de `CPU_MAX`.
+    over: u8,
+}
+
+/// Quién eligió la dirección en la que está una página.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Chosen {
+    /// El usuario la escribió o la eligió, o llevó a ella la web que él había elegido.
+    User,
+    /// Claude, con `abrir`, o la web que él abrió.
+    Claude,
+    /// Otra web, un formulario, o no se sabe.
+    #[default]
+    Other,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Cause {
+    /// El usuario escribió o eligió la dirección (`Page::go`).
+    User,
+    /// Claude abrió la dirección (`Page::go_for_claude`). Lo que pulsa o escribe en la página es cosa de la página.
+    Claude,
+    /// La página, o un marco suyo; con `true`, enviando un formulario.
+    Page(bool),
+}
+
+/// Con qué se decide de quién es la página de ahora.
+struct Came {
+    url: String,
+    request: String,
+    cause: Option<Cause>,
+    /// De quién era la de antes, y si esta es de su mismo origen.
+    was: Chosen,
+    same: bool,
+    known: Option<Chosen>,
+    failed: bool,
+    trip: Trip,
+}
+
+/// Una navegación vista desde la red.
+#[derive(Clone, Debug, Default)]
+struct Trip {
+    /// Pasos: la petición y cada redirección.
+    steps: u32,
+    /// Algún paso no es un GET.
+    posted: bool,
+    /// Una redirección cambia de origen: la dirección final la eligió otro.
+    crossed: bool,
+    /// Pasos de los que el navegador ha dicho quién los inició (`Sec-Fetch-Site`), y si alguno fue otro origen.
+    told: u32,
+    foreign: bool,
+}
+
+impl Trip {
+    /// Un GET que inició el usuario o el mismo origen, de principio a fin. Sin saberlo, no.
+    fn clean(&self) -> bool {
+        self.steps > 0 && self.told >= self.steps && !self.foreign && !self.posted && !self.crossed
+    }
+}
+
+impl Came {
+    /// De quién es la página a la que se acaba de llegar. Desde una a la que llevó otra web, nada vale hasta que el usuario o
+    /// Claude elijan una dirección.
+    fn chosen(&self) -> Chosen {
+        // Un fichero no pasa por la red ni recibe cookies, y ninguna web puede llevar a él.
+        let clean = self.trip.clean() || self.url.starts_with("file:");
+        match self.cause {
+            _ if self.failed => Chosen::Other,
+            Some(Cause::User) if clean => Chosen::User,
+            // Para el navegador, la dirección que abre Claude es como escrita: que sea la misma web se mira aquí.
+            Some(Cause::Claude) if clean => if self.same && self.was == Chosen::User { Chosen::User } else { Chosen::Claude },
+            Some(Cause::Page(false)) if clean => self.was,
+            // «Atrás», «adelante» o recargar: pueden no pasar por la red.
+            None if self.trip.steps == 0 || clean => self.known.unwrap_or_default(),
+            _ => Chosen::Other,
+        }
+    }
+
+    /// Quién pidió esta dirección si no se ha podido abrir (el servidor aún no contesta): con eso se puede volver a pedir sola.
+    fn retry(&self) -> Option<Cause> {
+        let whole = !self.trip.posted && !self.trip.crossed;
+        match self.cause {
+            Some(c @ (Cause::User | Cause::Claude)) => Some(c),
+            // Un enlace de su propia web, o recargarla.
+            Some(Cause::Page(false)) if self.same && !self.trip.foreign => self.was.cause(),
+            None => self.known.and_then(Chosen::cause),
+            _ => None,
+        }.filter(|_| self.failed && whole)
+    }
+}
+
+impl Chosen {
+    fn cause(self) -> Option<Cause> {
+        match self {
+            Chosen::User => Some(Cause::User),
+            Chosen::Claude => Some(Cause::Claude),
+            Chosen::Other => None,
+        }
+    }
+}
+
+/// `esquema://servidor:puerto` de una dirección.
+fn origin_of(url: &str) -> String {
+    let (scheme, rest) = url.split_once("://").unwrap_or_default();
+    format!("{scheme}://{}", rest.split(['/', '?', '#']).next().unwrap_or_default()).to_ascii_lowercase()
+}
+
+impl Live {
+    /// Decide con lo que se sabe de quién es la página de ahora.
+    fn trust(&mut self) {
+        let Some(c) = &self.came else { return };
+        self.retry = c.retry();
+        let (chosen, retry, url) = (c.chosen(), self.retry.is_some(), c.url.clone());
+        // La dirección con la que llegó, no la que se haya puesto ella después. Un servidor apagado no la cambia de dueño.
+        if chosen != Chosen::Other && self.own.len() < 500 {
+            self.own.insert(url, chosen);
+        } else if !retry {
+            self.own.remove(&url);
+        }
+        let shared = self.shared.clone();
+        let now = { let s = shared.state(); (s.chosen, s.retry) };
+        if now != (chosen, retry) {
+            shared.update(|s| (s.chosen, s.retry) = (chosen, retry));
+        }
+    }
+
+    /// Con qué se puede pedir otra vez su dirección sin que nadie lo diga, al volver el navegador: lo que estaba a medias, o una
+    /// del usuario. `None`: la eligió otro, y pedirla con las cookies del usuario se saltaría `SameSite`.
+    fn again(&self) -> Option<Cause> {
+        // El documento de una maqueta lo pone Arusty: volver a abrirla no pide nada a ninguna web.
+        if self.html.is_some() {
+            return Some(Cause::User);
+        }
+        let asked = self.cause.filter(|c| !matches!(c, Cause::Page(_)));
+        // Como un enlace de la propia web: sigue siendo del usuario solo si ya lo era.
+        asked.or(self.retry).or((self.shared.state().chosen == Chosen::User).then_some(Cause::Page(false)))
+    }
+}
+
+/// Una petición de documento parada mientras actúa Claude (`Page::guard`): la página se va, o manda un formulario.
+pub struct Departure {
+    pub url: String,
+    /// Es de un marco de dentro, no de la página entera.
+    pub frame: bool,
+    /// La empezó un formulario (GET o POST), y si esta petición ya no lo manda: viene de una redirección.
+    pub form: bool,
+    pub redirect: bool,
+    answer: Box<dyn FnOnce(bool) + Send>,
+}
+
+impl Departure {
+    /// `true`, sigue; `false`, se cancela y la página se queda donde está.
+    pub fn answer(self, go: bool) {
+        (self.answer)(go);
+    }
+}
+
+/// La barrera de una página. Al soltarla se quita, y lo que siga parado se cancela.
+pub struct Guard {
+    id: u64,
+    n: u64,
+    pub departures: Receiver<Departure>,
+}
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        tell(Msg::Unguard(self.id, Some(self.n)));
+    }
+}
+
+/// Lo que el motor sabe de una barrera.
+struct Guarded {
+    n: u64,
+    tx: Sender<Departure>,
+    /// Peticiones paradas, con la sesión de CDP en la que lo están.
+    paused: Vec<(String, String)>,
+    /// Ventanas que ha abierto la página con la barrera puesta: sesión y pestaña.
+    windows: Vec<(String, String)>,
+    /// Marcos (también el principal) cuya última navegación la pidió un formulario.
+    forms: std::collections::HashSet<String>,
 }
 
 struct Popup {
@@ -256,7 +539,8 @@ enum Msg {
     Close(u64),
     Show(u64, bool),
     Look(u64, View),
-    Go(u64, String),
+    Go(u64, String, Cause),
+    Retry(u64),
     Reload(u64),
     Renew(u64),
     /// Arusty se cierra.
@@ -267,7 +551,15 @@ enum Msg {
     Call(u64, String, Value, Reply),
     /// Con un documento (`State::document`), la respuesta solo vale si es de él.
     Shot(u64, String, Value, Reply),
+    /// Varias órdenes seguidas, solo si la página sigue en ese documento.
+    Act(u64, String, Vec<(&'static str, Value)>, Reply),
     Js(u64, World, String, String, Vec<Value>, Reply),
+    /// Pone la barrera `n`; avisa cuando ya para.
+    Guard(u64, u64, Sender<Departure>, Sender<()>),
+    /// Quita la barrera; con un número, solo si sigue siendo esa.
+    Unguard(u64, Option<u64>),
+    /// Sigue o se cancela una petición parada: su sesión y su id.
+    Depart(u64, String, String, bool),
     /// Una línea del navegador, y el número del proceso que la escribió.
     Line(u64, Value),
     Eof(u64),
@@ -282,7 +574,7 @@ static ENGINE: LazyLock<Mutex<Sender<Msg>>> = LazyLock::new(|| {
     // Este hilo dura lo que Arusty: en Linux, el navegador recibe una señal cuando muere quien lo lanzó.
     std::thread::Builder::new()
         .name("arusty-lienzo".into())
-        .spawn(move || Engine { tx: mine, images, proc: None, closing: None, starts: 0, pages: HashMap::new(), next: 0, pending: HashMap::new(), closed: HashSet::new(), idle_since: None }.run(&rx))
+        .spawn(move || Engine { tx: mine, images, proc: None, closing: None, starts: 0, pages: HashMap::new(), next: 0, pending: HashMap::new(), closed: HashSet::new(), creating: 0, caging: None, waiting: Default::default(), strangers: vec![], idle_since: None }.run(&rx))
         .expect("hilo del Lienzo");
     Mutex::new(tx)
 });
@@ -295,6 +587,30 @@ impl Page {
     /// Abre `url` (de `address`). No arranca nada hasta `show(true)`. `isolated`: sin compartir cookies ni almacenamiento con
     /// las demás. `wake` avisa de que hay algo nuevo en `state`.
     pub fn open(url: &str, view: View, isolated: bool, wake: impl Fn() + Send + Sync + 'static) -> Page {
+        Page::open_in(url, view, if isolated { Reach::Isolated } else { Reach::Shared }, None, None, wake)
+    }
+
+    /// Como `open`, sin internet: ni la página ni nada de lo que cargue sale de este equipo.
+    pub fn open_offline(url: &str, view: View, wake: impl Fn() + Send + Sync + 'static) -> Page {
+        Page::open_in(url, view, Reach::Offline, None, None, wake)
+    }
+
+    /// Una maqueta: `html` es un documento entero que no es de fiar. No se limpia; se encierra. Tres barreras, y cada una basta para la
+    /// red: la CSP con la que se sirve (`SEALED_CSP`), que Arusty contesta o cancela todo lo que pide (`Fetch`), y un proxy que no
+    /// existe, también para este equipo. Si gasta demasiada CPU o memoria, o no contesta, se cierra (`Phase::Down`). Oculta, se congela.
+    pub fn open_sealed(html: &str, view: View, wake: impl Fn() + Send + Sync + 'static) -> Page {
+        Page::open_in(SEALED_URL, view, Reach::Sealed, Some(html.into()), None, wake)
+    }
+
+    /// Una copia de `url` para capturarla sin que se note: aparte de las demás, con las cookies de los servidores locales
+    /// copiadas (lo que haga no toca la sesión del usuario), sin imágenes en directo y con menos movimiento. `boot` se ejecuta
+    /// antes que la página.
+    pub fn copy(url: &str, view: View, boot: String) -> Page {
+        Page::open_in(url, view, Reach::Isolated, None, Some(boot), || {})
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_in(url: &str, view: View, reach: Reach, html: Option<Arc<str>>, boot: Option<String>, wake: impl Fn() + Send + Sync + 'static) -> Page {
         static IDS: AtomicU64 = AtomicU64::new(1);
         let id = IDS.fetch_add(1, Ordering::Relaxed);
         let state = State { url: url.into(), loading: true, density: view.density, ..Default::default() };
@@ -303,7 +619,7 @@ impl Page {
             shared: shared.clone(),
             url: url.into(),
             view,
-            isolated,
+            reach,
             shown: false,
             target: String::new(),
             session: String::new(),
@@ -324,13 +640,39 @@ impl Page {
             ping: None,
             origin: String::new(),
             popup: None,
+            guard: None,
+            html: html.clone(),
+            meter: None,
+            pids: HashSet::new(),
+            others: HashSet::new(),
+            served: false,
+            reopened: 0,
+            life: 0,
+            moved: Instant::now(),
+            boot,
+            // La primera la elige quien abre la página. Si el navegador se cierra y vuelve, manda lo que ya se sabía de ella.
+            cause: Some(Cause::User),
+            trips: HashMap::new(),
+            came: None,
+            own: HashMap::new(),
+            retry: None,
         };
         tell(Msg::Open(id, Box::new(live)));
-        Page(Arc::new(Open { id, shared }))
+        Page(Arc::new(Open { id, shared, offline: matches!(reach, Reach::Offline | Reach::Sealed), html }))
     }
 
     pub fn state(&self) -> MutexGuard<'_, State> {
         self.0.shared.state()
+    }
+
+    /// Abierta con `open_offline` o con `open_sealed`.
+    pub fn offline(&self) -> bool {
+        self.0.offline
+    }
+
+    /// El documento de una maqueta (`open_sealed`).
+    pub fn sealed(&self) -> Option<&str> {
+        self.0.html.as_deref()
     }
 
     /// Los trozos de imagen que faltan por pintar, en orden. Cogerlos deja que Chrome mande más: si nadie pinta, se para.
@@ -352,12 +694,29 @@ impl Page {
         tell(Msg::Look(self.0.id, view));
     }
 
+    /// El usuario ha escrito o elegido `url`.
     pub fn go(&self, url: &str) {
+        self.go_as(url, Cause::User);
+    }
+
+    /// Claude abre `url`: no cuenta como elegida por el usuario.
+    pub fn go_for_claude(&self, url: &str) {
+        self.go_as(url, Cause::Claude);
+    }
+
+    fn go_as(&self, url: &str, cause: Cause) {
+        self.unguard();
         self.state().loading = true;
-        tell(Msg::Go(self.0.id, url.into()));
+        tell(Msg::Go(self.0.id, url.into(), cause));
+    }
+
+    /// Vuelve a pedir una dirección que no se pudo abrir (`State::retry`), en nombre de quien la pidió.
+    pub fn retry(&self) {
+        tell(Msg::Retry(self.0.id));
     }
 
     pub fn reload(&self) {
+        self.unguard();
         self.state().loading = true;
         tell(Msg::Reload(self.0.id));
     }
@@ -370,6 +729,7 @@ impl Page {
 
     /// Va a una entrada del historial (`State::back`, `State::forward`).
     pub fn travel(&self, entry: i64) {
+        self.unguard();
         self.state().loading = true;
         self.send("Page.navigateToHistoryEntry", json!({ "entryId": entry }));
     }
@@ -392,6 +752,28 @@ impl Page {
 
     pub fn call(&self, method: &str, params: Value, reply: Reply) {
         tell(Msg::Call(self.0.id, method.into(), params, reply));
+    }
+
+    /// Para todo lo que saque a la página de donde está (un enlace, un formulario, una redirección, una ventana nueva) y lo entrega
+    /// para que se decida, con la dirección de verdad y antes de que salga nada. Vuelve cuando ya para. La quita soltarla, o el
+    /// usuario al usar la página o navegar (`unguard`). Espera al navegador: va en un hilo.
+    pub fn guard(&self) -> Result<Guard, String> {
+        static COUNT: AtomicU64 = AtomicU64::new(1);
+        let n = COUNT.fetch_add(1, Ordering::Relaxed);
+        let ((tx, departures), (ready, on)) = (channel(), channel());
+        tell(Msg::Guard(self.0.id, n, tx, ready));
+        let guard = Guard { id: self.0.id, n, departures };
+        on.recv_timeout(Duration::from_secs(5)).map(|()| guard).map_err(|_| "la página no contesta".into())
+    }
+
+    /// El usuario usa la página: lo que haga no se para.
+    pub fn unguard(&self) {
+        tell(Msg::Unguard(self.0.id, None));
+    }
+
+    /// Las órdenes de `list`, seguidas, solo si la página sigue en `document`. `reply` recibe la respuesta de la última.
+    pub fn act(&self, document: &str, list: Vec<(&'static str, Value)>, reply: Reply) {
+        tell(Msg::Act(self.0.id, document.into(), list, reply));
     }
 
     /// Llama a `function` (una función de JavaScript) con `args`. `reply` recibe lo que devuelve, ya como JSON. Con `document`
@@ -464,6 +846,14 @@ struct Engine {
     pending: HashMap<u64, (String, Then)>,
     /// Pestañas que ha cerrado Arusty en este navegador.
     closed: HashSet<String>,
+    /// Pestañas pedidas al navegador que aún no se sabe cuáles son, y las que han aparecido con una barrera puesta y sin dueño:
+    /// sesión y pestaña.
+    creating: usize,
+    /// Chrome no dice qué proceso lleva cada página: el de una maqueta es el que no estaba antes de abrirla. Por eso se abren de una en
+    /// una: la que se está abriendo con los procesos que había, y las que esperan.
+    caging: Option<u64>,
+    waiting: std::collections::VecDeque<u64>,
+    strangers: Vec<(String, String)>,
     /// Desde cuándo no hay ninguna página a la vista.
     idle_since: Option<Instant>,
 }
@@ -472,7 +862,7 @@ impl Engine {
     fn run(mut self, rx: &Receiver<Msg>) {
         loop {
             // Sin nada pendiente, el hilo duerme hasta que llegue algo.
-            let next = self.pages.values().flat_map(|p| [p.still_at, p.next_ack(), p.ping.map(|t| t + PATIENCE)]).flatten();
+            let next = self.pages.values().flat_map(|p| [p.still_at, p.next_ack(), p.ping.map(|t| t + PATIENCE), p.meter.as_ref().map(|m| m.next)]).flatten();
             let next = next.chain(self.idle_since.filter(|_| self.proc.is_some()).map(|t| t + IDLE)).chain(self.proc.as_ref().and_then(|p| p.quiet)).min();
             let msg = match next {
                 Some(at) => rx.recv_timeout(at.saturating_duration_since(Instant::now())),
@@ -497,8 +887,12 @@ impl Engine {
 
     /// Lo que toca por la hora que es: confirmar imágenes, y ver si una página o el navegador han dejado de contestar.
     fn on_time(&mut self, now: Instant) {
-        let mut acks = vec![];
+        let (mut acks, mut dead, mut due) = (vec![], vec![], vec![]);
         for (id, p) in &mut self.pages {
+            if let Some(m) = p.meter.as_mut().filter(|m| m.next <= now) {
+                m.next = now + METER;
+                due.push(*id);
+            }
             if p.next_ack().is_some_and(|t| t <= now) {
                 p.acked = now;
                 acks.extend(p.acks.pop_front().map(|n| (*id, n)));
@@ -507,9 +901,24 @@ impl Engine {
                 // Con un diálogo suyo abierto, espera al usuario.
                 let waits = p.shared.state().dialog.is_some();
                 p.ping = waits.then_some(now);
-                if !waits {
+                if !waits && p.html.is_some() {
+                    dead.push(*id);
+                } else if !waits {
                     p.shared.update(|s| s.stuck = true);
                 }
+            }
+        }
+        for id in dead {
+            self.kill(id, "Ha dejado de responder.");
+        }
+        for id in due {
+            match self.pages.get(&id) {
+                Some(p) if p.ready && p.shown && p.touched.elapsed() > DOZE => {
+                    let moving = p.moved.elapsed() < Duration::from_secs(2);
+                    p.shared.update(|s| s.dozing = Some(moving));
+                    self.show(id, false);
+                }
+                _ => self.measure(id),
             }
         }
         for (id, n) in acks {
@@ -518,6 +927,46 @@ impl Engine {
         if self.proc.as_ref().and_then(|p| p.quiet).is_some_and(|t| t <= now) {
             self.gone("El navegador no contesta.");
         }
+    }
+
+    /// Cierra una maqueta que se pasa. No vuelve hasta que alguien la enseñe otra vez.
+    fn kill(&mut self, id: u64, why: &str) {
+        self.leave(id);
+        if let Some(p) = self.pages.get_mut(&id) {
+            p.shown = false;
+            p.shared.update(|s| s.phase = Phase::Down(why.into()));
+        }
+        self.count_idle();
+    }
+
+    /// Mira cuánta CPU y memoria lleva gastadas una maqueta. Que no conteste también cuenta (`PATIENCE`).
+    fn measure(&mut self, id: u64) {
+        let Some(p) = self.pages.get_mut(&id).filter(|p| p.ready && p.ping.is_none()) else { return };
+        if p.pids.iter().filter_map(|p| crate::plataforma::process_memory(*p)).any(|m| m > MEMORY_MAX) {
+            return self.kill(id, "Gastaba demasiada memoria.");
+        }
+        p.ping = Some(Instant::now());
+        self.page_call(id, "Performance.getMetrics", json!({}), move |e, r| {
+            let Some(p) = e.pages.get_mut(&id) else { return };
+            p.ping = None;
+            let (Ok(v), Some(m)) = (r, p.meter.as_mut()) else { return };
+            // `ProcessTime` da siempre cero. Sin `Worker`, lo que ejecuta está en este hilo.
+            let get = |k: &str| v["metrics"].as_array().and_then(|l| l.iter().find(|m| m["name"] == k)?["value"].as_f64()).unwrap_or_default();
+            let spent = get("ThreadTime");
+            let (now, max) = (Instant::now(), if p.shown { CPU_MAX } else { CPU_HIDDEN });
+            if let Some((t, before)) = m.last.replace((now, spent)) {
+                let share = (spent - before) / now.duration_since(t).as_secs_f64().max(0.001);
+                m.over = if share > max { m.over + 1 } else { 0 };
+                // Escondida y sin gastar: está congelada, y no hay más que mirar. Hasta verlo, se sigue mirando.
+                if !p.shown && m.over == 0 {
+                    p.meter = None;
+                    return;
+                }
+            }
+            if m.over >= CPU_TIMES {
+                e.kill(id, "Gastaba demasiada CPU.");
+            }
+        });
     }
 
     fn ack(&mut self, id: u64, n: i64) {
@@ -549,6 +998,8 @@ impl Engine {
                 self.pages.insert(id, *live);
             }
             Msg::Close(id) => {
+                self.lift(id);
+                self.caged(id);
                 if let Some(p) = self.pages.remove(&id).filter(|p| !p.target.is_empty()) {
                     self.send("", "Target.closeTarget", json!({ "targetId": p.target }), None);
                     self.closed.insert(p.target);
@@ -568,10 +1019,18 @@ impl Engine {
                     self.look(id);
                 }
             }
-            Msg::Go(id, url) => {
+            Msg::Retry(id) => {
+                let Some(p) = self.pages.get(&id) else { return };
+                if let Some(cause) = p.retry {
+                    let url = p.url.clone();
+                    self.on(Msg::Go(id, url, cause));
+                }
+            }
+            Msg::Go(id, url, cause) => {
                 let Some(p) = self.pages.get_mut(&id) else { return };
                 p.url = url;
-                p.shared.update(|s| (s.dialog, s.menu, s.error) = (None, None, None));
+                p.cause = Some(cause);
+                p.shared.update(|s| (s.dialog, s.menu, s.error, s.asks) = (None, None, None, false));
                 if p.ready {
                     self.go(id);
                     self.touch(id);
@@ -580,13 +1039,21 @@ impl Engine {
                 }
             }
             Msg::Reload(id) => {
-                if self.pages.get(&id).is_some_and(|p| p.target.is_empty()) {
+                if self.pages.get(&id).is_some_and(|p| p.target.is_empty() || p.html.is_some()) {
                     return self.on(Msg::Renew(id));
+                }
+                // Lo que hay es una página en blanco: la suya la abre `Page::go`.
+                if let Some(p) = self.pages.get(&id).filter(|p| p.shared.state().asks) {
+                    return p.shared.update(|s| s.loading = false);
                 }
                 self.page_send(id, "Page.reload", json!({}));
                 self.touch(id);
             }
             Msg::Renew(id) => {
+                self.lift(id);
+                if let Some(p) = self.pages.get_mut(&id) {
+                    p.reopened = 0;
+                }
                 self.drop_tab(id);
                 if let Some(p) = self.pages.get(&id) {
                     p.shared.update(|s| s.phase = Phase::Starting);
@@ -615,6 +1082,10 @@ impl Engine {
                 }
             }
             Msg::Call(id, method, params, reply) => {
+                // Tocar una parada la despierta, también en el Lienzo.
+                if method.starts_with("Input.") && self.pages.get(&id).is_some_and(|p| p.shared.state().dozing.is_some()) {
+                    self.show(id, true);
+                }
                 self.page_call(id, &method, params, move |_, r| reply(r));
                 if method.starts_with("Input.") {
                     self.touch(id);
@@ -623,6 +1094,42 @@ impl Engine {
             Msg::Shot(id, document, params, reply) => {
                 let then: Then = Box::new(move |e, r| reply(if e.still_in(id, &document) { r } else { Err(MOVED.into()) }));
                 self.capture(id, params, then);
+            }
+            Msg::Guard(id, n, tx, ready) => {
+                self.lift(id);
+                let Some(p) = self.pages.get_mut(&id).filter(|p| !p.session.is_empty()) else { return };
+                let session = p.session.clone();
+                p.guard = Some(Guarded { n, tx, paused: vec![], windows: vec![], forms: Default::default() });
+                if p.html.is_some() {
+                    // De una maqueta no sale nada, con barrera o sin ella.
+                    let _ = ready.send(());
+                    return;
+                }
+                // Una ventana nueva es otra pestaña: el navegador la deja esperando hasta que también se le ponga la barrera.
+                self.auto_attach(true);
+                self.send(&session, "Fetch.enable", stop_documents(), Some(Box::new(move |_, r| {
+                    if r.is_ok() {
+                        let _ = ready.send(());
+                    }
+                })));
+            }
+            Msg::Unguard(id, n) => {
+                if self.pages.get(&id).and_then(|p| p.guard.as_ref()).is_some_and(|g| n.is_none_or(|n| n == g.n)) {
+                    self.lift(id);
+                }
+            }
+            Msg::Depart(id, session, request, go) => {
+                let Some(g) = self.pages.get_mut(&id).and_then(|p| p.guard.as_mut()) else { return };
+                let Some(i) = g.paused.iter().position(|(s, r)| *s == session && *r == request) else { return };
+                g.paused.remove(i);
+                self.depart(&session, &request, go);
+            }
+            Msg::Act(id, document, mut list, reply) => {
+                let Some((last, params)) = list.pop().filter(|_| self.still_in(id, &document)) else { return reply(Err(MOVED.into())) };
+                for (method, params) in list {
+                    self.page_send(id, method, params);
+                }
+                self.page_call(id, last, params, move |_, r| reply(r));
             }
             Msg::Js(id, world, document, function, args, reply) => {
                 let ctx = self.pages.get(&id).and_then(|p| if world == World::Main { p.main.clone() } else { p.arusty.clone() });
@@ -690,6 +1197,37 @@ impl Engine {
         }
     }
 
+    fn auto_attach(&mut self, on: bool) {
+        self.send("", "Target.setAutoAttach", json!({ "autoAttach": on, "waitForDebuggerOnStart": on, "flatten": true, "filter": [{ "type": "page" }] }), None);
+    }
+
+    fn depart(&mut self, session: &str, request: &str, go: bool) {
+        let (method, mut params) = (if go { "Fetch.continueRequest" } else { "Fetch.failRequest" }, json!({ "requestId": request }));
+        if !go {
+            params["errorReason"] = "Aborted".into();
+        }
+        self.send(session, method, params, None);
+    }
+
+    /// Quita la barrera de `id`. Lo parado se cancela: quitarla sin más lo dejaría salir.
+    fn lift(&mut self, id: u64) {
+        let Some(p) = self.pages.get_mut(&id) else { return };
+        let (Some(g), session) = (p.guard.take(), p.session.clone()) else { return };
+        if p.html.is_some() {
+            return;
+        }
+        for (session, request) in g.paused {
+            self.depart(&session, &request, false);
+        }
+        for (_, target) in g.windows {
+            self.send("", "Target.closeTarget", json!({ "targetId": target }), None);
+        }
+        self.send(&session, "Fetch.disable", json!({}), None);
+        if !self.pages.values().any(|p| p.guard.is_some()) {
+            self.auto_attach(false);
+        }
+    }
+
     /// La página `id` sigue en `document` (vacío: en cualquiera).
     fn still_in(&self, id: u64, document: &str) -> bool {
         document.is_empty() || self.pages.get(&id).is_some_and(|p| p.arusty.as_deref() == Some(document))
@@ -698,6 +1236,11 @@ impl Engine {
     fn show(&mut self, id: u64, on: bool) {
         let Some(p) = self.pages.get_mut(&id) else { return };
         let was = std::mem::replace(&mut p.shown, on);
+        if on && p.html.is_some() {
+            p.reopened = if was { p.reopened } else { 0 };
+            p.touched = Instant::now();
+            p.shared.state().dozing = None;
+        }
         let (ready, window) = (!p.session.is_empty(), p.window);
         if on && !ready {
             // También tras un fallo: es lo que hace «Volver a abrir».
@@ -716,9 +1259,18 @@ impl Engine {
             }
             // Con el foco fingido, una página oculta seguiría creyéndose a la vista.
             self.page_send(id, "Emulation.setFocusEmulationEnabled", json!({ "enabled": on }));
+            self.freeze(id, !on);
             self.cast(id);
         }
         self.count_idle();
+    }
+
+    /// Una maqueta oculta no ejecuta nada, tampoco sus temporizadores. Lo que gasta se mira a la vista y, al esconderla, hasta ver que
+    /// de verdad ha parado: Chrome dice que la congela aunque esté en un bucle sin fin.
+    fn freeze(&mut self, id: u64, on: bool) {
+        let Some(p) = self.pages.get_mut(&id).filter(|p| p.html.is_some()) else { return };
+        p.meter = Some(Meter { next: Instant::now(), last: None, over: 0 });
+        self.page_send(id, "Page.setWebLifecycleState", json!({ "state": if on { "frozen" } else { "active" } }));
     }
 
     fn count_idle(&mut self) {
@@ -762,6 +1314,8 @@ impl Engine {
 
     fn forget(&mut self, phase: &Phase) {
         self.closed.clear();
+        self.caging = None;
+        self.waiting.clear();
         if let Some(mut p) = self.proc.take() {
             drop(p.out);
             // Sale solo al cerrarse su tubería; si en `CLOSE` sigue ahí, se corta.
@@ -776,9 +1330,14 @@ impl Engine {
                 let _ = p.child.wait();
             }).ok();
         }
+        self.strangers.clear();
         for p in self.pages.values_mut() {
             p.reset();
-            p.shared.update(|s| s.phase = phase.clone());
+            // La que se cerró por gastar de más sigue contándolo aunque después se cierre el navegador.
+            let keep = *phase == Phase::Asleep && p.html.is_some() && matches!(p.shared.state().phase, Phase::Down(_));
+            if !keep {
+                p.shared.update(|s| s.phase = phase.clone());
+            }
         }
         for (_, (_, then)) in std::mem::take(&mut self.pending) {
             then(self, Err("el navegador se ha cerrado".into()));
@@ -787,6 +1346,7 @@ impl Engine {
 
     /// Cierra la pestaña de `id`, que se ha caído o no contesta. Lo que esperaba respuesta falla: Chrome no la da siempre.
     fn drop_tab(&mut self, id: u64) {
+        self.caged(id);
         let Some(p) = self.pages.get_mut(&id) else { return };
         let (target, session) = (std::mem::take(&mut p.target), p.session.clone());
         p.reset();
@@ -807,22 +1367,105 @@ impl Engine {
 
     /// Crea la pestaña de `id`, cada una en su ventana: así todas pueden dibujarse a la vez.
     fn create(&mut self, id: u64) {
+        let open = self.pages.values().filter(|p| p.html.is_some() && !p.target.is_empty()).count();
         let Some(p) = self.pages.get_mut(&id) else { return };
+        if p.html.is_some() && open >= SEALED_MAX {
+            return p.shared.update(|s| s.phase = Phase::Down("Hay demasiadas maquetas abiertas a la vez.".into()));
+        }
+        let sealed = p.html.is_some();
+        if sealed && self.caging.is_some() {
+            if !self.waiting.contains(&id) {
+                self.waiting.push_back(id);
+            }
+            return;
+        }
         // Hasta saber cuál es, para no pedirla dos veces.
         p.target = "…".into();
-        if p.isolated {
-            self.send("", "Target.createBrowserContext", json!({ "disposeOnDetach": true }), Some(Box::new(move |e, r| {
+        if sealed {
+            self.caging = Some(id);
+            p.life += 1;
+            let life = p.life;
+            self.processes(move |e, all| {
+                if let Some(p) = e.pages.get_mut(&id).filter(|p| p.life == life) {
+                    p.others = all;
+                }
+            });
+        }
+        let Some(p) = self.pages.get_mut(&id) else { return };
+        let copy = p.boot.is_some();
+        if p.reach != Reach::Shared {
+            let mut own = json!({ "disposeOnDetach": true });
+            if matches!(p.reach, Reach::Offline | Reach::Sealed) {
+                own["proxyServer"] = NOWHERE.into();
+                own["proxyBypassList"] = if p.reach == Reach::Sealed { "<-loopback>" } else { HERE }.into();
+            }
+            self.send("", "Target.createBrowserContext", own, Some(Box::new(move |e, r| {
                 let context = r.ok().and_then(|v| v["browserContextId"].as_str().map(String::from));
                 // Sin contexto propio no se abre: compartiría las cookies de las demás.
                 let Some(c) = context else { return e.page_failed(id) };
                 e.send("", "Browser.setDownloadBehavior", json!({ "behavior": "deny", "browserContextId": c }), None);
                 if let Some(p) = e.pages.get_mut(&id) {
-                    p.context = Some(c);
+                    p.context = Some(c.clone());
                 }
-                e.create_target(id);
+                if !copy {
+                    return e.create_target(id);
+                }
+                e.send("", "Storage.getCookies", json!({}), Some(Box::new(move |e, r| {
+                    let list = local_cookies(r.unwrap_or_default());
+                    e.send("", "Storage.setCookies", json!({ "cookies": list, "browserContextId": c }), Some(Box::new(move |e, _| e.create_target(id))));
+                })));
             })));
         } else {
             self.create_target(id);
+        }
+    }
+
+    /// Una maqueta que se recarga o navega se cierra y se abre por el mismo camino que la primera vez: así se sabe siempre su proceso.
+    /// Con `why`, se para si no deja de hacerlo.
+    fn reopen(&mut self, id: u64, why: &str) {
+        let Some(p) = self.pages.get_mut(&id) else { return };
+        if p.reopened >= REOPEN_MAX {
+            return self.kill(id, why);
+        }
+        p.reopened += 1;
+        self.leave(id);
+        self.create(id);
+    }
+
+    /// Cierra la pestaña de una maqueta con su contexto.
+    fn leave(&mut self, id: u64) {
+        let context = self.pages.get_mut(&id).and_then(|p| {
+            // Vuelve a lo suyo, no a donde se haya ido.
+            p.url = SEALED_URL.into();
+            p.context.take()
+        });
+        self.drop_tab(id);
+        if let Some(c) = context {
+            self.send("", "Target.disposeBrowserContext", json!({ "browserContextId": c }), None);
+        }
+    }
+
+    /// Los procesos que pintan páginas ahora.
+    fn processes(&mut self, then: impl FnOnce(&mut Engine, HashSet<u32>) + Send + 'static) {
+        self.send("", "SystemInfo.getProcessInfo", json!({}), Some(Box::new(move |e, r| {
+            let v = r.unwrap_or_default();
+            #[cfg(test)]
+            let v = if NO_PIDS.load(Ordering::Relaxed) { Value::Null } else { v };
+            let all = v["processInfo"].as_array().into_iter().flatten().filter(|p| p["type"] == "renderer").filter_map(|p| p["id"].as_u64()?.try_into().ok());
+            then(e, all.collect());
+        })));
+    }
+
+    /// La maqueta `id` ya tiene su proceso, o ya no se abre: le toca a la siguiente que siga a la vista.
+    fn caged(&mut self, id: u64) {
+        self.waiting.retain(|w| *w != id);
+        if self.caging.take_if(|c| *c == id).is_none() {
+            return;
+        }
+        while let Some(next) = self.waiting.pop_front() {
+            if self.pages.get(&next).is_some_and(|p| p.shown && p.target.is_empty()) {
+                return self.create(next);
+            }
         }
     }
 
@@ -832,10 +1475,17 @@ impl Engine {
         if let Some(c) = &p.context {
             params["browserContextId"] = c.as_str().into();
         }
+        self.creating += 1;
         self.send("", "Target.createTarget", params, Some(Box::new(move |e, r| {
+            e.creating -= 1;
+            if let (Some(t), Some(p)) = (r.as_ref().ok().and_then(|v| v["targetId"].as_str()), e.pages.get_mut(&id)) {
+                p.target = t.into();
+            }
+            e.sort_strangers();
             let Some(target) = r.ok().and_then(|v| v["targetId"].as_str().map(String::from)) else { return e.page_failed(id) };
             let Some(p) = e.pages.get_mut(&id) else {
                 // Se soltó mientras se abría.
+                e.closed.insert(target.clone());
                 return e.send("", "Target.closeTarget", json!({ "targetId": target }), None);
             };
             p.target.clone_from(&target);
@@ -847,6 +1497,7 @@ impl Engine {
     }
 
     fn page_failed(&mut self, id: u64) {
+        self.caged(id);
         if let Some(p) = self.pages.get_mut(&id).filter(|_| self.proc.is_some()) {
             p.target.clear();
             p.shared.update(|s| s.phase = Phase::Down("El navegador no ha podido abrir la página.".into()));
@@ -857,23 +1508,37 @@ impl Engine {
         let Some(p) = self.pages.get_mut(&id) else { return };
         p.session = session.into();
         let target = p.target.clone();
+        if p.html.is_some() {
+            self.page_send(id, "Fetch.enable", json!({ "patterns": [{ "urlPattern": "*" }] }));
+            self.page_send(id, "Performance.enable", json!({}));
+            self.page_send(id, "Page.addScriptToEvaluateOnNewDocument", json!({ "source": NO_WEBRTC }));
+        }
         for (method, params) in [
             ("Page.enable", json!({})),
             ("Runtime.addBinding", json!({ "name": "arusty", "executionContextName": "arusty" })),
             ("Runtime.enable", json!({})),
             ("Log.enable", json!({})),
+            // Solo para saber quién inicia cada navegación: sin guardar el contenido de nada.
+            ("Network.enable", json!({ "maxTotalBufferSize": 0, "maxResourceBufferSize": 0, "maxPostDataSize": 0 })),
             ("Inspector.enable", json!({})),
             // Un inicio de sesión con huella o llave abriría un diálogo que nadie ve. Sin nada con que contestar, la web dice que no.
             ("WebAuthn.enable", json!({ "enableUI": false })),
             ("Page.addScriptToEvaluateOnNewDocument", json!({ "source": NO_SCREEN })),
             ("Page.addScriptToEvaluateOnNewDocument", json!({ "source": PAGE_JS, "worldName": "arusty" })),
             ("Page.addScriptToEvaluateOnNewDocument", json!({ "source": format!("globalThis.arustyLook = {INSPECT_JS}"), "worldName": "arusty" })),
+            ("Page.addScriptToEvaluateOnNewDocument", json!({ "source": TOUCH_JS, "worldName": "arusty" })),
+            ("Page.addScriptToEvaluateOnNewDocument", json!({ "source": HANDS_JS, "worldName": "arusty" })),
             // Un `<input type=file>` abriría un diálogo que nadie ve.
             ("Page.setInterceptFileChooserDialog", json!({ "enabled": true })),
             // Sin esto, solo la última página abierta cree tener el foco.
             ("Emulation.setFocusEmulationEnabled", json!({ "enabled": true })),
         ] {
             self.page_send(id, method, params);
+        }
+        if let Some(boot) = self.pages.get(&id).and_then(|p| p.boot.clone()) {
+            self.page_send(id, "Page.addScriptToEvaluateOnNewDocument", json!({ "source": boot }));
+            self.page_send(id, "Fetch.enable", json!({ "patterns": [{ "resourceType": "Document" }] }));
+            self.page_send(id, "Emulation.setEmulatedMedia", json!({ "features": [{ "name": "prefers-reduced-motion", "value": "reduce" }] }));
         }
         self.send("", "Browser.getWindowForTarget", json!({ "targetId": target }), Some(Box::new(move |e, r| {
             let window = r.ok().and_then(|v| v["windowId"].as_i64());
@@ -884,14 +1549,24 @@ impl Engine {
                 e.send("", "Browser.setWindowBounds", json!({ "windowId": w, "bounds": { "windowState": "minimized" } }), None);
                 e.page_send(id, "Emulation.setFocusEmulationEnabled", json!({ "enabled": false }));
             }
+            let hide = e.pages.get(&id).is_some_and(|p| !p.shown);
+            e.freeze(id, hide);
         })));
         self.look(id);
         // Navegar cambia de proceso la página: lo que aún no hubiera contestado (los guiones de Arusty) se perdería.
         self.send(session, "Runtime.evaluate", json!({ "expression": "0" }), Some(Box::new(move |e, _| {
             let Some(p) = e.pages.get_mut(&id) else { return };
             p.ready = true;
-            p.shared.update(|s| s.phase = Phase::Ready);
-            e.go(id);
+            let again = p.again();
+            p.shared.update(|s| {
+                s.phase = Phase::Ready;
+                s.asks = again.is_none();
+                s.loading &= again.is_some();
+            });
+            if again.is_some() {
+                p.cause = again;
+                e.go(id);
+            }
         })));
     }
 
@@ -906,6 +1581,10 @@ impl Engine {
     /// Empieza a recibir imágenes si la página está a la vista; si no, deja de recibirlas.
     fn cast(&mut self, id: u64) {
         let Some(p) = self.pages.get_mut(&id) else { return };
+        // De una copia solo interesan las capturas.
+        if p.boot.is_some() {
+            return;
+        }
         p.last.clear();
         p.still_at = None;
         let (shown, (w, h)) = (p.shown, p.view.pixels());
@@ -1005,7 +1684,24 @@ impl Engine {
         }
         if let Some(id) = self.pages.iter().find(|(_, p)| p.session == session).map(|(id, _)| *id) {
             self.page_event(id, &method, &mut params);
+        } else if method == "Fetch.requestPaused" {
+            self.window_leaves(&session, &params);
         }
+    }
+
+    /// Una ventana que ha abierto la página con la barrera puesta pide su dirección. No sale: se cierra, y es la propia página la que va
+    /// ahí, donde se para y se decide. Un formulario no se puede repetir en otra pestaña: se cancela.
+    fn window_leaves(&mut self, session: &str, v: &Value) {
+        self.depart(session, v["requestId"].as_str().unwrap_or_default(), false);
+        let found = self.pages.iter_mut().find_map(|(id, p)| {
+            let g = p.guard.as_mut()?;
+            let i = g.windows.iter().position(|(s, _)| s == session)?;
+            Some((*id, g.windows.remove(i).1))
+        });
+        let Some((id, target)) = found else { return };
+        self.send("", "Target.closeTarget", json!({ "targetId": target }), None);
+        let (url, get) = (v["request"]["url"].as_str().unwrap_or_default().to_string(), v["request"]["method"] == "GET");
+        self.bring_popup(id, get.then_some(url));
     }
 
     /// Una pestaña que abre la página (`target=_blank`, `window.open`) se cierra, y su dirección se ve aquí. Navega la propia
@@ -1013,7 +1709,7 @@ impl Engine {
     /// pedir algo a un servidor local con las cookies `SameSite=Strict` del usuario.
     fn browser_event(&mut self, method: &str, v: &Value) {
         let (info, opener) = (&v["targetInfo"], v["targetInfo"]["openerId"].as_str().unwrap_or_default());
-        if info["type"] == "page" && opener.is_empty() && !self.pages.values().any(|p| p.target == "…" || info["targetId"] == p.target.as_str()) {
+        if self.creating == 0 && info["type"] == "page" && opener.is_empty() && !self.pages.values().any(|p| p.target == "…" || info["targetId"] == p.target.as_str()) {
             // Con el botón central o con Ctrl, Chrome abre una pestaña que no dice de quién es: correría sin que nadie la viera.
             self.send("", "Target.closeTarget", json!({ "targetId": info["targetId"] }), None);
             // De una que ha cerrado Arusty aún llegan avisos, y de esta, varios.
@@ -1024,15 +1720,58 @@ impl Engine {
             }
             return;
         }
-        if method != "Target.targetCreated" || opener.is_empty() {
-            return;
+        let id = self.pages.iter().find(|(_, p)| !opener.is_empty() && p.target == opener).map(|(id, _)| *id);
+        let guarded = id.and_then(|id| self.pages.get_mut(&id)).and_then(|p| p.guard.as_mut());
+        match (method, guarded) {
+            // Con la barrera, la ventana espera: se le pone también y se la deja pedir su dirección (`window_leaves`).
+            ("Target.attachedToTarget", Some(g)) => {
+                let (session, target) = (text(&v["sessionId"], 100), text(&info["targetId"], 100));
+                if g.windows.iter().any(|(_, t)| *t == target) {
+                    return;
+                }
+                g.windows.push((session.clone(), target));
+                self.send(&session, "Fetch.enable", stop_documents(), None);
+                self.send(&session, "Runtime.runIfWaitingForDebugger", json!({}), None);
+            }
+            ("Target.attachedToTarget", None) if v["waitingForDebugger"] == true => {
+                let (session, target) = (text(&v["sessionId"], 100), text(&info["targetId"], 100));
+                if id.is_some() || self.pages.values().any(|p| p.target == target) {
+                    self.send(&session, "Runtime.runIfWaitingForDebugger", json!({}), None);
+                } else {
+                    // Puede ser una pestaña que se está abriendo aquí, si aún no se sabe cuál es.
+                    self.strangers.push((session, target));
+                    self.sort_strangers();
+                }
+            }
+            ("Target.targetCreated", None) => {
+                let Some(id) = id else { return };
+                self.send("", "Target.closeTarget", json!({ "targetId": info["targetId"] }), None);
+                let url = self.pages.get(&id).and_then(|p| Some(p.popup.as_ref()?.url.clone()));
+                self.bring_popup(id, url);
+            }
+            _ => {}
         }
-        let Some(id) = self.pages.iter().find(|(_, p)| p.target == opener).map(|(id, _)| *id) else { return };
-        self.send("", "Target.closeTarget", json!({ "targetId": info["targetId"] }), None);
+    }
+
+    /// Con la barrera puesta, una pestaña nueva que nadie de aquí ha pedido se cierra sin dejarla empezar.
+    fn sort_strangers(&mut self) {
+        for (session, target) in std::mem::take(&mut self.strangers) {
+            if self.pages.values().any(|p| p.target == target) {
+                self.send(&session, "Runtime.runIfWaitingForDebugger", json!({}), None);
+            } else if self.creating > 0 {
+                self.strangers.push((session, target));
+            } else {
+                self.send("", "Target.closeTarget", json!({ "targetId": target }), None);
+            }
+        }
+    }
+
+    /// La ventana que pidió la página se ve en ella misma. `None`: no se puede.
+    fn bring_popup(&mut self, id: u64, url: Option<String>) {
         let Some(p) = self.pages.get_mut(&id) else { return };
         // Si la página ha navegado desde que la pidió, ya no está aquí.
         let Some(asked) = p.popup.take() else { return };
-        let url = allowed(&asked.url).filter(|u| !u.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("file:")));
+        let url = url.and_then(|u| allowed(&u)).filter(|u| !u.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("file:")));
         let said = if url.is_some() { "La página quería abrir otra pestaña: se ve aquí." } else { "La página quería abrir otra ventana. El Lienzo solo tiene una." };
         p.shared.update(|s| s.notice = Some((said.into(), Instant::now())));
         if let Some(url) = url {
@@ -1056,6 +1795,7 @@ impl Engine {
                 let again = data == p.before;
                 p.before = std::mem::replace(&mut p.last, data.clone());
                 p.seq += 1;
+                p.moved = Instant::now();
                 p.still_at = None;
                 let raw = Raw { data, still: false, ack: Some(n), seq: p.seq, again, scroll: egui::vec2(num("scrollOffsetX"), num("scrollOffsetY")) };
                 self.decode(id, raw);
@@ -1072,7 +1812,20 @@ impl Engine {
                     p.url.clone_from(&url);
                 }
                 p.popup = None;
+                let request = text(&v["frame"]["loaderId"], 100);
+                let trip = p.trips.remove(&request).unwrap_or_default();
+                p.trips.clear();
+                let (was, same) = { let s = shared.state(); (s.chosen, origin_of(&s.url) == origin_of(&url)) };
+                let came = Came { url: url.clone(), cause: p.cause.take(), was, same, known: p.own.get(&url).copied(), failed: failed.is_some(), request, trip };
+                let by_form = came.cause == Some(Cause::Page(true)) || came.trip.posted;
+                p.came = Some(came);
+                let caged = p.html.is_some() && url != "about:blank";
+                if caged && self.caging != Some(id) {
+                    // Se ha ido a otro sitio (un `blob:` suyo): puede ser otro proceso.
+                    return self.reopen(id, "No paraba de recargarse.");
+                }
                 shared.update(|s| {
+                    s.by_form = by_form;
                     if url != "about:blank" {
                         s.url = url;
                     }
@@ -1082,6 +1835,21 @@ impl Engine {
                     s.menu = None;
                     s.error = failed.map(|_| s.error.take().unwrap_or_else(|| "net::ERR_FAILED".into()));
                 });
+                p.trust();
+                if caged {
+                    // Ya está en su proceso. Si sale más de uno, cuentan todos.
+                    let life = p.life;
+                    self.processes(move |e, all| {
+                        let Some(p) = e.pages.get_mut(&id).filter(|p| p.life == life && e.caging == Some(id)) else { return };
+                        p.pids = all.difference(&p.others).copied().collect();
+                        if p.pids.is_empty() {
+                            // Un intento más; si no, no corre.
+                            p.reopened = p.reopened.max(REOPEN_MAX - 1);
+                            return e.reopen(id, UNMEASURED);
+                        }
+                        e.caged(id);
+                    });
+                }
                 self.read_history(id);
                 // Un bucle sin fin al cargar, antes de la primera imagen, no deja ni mover el ratón: se pregunta aquí.
                 self.touch(id);
@@ -1092,8 +1860,72 @@ impl Engine {
                 shared.update(|s| s.url = url);
                 self.read_history(id);
             }
+            "Network.requestWillBeSent" if v["type"] == "Document" && v["frameId"] == p.target.as_str() => {
+                let (from, to) = (v["redirectResponse"]["url"].as_str(), v["request"]["url"].as_str().unwrap_or_default());
+                let t = p.trips.entry(text(&v["requestId"], 100)).or_default();
+                t.steps += 1;
+                t.posted |= v["request"]["method"] != "GET";
+                t.crossed |= from.is_some_and(|f| origin_of(f) != origin_of(to));
+            }
+            // Llega aparte, y a veces antes. Lo escribe el navegador: la página no lo puede fingir.
+            "Network.requestWillBeSentExtraInfo" => {
+                let head = |k: &str| v["headers"].as_object().into_iter().flatten().find(|(n, _)| n.eq_ignore_ascii_case(k)).and_then(|(_, v)| v.as_str());
+                if head("sec-fetch-dest") == Some("document") && p.trips.len() < 50 {
+                    let foreign = !matches!(head("sec-fetch-site"), Some("none" | "same-origin"));
+                    let request = text(&v["requestId"], 100);
+                    let late = p.came.as_mut().filter(|c| c.request == request).map(|c| &mut c.trip);
+                    let here = late.is_some();
+                    let t = match late {
+                        Some(t) => t,
+                        None => p.trips.entry(request).or_default(),
+                    };
+                    t.told += 1;
+                    t.foreign |= foreign;
+                    if here {
+                        p.trust();
+                    }
+                }
+            }
+            // Una copia pide páginas con GET, y ella misma no se va a otra web.
+            "Fetch.requestPaused" if p.boot.is_some() => {
+                let (request, main) = (&v["request"], v["frameId"] == p.target.as_str());
+                let ok = request["method"] == "GET" && (!main || is_local(request["url"].as_str().unwrap_or_default()));
+                let id_of = v["requestId"].clone();
+                if ok {
+                    self.page_send(id, "Fetch.continueRequest", json!({ "requestId": id_of }));
+                } else {
+                    self.page_send(id, "Fetch.failRequest", json!({ "requestId": id_of, "errorReason": "BlockedByClient" }));
+                }
+            }
             "Page.windowOpen" => {
                 p.popup = p.arusty.clone().map(|document| Popup { url: text(&v["url"], URL_MAX), document, origin: p.origin.clone() });
+            }
+            "Page.frameRequestedNavigation" => {
+                let form = v["reason"].as_str().is_some_and(|r| r.starts_with("formSubmission"));
+                // Una recarga que pide la página deja las cosas como estaban.
+                if v["frameId"] == p.target.as_str() && v["reason"] != "reload" {
+                    p.cause = Some(Cause::Page(form));
+                }
+                if let Some(g) = p.guard.as_mut() {
+                    let frame = text(&v["frameId"], 100);
+                    if form { g.forms.insert(frame) } else { g.forms.remove(&frame) };
+                }
+            }
+            "Fetch.requestPaused" if p.html.is_some() => self.sealed_request(id, v),
+            "Fetch.requestPaused" => {
+                let (request, frame) = (text(&v["requestId"], 200), v["frameId"] != p.target.as_str());
+                let session = p.session.clone();
+                let Some(g) = p.guard.as_mut() else { return self.depart(&session, &request, false) };
+                g.paused.push((session.clone(), request.clone()));
+                // La dirección, entera: con un trozo no se puede decidir. Quien la enseña, la recorta.
+                let (url, key) = (take(&mut v["request"]["url"]), request.clone());
+                let form = v["request"]["method"] != "GET" || v["frameId"].as_str().is_some_and(|f| g.forms.contains(f));
+                let redirect = v["redirectedRequestId"].is_string() && v["request"]["method"] == "GET";
+                let answer = Box::new(move |go| tell(Msg::Depart(id, session, key, go)));
+                if g.tx.send(Departure { url, frame, form, redirect, answer }).is_err() {
+                    let session = p.session.clone();
+                    self.on(Msg::Depart(id, session, request, false));
+                }
             }
             "Page.downloadWillBegin" => {
                 let name = text(&v["suggestedFilename"], 80);
@@ -1152,11 +1984,43 @@ impl Engine {
                 }
             }
             _ => {
-                if let Some((text, place)) = console_error(method, v) {
+                let ours = p.html.is_some() && v["entry"]["text"].as_str().is_some_and(|t| t.contains("directive 'webrtc'"));
+                if let Some((text, place)) = console_error(method, v).filter(|_| !ours) {
                     shared.update(|s| note_error(&mut s.console, text, place));
                 }
             }
         }
+    }
+
+    /// Lo que pide una maqueta: su documento lo contesta Arusty y lo demás se cancela.
+    fn sealed_request(&mut self, id: u64, v: &Value) {
+        let Some((session, html)) = self.pages.get(&id).and_then(|p| Some((p.session.clone(), p.html.clone()?))) else { return };
+        let request = text(&v["requestId"], 200);
+        let own = v["request"]["url"] == SEALED_URL && v["request"]["method"] == "GET" && v["resourceType"] == "Document" && self.pages.get(&id).is_some_and(|p| v["frameId"] == p.target.as_str());
+        let again = own && self.pages.get_mut(&id).is_some_and(|p| std::mem::replace(&mut p.served, true));
+        if !own || again {
+            self.depart(&session, &request, false);
+            if again {
+                self.reopen(id, "No paraba de recargarse.");
+            }
+            return;
+        }
+        use base64::Engine as _;
+        let header = |n: &str, v: &str| json!({ "name": n, "value": v });
+        let headers = [
+            header("Content-Type", "text/html; charset=utf-8"),
+            #[cfg(test)]
+            header("Content-Security-Policy", if NO_CSP.load(Ordering::Relaxed) { "sandbox allow-scripts allow-forms" } else { SEALED_CSP }),
+            #[cfg(not(test))]
+            header("Content-Security-Policy", SEALED_CSP),
+            header("Permissions-Policy", SEALED_PERMISSIONS),
+            header("Referrer-Policy", "no-referrer"),
+            // Que ni siquiera se pregunte por un nombre.
+            header("X-DNS-Prefetch-Control", "off"),
+            header("Cache-Control", "no-store"),
+        ];
+        let body = base64::engine::general_purpose::STANDARD.encode(html.as_bytes());
+        self.send(&session, "Fetch.fulfillRequest", json!({ "requestId": request, "responseCode": 200, "responseHeaders": headers, "body": body }), None);
     }
 
     fn read_history(&mut self, id: u64) {
@@ -1170,6 +2034,11 @@ impl Engine {
     }
 }
 
+/// Que se paren las peticiones de documento, antes de salir. Cada salto de una redirección es una.
+fn stop_documents() -> Value {
+    json!({ "patterns": [{ "resourceType": "Document", "requestStage": "Request" }] })
+}
+
 impl Live {
     /// Cuándo toca confirmar la siguiente imagen de las que esperan.
     fn next_ack(&self) -> Option<Instant> {
@@ -1180,10 +2049,17 @@ impl Live {
     fn reset(&mut self) {
         (self.target, self.session, self.last) = Default::default();
         (self.ready, self.resized, self.ping) = (false, false, None);
-        (self.window, self.context, self.main, self.arusty, self.popup, self.still_at) = (None, None, None, None, None, None);
+        (self.window, self.context, self.main, self.arusty, self.popup, self.still_at, self.guard) = (None, None, None, None, None, None, None);
+        self.meter = None;
+        self.pids.clear();
+        self.served = false;
         self.acks.clear();
+        self.trips.clear();
+        self.came = None;
+        // Lo que iba a hacer la página ya no va; lo que ha pedido el usuario o Claude, sí.
+        self.cause.take_if(|c| matches!(c, Cause::Page(_)));
         self.shared.update(|s| {
-            (s.loading, s.dialog, s.menu, s.stuck) = (true, None, None, false);
+            (s.loading, s.dialog, s.menu, s.stuck, s.dozing) = (true, None, None, false, None);
             (s.back, s.forward) = (None, None);
             s.document.clear();
         });
@@ -1203,7 +2079,20 @@ fn text(v: &Value, max: usize) -> String {
     v.as_str().unwrap_or_default().chars().take(max).collect()
 }
 
-fn bytes(b64: &str) -> Result<Vec<u8>, String> {
+/// De las cookies del navegador, las de los servidores de este equipo, como las quiere `Storage.setCookies`.
+fn local_cookies(mut v: Value) -> Vec<Value> {
+    let Value::Array(list) = v["cookies"].take() else { return vec![] };
+    let ours = list.into_iter().filter(|c| is_local_host(c["domain"].as_str().unwrap_or_default().trim_start_matches('.')));
+    ours.map(|mut c| {
+        // Una de sesión trae `expires: -1`, que al ponerla sería una caducada.
+        if c["session"] == true && let Some(o) = c.as_object_mut() {
+            o.remove("expires");
+        }
+        c
+    }).collect()
+}
+
+pub fn bytes(b64: &str) -> Result<Vec<u8>, String> {
     use base64::Engine;
     base64::engine::general_purpose::STANDARD.decode(b64).map_err(|e| e.to_string())
 }
@@ -1319,9 +2208,11 @@ fn host(url: &str) -> Option<&str> {
     host.rsplit('@').next()
 }
 
+/// Letras de un dominio en pantalla.
+pub const SITE_MAX: usize = 40;
+
 /// Quién habla en `url`, para enseñarlo. Uno muy largo se corta por la izquierda: de quién es el dominio lo dice su final.
-fn site(url: &str) -> String {
-    const MAX: usize = 40;
+pub fn site(url: &str) -> String {
     if url.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("file:")) {
         return "Un fichero de tu equipo".into();
     }
@@ -1329,7 +2220,7 @@ fn site(url: &str) -> String {
     let name = crate::lienzo_marks::clean(host(url).filter(|_| web).unwrap_or_default(), URL_MAX);
     match name.chars().count() {
         0 => "Una página sin dirección".into(),
-        n if n > MAX => format!("…{}", name.chars().skip(n - MAX).collect::<String>()),
+        n if n > SITE_MAX => format!("…{}", name.chars().skip(n - SITE_MAX).collect::<String>()),
         _ => name,
     }
 }
@@ -1347,10 +2238,12 @@ pub fn is_local(url: &str) -> bool {
     }
 }
 
-/// Se puede probar con el navegador de verdad: hay uno, y no es el CI, donde arrancarlo depende de la máquina.
+/// Se puede probar con el navegador de verdad: hay uno, y no es el CI, donde arrancarlo depende de la máquina. Las pruebas comparten
+/// navegador y van de una en una: quien tiene el turno lo suelta al acabar.
 #[cfg(all(test, unix))]
-pub fn testable() -> bool {
-    browser().is_some() && std::env::var_os("GITHUB_ACTIONS").is_none()
+pub fn testable() -> Option<MutexGuard<'static, ()>> {
+    static TURN: Mutex<()> = Mutex::new(());
+    (browser().is_some() && std::env::var_os("GITHUB_ACTIONS").is_none()).then(|| TURN.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
 /// El navegador que se lanza. Pruebas: `ARUSTY_NAVEGADOR=<programa>`; una ruta que no existe es no tener ninguno.
@@ -1403,6 +2296,9 @@ fn launch(program: &Path, n: u64, tx: &Sender<Msg>) -> std::io::Result<Proc> {
     // pagos, que abren un diálogo que nadie ve.
     cmd.args(["--disable-sync", "--disable-background-networking", "--disable-component-update", "--disable-breakpad", "--disable-domain-reliability", "--metrics-recording-only"]);
     cmd.args(["--disable-extensions", "--disable-default-apps", "--disable-component-extensions-with-background-pages", "--disable-features=Translate,MediaRouter,OptimizationHints,WebPayments"]);
+    // WebRTC no pasa por el proxy de una página sin internet: sin UDP directo, no sale por ahí ni desde un marco de otro sitio.
+    // El nombre con `force-` es el de los Chrome de antes: el 159 no lo reconoce.
+    cmd.args(["--webrtc-ip-handling-policy=disable_non_proxied_udp", "--force-webrtc-ip-handling-policy=disable_non_proxied_udp"]);
     // Sin esto pediría la contraseña de KWallet. Los colores, los del Arusty que los pinta.
     cmd.args(["--password-store=basic", "--force-color-profile=srgb"]);
     crate::plataforma::no_launchers(&mut cmd, &root.join("sin-lanzadores"))?;
@@ -1546,6 +2442,10 @@ fn cut(img: &image::RgbImage, [x, y, w, h]: [usize; 4]) -> egui::ColorImage {
     egui::ColorImage::new([w, h], px)
 }
 
+#[cfg(all(test, unix))]
+#[path = "sealed_tests.rs"]
+mod sealed_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1645,7 +2545,171 @@ mod tests {
         assert_eq!(history(&json!({ "currentIndex": 2, "entries": entries })), (Some(2), None));
     }
 
-    /// Espera a que `f` dé algo, como mucho 15 s.
+    /// Una página que se cierra cuando su pestaña aún se está abriendo (unas versiones que se descartan enseguida) no es una ventana ajena.
+    #[cfg(unix)]
+    #[test]
+    fn cerrar_antes_de_que_se_abra_no_da_un_aviso() {
+        let Some(_turn) = testable() else { return };
+        let (port, _) = server(|_| "<title>casa</title>".into());
+        let view = View { w: 400, h: 300, density: 1.0, mobile: false };
+        let page = Page::open(&format!("http://localhost:{port}/"), view, false, || {});
+        page.show(true);
+        wait("la primera", || (page.state().title == "casa").then_some(()));
+        for ms in [0, 5, 15, 30, 60] {
+            let other = Page::open("about:blank", view, true, || {});
+            other.show(true);
+            std::thread::sleep(Duration::from_millis(ms));
+            drop(other);
+            std::thread::sleep(Duration::from_millis(400));
+            assert_eq!(page.state().notice.as_ref().map(|n| n.0.clone()), None, "{ms} ms");
+        }
+    }
+
+    /// Con la barrera puesta, lo que abre Arusty arranca y una pestaña de la que no sabe nada se cierra. Las que abre una página, que
+    /// además esperan sin pedir nada, están en `lienzo_hands_tests.rs`.
+    #[cfg(unix)]
+    #[test]
+    fn con_la_barrera_una_pestana_sin_dueno_se_cierra() {
+        let Some(_turn) = testable() else { return };
+        let (port, asked) = server(|_| "<title>casa</title>".into());
+        let view = View { w: 400, h: 300, density: 1.0, mobile: false };
+        let page = Page::open(&format!("http://localhost:{port}/"), view, false, || {});
+        page.show(true);
+        wait("la primera", || (page.state().title == "casa" && !page.state().loading).then_some(()));
+        let guard = page.guard().unwrap();
+        let (tx, rx) = channel();
+        page.call("Target.createTarget", json!({ "url": "about:blank" }), Box::new(move |r| drop(tx.send(r))));
+        let stranger = rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap()["targetId"].clone();
+        let other = Page::open(&format!("http://localhost:{port}/otra"), view, true, || {});
+        other.show(true);
+        wait("la que abre Arusty", || (other.state().title == "casa").then_some(()));
+        wait("que se cierre", || {
+            let (tx, rx) = channel();
+            page.call("Target.getTargets", json!({}), Box::new(move |r| drop(tx.send(r))));
+            let list = rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap()["targetInfos"].as_array().unwrap().clone();
+            assert!(!list.is_empty());
+            (!list.iter().any(|t| t["targetId"] == stranger)).then_some(())
+        });
+        drop(guard);
+        page.go(&format!("http://localhost:{port}/fin"));
+        wait("lo del usuario", || asked.lock().unwrap().iter().any(|r| r.contains("/fin")).then_some(()));
+    }
+
+    /// `abrir` de Claude no cuenta como elegida por el usuario, tampoco si es lo primero que se ve; dentro de la web del usuario, sigue
+    /// siendo suya, como un enlace.
+    #[cfg(unix)]
+    #[test]
+    fn lo_que_abre_claude_no_lo_ha_elegido_el_usuario() {
+        let Some(_turn) = testable() else { return };
+        let web = |_: u16| "<title>una</title><a id=a href=/enlace>a</a>".to_string();
+        let ((mine, _), (other, _)) = (server(web), server(web));
+        let (home, away) = (format!("http://localhost:{mine}"), format!("http://127.0.0.1:{other}"));
+        let page = Page::open(&format!("{home}/uno"), View { w: 400, h: 300, density: 1.0, mobile: false }, false, || {});
+        page.go_for_claude(&format!("{home}/uno"));
+        page.show(true);
+        let at = |path: &str| {
+            wait(path, || { let s = page.state(); (s.url.ends_with(path) && !s.loading && !s.document.is_empty()).then_some(()) });
+            // Lo que cuenta la red puede llegar después que el documento.
+            std::thread::sleep(Duration::from_millis(200));
+            page.state().chosen
+        };
+        let click = || page.send("Runtime.evaluate", json!({ "expression": "document.querySelector('#a').click()" }));
+        assert_eq!(at("/uno"), Chosen::Claude, "lo primero lo abrió Claude");
+        page.go(&format!("{home}/dos"));
+        assert_eq!(at("/dos"), Chosen::User);
+        page.go_for_claude(&format!("{home}/tres"));
+        assert_eq!(at("/tres"), Chosen::User, "la web del usuario");
+        page.go_for_claude(&format!("{away}/cuatro"));
+        assert_eq!(at("/cuatro"), Chosen::Claude, "otra web");
+        click();
+        assert_eq!(at("/enlace"), Chosen::Claude, "lo que sigue desde ella");
+        page.go_for_claude(&format!("{home}/cinco"));
+        assert_eq!(at("/cinco"), Chosen::Claude, "volver a la del usuario tampoco lo elige él");
+        page.go(&format!("{home}/seis"));
+        assert_eq!(at("/seis"), Chosen::User);
+    }
+
+    /// Al volver el navegador, solo se pide sola la página del usuario. La que eligió otra web espera a su clic.
+    #[cfg(unix)]
+    #[test]
+    fn al_volver_el_navegador_solo_se_pide_lo_del_usuario() {
+        let Some(_turn) = testable() else { return };
+        let (mine, asked) = server(|_| "<title>mia</title>".into());
+        let (other, _) = server(move |_| format!("<title>otra</title><a id=a href='http://localhost:{mine}/borrar'>a</a>"));
+        let home = format!("http://localhost:{mine}");
+        let page = Page::open(&format!("{home}/lista"), View { w: 400, h: 300, density: 1.0, mobile: false }, false, || {});
+        let count = |what: &str| asked.lock().unwrap().iter().filter(|r| r.starts_with(&format!("get {what} "))).count();
+        let loaded = |title: &str| {
+            wait(title, || { let s = page.state(); (s.title == title && !s.loading && s.phase == Phase::Ready).then_some(()) });
+            std::thread::sleep(Duration::from_millis(200));
+        };
+        let who = || { let s = page.state(); (s.chosen, s.asks) };
+        let sleep = || {
+            page.show(false);
+            wait("que se duerma", || (page.state().phase == Phase::Asleep).then_some(()));
+            page.show(true);
+        };
+        page.show(true);
+        loaded("mia");
+        // La dirección que se pone ella misma también es de su web.
+        page.js_wait(World::Main, "", "() => history.pushState(null, '', '/lista/7')", vec![]).unwrap();
+        sleep();
+        wait("otra vez", || (count("/lista/7") == 1).then_some(()));
+        loaded("mia");
+        assert_eq!(who(), (Chosen::User, false));
+
+        page.go(&format!("http://127.0.0.1:{other}/"));
+        loaded("otra");
+        page.send("Runtime.evaluate", json!({ "expression": "document.querySelector('#a').click()" }));
+        loaded("mia");
+        assert_eq!((page.state().chosen, count("/borrar")), (Chosen::Other, 1));
+        for renew in [false, true] {
+            if renew { page.renew() } else { sleep() }
+            wait("que pregunte", || page.state().asks.then_some(()));
+            page.reload();
+            std::thread::sleep(Duration::from_millis(500));
+            let s = page.state();
+            assert_eq!((count("/borrar"), s.url.as_str(), s.loading, s.asks), (1, format!("{home}/borrar").as_str(), false, true), "{renew}");
+        }
+        page.go(&format!("{home}/borrar"));
+        wait("el clic", || (count("/borrar") == 2).then_some(()));
+        loaded("mia");
+        assert_eq!(who(), (Chosen::User, false));
+    }
+
+    /// Con el servidor apagado, al arrancar se abre sola la dirección que eligió el usuario, y no la que eligió otra web.
+    #[cfg(unix)]
+    #[test]
+    fn un_servidor_que_arranca_abre_solo_lo_del_usuario() {
+        let Some(_turn) = testable() else { return };
+        let late = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = late.local_addr().unwrap().port();
+        drop(late);
+        let (other, _) = server(move |_| format!("<title>otra</title><script>location = 'http://localhost:{port}/borrar'</script>"));
+        let page = Page::open(&format!("http://127.0.0.1:{other}/"), View { w: 400, h: 300, density: 1.0, mobile: false }, false, || {});
+        page.show(true);
+        let refused = |path: &str| wait(path, || { let s = page.state(); (s.url.ends_with(path) && s.error.is_some()).then_some(s.retry) });
+        assert!(!refused("/borrar"), "la eligió otra web");
+        page.go(&format!("http://localhost:{port}/mia"));
+        assert!(refused("/mia"));
+        page.retry();
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(refused("/mia"), "sigue apagado");
+        let up = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            for mut c in up.incoming().flatten() {
+                let _ = c.read(&mut [0; 4096]);
+                let _ = c.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 20\r\nConnection: close\r\n\r\n<title>mia</title>  ");
+            }
+        });
+        page.retry();
+        wait("la suya", || (page.state().title == "mia" && !page.state().loading).then_some(()));
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(page.state().chosen, Chosen::User);
+    }
+
+    /// Espera a que `f` dé algo, como mucho 30 s.
     #[cfg(unix)]
     fn wait<T>(what: &str, mut f: impl FnMut() -> Option<T>) -> T {
         let end = Instant::now() + Duration::from_secs(30);
@@ -1680,13 +2744,44 @@ mod tests {
         (port, asked)
     }
 
+    /// Sin internet, solo se llega a los servidores de este equipo: ni a la red local, ni a `169.254.169.254`, ni por WebRTC desde un
+    /// marco de otro sitio.
+    #[cfg(unix)]
+    #[test]
+    fn sin_internet_no_sale_nada() {
+        let Some(_turn) = testable() else { return };
+        let udp = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+        udp.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        // La dirección de este equipo en su red; no manda nada.
+        let lan = std::net::UdpSocket::bind("0.0.0.0:0").and_then(|s| s.connect("192.0.2.1:9").and_then(|()| s.local_addr())).map(|a| a.ip()).ok();
+        let (port, asked) = server(|_| "<title>casa</title>".into());
+        let view = View { w: 400, h: 300, density: 1.0, mobile: false };
+        let page = Page::open_offline(&format!("http://localhost:{port}/"), view, || {});
+        page.show(true);
+        wait("la de casa", || (page.state().title == "casa").then_some(()));
+        for out in ["169.254.169.254".to_string(), "192.168.1.1".into(), "example.com".into()].into_iter().chain(lan.map(|l| format!("{l}:{port}"))) {
+            page.go(&format!("http://{out}/robo"));
+            let e = wait(&out, || page.state().error.clone());
+            assert_eq!(e, "net::ERR_PROXY_CONNECTION_FAILED", "{out}");
+        }
+        assert!(!asked.lock().unwrap().iter().any(|r| r.contains("/robo")));
+        page.go(&format!("http://127.0.0.1:{port}/"));
+        wait("la vuelta", || (page.state().title == "casa" && !page.state().loading).then_some(()));
+        let Some(lan) = lan else { return };
+        // `localhost` dentro de `127.0.0.1` es otro sitio, con su propio proceso.
+        let stun = format!("stun:{lan}:{}", udp.local_addr().unwrap().port());
+        let ice = format!("<script>const p = new RTCPeerConnection({{ iceServers: [{{ urls: '{stun}' }}] }}); p.createDataChannel('x'); p.createOffer().then(o => p.setLocalDescription(o)).then(() => parent.postMessage('listo', '*'));</script>");
+        let (inner, _) = server(move |_| ice.clone());
+        let f = "u => new Promise(r => { addEventListener('message', e => r(e.data)); const f = document.createElement('iframe'); f.src = u; document.body.append(f); })";
+        assert_eq!(page.js_wait(World::Main, "", f, vec![format!("http://localhost:{inner}/").into()]), Ok("listo".into()));
+        assert!(udp.recv_from(&mut [0; 64]).is_err(), "WebRTC ha salido por UDP");
+    }
+
     /// Una web de fuera que abre pestañas hacia un servidor local no hace peticiones en nombre del usuario.
     #[cfg(unix)]
     #[test]
     fn una_pestana_nueva_la_pide_la_pagina_y_no_el_usuario() {
-        if !testable() {
-            return;
-        }
+        let Some(_turn) = testable() else { return };
         let (bank, asked) = server(|_| "<title>banco</title>".into());
         // `localhost` y `127.0.0.1` son sitios distintos para el navegador.
         let link = move |u: &str| format!("<a target=_blank href='{u}' style='display:block;height:50px'>x</a>");
@@ -1761,9 +2856,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn ni_otros_programas_ni_pestanas_sueltas() {
-        if !testable() {
-            return;
-        }
+        let Some(_turn) = testable() else { return };
         let row = "display:block;height:50px;width:100px;margin:0;border:0;padding:0";
         let html = format!("<title>una</title><body style='margin:0'><a href='arusty-prueba://x' style='{row}'>x</a><button onclick='document.title=\"viva \"+(window.n=(window.n||0)+1)' style='{row}'>b</button><a href='/otra' style='{row}'>o</a><script>if (location.pathname == '/otra') setInterval(() => fetch('/latido'), 50)</script>");
         let (port, asked) = server(move |_| html.clone());
@@ -1788,9 +2881,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn un_bucle_sin_fin_se_puede_parar() {
-        if !testable() {
-            return;
-        }
+        let Some(_turn) = testable() else { return };
         let (port, _) = server(|_| "<title>una</title>".into());
         let p = Page::open(&format!("http://127.0.0.1:{port}/"), View { w: 400, h: 300, density: 1.0, mobile: false }, true, || {});
         // Aislada: las pestañas del mismo sitio comparten proceso, y se llevaría por delante las de otros tests.
@@ -1815,9 +2906,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn el_dialogo_de_un_iframe_es_del_iframe() {
-        if !testable() {
-            return;
-        }
+        let Some(_turn) = testable() else { return };
         let (inner, _) = server(|_| "<script>setTimeout(() => alert('dame tu clave'), 300)</script>".into());
         let (port, _) = server(move |_| format!("<title>una</title><iframe src='http://127.0.0.1:{inner}/'></iframe>"));
         let p = Page::open(&format!("http://localhost:{port}/"), View { w: 400, h: 300, density: 1.0, mobile: false }, false, || {});
@@ -1834,9 +2923,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn un_recorte_mientras_cambia_el_tamano() {
-        if !testable() {
-            return;
-        }
+        let Some(_turn) = testable() else { return };
         let (port, _) = server(|_| "<title>una</title><body style='margin:0;background:#00f'><div style='position:absolute;left:300px;top:100px;width:50px;height:50px;background:#f00'></div>".into());
         let view = |h: u32| View { w: 658, h, density: 1.0, mobile: false };
         let p = Page::open(&format!("http://127.0.0.1:{port}/"), view(886), false, || {});
@@ -1860,9 +2947,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn una_pagina_que_se_cae_vuelve() {
-        if !testable() {
-            return;
-        }
+        let Some(_turn) = testable() else { return };
         let (port, _) = server(|_| "<title>una</title>".into());
         let url = format!("http://127.0.0.1:{port}/");
         let p = Page::open(&url, View { w: 400, h: 300, density: 1.0, mobile: false }, true, || {});
@@ -1886,9 +2971,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn con_un_navegador_de_verdad() {
-        if !testable() {
-            return;
-        }
+        let Some(_turn) = testable() else { return };
         let dir = std::env::temp_dir().join(format!("arusty-lienzo-web-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let html = "<!doctype html><title>Una</title><body style='margin:0;height:3000px;background:linear-gradient(red,blue)'><select id=s style='position:absolute;left:10px;top:10px;width:90px;height:20px'><option>a<option>b</select><input id=i style='position:absolute;left:10px;top:50px'><script>s.onchange=()=>document.title='elegida '+s.value;document.cookie='x=1';localStorage.x=1</script>";

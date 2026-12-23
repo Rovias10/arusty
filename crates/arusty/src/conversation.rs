@@ -200,6 +200,7 @@ pub fn summary(name: &str, input: &Value) -> String {
     };
     let show = |v: &Value| v.as_str().map_or_else(|| v.to_string(), str::to_string);
     let text = match (input.as_str(), key.and_then(|k| input.get(k))) {
+        _ if name.starts_with(crate::lienzo_tools::PREFIX) => crate::lienzo_tools::summary(input),
         // Una herramienta de Codex cuyo `input` es texto plano (`apply_patch`, `exec`).
         (Some(s), _) => s.to_string(),
         (None, Some(v)) => show(v),

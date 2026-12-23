@@ -149,6 +149,15 @@ Lienzo (apunta el número de lo que falle)
       b) "correo dentro" (iframe de otro sitio): apunta si se abre tu programa de correo.
       c) "ajustes dentro": apunta si se abre Configuración y si después la página sigue
          respondiendo al ratón. Si no responde, ciérrala abriendo Arusty otra vez.
+42. Claude en el Lienzo. Con un chat de Claude delante y tu web abierta en el Lienzo, pídele "lee la página
+    y pulsa el primer botón". Se ve su muñeco ir hasta el botón y pulsarlo, y la conversación dice qué
+    cambió. Mueve tú el ratón sobre la página mientras lo hace: pone "Ahora mandas tú: espero".
+43. Versiones. Pulsa "Señalar", señala un botón y pulsa "Dame 3 versiones". Salen al lado de cómo está ahora.
+    Elige una: Claude la escribe en el código y la página cambia sola.
+44. Maquetas en el chat. Pídele a Claude "enséñame un botón que cuente los clics, como maqueta viva". Sale
+    dentro del mensaje: se pulsa, se escribe en ella y la rueda sigue moviendo el chat. "Abrir en el Lienzo"
+    la abre a la derecha. Pídele también "enséñame con un recorrido cómo funciona <un fichero>" y pulsa
+    "Empezar": Enter pasa a la parada siguiente, K vuelve y Esc sale.
 
 Actualizar
 ----------

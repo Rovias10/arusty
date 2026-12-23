@@ -5,6 +5,9 @@
 //! `lienzo_input.rs`; lo que cuenta la página se limpia en `lienzo_marks.rs`; los servidores que se proponen salen de
 //! `lienzo_servers.rs`; y las formas de cada skin están en `lienzo_draw.rs`. La interfaz nunca espera al navegador: lo que
 //! contesta llega a `inbox` y se recoge en el frame siguiente.
+//!
+//! Claude usa esta misma página: sus herramientas, su muñeco y sus globos están en `lienzo_hands.rs`, y las versiones de un
+//! elemento, en `lienzo_versions.rs`.
 
 use egui::{Color32, Label, Pos2, Rect, RichText, Sense, Vec2, pos2, vec2};
 use serde_json::{Value, json};
@@ -13,16 +16,24 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::chrome::{self, Page, Phase, View, World};
+use crate::chrome::{self, Chosen, Page, Phase, View, World};
+use crate::lienzo_desk::{self as desk, Desk, without_hash};
 use crate::lienzo_draw::{self as draw, Card};
 use crate::lienzo_input::{self as input, Typed};
 use crate::lienzo_marks::{self as marks, Mark, Origin, Seen, Side, clean};
 use crate::lienzo_servers::{Servers, Session};
+use crate::lienzo_views::Views;
 use crate::module_view::{button, button_with, caption, row_button, style};
 use crate::skins::{Chrome, Look};
 use crate::layout::PaneId;
 use crate::themes::scale::{S1, S2, S3, SMALL, TEXT};
 use crate::viewer::{ViewerAction, rgb};
+
+#[path = "lienzo_hands.rs"]
+mod hands;
+#[path = "lienzo_versions.rs"]
+mod versions;
+pub use hands::{Call, HandsOn, Question};
 
 type Wake = Arc<dyn Fn() + Send + Sync>;
 
@@ -106,6 +117,8 @@ enum In {
     Crop(u64, Vec<u8>),
     /// Lo seleccionado en la página, para el portapapeles.
     Copied(String),
+    /// El HTML de lo señalado, para pedir versiones.
+    Html(u64, String),
     /// La página no se actualiza sola: hay que recargarla.
     Stale,
 }
@@ -114,6 +127,8 @@ enum In {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Feed {
     pub session: Session,
+    /// La sesión del chat de `pane`: de quién son las vistas que se guardan.
+    pub id: Option<String>,
     pub to: To,
     /// El panel del que son `busy` y `edits`: el que tiene lo último que se mandó (`Lienzo::working`) o, si no, el de la sesión.
     pub pane: Option<PaneId>,
@@ -121,6 +136,22 @@ pub struct Feed {
     pub busy: bool,
     /// Ediciones de ficheros que lleva: al subir, la página puede haber cambiado.
     pub edits: u64,
+    /// Lo que costaría que Claude hiciera un cambio pequeño ahora (`savings::small_task`); `None` si no se sabe.
+    pub to_code: Option<f64>,
+    /// Si Claude tiene sus herramientas (`lienzo_tools.rs`).
+    pub hands: HandsOn,
+    /// Contexto de la sesión en tokens, si su caché sigue viva y su modelo: lo que cuesta pedirle algo.
+    pub context: Option<u64>,
+    pub warm: bool,
+    pub model: String,
+}
+
+impl Feed {
+    /// El precio de algo, para su botón. Sin saber el contexto o el modelo (una sesión nueva), los tokens que añade.
+    fn price(&self, tokens: u64, f: impl Fn(u64, bool, &str) -> Option<f64>) -> String {
+        let usd = self.context.and_then(|c| f(c, self.warm, &self.model));
+        usd.map_or_else(|| format!("unos {} tokens", crate::sidebar::tokens(tokens)), crate::savings::approx)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -193,10 +224,19 @@ pub struct Lienzo {
     tracked: u64,
     /// Se pulsó «Mandar» y falta algún recorte.
     sending: Option<Instant>,
+    /// Las marcas del último mensaje: al llegar a Claude quedan como mandadas.
+    going: Vec<u64>,
     sent: Option<Sent>,
     /// A qué chat se mandó: aunque el foco pase a otro, el que cuenta es ese.
     sent_to: Option<PaneId>,
     problem: Option<String>,
+    /// Los retoques a mano (`lienzo_desk.rs`).
+    desk: Desk,
+    /// Lo que se acaba de mandar son los retoques, no lo señalado.
+    desk_sent: bool,
+    desk_send: bool,
+    /// Las vistas visitadas, para el antes y el después (`lienzo_views.rs`).
+    pub views: Views,
     // Avisos.
     errors_open: bool,
     menu_at: Option<usize>,
@@ -207,6 +247,21 @@ pub struct Lienzo {
     /// El puerto que ya se ha vuelto a abrir solo al ver que contestaba.
     tried: Option<u16>,
     edited_at: Option<Instant>,
+    // Claude.
+    hands: Arc<hands::Hands>,
+    /// El usuario se las deja. `App` se las da al chat que tiene delante.
+    pub share: bool,
+    /// Turnos de Claude vistos empezar.
+    turns: u64,
+    worked: bool,
+    /// La página va sin internet: la abrió una misión.
+    offline: bool,
+    said: Vec<hands::Say>,
+    say_open: Option<u64>,
+    /// Lo que hay que escribir en el chat al preguntar por un globo.
+    quote: Option<String>,
+    versions: Option<versions::Versions>,
+    wanted: Option<versions::Wanted>,
     demo: VecDeque<String>,
     stats: Stats,
 }
@@ -227,8 +282,11 @@ impl Lienzo {
     /// `wake` pide un frame cuando llega algo de otro hilo.
     pub fn new(wake: impl Fn() + Send + Sync + 'static) -> Lienzo {
         let demo = std::env::var("ARUSTY_LIENZO_PRUEBA").unwrap_or_default();
+        let wake: Wake = Arc::new(wake);
         Lienzo {
-            wake: Arc::new(wake),
+            desk: Desk::new(wake.clone()),
+            views: Views::new(wake.clone()),
+            wake,
             page: None,
             shown: false,
             tex: None,
@@ -259,9 +317,12 @@ impl Lienzo {
             tracking: Arc::default(),
             tracked: 0,
             sending: None,
+            going: vec![],
             sent: None,
             sent_to: None,
             problem: None,
+            desk_sent: false,
+            desk_send: false,
             errors_open: false,
             menu_at: None,
             prompt: None,
@@ -269,6 +330,16 @@ impl Lienzo {
             edits: (None, 0),
             tried: None,
             edited_at: None,
+            hands: Arc::default(),
+            share: true,
+            turns: 0,
+            worked: false,
+            offline: false,
+            said: vec![],
+            say_open: None,
+            quote: None,
+            versions: None,
+            wanted: None,
             demo: demo.split(';').map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect(),
             stats: Stats::default(),
         }
@@ -282,12 +353,37 @@ impl Lienzo {
         };
         self.bad_address = false;
         self.address = shown_url(&url);
+        // El usuario no hereda la red de una misión.
+        if std::mem::take(&mut self.offline) || self.page.as_ref().is_some_and(|p| p.sealed().is_some()) {
+            (self.page, self.tex) = (None, None);
+        }
+        self.versions = None;
+        self.go(&url, Chosen::User);
+    }
+
+    /// Una maqueta de un mensaje, para verla grande, señalarla y retocarla. En la misma jaula que en el chat (`Page::open_sealed`).
+    pub fn open_mockup(&mut self, document: &str) {
+        (self.page, self.tex, self.versions, self.bad_address, self.offline) = (None, None, None, false, false);
+        self.marks.clear();
+        self.said.clear();
+        let (wake, view) = (self.wake.clone(), self.view.unwrap_or(View { w: 800, h: 800, density: 1.0, mobile: false }));
+        let page = Page::open_sealed(document, view, move || wake());
+        page.show(self.shown);
+        self.page = Some(page);
+    }
+
+    /// Abre `url` en nombre de quien la ha elegido: el usuario o Claude.
+    fn go(&mut self, url: &str, who: Chosen) {
         match &self.page {
-            Some(p) => p.go(&url),
+            Some(p) if who == Chosen::User => p.go(url),
+            Some(p) => p.go_for_claude(url),
             None => {
                 let wake = self.wake.clone();
                 let view = self.view.unwrap_or(View { w: 800, h: 800, density: 1.0, mobile: false });
-                let page = Page::open(&url, view, false, move || wake());
+                let page = if self.offline { Page::open_offline(url, view, move || wake()) } else { Page::open(url, view, false, move || wake()) };
+                if who != Chosen::User {
+                    page.go_for_claude(url);
+                }
                 page.show(self.shown);
                 self.page = Some(page);
             }
@@ -298,10 +394,12 @@ impl Lienzo {
     pub fn visible(&mut self, on: bool) {
         if on != self.shown {
             self.shown = on;
-            if let Some(p) = &self.page {
+            self.hands_shown(on);
+            for p in self.page.iter().chain(self.versions.iter().flat_map(versions::Versions::pages)) {
                 p.show(on);
             }
         }
+        self.views.follow(self.feed.id.as_deref(), self.feed.busy, self.feed.edits);
         // Se miran los puertos mientras hacen falta: sin página, con una que no contesta, o para saber dónde está el servidor.
         let watch = on && (self.page.is_none() || self.waiting_port().is_some() || self.servers.list().is_none());
         self.servers.watch(watch, &self.feed.session, &self.wake);
@@ -315,15 +413,24 @@ impl Lienzo {
     /// `App` ha mandado lo señalado al chat `Some(id)`, lo ha escrito en una consola (`None`), o dice por qué no.
     pub fn sent(&mut self, result: Result<Option<PaneId>, String>) {
         match result {
+            Ok(chat) if std::mem::take(&mut self.desk_sent) => {
+                if let (Some(p), Some(view)) = (&self.page, self.view) {
+                    let here = without_hash(&p.state().url).to_string();
+                    self.views.expect(p, view, self.desk.touch.for_page(&here).1);
+                }
+                self.desk.sent(&self.document());
+                let how = if chat.is_some() { Sent::Waiting(Instant::now()) } else { Sent::Typed };
+                (self.sent, self.sent_to, self.problem) = (Some(how), chat, None);
+            }
             Ok(chat) => {
                 self.sent_to = chat;
                 let how = if chat.is_some() { Sent::Waiting(Instant::now()) } else { Sent::Typed };
-                for m in &mut self.marks {
+                for m in self.marks.iter_mut().filter(|m| self.going.contains(&m.id)) {
                     m.sent = true;
                 }
                 (self.sent, self.problem, self.open, self.picking, self.focus_page) = (Some(how), None, None, false, false);
             }
-            Err(e) => self.problem = Some(e),
+            Err(e) => (self.problem, self.desk_sent) = (Some(e), false),
         }
     }
 
@@ -348,15 +455,23 @@ impl Lienzo {
         let whole = ui.available_rect_before_wrap();
         ui.painter().rect_filled(whole.expand2(vec2(S2, 0.0)), 0.0, rgb(look.bg));
         style(ui, look, chrome);
+        self.tend();
         self.collect(ui);
         self.follow_work(ui);
+        if let Some(left) = self.page.as_ref().and_then(|p| self.views.visit(p, self.feed.id.as_deref())) {
+            ui.ctx().request_repaint_after(left);
+        }
         let mut action = self.bar(ui, look, chrome);
         ui.add_space(S1);
         let mut area = ui.available_rect_before_wrap();
         area.max.y = (area.max.y - self.foot_h).max(area.min.y + 60.0);
         ui.allocate_rect(area, Sense::hover());
         let phase = self.page.as_ref().map(|p| p.state().phase.clone());
-        let error = self.page.as_ref().and_then(|p| p.state().error.clone());
+        let (error, asks) = self.page.as_ref().map(|p| { let s = p.state(); (s.error.clone(), s.asks) }).unwrap_or_default();
+        if asks {
+            // Lo que hay detrás es una página en blanco.
+            self.tex = None;
+        }
         let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(area));
         inner.set_clip_rect(area.intersect(ui.clip_rect()));
         if phase.is_some() && (self.tex.is_none() || error.is_some() || phase != Some(Phase::Ready)) {
@@ -365,6 +480,7 @@ impl Lienzo {
             self.focus(ui, area, false);
         }
         match phase {
+            _ if self.versions.is_some() => action = self.versions_ui(&mut inner, look, area).or(action),
             None => action = self.welcome(&mut inner, look, chrome).or(action),
             Some(Phase::Missing) => {
                 if notice(&mut inner, look, draw::WARN, "Falta un navegador", crate::plataforma::BROWSER_HINT, Some("Volver a buscar")) {
@@ -376,6 +492,15 @@ impl Lienzo {
                     self.again();
                 }
             }
+            Some(_) if asks => {
+                let url = self.page.as_ref().map(|p| p.state().url.clone()).unwrap_or_default();
+                let text = format!("El navegador se había cerrado, y a esta dirección no llegaste tú: {}", clean(&url, 300));
+                if notice(&mut inner, look, draw::WARN, "¿Abro otra vez esta página?", &text, Some("Abrirla"))
+                    && let Some(p) = &self.page
+                {
+                    p.go(&url);
+                }
+            }
             Some(_) if error.is_some() => {
                 let (title, text) = self.why(&error.unwrap_or_default());
                 if notice(&mut inner, look, draw::WARN, &title, &text, Some("Reintentar"))
@@ -385,18 +510,17 @@ impl Lienzo {
                     p.go(&url);
                 }
                 // El servidor ha arrancado: se abre solo.
-                let waiting = self.waiting_port();
+                let (waiting, retry) = (self.waiting_port(), self.page.as_ref().is_some_and(|p| p.state().retry));
                 if waiting.is_some_and(|p| !self.servers.is_up(p)) {
                     self.tried = None;
                 }
                 // Una vez: puede escuchar en `::1` y no en `127.0.0.1`, y seguiría sin contestar.
-                if let Some(port) = waiting.filter(|p| self.tried != Some(*p) && self.servers.is_up(*p))
+                if let Some(port) = waiting.filter(|p| retry && self.tried != Some(*p) && self.servers.is_up(*p))
                     && let Some(p) = &self.page
                 {
                     self.tried = Some(port);
-                    let url = p.state().url.clone();
                     p.state().error = None;
-                    p.go(&url);
+                    p.retry();
                 }
             }
             Some(phase) => self.canvas(&mut inner, look, chrome, area, &phase),
@@ -408,7 +532,7 @@ impl Lienzo {
             self.foot_h = h;
             ui.ctx().request_repaint();
         }
-        action = self.deliver(ui).or(action);
+        action = self.deliver(ui).or_else(|| self.deliver_versions(ui)).or_else(|| self.quote.take().map(ViewerAction::Draft)).or(action);
         self.play(ui);
         action
     }
@@ -420,9 +544,10 @@ impl Lienzo {
     }
 
     fn why(&self, error: &str) -> (String, String) {
-        let url = self.page.as_ref().map(|p| p.state().url.clone()).unwrap_or_default();
+        let (url, retry) = self.page.as_ref().map(|p| { let s = p.state(); (s.url.clone(), s.retry) }).unwrap_or_default();
         let site = shown_url(&url).split('/').next().unwrap_or_default().to_string();
         let (title, text) = match error {
+            "net::ERR_CONNECTION_REFUSED" if !retry => (format!("Nadie contesta en {site}"), "Arranca el servidor de tu web y pulsa «Reintentar»."),
             "net::ERR_CONNECTION_REFUSED" => (format!("Nadie contesta en {site}"), "Arranca el servidor de tu web. En cuanto conteste, se verá aquí."),
             "net::ERR_NAME_NOT_RESOLVED" => (format!("No se encuentra {site}"), "Mira si la dirección está bien escrita y si hay conexión."),
             "net::ERR_INTERNET_DISCONNECTED" => ("No hay conexión a internet".into(), "Las webs de tu equipo se pueden ver igual."),
@@ -437,11 +562,11 @@ impl Lienzo {
     // --- Barra ---------------------------------------------------------------------------------------------------------
 
     fn bar(&mut self, ui: &mut egui::Ui, look: &Look, chrome: &Chrome) -> Option<ViewerAction> {
-        let (mut back, mut forward, mut url, mut loading, mut errors, mut title) = (None, None, String::new(), false, 0, String::new());
+        let (mut back, mut forward, mut url, mut loading, mut errors, mut title, mut asks) = (None, None, String::new(), false, 0, String::new(), false);
         if let Some(p) = &self.page {
             let s = p.state();
             (back, forward, loading, errors) = (s.back, s.forward, s.loading && s.phase == Phase::Ready && s.error.is_none(), s.console.len());
-            (url, title) = (s.url.clone(), clean(&s.title, 100));
+            (url, title, asks) = (s.url.clone(), clean(&s.title, 100), s.asks);
         }
         ui.spacing_mut().item_spacing = Vec2::splat(S1);
         let wide = ui.available_width() >= 720.0;
@@ -462,7 +587,8 @@ impl Lienzo {
             if draw::tool(ui, look, chrome, draw::RELOAD, "", loading, live).on_hover_text(if loading { "Cargando…" } else { "Recargar" }).clicked()
                 && let Some(p) = &self.page
             {
-                p.reload();
+                // En blanco, esperando a que lo diga: lo está diciendo.
+                if asks { p.go(&url) } else { p.reload() }
             }
             let rest = if wide { self.tools_width(look, errors) } else { 0.0 };
             self.address_field(ui, look, &url, &title, (ui.available_width() - rest).max(80.0));
@@ -479,10 +605,11 @@ impl Lienzo {
     fn address_field(&mut self, ui: &mut egui::Ui, look: &Look, url: &str, title: &str, width: f32) {
         let id = egui::Id::unique("lienzo-direccion");
         let has = ui.memory(|m| m.has_focus(id));
+        let mockup = self.page.as_ref().is_some_and(|p| p.sealed().is_some());
         if !has && !self.bad_address && self.page.is_some() {
-            self.address = shown_url(url);
+            self.address = if mockup { "Maqueta del chat, sin red".into() } else { shown_url(url) };
         }
-        let outside = !url.is_empty() && !chrome::is_local(url);
+        let outside = !url.is_empty() && !chrome::is_local(url) && !mockup;
         let warn = if look.skin.is_pixel() { crate::conversation_view::pix::AMBER } else { ui.visuals().warn_fg_color };
         let mut width = width;
         if outside {
@@ -523,7 +650,7 @@ impl Lienzo {
 
     fn tools_width(&self, look: &Look, errors: usize) -> f32 {
         let pick = if look.skin.is_pixel() { 130.0 } else { 100.0 };
-        5.0 * (draw::BUTTON + S1) + 2.0 * (draw::BUTTON + S1) + 46.0 + pick + if errors > 0 { 60.0 } else { 0.0 }
+        6.0 * (draw::BUTTON + S1) + 2.0 * (draw::BUTTON + S1) + 46.0 + pick + if errors > 0 { 60.0 } else { 0.0 }
     }
 
     fn tools(&mut self, ui: &mut egui::Ui, look: &Look, chrome: &Chrome, errors: usize) {
@@ -545,10 +672,19 @@ impl Lienzo {
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let on = self.picking;
-            let seen = self.tex.is_some() && self.page.as_ref().map(Page::state).is_some_and(|s| s.phase == Phase::Ready && s.error.is_none());
+            let seen = self.tex.is_some() && self.versions.is_none() && self.page.as_ref().map(Page::state).is_some_and(|s| s.phase == Phase::Ready && s.error.is_none());
             let tip = "Señala algo de la página, escribe qué quieres y mándaselo a Claude";
-            if draw::tool(ui, look, chrome, draw::HAND, "Señalar", on, seen).on_hover_text(tip).clicked() {
-                self.pick(!on);
+            if draw::tool(ui, look, chrome, draw::HAND, "Señalar", on && !self.desk.on, seen).on_hover_text(tip).clicked() {
+                let marking = on && !self.desk.on;
+                self.desk.close();
+                self.pick(!marking);
+            }
+            let tip = "Retocar: cambia a mano espacios, colores, letra y texto, y míralo al momento. No gasta tokens";
+            if draw::tool(ui, look, chrome, crate::lienzo_desk_ui::TOUCH, "", self.desk.on, seen).on_hover_text(tip).clicked() {
+                let open = !self.desk.on;
+                self.close_note();
+                self.pick(open);
+                self.desk.on = open;
             }
             if errors > 0 {
                 let r = draw::tool(ui, look, chrome, draw::WARN, &errors.to_string(), self.errors_open, true);
@@ -561,6 +697,9 @@ impl Lienzo {
 
     fn pick(&mut self, on: bool) {
         self.picking = on;
+        if !on {
+            self.desk.close();
+        }
         (self.hover, self.drag) = (Hover::default(), None);
         if on {
             (self.errors_open, self.focus_page) = (false, true);
@@ -595,6 +734,17 @@ impl Lienzo {
                 action = Some(ViewerAction::Draft("Arranca en segundo plano el servidor de desarrollo de esta web y dime en qué dirección queda.".into()));
             }
         });
+        // Quien no sabe que esto existe lo lee aquí: el pie solo dice que Claude puede usarla.
+        if list.is_some() && matches!(self.feed.hands, HandsOn::Ready | HandsOn::On) {
+            ui.add_space(S3);
+            ui.vertical_centered(|ui| {
+                ui.set_max_width(420.0_f32.min(ui.available_width() - S3));
+                ui.label(RichText::new(caption(look, "Claude la verá contigo. Pídele en el chat:")).color(rgb(look.fg)));
+                for s in ["«Prueba el formulario y dime si falla»", "«Señálame cómo se usa»", "«Dame tres versiones del botón de comprar»"] {
+                    ui.label(RichText::new(s).size(SMALL).color(rgb(look.weak)));
+                }
+            });
+        }
         if let Some(port) = go {
             self.open(&port.to_string());
         }
@@ -656,13 +806,7 @@ impl Lienzo {
         for p in page.take_patches() {
             self.stats.images += u32::from(self.stats.since.is_some());
             self.stats.pixels += p.image.pixels().len();
-            match &mut self.tex {
-                // A la misma textura: crear una por imagen reservaría memoria de la GPU en cada una.
-                Some(t) if t.resolution() == p.size => t.set_partial(p.at, p.image, egui::TextureOptions::LINEAR),
-                Some(t) if p.whole => t.set(p.image, egui::TextureOptions::LINEAR),
-                None if p.whole => self.tex = Some(ui.ctx().load_texture("lienzo", p.image, egui::TextureOptions::LINEAR)),
-                _ => {}
-            }
+            put_patch(ui, &mut self.tex, p, "lienzo");
         }
     }
 
@@ -686,10 +830,13 @@ impl Lienzo {
         };
         let blocked = menu.is_some() || dialog.is_some();
         let has = self.focus(ui, seen, blocked);
+        self.note_user(ui, r.hovered() || self.held.is_some() || self.drag.is_some(), has || ui.memory(|m| m.has_focus(note_id())));
         let to_page = |p: Pos2| ((p - rect.min) / scale).to_pos2();
         let on_screen = |e: Rect| Rect::from_min_size(rect.min + e.min.to_vec2() * scale, e.size() * scale);
         if !blocked {
-            if self.picking {
+            if self.desk.writing {
+                self.write_over(ui, &r, to_page);
+            } else if self.picking {
                 self.point(ui, &r, seen, to_page, version);
             } else {
                 self.mouse(ui, &r, to_page);
@@ -703,11 +850,21 @@ impl Lienzo {
             }
         }
         self.track(version);
+        let stage = self.stage(rect, seen, area, scale);
+        if let Some(s) = &stage {
+            self.desk.sync(s);
+        }
         let p = ui.painter().with_clip_rect(seen);
         if self.picking && self.open.is_none() && !blocked {
             self.paint_hover(ui, &p, look, seen, on_screen, scale);
         }
+        self.paint_said(ui, look, chrome, seen, area, on_screen, scroll);
         self.paint_marks(ui, look, chrome, seen, area, on_screen, scroll);
+        if self.desk.on && !blocked && let Some(s) = &stage {
+            let act = desk::show(&mut self.desk, ui, look, chrome, s, self.feed.to_code, self.feed.to != To::Nobody);
+            self.desk_act(act);
+        }
+        self.paint_hand(ui, look, seen, on_screen);
         if let Some(m) = menu {
             self.menu(ui, look, chrome, area, on_screen(m.rect), &m);
         } else {
@@ -752,6 +909,7 @@ impl Lienzo {
                     self.clicks = (if again { self.clicks.0 % 3 + 1 } else { 1 }, Some((now, *pos)));
                     self.held = Some(*button);
                     if let Some(p) = &self.page {
+                        p.unguard();
                         p.send("Input.dispatchMouseEvent", input::mouse("mousePressed", to_page(*pos), Some(*button), Some(*button), self.clicks.0, *modifiers));
                     }
                 }
@@ -790,7 +948,7 @@ impl Lienzo {
             if modifiers.ctrl {
                 let now = ZOOMS.iter().position(|z| *z >= self.zoom - 0.01).unwrap_or(4);
                 self.zoom = ZOOMS[if delta.y > 0.0 { (now + 1).min(ZOOMS.len() - 1) } else { now.saturating_sub(1) }];
-            } else if self.picking && self.open.is_none() && !modifiers.alt {
+            } else if self.picking && self.open.is_none() && !modifiers.alt && !self.desk.on {
                 // Señalando, la rueda sube y baja por los contenedores.
                 let max = self.hover.seen.as_ref().map_or(0, |s| s.crumbs.len()).saturating_sub(1);
                 self.hover.up = if delta.y > 0.0 { (self.hover.up + 1).min(max) } else { self.hover.up.saturating_sub(1) };
@@ -813,16 +971,22 @@ impl Lienzo {
 
     fn keys(&mut self, ui: &egui::Ui) {
         let events = ui.input(|i| i.events.clone());
-        if self.picking {
+        if self.picking && !self.desk.writing {
             if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                 self.pick(false);
+            }
+            if self.desk.on && let Some(back) = ui.input(|i| i.events.iter().find_map(undo_key)) {
+                self.desk.step(back);
             }
             return;
         }
         let Some(page) = &self.page else { return };
         for t in input::typed(&events) {
             match t {
-                Typed::Send(method, params) => page.send(method, params),
+                Typed::Send(method, params) => {
+                    page.unguard();
+                    page.send(method, params);
+                }
                 Typed::Copy(cut) => {
                     let (tell, page2) = (self.teller(), page.clone());
                     page.js(World::Arusty, "", "() => arustySelection()", vec![], Box::new(move |r| {
@@ -874,9 +1038,14 @@ impl Lienzo {
         {
             self.drag = None;
             let zone = Rect::from_two_pos(to_page(seen.clamp(from)), to_page(seen.clamp(to)));
-            if zone.width() > 6.0 && zone.height() > 6.0 {
+            if zone.width() > 6.0 && zone.height() > 6.0 && !self.desk.on {
                 self.pick_zone(zone);
             }
+            return;
+        }
+        if self.desk.on && r.double_clicked() && let Some(p) = &self.page {
+            self.desk.write(p);
+            self.focus_page = true;
             return;
         }
         if let Some(at) = pos.filter(|_| r.clicked()) {
@@ -985,7 +1154,7 @@ impl Lienzo {
     }
 
     fn show_note(&mut self, id: u64) {
-        (self.open, self.focus_note) = (Some(id), true);
+        (self.open, self.focus_note, self.say_open) = (Some(id), true, None);
     }
 
     fn close_note(&mut self) {
@@ -998,13 +1167,14 @@ impl Lienzo {
 
     /// Pregunta dónde están ahora los elementos señalados, con cada imagen nueva y uno detrás de otro.
     fn track(&mut self, version: u64) {
-        if self.marks.is_empty() || self.tracked == version || self.tracking.swap(true, Ordering::Relaxed) {
+        if (self.marks.is_empty() && self.said.is_empty()) || self.tracked == version || self.tracking.swap(true, Ordering::Relaxed) {
             return;
         }
         self.tracked = version;
-        let list: Vec<Value> = self.marks.iter().map(|m| m.seen.selector.as_str().into()).collect();
+        let all = || self.marks.iter().chain(self.said.iter().map(|s| &s.mark));
+        let list: Vec<Value> = all().map(|m| m.seen.selector.as_str().into()).collect();
         let (tell, busy) = (self.teller(), self.tracking.clone());
-        let ids: Vec<u64> = self.marks.iter().map(|m| m.id).collect();
+        let ids: Vec<u64> = all().map(|m| m.id).collect();
         if let Some(p) = &self.page {
             p.js(World::Arusty, "", "l => arustyTrack(l)", vec![list.into()], Box::new(move |r| {
                 busy.store(false, Ordering::Relaxed);
@@ -1017,6 +1187,10 @@ impl Lienzo {
     }
 
     fn collect(&mut self, ui: &egui::Ui) {
+        if let Some(parent) = self.desk.collect() {
+            let (document, url) = (self.document(), self.page.as_ref().map(|p| p.state().url.clone()).unwrap_or_default());
+            self.retouch(&parent, &document, &url);
+        }
         let got = std::mem::take(&mut *self.inbox.lock().unwrap_or_else(|e| e.into_inner()));
         for m in got {
             match m {
@@ -1039,6 +1213,7 @@ impl Lienzo {
                 In::Hover(_) => {}
                 In::Component(selector, name) if self.hover.component.0 == selector => self.hover.component.1 = name,
                 In::Component(..) => {}
+                In::Picked(Some(p)) if self.desk.on => self.retouch(&p.seen, &p.document, &p.url),
                 In::Picked(Some(p)) => self.add_mark(*p),
                 In::Picked(None) => self.problem = Some("No hay nada que señalar ahí.".into()),
                 In::Track(v) => self.moved(&v),
@@ -1053,8 +1228,14 @@ impl Lienzo {
                     }
                 }
                 In::Copied(text) => ui.ctx().copy_text(text),
+                In::Html(id, html) => {
+                    if let Some(w) = self.wanted.as_mut().filter(|w| w.id == id) {
+                        w.html = Some(html);
+                    }
+                }
                 In::Stale => {
-                    if let Some(p) = &self.page {
+                    // Recargar lo que llegó por un formulario lo enviaría otra vez.
+                    if let Some(p) = self.page.as_ref().filter(|p| !p.state().by_form) {
                         p.reload();
                     }
                 }
@@ -1066,7 +1247,7 @@ impl Lienzo {
         let n = |k: &str| v[k].as_f64().unwrap_or_default() as f32;
         let (scroll, here) = (vec2(n("x"), n("y")), v["url"].as_str().map(without_hash).unwrap_or_default().to_string());
         for (i, id) in v["ids"].as_array().into_iter().flatten().enumerate() {
-            if let Some(m) = self.marks.iter_mut().find(|m| Some(m.id) == id.as_u64()) {
+            if let Some(m) = self.marks.iter_mut().chain(self.said.iter_mut().map(|s| &mut s.mark)).find(|m| Some(m.id) == id.as_u64()) {
                 // En otra dirección, el mismo selector puede ser otra cosa.
                 let found = if without_hash(&m.url) == here { marks::rect(&v["rects"][i]) } else { None };
                 m.follow(found, scroll);
@@ -1134,9 +1315,11 @@ impl Lienzo {
         };
         // Enter deja la nota; Shift+Enter, otra línea.
         let done = ui.memory(|m| m.has_focus(note_id())) && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter) || i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
-        let (mut remove, mut close, mut send) = (false, done, false);
+        let (mut remove, mut close, mut send, mut touch, mut ideas) = (false, done, false, false, false);
         let to_whom = self.feed.to;
-        let sending = self.sending.is_some();
+        let sending = self.sending.is_some() || self.wanted.is_some();
+        let hands = matches!(self.feed.hands, HandsOn::Ready | HandsOn::On);
+        let price = self.feed.price(6000, |c, warm, model| crate::lienzo_tools::versions_cost(c, warm, 3, model));
         let m = &mut self.marks[i];
         draw::card(ui.ctx(), id, look, chrome, Card::Note, at, width, to, |ui| {
             ui.spacing_mut().item_spacing = Vec2::splat(S1);
@@ -1160,24 +1343,39 @@ impl Lienzo {
             }
             ui.horizontal_wrapped(|ui| {
                 let label = if count > 1 { format!("Mandar los {count}") } else { "Mandar".into() };
-                let fill = if look.skin.is_pixel() { crate::conversation_view::pix::GREEN } else { rgb(look.accent) };
-                let fg = if look.skin.is_pixel() { Color32::WHITE } else { crate::pixel_art::ink(fill) };
+                let (fill, fg) = draw::go_colors(look);
                 if button_with(ui, look, &label, to_whom != To::Nobody && !sending, Some((fill, fg))).on_hover_text("Se lo manda a Claude en un mensaje").clicked() {
                     send = true;
                 }
                 if button(ui, look, "Señalar más", true).on_hover_text("Deja esta nota y señala otra cosa (Enter)").clicked() {
                     close = true;
                 }
+                if m.zone.is_none() && button(ui, look, "Retocar", true).on_hover_text("Cambia a mano espacios, colores, letra y texto. No gasta tokens").clicked() {
+                    touch = true;
+                }
                 if button(ui, look, "Quitar", true).clicked() {
                     remove = true;
                 }
+                if hands && m.zone.is_none() && !m.seen.selector.is_empty() {
+                    let label = draw::priced(look, "Dame 3 versiones", &price);
+                    let tip = "Claude hace tres versiones de esto y las ves vivas, una al lado de otra. Tu página y tu código no cambian. Lo que hayas escrito arriba se lo digo también.";
+                    ideas = button(ui, look, &label, !sending).on_hover_text(tip).clicked();
+                }
             });
         });
-        if remove {
+        if touch {
+            let (seen, url) = (self.marks[i].seen.clone(), self.marks[i].url.clone());
+            self.close_note();
+            self.pick(true);
+            self.retouch(&seen, &self.document(), &url);
+        } else if remove {
             self.marks.remove(i);
             (self.open, self.focus_page) = (None, self.picking);
         } else if send {
             self.sending = Some(Instant::now());
+        } else if ideas {
+            let id = self.marks[i].id;
+            self.ask_versions(id);
         } else if close {
             self.close_note();
         }
@@ -1323,11 +1521,25 @@ impl Lienzo {
                 }
             });
         }
-        if self.picking && self.open.is_none() {
+        if self.desk.on {
+            if self.desk.writing {
+                hint(ui, look, "Escribe encima · Enter: dejarlo así · Esc: como estaba");
+            } else if self.desk.touch.current.is_none() {
+                hint(ui, look, if self.desk.opening { "Mirando el elemento…" } else { "Pulsa lo que quieras retocar · Rueda: desplazar · Esc: salir" });
+            } else {
+                hint(ui, look, "Arrastra los tiradores · Shift: los dos lados · Alt: sin imán · Doble clic: escribir encima · Esc: salir");
+            }
+        } else if self.picking && self.open.is_none() {
             self.trail(ui, look);
         }
-        self.pending(ui, look);
-        self.progress(ui, look).or(action)
+        let act = self.desk.line(ui, look, self.feed.to_code, self.feed.to != To::Nobody);
+        action = self.desk_act(act).or(action);
+        if self.versions.is_none() {
+            self.pending(ui, look);
+            action = self.progress(ui, look).or(action);
+        }
+        self.hands_foot(ui, look);
+        action
     }
 
     /// Señalando: el elemento y sus contenedores, y qué hace cada gesto.
@@ -1362,8 +1574,7 @@ impl Lienzo {
             let weak = format!("unos {} tokens", crate::sidebar::tokens(self.tokens()));
             ui.label(RichText::new(weak).size(SMALL).color(rgb(look.weak))).on_hover_text("Lo que ocupa el mensaje con sus recortes. Claude relee además la conversación, de su caché.");
             let label = if self.sending.is_some() { "Mandando…" } else { "Mandar a Claude" };
-            let fill = if look.skin.is_pixel() { crate::conversation_view::pix::GREEN } else { rgb(look.accent) };
-            let fg = if look.skin.is_pixel() { Color32::WHITE } else { crate::pixel_art::ink(fill) };
+            let (fill, fg) = draw::go_colors(look);
             if button_with(ui, look, label, self.sending.is_none() && self.feed.to != To::Nobody, Some((fill, fg))).clicked() {
                 self.sending = Some(Instant::now());
             }
@@ -1474,6 +1685,10 @@ impl Lienzo {
 
     /// Con «Mandar» pulsado, el mensaje en cuanto están los recortes; a los 6 s sale con lo que haya.
     fn deliver(&mut self, ui: &egui::Ui) -> Option<ViewerAction> {
+        if std::mem::take(&mut self.desk_send) && self.desk.touch.unsent() > 0 {
+            self.desk_sent = true;
+            return Some(ViewerAction::SendMarks { text: self.desk.touch.message(), images: vec![] });
+        }
         let since = self.sending?;
         self.close_note();
         let list: Vec<&Mark> = self.marks.iter().filter(|m| !m.sent).collect();
@@ -1488,6 +1703,7 @@ impl Lienzo {
         }
         let text = marks::message(&list);
         let images = list.iter().filter_map(|m| m.crop.clone().filter(|c| !c.is_empty())).collect();
+        self.going = list.iter().map(|m| m.id).collect();
         self.sending = None;
         ui.memory_mut(|m| m.surrender_focus(note_id()));
         Some(ViewerAction::SendMarks { text, images })
@@ -1503,6 +1719,22 @@ impl Lienzo {
             Some(Sent::Working) if !self.feed.busy => Some(Sent::Done),
             s => s,
         };
+        if let Some(p) = self.page.as_ref().filter(|_| self.desk.waiting()) {
+            let loading = p.state().loading;
+            self.desk.follow(matches!(self.sent, Some(Sent::Done) | None), p, loading);
+            // Lo escrito en una consola no se sabe cuándo acaba: se mira con cada página nueva, sin redibujar en balde.
+            if self.sent != Some(Sent::Typed) && p.state().error.is_none() {
+                ui.ctx().request_repaint_after(Duration::from_millis(400));
+            }
+        }
+        if self.desk.take_landed() {
+            let tell = self.desk.on_checked();
+            self.views.verify(tell);
+        }
+        if self.feed.busy != self.worked {
+            self.worked = self.feed.busy;
+            self.turns += u64::from(self.worked);
+        }
         // Al pasar a otro chat, sus ediciones de antes no cuentan: recargar la página perdería lo que el usuario tenga escrito en ella.
         let edits = (self.feed.pane, self.feed.edits);
         if edits != self.edits {
@@ -1527,10 +1759,59 @@ impl Lienzo {
         }
     }
 
+    // --- Retocar ----------------------------------------------------------------------------------------------------------
+
+    fn retouch(&mut self, seen: &Seen, document: &str, url: &str) {
+        let Some(page) = self.page.clone() else { return };
+        let server = port_of(url).filter(|_| chrome::is_local(url)).and_then(|p| self.servers.cwd_of(p));
+        self.desk.open(&page, document, url, self.view.map_or(0, |v| v.w), seen, (self.feed.session.cwd.clone(), server));
+    }
+
+    fn stage(&self, rect: Rect, seen: Rect, area: Rect, scale: f32) -> Option<desk::Stage> {
+        let page = self.page.clone()?;
+        let s = page.state();
+        let (here, document, version, scroll, loading) = (without_hash(&s.url).to_string(), s.document.clone(), s.version, s.scroll, s.loading);
+        drop(s);
+        Some(desk::Stage { page, here, document, width: self.view?.w, version, scroll, loading, scale, origin: rect.min, seen, area })
+    }
+
+    fn desk_act(&mut self, act: Option<desk::Act>) -> Option<ViewerAction> {
+        match act? {
+            desk::Act::Send => self.desk_send = true,
+            desk::Act::Up => {
+                if let Some(p) = &self.page {
+                    self.desk.up(p, &self.document());
+                }
+            }
+            desk::Act::Close => self.pick(false),
+        }
+        None
+    }
+
+    /// Escribiendo encima del texto: el ratón y las teclas son de la página, menos Enter, Esc y un clic fuera.
+    fn write_over(&mut self, ui: &egui::Ui, r: &egui::Response, to_page: impl Fn(Pos2) -> Pos2) {
+        let Some(page) = self.page.clone() else { return };
+        let end = ui.input_mut(|i| {
+            let none = egui::Modifiers::NONE;
+            if i.consume_key(none, egui::Key::Enter) { Some(true) } else { i.consume_key(none, egui::Key::Escape).then_some(false) }
+        });
+        // Un clic dentro mueve el cursor de escribir; fuera, acaba.
+        let inside = ui.input(|i| i.pointer.interact_pos()).is_some_and(|p| self.desk.holds(to_page(p)));
+        if let Some(keep) = end.or((r.clicked() && !inside).then_some(true)) {
+            self.desk.wrote(&page, keep);
+            self.focus_page = true;
+            return;
+        }
+        if inside || self.held.is_some() {
+            self.mouse(ui, r, to_page);
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
+        }
+    }
+
     // --- Pruebas ---------------------------------------------------------------------------------------------------------
 
     /// `ARUSTY_LIENZO_PRUEBA="orden; orden…"`, cuando la página ya se ve nítida: `sobre x,y [subir]`, `marca x,y [texto]`,
-    /// `zona x,y,ancho,alto [texto]`, `globo n`, `mandar`, `errores`, `movil`, `tableta`, `ordenador`, `clic x,y`, `teclas texto`,
+    /// `zona x,y,ancho,alto [texto]`, `globo n`, `mandar`, `versiones n` (el botón del globo n), `elige n`, `mano x,y texto` (el muñeco de Claude, trabajando) y `espero x,y`, `errores`, `movil`, `tableta`, `ordenador`, `clic x,y`, `teclas texto`,
     /// `rueda y`, `espera ms` y `desplaza` (baja y sube 5 s y escribe las cifras en stderr).
     fn play(&mut self, ui: &egui::Ui) {
         if self.demo.is_empty() && self.stats.since.is_none() {
@@ -1596,7 +1877,26 @@ impl Lienzo {
             },
             ("globo", [n]) => self.open = self.marks.get(*n as usize - 1).map(|m| m.id),
             ("mandar", _) => self.sending = Some(Instant::now()),
+            ("retoca", [x, y]) => {
+                self.pick(true);
+                self.desk.on = true;
+                self.pick_at(pos2(*x, *y), text.parse().unwrap_or(0));
+            }
+            ("mesa", _) => self.desk.demo(rest),
+            ("escribe", _) => self.desk.write(&page),
+            ("escrito", _) => self.desk.wrote(&page, true),
+            ("pasar", _) => self.desk_send = true,
             ("errores", _) => self.errors_open = true,
+            ("versiones", [n]) => {
+                if let Some(id) = self.marks.get(*n as usize - 1).map(|m| m.id) {
+                    self.ask_versions(id);
+                }
+            }
+            ("elige", [n]) => match self.versions.as_mut() {
+                Some(v) => v.demo = Some(*n as usize - 1),
+                None => self.demo.push_front(order),
+            },
+            ("mano" | "espero", [x, y]) => self.show_hand(pos2(*x, *y), text, what == "espero"),
             ("movil", _) => self.size = Size::Phone,
             ("tableta", _) => self.size = Size::Tablet,
             ("ordenador", _) => self.size = Size::Desktop,
@@ -1611,6 +1911,17 @@ impl Lienzo {
             ("desplaza", _) => self.stats.since = Some(Instant::now()),
             _ => eprintln!("lienzo: no entiendo «{order}»"),
         }
+    }
+}
+
+/// Un trozo de imagen, a su textura.
+pub fn put_patch(ui: &egui::Ui, tex: &mut Option<egui::TextureHandle>, p: chrome::Patch, name: &str) {
+    match tex {
+        // A la misma textura: crear una por imagen reservaría memoria de la GPU en cada una.
+        Some(t) if t.resolution() == p.size => t.set_partial(p.at, p.image, egui::TextureOptions::LINEAR),
+        Some(t) if p.whole => t.set(p.image, egui::TextureOptions::LINEAR),
+        None if p.whole => *tex = Some(ui.ctx().load_texture(name, p.image, egui::TextureOptions::LINEAR)),
+        _ => {}
     }
 }
 
@@ -1651,7 +1962,7 @@ fn server_row(ui: &mut egui::Ui, look: &Look, chrome: &Chrome, best: bool, title
 }
 
 /// Una opción de un `<select>`.
-fn option_row(ui: &mut egui::Ui, look: &Look, chrome: &Chrome, text: &str, now: bool, chosen: bool, enabled: bool) -> egui::Response {
+pub fn option_row(ui: &mut egui::Ui, look: &Look, chrome: &Chrome, text: &str, now: bool, chosen: bool, enabled: bool) -> egui::Response {
     let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::click());
     let (bg, fg) = if now && enabled {
         (if look.skin.is_pixel() { crate::conversation_view::pix::BUTTON } else { rgb(chrome.focus_bg) }, if look.skin.is_pixel() { Color32::WHITE } else { rgb(chrome.focus_fg) })
@@ -1669,6 +1980,20 @@ fn option_row(ui: &mut egui::Ui, look: &Look, chrome: &Chrome, text: &str, now: 
     r
 }
 
+/// Qué hace cada gesto, debajo de la página.
+fn hint(ui: &mut egui::Ui, look: &Look, text: &str) {
+    ui.label(RichText::new(text).size(SMALL).color(rgb(look.weak)));
+}
+
+/// `Ctrl+Z` deshace (`true`); `Ctrl+Shift+Z` y `Ctrl+Y` rehacen.
+fn undo_key(e: &egui::Event) -> Option<bool> {
+    match e {
+        egui::Event::Key { key: egui::Key::Z, pressed: true, modifiers, .. } if modifiers.command => Some(!modifiers.shift),
+        egui::Event::Key { key: egui::Key::Y, pressed: true, modifiers, .. } if modifiers.command => Some(false),
+        _ => None,
+    }
+}
+
 fn source_fn() -> String {
     format!("s => ({}).source(s, 0)", chrome::INSPECT_JS)
 }
@@ -1681,7 +2006,7 @@ fn answer(r: Result<Value, String>) -> Option<Value> {
 }
 
 /// De dónde sale el elemento `selector` de `document`. Espera a la página y mira el disco: va en un hilo.
-fn origin(page: &Page, document: &str, selector: &str, root: &std::path::Path, server: Option<&std::path::Path>) -> Origin {
+pub fn origin(page: &Page, document: &str, selector: &str, root: &std::path::Path, server: Option<&std::path::Path>) -> Origin {
     if selector.is_empty() {
         return Origin::default();
     }
@@ -1702,10 +2027,6 @@ fn page_text(v: &Value, key: &str) -> String {
     clean(v[key].as_str().unwrap_or_default(), 2000)
 }
 
-fn without_hash(url: &str) -> &str {
-    url.split('#').next().unwrap_or_default()
-}
-
 /// La dirección como se enseña: sin `http://` y sin la barra del final.
 fn shown_url(url: &str) -> String {
     let s = clean(url.strip_prefix("http://").unwrap_or(url), 2000);
@@ -1715,7 +2036,7 @@ fn shown_url(url: &str) -> String {
     }
 }
 
-fn port_of(url: &str) -> Option<u16> {
+pub fn port_of(url: &str) -> Option<u16> {
     let host = url.split_once("://")?.1.split(['/', '?', '#']).next()?;
     host.rsplit_once(':').and_then(|(_, p)| p.parse().ok()).or(url.starts_with("http://").then_some(80))
 }
@@ -1821,9 +2142,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn de_un_clic_al_fichero() {
-        if !chrome::testable() {
-            return;
-        }
+        let Some(_turn) = chrome::testable() else { return };
         let dir = std::env::temp_dir().join(format!("arusty-lienzo-origen-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("src")).unwrap();
         std::fs::write(dir.join("src/Pagar.jsx"), "x").unwrap();

@@ -94,6 +94,15 @@ pub fn relay_payback(context: u64, base: Option<u64>, warm: bool, price: &Price)
     (gain > 0.0).then(|| ((read + usd(SUMMARY_TOKENS, price.salida) + open) / gain - 1e-6).ceil() as u64)
 }
 
+/// Un encargo pequeño a la sesión (buscar una regla y cambiarla): `steps` peticiones que releen el contexto, unos 4.000 tokens
+/// nuevos (el mensaje y lo que lee) y unos 1.500 de respuesta. Con la caché caducada, la primera petición reescribe el contexto.
+/// ponytail: tamaños fijos, medidos en un turno; sacarlos de los turnos de la sesión si se desvían.
+pub fn small_task(context: u64, warm: Option<Duration>, ttl: Duration, price: &Price) -> f64 {
+    const STEPS: u64 = 4;
+    let first = if warm.is_some() { read_cost(context, price) } else { rewrite_cost(context, ttl, price) };
+    first + read_cost(context, price) * (STEPS - 1) as f64 + usd(4_000, write_price(ttl, price)) + usd(1_500, price.salida)
+}
+
 /// «≈2,15 $»: dos decimales con coma.
 pub fn approx(usd: f64) -> String {
     if usd < 0.01 { "menos de 0,01 $".into() } else { format!("≈{usd:.2} $").replace('.', ",") }
@@ -144,6 +153,14 @@ mod tests {
         let p = opus();
         assert!((turn_cost(&t, HOUR, &p) - (0.004 + 0.2 + 0.8 + 0.2)).abs() < 1e-9);
         assert!((turn_cost(&t, FIVE_MIN, &p) - (0.004 + 0.2 + 0.5 + 0.2)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn un_encargo_pequeno() {
+        let p = opus();
+        // Cuatro lecturas de 100.000 tokens (0,08 $), 4.000 nuevos (0,032 $) y 1.500 de respuesta (0,03 $).
+        assert!((small_task(100_000, Some(HOUR), HOUR, &p) - 0.142).abs() < 1e-9);
+        assert!(small_task(100_000, None, HOUR, &p) > 0.8, "con la caché caducada hay que reescribirlo");
     }
 
     #[test]

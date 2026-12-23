@@ -104,6 +104,12 @@ pub fn thumbnail(bytes: &[u8], w: u32, h: u32, max_alloc: u64) -> Option<ColorIm
     Some(to_egui(shrink(img, w, h)))
 }
 
+/// La imagen de `bytes` reducida a `w`×`h` píxeles como mucho, y lo que mide de verdad.
+pub fn reduced(bytes: &[u8], w: u32, h: u32, max_alloc: u64) -> Result<(ColorImage, [u32; 2]), String> {
+    let (img, info) = decode(bytes, max_alloc)?;
+    Ok((to_egui(shrink(img, w, h)), info.size))
+}
+
 /// Trozo de una imagen con más detalle que su textura: qué rectángulo cubre (en píxeles de la imagen) y sus píxeles.
 type Piece = (Rect, ColorImage);
 

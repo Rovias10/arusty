@@ -4,6 +4,7 @@ use egui::{Color32, FontId, Pos2, Rect, Response, Sense, Stroke, StrokeKind, Vec
 
 use crate::conversation_view::pix;
 use crate::lienzo_marks::Side;
+use crate::mascot::Pose;
 use crate::module_view::{caption, style};
 use crate::pixel_art::{self as art, Canvas, Sprite};
 use crate::pixel_balloon::{self as balloon, Balloon, Tail};
@@ -170,10 +171,253 @@ pub fn badge(p: &egui::Painter, look: &Look, r: Rect, n: usize, sent: bool, over
     p.text(r.center(), egui::Align2::CENTER_CENTER, label, FontId::monospace(TEXT), fg);
 }
 
+/// Relleno y letra del botón que manda algo a Claude.
+pub fn go_colors(look: &Look) -> (Color32, Color32) {
+    if look.skin.is_pixel() { (pix::GREEN, Color32::WHITE) } else { (rgb(look.accent), art::ink(rgb(look.accent))) }
+}
+
+/// Un rótulo con su precio. La letra de píxeles no tiene «≈».
+pub fn priced(look: &Look, label: &str, price: &str) -> String {
+    format!("{label} · {}", if look.skin.is_pixel() { price.replace('≈', "~") } else { price.to_string() })
+}
+
+/// Lo que mide un botón de la skin con `label`.
+pub fn button_width(ui: &egui::Ui, look: &Look, label: &str) -> f32 {
+    if look.skin.is_pixel() {
+        return crate::pixel_font::width(label, PIXEL_PX) + S3 * 2.0;
+    }
+    ui.painter().layout_no_wrap(caption(look, label), egui::TextStyle::Button.resolve(ui.style()), Color32::WHITE).size().x + ui.spacing().button_padding.x * 2.0 + 2.0
+}
+
+// --- Claude sobre la página -------------------------------------------------------------------------------------------------
+
+/// La flecha del muñeco: la punta, en la esquina, es donde actúa.
+const ARROW: Sprite = &["#.......", "##......", "#o#.....", "#oo#....", "#ooo#...", "#oooo#..", "#ooooo#.", "#ooo####", "#o#oo#..", "##.#oo#.", "#...##.."];
+
+/// El color de lo que hace o dice Claude. El del usuario es `mark_color`: en las skins de un solo acento, los suyos van huecos.
+fn claude_color(look: &Look) -> Color32 {
+    if look.skin.is_pixel() { pix::ACCENT } else { rgb(look.accent) }
+}
+
+/// Claude en la página: su flecha con la punta en `at`, él al lado y lo que hace en pocas palabras. En «Píxel» y «Cosmic» es el
+/// muñeco de su modelo y su esfuerzo; en «Retro», el sol; en las demás, su nombre como en el chat. `wave`: de 0 a 1, la onda de un
+/// clic. `flip`: va hacia la izquierda.
+#[allow(clippy::too_many_arguments)]
+pub fn hand(p: &egui::Painter, look: &Look, at: Pos2, area: Rect, says: &str, who: (&str, &str), pose: Pose, flip: bool, wave: Option<f32>, t: f64) {
+    let (color, at) = (claude_color(look), at.round());
+    if let Some(k) = wave {
+        let (r, c) = (6.0 + 22.0 * k, color.gamma_multiply(1.0 - k));
+        if look.skin.is_pixel() {
+            p.rect_stroke(Rect::from_center_size(at, Vec2::splat(r * 2.0)), 0.0, Stroke::new(4.0, c), StrokeKind::Middle);
+        } else {
+            p.circle_stroke(at, r, Stroke::new(3.0, c));
+        }
+    }
+    let mut c = Canvas::default();
+    // Con borde claro y oscuro: se ve sobre cualquier web.
+    c.sprite(at + vec2(2.0, 2.0), art::P, ARROW, |b| (b != b'.').then_some(Color32::from_black_alpha(90)));
+    c.sprite(at, art::P, ARROW, |b| match b {
+        b'#' => Some(if look.skin == Skin::Retro { crate::skins::retro::ON_AMBER } else { pix::OUTLINE }),
+        b'o' => Some(color),
+        _ => None,
+    });
+    // Él y su rótulo, donde quepan: abajo a la derecha de la flecha o, junto a un borde, al otro lado.
+    let body = match look.skin {
+        Skin::Pixel | Skin::Cosmic => vec2(48.0, crate::mascot::height(who.0, who.1, 2.0)),
+        Skin::Retro => Vec2::splat(30.0),
+        _ => Vec2::ZERO,
+    };
+    let font = FontId::monospace(SMALL + 1.0);
+    let text = |s: &str, color: Color32| {
+        let mut job = egui::text::LayoutJob::simple_format(caption(look, s), egui::TextFormat::simple(font.clone(), color));
+        job.wrap = egui::text::TextWrapping { max_width: (area.width() - body.x - S3 * 3.0).clamp(40.0, 320.0), max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+        p.layout_job(job)
+    };
+    let (fill, fg) = match look.skin {
+        Skin::Pixel | Skin::Cosmic => (pix::CLAUDE_BG, pix::TEXT),
+        Skin::Retro => (rgb(look.bg), rgb(look.accent)),
+        _ => (color, ink_on(color)),
+    };
+    let label = match look.skin {
+        Skin::Clasico if says.is_empty() => "Claude".to_string(),
+        Skin::Clasico => format!("Claude · {says}"),
+        Skin::Terminal if says.is_empty() => "claude".into(),
+        Skin::Terminal => format!("claude> {}", says.to_lowercase()),
+        _ => says.to_string(),
+    };
+    let g = (!label.is_empty()).then(|| text(&label, fg));
+    let tag = g.as_ref().map_or(Vec2::ZERO, |g| g.size() + vec2(S2 * 2.0, S1 * 2.0 + 2.0));
+    let whole = vec2(body.x + if body.x > 0.0 && tag.x > 0.0 { S2 } else { 0.0 } + tag.x, body.y.max(tag.y));
+    let mut o = at + vec2(16.0, 20.0);
+    if o.x + whole.x > area.right() - S1 {
+        o.x = (at.x - S2 - whole.x).max(area.left() + S1).min((area.right() - S1 - whole.x).max(area.left()));
+    }
+    if o.y + whole.y > area.bottom() - S1 {
+        o.y = (at.y - S2 - whole.y).max(area.top() + S1);
+    }
+    let o = o.round();
+    match look.skin {
+        Skin::Pixel | Skin::Cosmic => {
+            let feet = pos2(o.x + body.x / 2.0, o.y + whole.y);
+            c.rect(feet.x - 13.0, feet.y - 1.0, 26.0, 3.0, Color32::from_black_alpha(90));
+            crate::mascot::character(&mut c, feet, 2.0, flip, who, pose, t);
+        }
+        Skin::Retro => {
+            let center = pos2(o.x + body.x / 2.0, o.y + whole.y / 2.0);
+            p.circle_filled(center, body.x / 2.0 + 2.0, rgb(look.bg));
+            crate::mascot::paint_sun(p, center, body.x / 2.0, pose, t);
+        }
+        _ => {}
+    }
+    if let Some(g) = g {
+        let r = art::snap(Rect::from_min_size(pos2(o.x + whole.x - tag.x, o.y + (whole.y - tag.y) / 2.0), tag));
+        if look.skin.is_pixel() {
+            balloon::paint(&mut c, Balloon::Aside, r, fill, color, Tail::None, r.expand(20.0));
+        } else {
+            p.rect_filled(r, look.radius, fill);
+            p.rect_stroke(r, look.radius, Stroke::new(LINE, if look.skin == Skin::Retro { color } else { Color32::from_black_alpha(140) }), StrokeKind::Outside);
+        }
+        c.paint(p);
+        p.galley(r.center() - g.size() / 2.0, g, fg);
+    } else {
+        c.paint(p);
+    }
+}
+
+/// Lo que ocupa el número de un globo de Claude: lleva su cara o su nombre, para no confundirlo con lo que señala el usuario.
+const SAID: Vec2 = vec2(46.0, BADGE);
+
+/// Dónde va el número de un globo de Claude: en la esquina de arriba a la derecha de su elemento.
+pub fn said_rect(el: Rect, area: Rect) -> Rect {
+    let half = SAID / 2.0;
+    let c = pos2(el.right().clamp(area.left() + half.x, (area.right() - half.x).max(area.left() + half.x)), el.top().clamp(area.top() + half.y, (area.bottom() - half.y).max(area.top() + half.y)));
+    art::snap(Rect::from_center_size(c, SAID))
+}
+
+pub fn said_badge(p: &egui::Painter, look: &Look, r: Rect, n: usize, over: bool) {
+    let color = claude_color(look);
+    let label = n.to_string();
+    if look.skin.is_pixel() {
+        let fill = if over { art::blend(color, Color32::WHITE, 0.2) } else { color };
+        let mut c = Canvas::default();
+        art::boxed(&mut c, r, fill, art::blend(fill, Color32::WHITE, 0.45), art::Level::Mid);
+        crate::mascot::head(&mut c, pos2(r.left() + 14.0, r.center().y), "");
+        c.paint(p);
+        art::text_in(p, r, r.right() - 8.0 - crate::pixel_font::width(&label, PIXEL_PX), &label, pix::INK, None);
+        return;
+    }
+    // Hueco: el del usuario es macizo.
+    let (bg, round) = (rgb(look.bg), if look.skin == Skin::Clasico { BADGE / 2.0 } else { 0.0 });
+    p.rect_filled(r, round, if over { art::blend(bg, color, 0.25) } else { bg });
+    p.rect_stroke(r, round, Stroke::new(ACCENT, color), StrokeKind::Inside);
+    if look.skin == Skin::Retro {
+        crate::mascot::paint_sun(p, pos2(r.left() + 14.0, r.center().y), 9.0, Pose::Idle, 0.0);
+        p.text(pos2(r.right() - 9.0, r.center().y), egui::Align2::RIGHT_CENTER, label, FontId::monospace(TEXT), color);
+    } else {
+        spark(p, pos2(r.left() + 15.0, r.center().y), 6.0, color);
+        p.text(pos2(r.right() - 10.0, r.center().y), egui::Align2::RIGHT_CENTER, label, FontId::monospace(TEXT), color);
+    }
+}
+
+/// La marca de Claude (`✻`), con líneas: las fuentes de egui no la tienen.
+fn spark(p: &egui::Painter, c: Pos2, r: f32, color: Color32) {
+    for k in 0..3 {
+        let a = k as f32 * std::f32::consts::FRAC_PI_3 + std::f32::consts::FRAC_PI_2;
+        let d = vec2(a.cos(), a.sin()) * r;
+        p.line_segment([c - d, c + d], Stroke::new(1.8, color));
+    }
+}
+
+/// El marco de lo que explica Claude: a trazos cortos, más fino que el del usuario.
+pub fn said_outline(p: &egui::Painter, look: &Look, r: Rect, strong: bool) {
+    let (r, color) = (art::snap(r), claude_color(look));
+    if strong {
+        p.rect_filled(r, 0.0, color.gamma_multiply(0.12));
+    }
+    let edge = [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom(), r.left_top()];
+    let (dash, w) = if look.skin.is_pixel() { (8.0, 2.0) } else { (6.0, ACCENT) };
+    // Un elemento enorme no llena la malla de trazos.
+    if r.width() + r.height() < 6000.0 {
+        p.extend(egui::Shape::dashed_line(&edge, Stroke::new(w + 2.0, Color32::from_black_alpha(120)), dash, dash * 0.6));
+        p.extend(egui::Shape::dashed_line(&edge, Stroke::new(w, color), dash, dash * 0.6));
+    }
+}
+
+/// Quién habla en su globo, y por cuál va.
+pub fn said_title(ui: &mut egui::Ui, look: &Look, place: String) {
+    let color = claude_color(look);
+    let (r, _) = ui.allocate_exact_size(vec2(22.0, 20.0), Sense::hover());
+    mark_of_claude(ui.painter(), look, r.center());
+    ui.label(egui::RichText::new(caption(look, "Claude")).monospace().size(TEXT).color(color).strong());
+    if !place.is_empty() {
+        ui.label(egui::RichText::new(place).monospace().size(SMALL).color(rgb(look.fg)));
+    }
+}
+
+fn mark_of_claude(p: &egui::Painter, look: &Look, c: Pos2) {
+    match look.skin {
+        Skin::Pixel | Skin::Cosmic => {
+            let mut canvas = Canvas::default();
+            crate::mascot::head(&mut canvas, c, "");
+            canvas.paint(p);
+        }
+        Skin::Retro => crate::mascot::paint_sun(p, c, 9.0, Pose::Idle, 0.0),
+        _ => spark(p, c, 6.0, claude_color(look)),
+    }
+}
+
+/// La marca de Claude en el pie: apagada si no usa la página.
+pub fn claude_dot(ui: &mut egui::Ui, look: &Look, on: bool) {
+    let (r, _) = ui.allocate_exact_size(vec2(22.0, 20.0), Sense::hover());
+    mark_of_claude(ui.painter(), look, r.center());
+    if !on {
+        ui.painter().rect_filled(r, 0.0, rgb(look.bg).gamma_multiply(0.65));
+    }
+}
+
+/// La caja de una versión: cabecera, hueco de la página y sitio para su botón.
+pub fn version_box(p: &egui::Painter, look: &Look, r: Rect, hole: Rect, over: bool) {
+    if look.skin.is_pixel() {
+        let border = if over { pix::USER_BORDER } else { pix::tool_border() };
+        let mut c = Canvas::default();
+        art::boxed(&mut c, r, pix::TOOL_BG, border, art::Level::Mid);
+        c.paint(p);
+    } else {
+        p.rect_filled(r, look.radius, art::blend(rgb(look.bg), rgb(look.fg), 0.05));
+        p.rect_stroke(r, look.radius, Stroke::new(LINE, if over { rgb(look.accent) } else { rgb(look.weak).gamma_multiply(0.6) }), StrokeKind::Inside);
+    }
+    p.rect_filled(hole, 0.0, if look.skin.is_pixel() { pix::INK } else { rgb(look.bg) });
+}
+
+/// Su número (`None`: la página como está) y su nombre.
+pub fn version_head(p: &egui::Painter, look: &Look, r: Rect, n: Option<usize>, name: &str) {
+    let mid = r.top() + 16.0;
+    let mut x = r.left() + S2;
+    if let Some(n) = n {
+        let b = Rect::from_min_size(pos2(x, mid - 10.0), Vec2::splat(20.0));
+        let color = claude_color(look);
+        if look.skin.is_pixel() {
+            let mut c = Canvas::default();
+            art::boxed(&mut c, b, color, art::blend(color, Color32::WHITE, 0.45), art::Level::Mid);
+            c.paint(p);
+            let t = n.to_string();
+            art::text_in(p, b, (b.center().x - crate::pixel_font::width(&t, PIXEL_PX) / 2.0 + 1.0).round(), &t, pix::INK, None);
+        } else {
+            p.rect_filled(b, if look.skin == Skin::Clasico { 10.0 } else { 0.0 }, color);
+            p.text(b.center(), egui::Align2::CENTER_CENTER, n.to_string(), FontId::monospace(TEXT), ink_on(color));
+        }
+        x += 20.0 + S2;
+    }
+    let clip = p.with_clip_rect(Rect::from_min_max(pos2(x, r.top()), pos2(r.right() - S2, r.top() + 32.0)).intersect(p.clip_rect()));
+    clip.text(pos2(x, mid), egui::Align2::LEFT_CENTER, caption(look, name), FontId::monospace(TEXT), rgb(if n.is_some() { look.fg } else { look.weak }));
+}
+
 /// De qué va una tarjeta sobre la página: lo que escribe el usuario, un menú, o algo que pide respuesta.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Card {
     Note,
+    /// Lo que explica Claude.
+    Said,
     Menu,
     Alert,
 }
@@ -182,7 +426,7 @@ pub enum Card {
 #[allow(clippy::too_many_arguments)]
 pub fn card<R>(ctx: &egui::Context, id: egui::Id, look: &Look, chrome: &Chrome, kind: Card, at: Pos2, width: f32, to: Option<(Rect, Side)>, add: impl FnOnce(&mut egui::Ui) -> R) -> egui::InnerResponse<R> {
     let shape = match kind {
-        Card::Note => Balloon::Speech,
+        Card::Note | Card::Said => Balloon::Speech,
         Card::Menu => Balloon::Aside,
         Card::Alert => Balloon::Alert,
     };
@@ -209,6 +453,7 @@ fn back(look: &Look, shape: Balloon, kind: Card, r: Rect, to: Option<(Rect, Side
     if look.skin.is_pixel() {
         let (fill, border) = match kind {
             Card::Note => (pix::CLAUDE_BG, pix::AMBER),
+            Card::Said => (pix::CLAUDE_BG, pix::ACCENT),
             Card::Menu => (pix::TOOL_BG, pix::INPUT_BORDER),
             Card::Alert => (pix::CLAUDE_BG, pix::BAD),
         };

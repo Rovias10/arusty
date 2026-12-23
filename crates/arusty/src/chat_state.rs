@@ -390,7 +390,7 @@ impl ChatState {
                 self.clear_draft(&mut out);
             }
             Event::Failed(detail) => out.push(Effect::Failed(detail)),
-            Event::Control { .. } | Event::Unsupported(_) | Event::Task(_) | Event::Pushed(_) | Event::Spent(_) | Event::Total(_) | Event::ExtraUsage => {}
+            Event::Control { .. } | Event::Unsupported(_) | Event::Task(_) | Event::Pushed(_) | Event::Spent(_) | Event::Total(_) | Event::ExtraUsage | Event::Mcp { .. } => {}
         }
         out
     }

@@ -67,6 +67,7 @@
   // --- Señalar (`lienzo_inspect.js` queda en `arustyLook`). Los puntos y los rectángulos van y vienen como se ven en la imagen.
   const real = (x, y) => { const v = visualViewport; return [x / v.scale + v.offsetLeft, y / v.scale + v.offsetTop]; };
   const placed = (r) => r && seen({ x: r.x, y: r.y, width: r.w, height: r.h });
+  globalThis.arustyPlaced = placed;
   const here = () => ({ url: location.href, title: document.title });
   // `doc`: el rectángulo desde el principio del documento, para recortarlo; `size`: el del elemento, sin el zoom de un móvil.
   // `view`: lo que se ve de la página, sin sus barras de desplazamiento.

@@ -101,9 +101,21 @@ pub fn judge(input: &[u8], r: &Rules) -> Verdict {
         // Un agente en otra máquina o con su propio worktree trabaja fuera de la caja.
         "Agent" | "Task" => if i["isolation"].is_null() { Pass } else { Ask("lanza un agente que trabaja fuera de este proyecto") },
         "TodoWrite" | "TaskCreate" | "TaskUpdate" | "TaskGet" | "TaskList" | "TaskOutput" | "TaskStop" | "BashOutput" | "KillShell" | "KillBash" | "ToolSearch" | "Skill" | "WebSearch" | "AskUserQuestion" | "ReportFindings" | "StructuredOutput" => Pass,
+        t if t.starts_with(crate::lienzo_tools::PREFIX) => lienzo(&t[crate::lienzo_tools::PREFIX.len()..], i, r),
         t if t.starts_with("mcp__") => if mcp_reads(t) { Pass } else { Ask("usa un conector que puede cambiar o enviar algo") },
         _ => Ask("usa una herramienta que Arusty no conoce"),
     }
+}
+
+/// El Lienzo, solo con lo de este equipo. Dónde está la página en cada momento lo mira él mismo (`lienzo_tools::gate`), que en una
+/// misión no pregunta: aquí se para lo que ya se ve que sale.
+fn lienzo(tool: &str, i: &Value, r: &Rules) -> Verdict {
+    use crate::lienzo_tools::{Site, Tool, site, target};
+    if !Tool::ALL.iter().any(|t| t.name() == tool) {
+        return Ask("usa una herramienta que Arusty no conoce");
+    }
+    let Some(to) = i["direccion"].as_str().filter(|_| tool == Tool::Open.name()) else { return Pass };
+    if target(to, &r.root).is_some_and(|u| matches!(site(&u, &r.root), Site::Local | Site::File)) { Pass } else { Deny("el Lienzo solo abre webs y ficheros de este proyecto y de este equipo") }
 }
 
 /// El nombre de una herramienta de un conector dice que solo lee: empieza (quizá tras el nombre del servicio) por un verbo de
@@ -279,6 +291,13 @@ mod tests {
         for t in ["mcp__asana__create_task", "mcp__x__sendMessage", "mcp__db__query", "mcp__x__get_and_delete", "mcp__x__tool", "WebFetch", "CronCreate", "Nueva"] {
             assert!(matches!(ask(&r, t, json!({})), Ask(_)), "{t}");
         }
+        for (t, i) in [("abrir", json!({"direccion": "5173"})), ("abrir", json!({"direccion": "http://localhost:3000/x"})), ("pulsar", json!({"elemento": "3"})), ("capturar", json!({}))] {
+            assert_eq!(ask(&r, &format!("mcp__lienzo__{t}"), i), Pass, "{t}");
+        }
+        for to in ["https://x.dev", "http://localhost.x.dev/", "/etc/passwd", "file:///etc/passwd", "x.dev"] {
+            assert!(matches!(ask(&r, "mcp__lienzo__abrir", json!({"direccion": to})), Deny(_)), "{to}");
+        }
+        assert!(matches!(ask(&r, "mcp__lienzo__otra", json!({})), Ask(_)));
         assert!(matches!(ask(&r, "Agent", json!({"isolation": "remote"})), Ask(_)) && ask(&r, "Agent", json!({"prompt": "x"})) == Pass);
         assert!(matches!(judge(b"no es json", &r), Ask(_)) && matches!(ask(&r, "Bash", json!({})), Ask(_)) && matches!(ask(&r, "Write", json!({})), Ask(_)));
         assert!(matches!(ask(&r, "Read", json!({"file_path": crate::isolate::home().join(".ssh/id_rsa")})), Deny(_)));

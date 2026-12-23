@@ -10,7 +10,7 @@ use egui::{Align, Color32, Pos2, Rect, Shape, Vec2, pos2, vec2};
 
 use crate::config::Theme;
 use crate::figure::{Hit, Ink, Pen, Prim, SMALLER, Scene, Sign, Tone, ink, key, label, unpipe};
-use crate::markdown::{Block, Notice, Span};
+use crate::markdown::{Block, InChat, Notice, Span};
 use crate::pixel_art::{Canvas, P};
 use crate::skins::Skin;
 use crate::themes::scale::{S1, S2, S3};
@@ -30,7 +30,7 @@ fn heading(line: &str) -> Option<String> {
 }
 
 /// Quita la viñeta o el número de una línea de lista.
-fn unbullet(line: &str) -> &str {
+pub fn unbullet(line: &str) -> &str {
     let t = line.trim_start();
     if let Some(r) = ["- ", "* ", "• "].iter().find_map(|b| t.strip_prefix(b)) {
         return r.trim_start();
@@ -705,6 +705,69 @@ fn glyph(c: &mut Canvas, kind: Notice, center: Pos2, color: Color32, pixel: bool
     };
     let s = if pixel { P } else { 2.0 };
     c.sprite((center - Vec2::splat(4.5 * s)).round(), s, rows, |b| (b == b'#').then_some(color));
+}
+
+/// Lo que se ve en vez del código de un bloque del chat.
+pub enum Shown<'a> {
+    Drawn(Arc<crate::figure::Drawn>),
+    Scene(Arc<Scene>),
+    /// No hay dibujo todavía, o por qué no lo hay.
+    Waiting(String),
+    /// Una maqueta viva: su texto y si es un SVG.
+    Mockup(&'a str, bool),
+}
+
+/// Lo que se ve de `block`. `None`: su código, porque no se entiende o porque nadie lo ha pedido vivo.
+pub fn in_chat<'a>(ui: &egui::Ui, id: egui::Id, block: &'a InChat, size: f32) -> Option<Shown<'a>> {
+    match block {
+        InChat::Tour { text, at_ms } => crate::figure::memo(ui, id, text, size, |avail| crate::tour::scene(ui, text, *at_ms, avail, size)).map(Shown::Scene),
+        InChat::Marks { text, cwd, shown } => Some(match crate::callouts::cached(ui, id, text, cwd, shown, size)? {
+            Ok(s) => Shown::Scene(s),
+            Err(why) => Shown::Waiting(why),
+        }),
+        InChat::Mockup { text, svg, runs } => {
+            let on = ui.data(|d| d.get_temp::<bool>(id.with("viva"))).unwrap_or(*runs);
+            (on && crate::mockup::missing(ui.ctx()).is_none()).then(|| Shown::Mockup(text, *svg))
+        }
+    }
+}
+
+/// Los botones de una maqueta, además de «Copiar» y «ver código»: abrirla en el Lienzo o, si solo se ve su código, ponerla a funcionar.
+/// `runs`: se está viendo. Da el enlace de abrirla.
+#[allow(clippy::too_many_arguments)]
+pub fn mockup_buttons(ui: &mut egui::Ui, id: egui::Id, text: &str, svg: bool, runs: bool, size: f32, theme: &Theme, skin: Option<Skin>) -> Option<String> {
+    use crate::viewer::small_button;
+    let mut link = None;
+    if runs {
+        // Los botones van de derecha a izquierda: con lo que queda tras «Copiar» tienen que caber este, «ver código» y el nombre.
+        let narrow = ui.available_width() < size * 24.0;
+        let tip = "Abrirla en el Lienzo, para verla grande, señalar algo y retocarlo. Allí tampoco tiene red";
+        if small_button(ui, if narrow { "Lienzo" } else { "Abrir en el Lienzo" }, "", size, theme, skin, None, false).on_hover_text(tip).clicked() {
+            link = Some(crate::figure::order("lienzo", &format!("{} {text}", if svg { "svg" } else { "html" })));
+        }
+    } else if small_button(ui, if svg { "Ver el dibujo" } else { "Verla viva" }, "", size, theme, skin, None, false).on_hover_text("Funciona aquí mismo, sin red ni acceso a tus ficheros").clicked() {
+        crate::mockup::look_again(ui.ctx());
+        ui.data_mut(|d| d.insert_temp(id.with("viva"), true));
+        ui.ctx().request_repaint();
+    }
+    link
+}
+
+impl Shown<'_> {
+    pub fn show(&self, ui: &mut egui::Ui, id: egui::Id, theme: &Theme, skin: Option<Skin>, bg: Color32) -> Option<String> {
+        match self {
+            Shown::Drawn(d) => d.show(ui, id, theme, skin, bg),
+            Shown::Scene(s) => s.show(ui, id, theme, &ink(theme, skin, bg)),
+            Shown::Waiting(why) => {
+                crate::callouts::waiting(ui, &ink(theme, skin, bg), why, crate::themes::scale::TEXT);
+                None
+            }
+            Shown::Mockup(text, svg) => {
+                crate::mockup::show(ui, id, text, *svg, theme, skin, bg);
+                None
+            }
+        }
+    }
 }
 
 #[cfg(test)]

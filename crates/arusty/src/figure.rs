@@ -247,12 +247,25 @@ const CITE: char = '\0';
 
 /// El «enlace» que devuelve un dibujo cuando se señala una parte.
 pub fn cite(t: &str) -> String {
-    format!("{CITE}{}", t.split_whitespace().collect::<Vec<_>>().join(" "))
+    format!("{CITE}{}", t.replace(ORDER, " ").split_whitespace().collect::<Vec<_>>().join(" "))
 }
 
 /// Lo citado, si `link` sale de `cite`.
 pub fn cited(link: &str) -> Option<&str> {
-    link.strip_prefix(CITE)
+    link.strip_prefix(CITE).filter(|t| !t.starts_with(ORDER))
+}
+
+/// Detrás de `CITE`, lo que distingue un botón de una cita. Una cita no lo lleva nunca.
+const ORDER: char = '\u{1}';
+
+/// El «enlace» de un botón de un dibujo: qué hace (`lienzo`, `recorrido`) y con qué.
+pub fn order(what: &str, with: &str) -> String {
+    format!("{CITE}{ORDER}{what}{ORDER}{with}")
+}
+
+/// Lo que pide `link`, si sale de `order`.
+pub fn ordered(link: &str) -> Option<(&str, &str)> {
+    link.strip_prefix(CITE)?.strip_prefix(ORDER)?.split_once(ORDER)
 }
 
 /// El cuadro de escribir con la cita detrás de lo que ya tenía: `sobre "caché < 10 min": `. Señalar dos veces lo mismo seguido no
@@ -276,11 +289,18 @@ pub struct Hit {
     pub cite: String,
     /// Lo que se ve al pasar; vacío, solo el aviso de que se puede citar.
     pub tip: String,
+    /// En vez de citar: el enlace que da un clic y lo que dice que hace.
+    pub go: Option<(String, &'static str)>,
 }
 
 impl Hit {
     pub fn new(rect: Rect, cite: impl Into<String>, tip: impl Into<String>) -> Hit {
-        Hit { rect, cite: cite.into(), tip: tip.into() }
+        Hit { rect, cite: cite.into(), tip: tip.into(), go: None }
+    }
+
+    /// Un clic da `link` y no una cita.
+    pub fn goes(self, link: String, says: &'static str) -> Hit {
+        Hit { go: Some((link, says)), ..self }
     }
 }
 
@@ -305,14 +325,15 @@ pub fn point(r: Response, over: Option<&Hit>, chat: bool) -> Option<String> {
     let h = over?;
     let mut tip = h.tip.clone();
     if chat {
-        tip += if tip.is_empty() { "Clic: citarlo en tu mensaje" } else { "\nClic: citarlo en tu mensaje" };
+        let does = h.go.as_ref().map_or("Clic: citarlo en tu mensaje", |g| g.1);
+        tip += &if tip.is_empty() { does.to_string() } else { format!("\n{does}") };
     }
     let clicked = r.clicked();
     if !tip.is_empty() {
         let r = if chat { r.on_hover_cursor(egui::CursorIcon::PointingHand) } else { r };
         r.on_hover_text_at_pointer(tip);
     }
-    (chat && clicked).then(|| cite(&h.cite))
+    (chat && clicked).then(|| h.go.as_ref().map_or_else(|| cite(&h.cite), |g| g.0.clone()))
 }
 
 /// El recuadro de lo que se está señalando.
@@ -366,6 +387,8 @@ pub enum Tone {
     Wash(usize),
     /// Lo que se lee sobre el relleno de una serie.
     Over(usize),
+    /// Casi negro, sobre un relleno claro en todas las skins.
+    Dark,
 }
 
 impl Ink {
@@ -386,6 +409,7 @@ impl Ink {
             // En «Píxel» la marca llena la barra: en negro parecería un agujero.
             Tone::Over(k) if self.pixel => crate::pixel_art::blend(self.series[k % SERIES], Color32::BLACK, 0.6),
             Tone::Over(k) => over(self.series[k % SERIES]),
+            Tone::Dark => Color32::from_rgb(0x12, 0x10, 0x1c),
         }
     }
 }
@@ -457,6 +481,7 @@ pub enum Prim {
     Text { at: Pos2, text: String, size: f32, tone: Tone, wrap: f32, align: egui::Align },
     Box { rect: Rect, fill: Tone, border: Tone },
     Fill { rect: Rect, tone: Tone },
+    Image { rect: Rect, tex: egui::TextureId },
     /// Una barra de datos: con volumen en «Píxel».
     Bar { rect: Rect, k: usize },
     Mark { at: Pos2, k: usize, tone: Tone },
@@ -531,7 +556,7 @@ impl Prim {
     fn rows(&self) -> (f32, f32) {
         match self {
             Prim::Text { at, size, text, wrap, .. } => (at.y, at.y + size * 1.6 * (text.lines().count() as f32 + text.len() as f32 * size * 0.7 / wrap.max(*size))),
-            Prim::Box { rect, .. } | Prim::Fill { rect, .. } | Prim::Bar { rect, .. } => (rect.top(), rect.bottom()),
+            Prim::Box { rect, .. } | Prim::Fill { rect, .. } | Prim::Image { rect, .. } | Prim::Bar { rect, .. } => (rect.top(), rect.bottom()),
             Prim::Mark { at, .. } | Prim::Sign { at, .. } | Prim::Head { tip: at, .. } => (at.y - 14.0, at.y + 14.0),
             Prim::Path { pts, .. } | Prim::Area { pts, .. } => pts.iter().fold((f32::MAX, f32::MIN), |a, p| (a.0.min(p.y), a.1.max(p.y))),
             Prim::Dash { from, to, .. } => (from.y.min(to.y) - 1.0, from.y.max(to.y) + 1.0),
@@ -551,6 +576,7 @@ impl Prim {
                 let r = rect.translate(o);
                 p.rect_filled(if ink.pixel { crate::pixel_art::snap(r) } else { r }, 0.0, ink.tone(*tone));
             }
+            Prim::Image { rect, tex } => drop(p.image(*tex, rect.translate(o), Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE)),
             Prim::Bar { rect, k } => bar(p, ink, rect.translate(o), ink.series[k % SERIES]),
             Prim::Mark { at, k, tone } => mark(p, ink, *at + o, *k, ink.tone(*tone)),
             Prim::Sign { at, sign: s, tone } => sign(p, ink, *at + o, *s, ink.tone(*tone)),
@@ -691,7 +717,8 @@ impl Scene {
         }
         r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, &self.alt));
         let o = origin(ui, rect);
-        let clip = ui.clip_rect().translate(-o);
+        // Mientras se marca texto el recorte es infinito, y moverlo da `NaN`: no se pintaría nada.
+        let clip = crate::sidebar::view_rect(ui).translate(-o);
         for p in &self.prims {
             let (top, bottom) = p.rows();
             if bottom >= clip.top() - 2.0 && top <= clip.bottom() + 2.0 {
@@ -732,7 +759,7 @@ pub enum Piece<'a> {
     Text(&'a str),
     /// Un bloque que se dibuja y ya está entero: su lenguaje, lo que sigue a él y su texto.
     Whole(&'a str, &'a str),
-    /// Uno que sigue llegando: no se dibuja a medias.
+    /// Uno que sigue llegando: no se dibuja a medias. También uno entero de los que esperan al mensaje acabado (`in_chat`).
     Coming(&'static str),
 }
 
@@ -762,10 +789,10 @@ pub fn pieces(text: &str) -> Vec<Piece<'_>> {
             None => (open, ticks) = (Some((start, at, rest)), n),
             Some((_, body, lang)) if rest.is_empty() => {
                 let name = lang.split_whitespace().next().unwrap_or_default();
-                if kind(name).is_some() {
+                if let Some(shown) = kind(lang) {
                     let fence = open.map_or(body, |o| o.0);
                     out.push(Piece::Text(text[from..fence].trim_end_matches('\n')));
-                    out.push(Piece::Whole(name, &text[body..start]));
+                    out.push(if in_chat(lang) { Piece::Coming(shown) } else { Piece::Whole(name, &text[body..start]) });
                     from = at;
                 }
                 open = None;
@@ -773,7 +800,7 @@ pub fn pieces(text: &str) -> Vec<Piece<'_>> {
             Some(_) => {}
         }
     }
-    match open.and_then(|(fence, _, lang)| Some((fence, kind(lang.split_whitespace().next()?)?))) {
+    match open.and_then(|(fence, _, lang)| Some((fence, kind(lang)?))) {
         Some((fence, name)) => {
             out.push(Piece::Text(text[from..fence].trim_end_matches('\n')));
             out.push(Piece::Coming(name));
@@ -784,9 +811,18 @@ pub fn pieces(text: &str) -> Vec<Piece<'_>> {
     out
 }
 
-/// Los lenguajes de bloque que se dibujan, con lo que Claude escribe por ellos: el nombre que se enseña.
+/// Los lenguajes de bloque que se dibujan, con lo que Claude escribe por ellos: el nombre que se enseña. `lang`: todo lo que sigue a
+/// las comillas. Un `html` solo es una maqueta si lo dice (`html vivo`): si no, es código para leer o copiar.
 pub fn kind(lang: &str) -> Option<&'static str> {
-    Some(match key(lang).as_str() {
+    let lang = key(lang);
+    let mut words = lang.split_whitespace();
+    let (name, rest) = (words.next()?, words.next().unwrap_or_default());
+    Some(match name {
+        "html" if matches!(rest, "vivo" | "viva" | "live" | "maqueta") => "maqueta",
+        "maqueta" => "maqueta",
+        "svg" => "dibujo",
+        "recorrido" | "tour" | "visita" => "recorrido",
+        "marcas" | "anotaciones" => "marcas",
         "mermaid" => "diagrama",
         "grafica" | "grafico" | "chart" => "gráfica",
         "pasos" | "steps" => "pasos",
@@ -794,6 +830,11 @@ pub fn kind(lang: &str) -> Option<&'static str> {
         "comparar" | "comparacion" | "comparativa" | "compare" => "comparar",
         _ => return None,
     })
+}
+
+/// Los que solo salen en el chat (`markdown::InChat`): necesitan su carpeta, sus imágenes o el navegador.
+pub fn in_chat(lang: &str) -> bool {
+    matches!(kind(lang), Some("maqueta" | "dibujo" | "recorrido" | "marcas"))
 }
 
 impl Drawn {
@@ -871,7 +912,7 @@ fn memo_step<T: Send + Sync + 'static>(ui: &egui::Ui, id: egui::Id, what: impl H
 
 /// El dibujo de un bloque ```` ```lang ````, si es de los que se dibujan y su texto se entiende. `files`: los enlaces de un `arbol`.
 pub fn cached(ui: &egui::Ui, id: egui::Id, lang: &str, text: &str, files: &[Option<String>], size: f32) -> Option<Arc<Drawn>> {
-    let name = kind(lang)?;
+    let name = kind(lang).filter(|_| !in_chat(lang))?;
     if text.len() > MAX_BYTES {
         return None;
     }
@@ -942,6 +983,24 @@ pub mod tests {
         }
     }
 
+    /// Un botón no se puede falsificar citando texto que lleve su marca.
+    #[test]
+    fn una_cita_no_es_un_boton() {
+        let o = order("lienzo", "html <b>dos  espacios</b>\n");
+        assert_eq!((ordered(&o), cited(&o)), (Some(("lienzo", "html <b>dos  espacios</b>\n")), None));
+        let evil = cite("\u{1}lienzo\u{1}html <b>");
+        assert_eq!((ordered(&evil), cited(&evil)), (None, Some("lienzo html <b>")));
+    }
+
+    #[test]
+    fn que_es_una_maqueta() {
+        assert_eq!((kind("html"), kind("html vivo"), kind("HTML Vivo"), kind("html linenums"), kind("svg")), (None, Some("maqueta"), Some("maqueta"), None, Some("dibujo")));
+        // Mientras llega, y hasta que el mensaje acaba, un hueco.
+        assert_eq!(pieces("a\n```html vivo\n<b>"), [Piece::Text("a"), Piece::Coming("maqueta")]);
+        assert_eq!(pieces("```html vivo\n<b>\n```\nb"), [Piece::Coming("maqueta"), Piece::Text("b")]);
+        assert_eq!(pieces("```html\n<b>\n```\n").len(), 1);
+    }
+
     #[test]
     fn un_mensaje_a_medias_se_parte_por_sus_dibujos() {
         let all = "Mira:\n\n```grafica\na | 1\nb | 2\n```\n\nY el código:\n\n```rust\nlet x;\n```\n\n```pasos\n[x] uno\n```\nfin";
@@ -987,6 +1046,8 @@ pub mod tests {
             ("grafica", vec!["".to_string(), "a | 1\nb | 2".into(), "tipo: lineas\na | 1\nb | 2".into(), "tipo: area\na | -1\nb | -1".into(), "tipo: anillo\na | 1\nb | 2".into(), "tipo: anillo\na | 0,0000000001".into(), "tipo: puntos\nn | x | y\na | 1 | 2\nb | 1 | 2".into(), "tipo: lineas\na | —\nb | 3".into(), format!("titulo: {long}\n{long} | {huge}\nb | -{huge}"), format!("tipo: lineas\n{long} | {huge}\nb | -{huge}"), format!("tipo: anillo\n{long} | {huge} TB\nb | 1 TB"), format!("tipo: puntos\n{huge} | -{huge}\n1 | 1"), "a | NaN\nb | inf".into(), "tipo: puntos\na | 5\nb | —".into()]),
             ("pasos", vec!["".into(), "[x] uno\n[>] dos\n[!] tres\n[ ] cuatro".into(), format!("[x] {long} | {long}\n[ ] b"), "[".into(), "[x".into(), "1.".into()]),
             ("arbol", vec!["".into(), "src/\n  a.rs  # nuevo\n  b.rs".into(), format!("{long}/\n  {long}  # {long}"), "├──".into(), "..".into(), "/".into(), (0..60).map(|n| format!("{}d/\n", " ".repeat(n))).collect()]),
+            ("recorrido", vec!["".into(), "a.rs:1-3 | x\nb.rs | y".into(), format!("{long}/{long}.rs:9 | {long}"), format!("a.rs:{huge} | x"), "a.rs:0".into()]),
+            ("marcas", vec!["".into(), "40%,20% | x\n10%,10% 30%x20% | y\n1%,1% > 90%,90% | z".into(), format!("{huge},{huge} {huge}x{huge} | {long}"), format!("imagen: {long}\n1,1 | x")]),
             ("comparar", vec!["".into(), "# a\n- x\n# b\n- y".into(), format!("# {long}\n- {long}\n# b\n+ y"), "|".into(), "# a\n# b".into()]),
             ("mermaid", vec![
                 "".into(),
@@ -1031,7 +1092,8 @@ pub mod tests {
         let quote = |t: &str| format!("> [!WARNING]\n{}", t.lines().map(|l| format!("> {l}\n")).collect::<String>());
         for md in every_block() {
             for (deep, md) in [md.clone(), quote(&md), quote(&quote(&md))].into_iter().enumerate() {
-                let blocks = crate::markdown::parse(&md);
+                let mut blocks = crate::markdown::parse(&md);
+                crate::conversation_view::in_chat(&mut blocks, std::path::Path::new("/tmp"), 0, &[]);
                 for skin in [None, Some(Skin::Clasico), Some(Skin::Pixel)] {
                     let ctx = egui::Context::default();
                     for width in [1.0f32, 32.0, 80.0, 200.0, 420.0, 1200.0] {

@@ -28,6 +28,8 @@ use std::sync::{Arc, mpsc};
 mod chat_activity;
 #[path = "chat_context.rs"]
 mod chat_context;
+#[path = "chat_lienzo.rs"]
+mod chat_lienzo;
 #[path = "chat_margin.rs"]
 pub(crate) mod chat_margin;
 #[path = "mission_view.rs"]
@@ -315,6 +317,8 @@ pub enum ChatAction {
     BaseAuto(bool),
     /// La misión de este chat ha cambiado: se guarda y se enseña en la barra lateral.
     Mission(Box<crate::missions::Mission>),
+    /// Claude usa una herramienta del Lienzo: la lleva el panel, que contesta él mismo.
+    Lienzo(Box<crate::lienzo::Call>),
 }
 
 /// Botón pulsado en la tarjeta de un mensaje propuesto.
@@ -421,6 +425,8 @@ pub struct ChatPane {
     base: Option<String>,
     /// «Sigue hasta que…» (`mission_view.rs`).
     mission: mission_view::Missions,
+    /// Las herramientas del Lienzo (`chat_lienzo.rs`).
+    hands: chat_lienzo::Hands,
 }
 
 /// Lo que el panel enseña bajo el cuadro de escribir y no sale de `claude`: la cuenta (`Pane.account`) y el contexto de
@@ -874,6 +880,7 @@ impl ChatPane {
             relay_error: None,
             base: None,
             mission: Default::default(),
+            hands: Default::default(),
         }
     }
 
@@ -941,6 +948,8 @@ impl ChatPane {
             return;
         }
         self.engine_gone("El chat ha pasado a otra sesión", out);
+        // Lo permitido «en esta sesión» era de la otra.
+        self.hands = Default::default();
         // La caché de la base es de su modelo, que es el de esta sesión.
         let model = std::mem::take(&mut self.state.model);
         // El modo también se conserva. Sin saberlo (sesión reabierta en la que aún no se ha escrito), el que pide permiso:
@@ -1218,6 +1227,9 @@ impl ChatPane {
         self.activity_poll(&mut out);
         let (mut effects, mut ended) = (vec![], false);
         while let Some(e) = self.engine.as_ref().and_then(Engine::try_recv) {
+            if self.lienzo_event(&e, &mut out) {
+                continue;
+            }
             match &e {
                 Event::Exited { .. } => self.engine_gone("Claude Code se ha cerrado", &mut out),
                 Event::Control { id, error, data } => {
@@ -1236,6 +1248,7 @@ impl ChatPane {
         for e in effects {
             self.apply(e, &mut out);
         }
+        self.lienzo_poll(&mut out);
         // El último texto del turno pasa a respuesta (`conversation::close_turn`), como en la vista «Conversación».
         if ended {
             self.activity.turn_ended(std::time::Instant::now());
@@ -1330,6 +1343,7 @@ impl ChatPane {
     /// recibe como error, y sus tareas en segundo plano, que mueren con él, salen de la franja.
     fn engine_gone(&mut self, why: &str, out: &mut Vec<ChatAction>) {
         self.engine = None;
+        self.lienzo_gone();
         self.activity.exited();
         // Una copia sin mensajes se vuelve a hacer desde la original, que puede tener otro modo de permisos y otro modelo:
         // se le vuelven a pedir los de este chat.
@@ -1346,6 +1360,7 @@ impl ChatPane {
     fn deliver(&mut self, o: Outgoing, out: &mut Vec<ChatAction>) {
         // La conversación sigue aquí: un relevo a medias ya no la contaría entera.
         self.relay = None;
+        self.lienzo_before_send();
         let Some(engine) = &self.engine else {
             self.outbox.push(o);
             self.start(out);
@@ -1493,6 +1508,7 @@ impl ChatPane {
                 if !self.acp() {
                     self.ask(Ask::Plain, serde_json::json!({"subtype": "initialize", "perTaskStopAffordance": true}), out);
                 }
+                self.lienzo_attach();
                 if let Some(m) = self.pending_mode.take() {
                     self.set_mode(&m);
                 }
@@ -1902,6 +1918,16 @@ impl ChatPane {
         self.input = if self.input.trim().is_empty() { text.to_string() } else { format!("{}\n\n{text}", self.input.trim_end()) };
     }
 
+    /// `ConversationView::last_turn_text`.
+    pub fn last_turn_text(&self) -> String {
+        self.view.last_turn_text()
+    }
+
+    /// Claude ha usado la caché hace nada: el transcript, del que sale lo demás, tarda un poco en decirlo.
+    pub fn just_used(&self) -> bool {
+        self.state.busy || self.ended_at.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(300))
+    }
+
     /// Hay un turno en marcha.
     pub fn busy(&self) -> bool {
         self.state.busy
@@ -2084,6 +2110,9 @@ impl ChatPane {
             return;
         }
         let Some(id) = self.state.answered() else { return };
+        if self.lienzo_answer(&id, &answer) {
+            return self.permission_settled(out);
+        }
         self.mission.answered = Some(matches!(answer, Answer::Allow { .. }));
         if let Some(e) = &self.engine {
             let _ = e.answer(&id, &answer);

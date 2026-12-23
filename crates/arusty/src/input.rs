@@ -155,6 +155,8 @@ pub enum Keeps {
     Folder { filtering: bool },
     /// Un fichero: `Ctrl+F` busca.
     File,
+    /// Un recorrido: `Enter` y `J`, la parada siguiente; `K`, la anterior; `Esc` sale.
+    Tour,
     /// Una imagen: `+`, `-`, `0` y `1` cambian su tamaño.
     Image,
 }
@@ -167,17 +169,18 @@ pub enum Keeps {
 pub fn viewer_keeps(key: &Key, mods: Mods, selection: bool, kind: Keeps) -> bool {
     use NamedKey::*;
     match key {
-        Key::Named(Escape) => matches!(kind, Keeps::Folder { filtering: true }),
+        Key::Named(Escape) => matches!(kind, Keeps::Folder { filtering: true } | Keeps::Tour),
+        Key::Named(Enter) if kind == Keeps::Tour => !mods.ctrl && !mods.alt,
         // En una carpeta, escribir filtra: es la única forma de llegar a un fichero sin el ratón.
         Key::Named(Enter | Backspace | Space) if matches!(kind, Keeps::Folder { .. }) => !mods.ctrl,
         Key::Character(_) if matches!(kind, Keeps::Folder { .. }) && !mods.ctrl && !mods.alt => true,
-        Key::Character(c) if kind == Keeps::File && mods.ctrl && !mods.shift && !mods.alt && c.eq_ignore_ascii_case("f") => true,
+        Key::Character(c) if matches!(kind, Keeps::File | Keeps::Tour) && mods.ctrl && !mods.shift && !mods.alt && c.eq_ignore_ascii_case("f") => true,
         Key::Character(c) if kind == Keeps::Image && !mods.ctrl && !mods.alt && matches!(c.as_str(), "+" | "-" | "=" | "0" | "1") => true,
         Key::Named(n) => matches!(
             n,
             ArrowUp | ArrowDown | ArrowLeft | ArrowRight | PageUp | PageDown | Home | End | Control | Shift | Alt | AltGraph | Super
         ),
-        Key::Character(c) if kind == Keeps::Groups && !mods.ctrl && !mods.alt && (c.eq_ignore_ascii_case("j") || c.eq_ignore_ascii_case("k")) => true,
+        Key::Character(c) if matches!(kind, Keeps::Groups | Keeps::Tour) && !mods.ctrl && !mods.alt && (c.eq_ignore_ascii_case("j") || c.eq_ignore_ascii_case("k")) => true,
         Key::Character(c) => mods.ctrl && !mods.alt && c.eq_ignore_ascii_case("c") && (mods.shift || selection),
         _ => false,
     }
@@ -381,6 +384,8 @@ mod tests {
         assert!(!viewer_keeps(&ch("c"), NONE, true, Keeps::File), "una letra va al panel");
         assert!(!viewer_keeps(&ch("d"), CTRL, true, Keeps::Text));
         assert!(viewer_keeps(&ch("j"), NONE, false, Keeps::Groups) && viewer_keeps(&ch("K"), NONE, false, Keeps::Groups), "J y K pasan de grupo");
+        let tour = |k: Key| viewer_keeps(&k, NONE, false, Keeps::Tour);
+        assert!(tour(Key::Named(NamedKey::Enter)) && tour(Key::Named(NamedKey::Escape)) && tour(ch("j")) && tour(ch("K")) && !tour(ch("a")) && !tour(Key::Named(NamedKey::Tab)), "un recorrido");
         assert!(!viewer_keeps(&ch("j"), NONE, false, Keeps::Text) && !viewer_keeps(&ch("j"), CTRL, false, Keeps::Groups), "sin grupos o con Ctrl van al panel");
         assert!(!viewer_keeps(&ch("c"), Mods { alt: true, ..CTRL }, true, Keeps::Text));
     }

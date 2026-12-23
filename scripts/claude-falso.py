@@ -8,6 +8,10 @@ elige la escena:
   tabla     tabla de siete columnas con números y unidades
   visual    todos los bloques que se dibujan: avisos, gráficas, pasos, árbol, comparación y un diagrama
   avisos    las cinco clases de aviso; `graficas`, las cinco formas; `bloques`, pasos, árbol y comparación
+  vivo      una maqueta que funciona, un SVG, un `html` para copiar y una maqueta que se come la CPU (`vivo gasta`)
+  maquetas  veinte maquetas en una respuesta, cada una con su reloj
+  recorrido visita guiada por ficheros de este repo, con paradas que ya no casan
+  marcas    flechas, recuadros y números sobre la última imagen de la conversación o sobre otra (`marcas aqui assets/skins.png`)
   mermaid   secuencia, estados, clases, tablas, calendario, tarta y mapa mental (`mermaid 1`, `2` o `3`: solo una parte)
   roto      los mismos bloques mal escritos: salen como código
   caras     una respuesta corta con una cara del muñeco (`caras 0` a `caras 4`)
@@ -19,6 +23,9 @@ elige la escena:
   permisos  dos permisos a la vez
   pasos     seis herramientas seguidas, una cada 2 s: para escribir a mitad de turno
   bash      una orden de Bash que cambia dos ficheros (`bashEditDiff`)
+  lienzo    con el Lienzo abierto, usa sus herramientas como Claude: lee, escribe, pulsa y captura (y dice qué le contestan)
+  senala    deja tres globos sobre la página; `permiso-lienzo`, pulsa algo que sale fuera; `se-queda`, no suelta el muñeco
+  versiones enseña tres versiones de «#gaviota .boton» (también si se las pides con el botón de un globo); `mezcla`, una más
   otro      un párrafo corto
 Con una misión («Encargo: … Trabaja en él hasta que esté hecho»), el encargo elige lo que hace en `suma.py`, que la comprobación `python3 prueba.py`
 da por bueno si `sumar` suma. Ejecuta de verdad los hooks de `--settings`, como Claude Code:
@@ -33,6 +40,7 @@ da por bueno si `sumar` suma. Ejecuta de verdad los hooks de `--settings`, como 
   mision-muere     el proceso sale a mitad la primera vez
   mision-cara      gasta 3 $ por mensaje
   mision-larga     escribe durante un minuto (para escribirle o pararla)
+Con `CLAUDE_FALSO_LOG=<fichero>` apunta lo que le contesta el Lienzo.
 Uso: ARUSTY_CLAUDE=$PWD/scripts/claude-falso.py ARUSTY_CHAT=<id> ARUSTY_CHAT_ENVIAR=rico scripts/probar.sh
 """
 import json
@@ -57,6 +65,8 @@ SCENE = ".git/mision-falsa.json"
 if settings and os.path.exists(SCENE):
     mission = json.load(open(SCENE))
 stop = threading.Event()
+# Servidores MCP que da Arusty (`mcp_set_servers`), y lo que contestan a cada mensaje.
+sdk: set[str] = set()
 
 RICO = """El aviso sale dos veces porque `check_cache` no recuerda qué petición ya avisó. Está en `crates/arusty/src/app_savings.rs:212`.
 
@@ -373,6 +383,84 @@ CARAS = ["Listo: el aviso sale una vez por petición.", "Hay dos formas de arreg
 VISUAL = "El aviso ya sale **una vez**. Esto es lo que cambia:\n\n" + BLOQUES + "\n" + GRAFICAS.split("\n\n")[0] + "\n\n" + MERMAID1.split("\n\n")[1] + "\n" + "\n\n".join(AVISOS.split("\n\n")[3:]) + "\n" + TABLA
 
 
+MAQUETA = """Así quedaría el selector de entorno. Se puede tocar:
+
+```html vivo
+<style>
+  .fila{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+  button{font:inherit;padding:8px 14px;border:1px solid #8886;border-radius:6px;background:transparent;color:inherit;cursor:pointer}
+  button.on{background:#7a5cf0;border-color:#7a5cf0;color:#fff}
+  input,select{font:inherit;padding:8px;border:1px solid #8886;border-radius:6px;background:#0002;color:inherit}
+  p{margin:12px 0 0}
+</style>
+<div class=fila>
+  <button class=on>dev</button><button>pre</button><button>prod</button>
+  <input placeholder="Filtrar servicios" id=f>
+  <select id=s><option>eu-west-1<option>us-east-1<option>sa-east-1</select>
+</div>
+<p id=p>Entorno: <b>dev</b></p>
+<script>
+  const say = () => { p.innerHTML = 'Entorno: <b>' + document.querySelector('.on').textContent + '</b> en ' + s.value + (f.value ? ', con «' + f.value.replace(/</g, '') + '»' : ''); };
+  document.querySelectorAll('button').forEach(b => b.onclick = () => { document.querySelector('.on').className = ''; b.className = 'on'; say(); });
+  f.oninput = s.onchange = say;
+</script>
+```
+
+Y el recorrido de una petición, en un dibujo quieto:
+
+```svg
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 520 120" width="520">
+  <defs><marker id="p" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#8a78f2"/></marker></defs>
+  <g fill="none" stroke="#8a78f2" stroke-width="2"><rect x="10" y="35" width="120" height="50" rx="6"/><rect x="200" y="35" width="120" height="50" rx="6"/><rect x="390" y="35" width="120" height="50" rx="6"/><path d="M130 60H196" marker-end="url(#p)"/><path d="M320 60H386" marker-end="url(#p)"/></g>
+  <g fill="currentColor" font-family="sans-serif" font-size="15" text-anchor="middle"><text x="70" y="65">Navegador</text><text x="260" y="65">Caché</text><text x="450" y="65">Trino</text></g>
+</svg>
+```
+
+Para tu plantilla, copia esto:
+
+```html
+<button class="btn btn-primary" type="submit">Guardar</button>
+```
+"""
+GASTA = """Una animación que no para y un guion que se queda con la CPU:
+
+```html vivo
+<style>@keyframes g{to{transform:rotate(1turn)}}i{display:block;width:40px;height:40px;background:#1fae8a;animation:g 2s linear infinite;margin:20px}</style><i></i>
+```
+
+```html vivo
+<b id=b>0</b><script>let n = 0; setInterval(() => { const t = performance.now(); while (performance.now() - t < 95); b.textContent = ++n; }, 1);</script>
+```
+"""
+MAQUETAS = "\n".join(f"""Maqueta {i}:
+
+```html vivo
+<style>div{{padding:24px;border-radius:8px;background:hsl({i * 18} 45% 32%);color:#fff;font-size:18px}}</style><div>Maqueta {i} · <span id=t>0</span></div><script>setInterval(() => t.textContent = +t.textContent + 1, 500)</script>
+```
+""" for i in range(1, 21))
+RECORRIDO = """Te lo enseño donde pasa:
+
+```recorrido
+# Cómo se encierra una maqueta
+crates/arusty/src/chrome.rs:380-392 | `open_sealed` abre la página con su propio contexto y sin red
+crates/arusty/src/mockup.rs:10-14 | Aquí `end_frame` para las que no se han pintado en este frame
+crates/arusty/src/markdown.rs:15 | Un `Span` es un trozo de texto con su formato
+crates/arusty/src/no_esta.rs:3 | Este fichero se borró
+README.md | Y lo que se cuenta al usuario
+```
+"""
+MARCAS = """Lo que cambiaría en esta pantalla:
+
+```marcas
+titulo: La pantalla de ahora
+imagen: IMAGEN
+30%,8% 40%x14% | La cabecera ocupa demasiado
+50%,50% | Aquí falta el **estado vacío**
+12%,85% > 45%,62% | El botón debería estar más cerca
+```
+"""
+
+
 def out(o):
     with lock:
         sys.stdout.write(json.dumps(o, ensure_ascii=False) + "\n")
@@ -454,6 +542,74 @@ def ask_permission(name, inp, wait=True, **k):
     while wait and r not in answers and not stop.is_set():
         time.sleep(0.05)
     return r
+
+
+def mcp(method, params=None, notify=False, wait=70):
+    """Un mensaje al servidor del Lienzo, como Claude Code. Devuelve su `result`."""
+    r = f"mcp-{uuid.uuid4().hex[:6]}"
+    m = {"jsonrpc": "2.0", "method": method} | ({"params": params} if params is not None else {}) | ({} if notify else {"id": r})
+    out({"type": "control_request", "request_id": r, "request": {"subtype": "mcp_message", "server_name": "lienzo", "message": m}})
+    end = time.time() + wait
+    while r not in answers and time.time() < end and not stop.is_set():
+        time.sleep(0.02)
+    return answers.get(r, {}).get("response", {}).get("response", {}).get("mcp_response", {}).get("result", {})
+
+
+def lienzo(name, **inp):
+    """Usa una herramienta del Lienzo: pide permiso como en el modo normal, la llama y deja el resultado en la conversación."""
+    t, full = f"t-{uuid.uuid4().hex[:8]}", f"mcp__lienzo__{name}"
+    msg("assistant", [{"type": "tool_use", "id": t, "name": full, "input": inp}])
+    r = ask_permission(full, inp, mcp_server={"name": "lienzo", "source": "sdk"})
+    if answers.get(r, {}).get("response", {}).get("response", {}).get("behavior") != "allow":
+        msg("user", [{"type": "tool_result", "tool_use_id": t, "content": "Denegado", "is_error": True}])
+        return "Denegado"
+    res = mcp("tools/call", {"name": name, "arguments": inp})
+    content = res.get("content") or [{"type": "text", "text": "el servidor no contesta"}]
+    text = " ".join(c.get("text", "") for c in content)
+    if log := os.environ.get("CLAUDE_FALSO_LOG"):
+        with open(log, "a") as f:
+            f.write(f"--- {name} {json.dumps(inp, ensure_ascii=False)[:200]}\n{text}\n")
+    # En la conversación, la imagen como la guarda Claude Code.
+    shown = [c if c["type"] == "text" else {"type": "image", "source": {"type": "base64", "media_type": c["mimeType"], "data": c["data"]}} for c in content]
+    msg("user", [{"type": "tool_result", "tool_use_id": t, "content": shown, "is_error": bool(res.get("isError"))}])
+    return text
+
+
+VERSIONES = [
+    {"nombre": "Con icono", "html": "<button class='boton' type='button'><svg viewBox='0 0 16 16' width='16' height='16' fill='none' stroke='currentColor' stroke-width='2.5'><path d='M8 2v12M2 8h12'/></svg> Añadir</button>", "css": ":scope { display: inline-flex; gap: 8px; align-items: center; border-radius: 999px; padding: 10px 18px; }"},
+    {"nombre": "Limón", "css": ":scope { background: #ffd23f; color: #10284a; border-radius: 6px; box-shadow: 0 4px 0 #d9a900; font-weight: 800; }"},
+    {"nombre": "Solo borde", "html": "<button class='boton' type='button' onclick='alert(1)'>Añadir a la cesta</button>", "css": ":scope { background: transparent; color: #e23a2e; border: 2px solid #e23a2e; border-radius: 0; }"},
+]
+
+
+def lienzo_scene(text):
+    if not sdk:
+        return say("No tengo el Lienzo: ábrelo con Ctrl+Shift+L.")
+    if "permiso-lienzo" in text:
+        lienzo("abrir", direccion="https://ejemplo.com/cometas")
+        return say("He pedido abrir una web de fuera.")
+    if "mezcla" in text or "mézclalas" in text:
+        lienzo("versiones", elemento="#gaviota .boton", versiones=[{"nombre": "Icono y limón", "html": VERSIONES[0]["html"], "css": VERSIONES[0]["css"].replace("}", "background: #ffd23f; color: #10284a; }")}])
+        return say("Ahí tienes la mezcla.")
+    if "versiones" in text:
+        lienzo("versiones", elemento="#gaviota .boton", versiones=VERSIONES)
+        return say("Tienes tres versiones del botón en el Lienzo. ¿Con cuál te quedas?")
+    if "senala" in text:
+        for e, t in ((".viento", "Aquí se elige el viento. Al moverlo, cada cometa sube o espera en la arena."), ("#resumen-viento", "Este texto lo escribe `catalogo.js` con las cometas que aguantan ese viento."), (".abrir-cesta", "La cesta se guarda en el navegador: si recargas, sigue igual.")):
+            lienzo("senalar", elemento=e, texto=t)
+        return say("Te lo he señalado en la página, en tres pasos.")
+    if "se-queda" in text:
+        lienzo("leer")
+        lienzo("pulsar", elemento="#gaviota .boton")
+        lienzo("escribir", elemento="#viento", texto="22")
+        time.sleep(30)
+        return None
+    lienzo("leer")
+    lienzo("escribir", elemento="#viento", texto="22")
+    lienzo("pulsar", elemento="#gaviota .boton")
+    lienzo("capturar", elemento="#gaviota")
+    lienzo("consola")
+    say("He subido el viento a 22 nudos y he añadido la Gaviota a la cesta. La cuenta cambia bien y no hay errores en la consola.")
 
 
 def read_mid_turn():
@@ -587,6 +743,11 @@ def turn(m):
             say(f.read(), step=0.004, size=24)
     elif mission["scene"] or ALONE in text:
         mission_turn(text)
+    elif re.search(r"lienzo|senala|se-queda|versiones|mezcla|mézclalas", text, re.I) and "Me quedo con" not in text:
+        lienzo_scene(text)
+    elif "Me quedo con la versión" in text:
+        tool("Edit", {"file_path": "/repo/scripts/web-prueba/estilo.css", "old_string": "x", "new_string": "y"}, "The file has been updated.")
+        say("Escrita en `estilo.css`, con las variables de la web.")
     elif "rico" in text:
         tool("Read", {"file_path": "/repo/crates/arusty/src/app_savings.rs"}, "…")
         tool("Grep", {"pattern": "check_cache"}, "app_savings.rs:212")
@@ -597,6 +758,14 @@ def turn(m):
         say(AVISOS, step=0.004, size=12)
     elif "graficas" in text:
         say(GRAFICAS2 if "2" in text else GRAFICAS, step=0.004, size=12)
+    elif "maquetas" in text:
+        say(MAQUETAS, step=0.002, size=40)
+    elif "vivo" in text:
+        say(GASTA if "gasta" in text else MAQUETA, step=0.02 if "lento" in text else 0.002, size=12)
+    elif "recorrido" in text:
+        say(RECORRIDO, step=0.002, size=12)
+    elif "marcas" in text:
+        say(MARCAS.replace("IMAGEN", text.split("aqui ", 1)[1].strip() if "aqui " in text else ""), step=0.002, size=12)
     elif "bloques" in text:
         say(BLOQUES, step=0.004, size=12)
     elif "mermaid" in text:
@@ -696,6 +865,13 @@ def control(m):
         data = {"output": "test chat::tests::fork_args_ok ... ok\ntest envs::tests::parse ... ok\ntest guard::tests::cmd_c ... FAILED\n", "total_bytes": 120, "truncated": False}
     elif kind == "stop_task":
         system("task_updated", task_id=q.get("task_id"), patch={"status": "killed"})
+    elif kind == "mcp_set_servers":
+        new = {n for n, c in q.get("servers", {}).items() if c.get("type") == "sdk"}
+        data = {"added": sorted(new - sdk), "removed": sorted(sdk - new), "errors": {}}
+        if new - sdk:
+            threading.Thread(target=lambda: (mcp("initialize", {"protocolVersion": "2025-11-25"}), mcp("notifications/initialized", notify=True), mcp("tools/list")), daemon=True).start()
+        sdk.clear()
+        sdk.update(new)
     elif kind == "mcp_status":
         data = {"mcpServers": [{"name": s, "status": st, "scope": "project"} for s, st in SERVERS.items()]}
     elif kind == "mcp_toggle":

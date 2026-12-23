@@ -1079,7 +1079,7 @@ impl App {
                 // sin `Shift`).
                 let egui_pane = self.focused_pane().is_some_and(|p| p.module().is_some() || p.recipe().is_some());
                 if let Some(g) = self.gfx.as_mut()
-                    && (egui_pane || g.egui.memory(|m| m.has_focus(crate::viewer::focus_id()) || m.has_focus(crate::lienzo::page_id())) || g.egui.text_edit_focused())
+                    && (egui_pane || g.egui.memory(|m| m.has_focus(crate::viewer::focus_id()) || m.has_focus(crate::lienzo::page_id()) || m.has_focus(crate::mockup::keys_id())) || g.egui.text_edit_focused())
                 {
                     g.egui_state.egui_input_mut().events.push(egui::Event::Copy);
                 } else {
@@ -1092,7 +1092,7 @@ impl App {
             // Con un campo de texto enfocado (búsqueda, paleta, buscador de la barra), pega en él y no en el panel:
             // egui-winit solo pega con `Ctrl+V` sin `Shift`.
             Action::Paste => {
-                let field = self.gfx.as_ref().is_some_and(|g| g.egui.text_edit_focused() || g.egui.memory(|m| m.has_focus(crate::lienzo::page_id())));
+                let field = self.gfx.as_ref().is_some_and(|g| g.egui.text_edit_focused() || g.egui.memory(|m| m.has_focus(crate::lienzo::page_id()) || m.has_focus(crate::mockup::keys_id())));
                 if let Some(text) = self.clipboard_text(false) {
                     if field {
                         if let Some(g) = self.gfx.as_mut() {
@@ -2301,6 +2301,10 @@ impl App {
                 }
                 ChatAction::Groups { session, result } => self.on_groups(&session, result),
                 ChatAction::Mission(m) => self.on_mission(*m),
+                ChatAction::Lienzo(call) => match self.viewer.as_mut().and_then(|v| v.lienzo.as_mut()) {
+                    Some(l) => l.hand(*call),
+                    None => (call.reply)(Err("El Lienzo está cerrado. Sigue sin él.".into())),
+                },
                 ChatAction::Notify(text) => {
                     if !self.in_view(&session) {
                         self.notify(&session, text)
@@ -2357,6 +2361,17 @@ impl App {
                 }
                 // `ChatPane::ui` ya lo ha escrito en su cuadro.
                 ChatAction::Conv(ConvAction::Answer(..) | ConvAction::Quote(_)) => {}
+                ChatAction::Conv(ConvAction::OpenMockup(svg, text)) => {
+                    let page = crate::mockup::for_lienzo(&text, svg, &self.config.theme, self.chat_skin);
+                    self.open_lienzo().open_mockup(&page);
+                }
+                ChatAction::Conv(ConvAction::Tour { stop, text, at_ms }) => {
+                    let cwd = pane.cwd.clone();
+                    let (key, root, session) = self.files_place(Some(session).filter(|s| !s.is_empty()));
+                    let v = self.show_viewer();
+                    v.set_place(&key, root, session);
+                    v.start_tour(&text, stop, cwd, at_ms);
+                }
                 ChatAction::Conv(ConvAction::OpenFile(path, line)) => {
                     if std::env::var_os("ARUSTY_DEBUG_LIVE").is_some() {
                         eprintln!("chat: abrir en el visor {}", path.display());
@@ -2568,6 +2583,7 @@ impl App {
                 let _ = proxy.lock().map(|p| p.send_event(UserEvent::Sessions));
             });
             (v.review.db, v.review.dir) = (Some(db), reviews);
+            crate::lienzo_views::board().off = settings.as_ref().and_then(|s| s.get_setting("lienzo_vistas")).as_deref() == Some("no");
             v.prefs = settings.as_ref().and_then(|s| s.get_setting("explorador")).map(|s| crate::explorer::Prefs::from_setting(&s)).unwrap_or_default();
             v
         })
@@ -2600,13 +2616,21 @@ impl App {
 
     /// Lo que el Lienzo sabe de esa sesión. Se llama en cada frame.
     fn feed_lienzo(&mut self) {
-        if self.viewer.as_ref().is_none_or(|v| v.lienzo.is_none()) {
-            return;
-        }
-        use crate::lienzo::{Feed, To};
+        let Some(share) = self.viewer.as_ref().and_then(|v| v.lienzo.as_ref()).map(|l| l.share) else { return };
+        use crate::lienzo::{Feed, HandsOn, To};
         let target = self.lienzo_target();
+        // Claude lo usa mientras esté abierto, aunque el usuario pase a otra pestaña: quien ya lo tiene, lo conserva.
+        // También si mira otro modo del visor un momento; pero ahí no se le da a ninguno más.
+        let open = self.visor_visible && share;
+        let front = open && self.viewer.as_ref().is_some_and(|v| v.mode() == Mode::Lienzo);
+        for (id, p) in &mut self.panes {
+            if let Some(c) = p.chat_mut() {
+                c.offer_lienzo(open, front && target == Some(*id));
+            }
+        }
         let pane = target.and_then(|id| self.panes.get(&id));
         let chat = pane.and_then(Pane::chat);
+        let cache = pane.and_then(|p| self.sidebar.as_ref()?.session(p.session_id.as_deref()?)?.cache.as_ref());
         // El turno que se sigue es el del chat que tiene lo señalado, aunque el foco esté en otro.
         let work = self.viewer.as_ref().and_then(|v| v.lienzo.as_ref()?.working()).or(target);
         let worker = work.and_then(|id| self.panes.get(&id)?.chat());
@@ -2615,6 +2639,7 @@ impl App {
                 cwd: pane.map_or_else(|| self.focused_cwd(), |p| p.cwd.clone()),
                 pids: pane.map(|p| p.child_pid).filter(|p| *p != 0).into_iter().collect(),
             },
+            id: work.and_then(|id| self.panes.get(&id)?.session_id.clone()),
             to: match (pane, chat) {
                 (_, Some(_)) => To::Chat,
                 (Some(_), None) => To::Console,
@@ -2623,6 +2648,22 @@ impl App {
             pane: work,
             busy: worker.is_some_and(ChatPane::busy),
             edits: worker.map_or(0, |c| c.edits),
+            to_code: {
+                let used = chat.is_some_and(ChatPane::just_used).then_some(std::time::Duration::from_secs(1));
+                match (cache, chat) {
+                    (Some(c), _) => crate::savings::price(&c.model).map(|p| crate::savings::small_task(c.context, c.remaining(SystemTime::now()).or(used), c.ttl, p)),
+                    // Un chat sin estrenar: lo que carga Claude Code al empezar, a precio de Opus si aún no ha dicho su modelo.
+                    (None, Some(chat)) => {
+                        let model = Some(chat.model()).filter(|m| !m.is_empty()).unwrap_or("claude-opus-5-6");
+                        crate::savings::price(model).map(|p| crate::savings::small_task(25_000, None, std::time::Duration::from_secs(3600), p))
+                    }
+                    _ => None,
+                }
+            },
+            hands: chat.map_or(HandsOn::No, ChatPane::lienzo),
+            context: cache.map(|c| c.context),
+            warm: cache.is_some_and(|c| c.remaining(SystemTime::now()).is_some()) || chat.is_some_and(ChatPane::just_used),
+            model: chat.map(ChatPane::model).filter(|m| !m.is_empty()).or(cache.map(|c| c.model.as_str())).unwrap_or_default().to_string(),
         };
         let visible = self.visor_visible;
         if let Some(v) = self.viewer.as_mut() {
@@ -2630,6 +2671,11 @@ impl App {
             if let Some(l) = v.lienzo.as_mut() {
                 l.feed = feed;
                 l.visible(on);
+                // Con el visor cerrado, la comparación espera: arrancaría el navegador para nadie.
+                if visible && l.views.asks() {
+                    let said = work.and_then(|id| self.panes.get(&id)?.chat()).map(ChatPane::last_turn_text).unwrap_or_default();
+                    l.views.said(said);
+                }
             }
         }
     }
@@ -2795,6 +2841,9 @@ impl App {
     fn viewer_action(&mut self, action: ViewerAction) {
         match action {
             ViewerAction::Close => {
+                if let Some(v) = self.viewer.as_mut() {
+                    v.end_tour();
+                }
                 self.visor_visible = false;
                 if let Some(v) = self.viewer.as_mut() {
                     v.close();
@@ -2812,6 +2861,10 @@ impl App {
             ViewerAction::OpenFolder(path) => links::open_folder(path),
             ViewerAction::Attach(path) => self.attach_from_viewer(&path),
             ViewerAction::Prefs(value) => self.save_setting("explorador", &value),
+            ViewerAction::Views(on) => {
+                crate::lienzo_views::switch(on);
+                self.save_setting("lienzo_vistas", if on { "si" } else { "no" });
+            }
             ViewerAction::OpenChangesAt(tool_use_id) => {
                 if let Some(session) = self.viewer.as_ref().and_then(Viewer::conversation_session).map(String::from) {
                     let title = self.sidebar.as_ref().and_then(|sb| sb.title_of(&session)).unwrap_or_default().to_string();
@@ -3897,6 +3950,7 @@ impl App {
         let copied = raw.events.iter().any(|e| matches!(e, egui::Event::Copy));
         let t_frame = Instant::now();
         let mut out = g.egui.clone().run_ui(raw, |ui| self.ui(ui));
+        crate::mockup::end_frame(&g.egui);
         // egui copia la selección en `on_end_pass`: se limpia después, para que un segundo `Ctrl+C` no repita la copia.
         if copied {
             g.egui.with_plugin(|s: &mut egui::text_selection::LabelSelectionState| s.clear_selection());
@@ -4399,6 +4453,10 @@ impl App {
         // `Ctrl+=` y `Ctrl+-` son de la letra de la consola; el zoom de egui solo lo cambia el menú «Apariencia».
         egui.options_mut(|o| o.zoom_with_keyboard = false);
         egui.set_zoom_factor(self.zoom);
+        let proxy = Mutex::new(self.proxy.clone());
+        crate::mockup::install(&egui, move || {
+            let _ = proxy.lock().map(|p| p.send_event(UserEvent::Lienzo));
+        });
         let egui_state = egui_winit::State::new(
             egui.clone(),
             egui::ViewportId::ROOT,
@@ -5105,7 +5163,14 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Hook(e) => return self.on_hook(*e),
             UserEvent::Ctl(c) => return self.on_ctl(*c),
             UserEvent::Switch(id) => return self.finish_switch(id),
-            UserEvent::QuickCopy | UserEvent::Stats | UserEvent::Envs | UserEvent::Lienzo => return self.redraw(),
+            UserEvent::QuickCopy | UserEvent::Stats | UserEvent::Envs => return self.redraw(),
+            UserEvent::Lienzo => {
+                // Lo que pide Claude se hace aunque la ventana no se esté pintando.
+                if let Some(l) = self.viewer.as_mut().and_then(|v| v.lienzo.as_mut()) {
+                    l.tend();
+                }
+                return self.redraw();
+            }
             UserEvent::Tasks => return self.poll_tasks(),
             UserEvent::Recipe(id) => return self.on_recipe(id),
             UserEvent::Rules(rules, errors) => return self.set_rules(rules, errors),
@@ -5238,7 +5303,7 @@ impl ApplicationHandler<UserEvent> for App {
         // actúan en la página.
         if let WindowEvent::KeyboardInput { event, .. } = &event
             && event.state == ElementState::Pressed
-            && self.gfx.as_ref().is_some_and(|g| g.egui.memory(|m| m.has_focus(crate::lienzo::page_id())))
+            && self.gfx.as_ref().is_some_and(|g| g.egui.memory(|m| m.has_focus(crate::lienzo::page_id()) || m.has_focus(crate::mockup::keys_id())))
             && self.shortcut(&event.logical_key)
         {
             if self.exit_requested {

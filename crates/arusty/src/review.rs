@@ -191,6 +191,8 @@ pub struct Review {
     /// Ficheros cuyo diff se ha visto: el grupo con todos los suyos vistos lleva «visto».
     seen: Reviewed,
     pub groups: Groups,
+    /// Las pantallas que cambiaron en cada turno (`lienzo_views.rs`).
+    pub screens: crate::lienzo_curtain::Screens,
     /// Capturas (`ARUSTY_VISOR_AGRUPAR=1`): despliega «N avisos en otros ficheros».
     pub demo_others: bool,
 }
@@ -201,6 +203,7 @@ impl Review {
         if self.session != session {
             *self = Review { session: session.to_string(), db: self.db.take(), demo: self.demo.take(), dir: self.dir.take(), look: self.look, ..Review::default() };
         }
+        self.screens.wake = Some(wake.clone());
         let Some(db) = self.db.clone() else { return };
         let (tx, rx) = channel();
         let session = session.to_string();
@@ -212,6 +215,10 @@ impl Review {
             }
         });
         self.rx = Some(rx);
+    }
+
+    pub fn session(&self) -> &str {
+        &self.session
     }
 
     pub fn poll(&mut self) {
