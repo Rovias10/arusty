@@ -2295,7 +2295,12 @@ static NET_LOG: Mutex<Option<PathBuf>> = Mutex::new(None);
 /// Apaga en las preferencias del perfil lo que Chrome consulta a Google por su cuenta y no tiene bandera.
 fn quiet(profile: &Path) -> std::io::Result<()> {
     let file = profile.join("Default").join("Preferences");
-    let mut all: Value = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    let old = match std::fs::read(&file) {
+        // Un perfil nuevo. Con cualquier otro fallo (en Windows, otro programa lo tiene cogido) no se sigue: se perdería lo que hay.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => vec![],
+        r => r?,
+    };
+    let mut all: Value = serde_json::from_slice(&old).unwrap_or_default();
     let before = all.clone();
     let object = |v: &mut Value| if !v.is_object() { *v = json!({}) };
     for (group, key, value) in [
@@ -2333,7 +2338,7 @@ fn launch(program: &Path, n: u64, tx: &Sender<Msg>) -> std::io::Result<Proc> {
     cmd.args(["--disable-extensions", "--disable-default-apps", "--disable-component-extensions-with-background-pages", "--disable-features=Translate,MediaRouter,OptimizationHints,WebPayments,AutofillServerCommunication,NetworkTimeServiceQuerying,PreconnectToSearch,SafeBrowsingHashPrefixRealTimeLookups,DnsOverHttpsUpgrade"]);
     // Ni hablar con Google. Las cuentas y la búsqueda las pide a estas direcciones; una web que use Google va a Google, como siempre.
     cmd.arg(format!("--gaia-url={NOBODY}")).arg(format!("--google-base-url={NOBODY}/"));
-    quiet(&profile)?;
+    quiet(&profile).map_err(|e| std::io::Error::other(format!("sus ajustes no se pueden leer o escribir en {}: {e}", profile.display())))?;
     #[cfg(test)]
     cmd.args(NET_LOG.lock().unwrap().iter().map(|f| format!("--log-net-log={}", f.display())));
     // WebRTC no pasa por el proxy de una página sin internet: sin UDP directo, no sale por ahí ni desde un marco de otro sitio.
@@ -2547,7 +2552,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// Los ajustes que ya había se quedan, un fichero roto se rehace y lo que hay detrás de un enlace no se toca.
+    /// Los ajustes que ya había se quedan, también si no se pueden leer; un fichero roto se rehace y lo que hay detrás de un enlace no se
+    /// toca.
     #[test]
     fn los_ajustes_del_navegador_no_pierden_lo_que_habia() {
         let dir = std::env::temp_dir().join(format!("arusty-ajustes-{}", std::process::id()));
@@ -2572,6 +2578,10 @@ mod tests {
             quiet(&dir).unwrap();
             assert!(off(&read()) && std::fs::read_to_string(&other).unwrap() == "del usuario");
         }
+        // Si no se puede leer (aquí, porque es una carpeta), no se escribe nada: se perdería lo que hay.
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        assert!(quiet(&dir).is_err() && !file.with_extension("nuevo").exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
