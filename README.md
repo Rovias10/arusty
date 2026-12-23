@@ -18,12 +18,15 @@ one that needs you. It runs locally, with no network of its own and no telemetry
 |---|---|
 | Sessions sidebar | Claude Code and Codex sessions by project, with live state (running, asking permission, your turn), prompt cache, RAM and CPU per pane |
 | Notifications | A notification when a session asks for permission or ends its turn; its «Ir» (Go) button takes you to it |
-| Chat mode | Claude Code without the console, with five skins that also paint the sidebar and the tabs. What you write during a turn reaches Claude at its next step, without interrupting it. Tables, folded details and simple `mermaid` diagrams are drawn |
+| Chat mode | Claude Code without the console, with six skins that also paint the sidebar and the tabs. What you write during a turn reaches Claude at its next step, without interrupting it. Tables, folded details and simple `mermaid` diagrams are drawn |
+| Canvas («Lienzo») | Your own web app inside Arusty (needs Chrome, Chromium or Edge): point at an element or an area and tell Claude what to change, let Claude use the same page with you, compare versions side by side, adjust spacing and colours by hand and pass them to the code, and see before and after |
+| Keep going until… | «Sigue hasta que…»: a session works on its own in a sandbox until the check you choose passes, with limits of money, time and attempts. No network and no commits: you review and commit. Linux only, with `bwrap` |
+| Drawings in answers | Charts, steps, trees, comparisons, `mermaid`, code tours and mock-ups you can touch |
 | Side questions | Select a piece of an answer and ask about it, or type `/btw`: the answer goes to a note and never enters the conversation |
 | Running strip | Every background agent and command of the session, with a stop button, and the GitHub checks after a push (read with your own `gh`) |
 | Context window | What fills the context of the session, and what each MCP server costs, with a button to switch it off in that project |
 | Handoff | «relevo» in the chat: Claude writes the prompt that continues the work in a new, smaller session; you review it before sending. The new session can start from a copy of a base session whose prompt cache is still alive |
-| Viewers | Files, the changes of a session (also the ones made with shell commands, with review findings on their line and which tests ran after them), its conversation, and a map of its subagents |
+| Viewers | A file explorer with thumbnails, images and git marks, files, the changes of a session (also the ones made with shell commands, with review findings on their line and which tests ran after them), its conversation, and a map of its subagents |
 | Modules | Your own panels: live numbers, bars and tables from a command, and buttons that run commands |
 | Terminal | Tabs and split panes, text rendered on the GPU, history search, command palette |
 | Phone bridge | Follow and write to your sessions from your phone's browser; off until you turn it on, and the first access is accepted on the computer |
@@ -49,7 +52,7 @@ What Arusty adds, as far as we know (December 2026; open an issue if something h
 - **What each session costs.** Prompt cache state per session, plan usage, and token use per project with `arusty-stats`.
 - **Your own panels.** Modules turn any command into live numbers, bars, tables and buttons.
 
-Everything above works on Windows too.
+Windows has the same features except «Keep going until…». The canvas builds on Windows but nobody has tried it there yet: tell us how it goes.
 
 ### Install
 
@@ -85,6 +88,7 @@ Both install `~/.local/bin/arusty`, the icon and the launcher entry. They also a
 | `Ctrl+Shift+N` | New chat with Claude |
 | `Ctrl+Shift+J` | Switch the pane between chat and console |
 | `Ctrl+Shift+Space` | Go to the next session that is waiting |
+| `Ctrl+Shift+L` / `Ctrl+Shift+X` | Canvas / file explorer |
 | `Ctrl+Shift+T` / `Ctrl+Shift+W` | New tab / close pane |
 | `Ctrl+Shift+D` / `Ctrl+Shift+E` | Split vertically / horizontally |
 
@@ -196,12 +200,15 @@ necesita. Funciona en local, sin red propia y sin telemetría.
 |---|---|
 | Barra de sesiones | Sesiones de Claude Code y Codex por proyecto, con su estado en vivo (corriendo, pide permiso, tu turno), la caché de prompts y la RAM y CPU de cada panel |
 | Notificaciones | Avisa cuando una sesión pide permiso o acaba su turno; «Ir» lleva a ella |
-| Modo chat | Claude Code sin consola, con cinco skins que pintan también la barra lateral y las pestañas. Lo que escribes durante un turno le llega a Claude en su siguiente paso, sin cortarlo. Las tablas, los detalles plegados y los diagramas `mermaid` sencillos salen dibujados |
+| Modo chat | Claude Code sin consola, con seis skins que pintan también la barra lateral y las pestañas. Lo que escribes durante un turno le llega a Claude en su siguiente paso, sin cortarlo. Las tablas, los detalles plegados y los diagramas `mermaid` sencillos salen dibujados |
+| Lienzo | Tu propia web dentro de Arusty (necesita Chrome, Chromium o Edge): señala un elemento o una zona y di a Claude qué cambiar, deja que Claude use la misma página contigo, compara versiones una al lado de otra, ajusta márgenes y colores a mano y pásalos al código, y mira el antes y el después |
+| Sigue hasta que… | Una sesión trabaja sola y aislada hasta que pasa la comprobación que elijas, con topes de dinero, tiempo e intentos. Sin red y sin commits: los revisas y los haces tú. Solo en Linux, con `bwrap` |
+| Dibujos en las respuestas | Gráficas, pasos, árboles, comparaciones, `mermaid`, visitas al código y maquetas que se tocan |
 | Al margen | Marca un trozo de una respuesta y pregunta por él, o escribe `/btw`: la contestación va a una nota y no entra en la conversación |
 | En marcha | Los agentes y comandos en segundo plano de la sesión, con un botón para pararlos, y las pruebas de GitHub tras un push (leídas con tu `gh`) |
 | Ventana de contexto | Qué ocupa el contexto de la sesión y cuánto cuesta cada servidor MCP, con un botón para apagarlo en ese proyecto |
 | Relevo | «relevo» en el chat: Claude escribe el prompt con que una sesión nueva y más pequeña sigue el trabajo, y lo revisas antes de enviarlo. La sesión nueva puede partir de una copia de una sesión base con la caché de prompts viva |
-| Visores | Ficheros, los cambios de una sesión (también los hechos con comandos, con los avisos de revisión sobre su línea y qué pruebas se ejecutaron después), su conversación y el mapa de sus subagentes |
+| Visores | Un explorador de carpetas con miniaturas, imágenes y marcas de git, ficheros, los cambios de una sesión (también los hechos con comandos, con los avisos de revisión sobre su línea y qué pruebas se ejecutaron después), su conversación y el mapa de sus subagentes |
 | Módulos | Tus propios paneles: cifras, barras y tablas en vivo desde un comando, y botones que ejecutan comandos |
 | Terminal | Pestañas y paneles divididos, letra pintada en la GPU, búsqueda en el historial y paleta de órdenes |
 | Puente del móvil | Seguir y escribir a tus sesiones desde el navegador del móvil; apagado hasta que lo enciendes, y el primer acceso se acepta en el ordenador |
@@ -228,7 +235,7 @@ Lo que añade Arusty, hasta donde sabemos (diciembre de 2026; abre un issue si a
   `arusty-stats`.
 - **Tus propios paneles.** Los módulos convierten cualquier comando en cifras, barras, tablas y botones en vivo.
 
-En Windows también funciona todo lo anterior.
+En Windows funciona lo mismo menos «Sigue hasta que…». El Lienzo compila en Windows, pero nadie lo ha probado allí todavía: cuéntanos qué tal va.
 
 ### Instalar
 
@@ -267,6 +274,7 @@ Para Pop!_OS 24.04, `scripts/empaquetar-pop.sh` genera un instalador de un solo 
 | `Ctrl+Shift+N` | Chat nuevo con Claude |
 | `Ctrl+Shift+J` | Cambiar el panel entre chat y consola |
 | `Ctrl+Shift+Espacio` | Ir a la siguiente sesión que espera |
+| `Ctrl+Shift+L` / `Ctrl+Shift+X` | Lienzo / explorador de ficheros |
 | `Ctrl+Shift+T` / `Ctrl+Shift+W` | Pestaña nueva / cerrar panel |
 | `Ctrl+Shift+D` / `Ctrl+Shift+E` | Dividir en vertical / en horizontal |
 
@@ -376,7 +384,7 @@ cuenta = "revisor"
 cargo test
 cargo clippy --all-targets
 scripts/probar.sh      # instancia aislada / isolated instance
-scripts/skins.sh       # capturas de las cinco skins / screenshots of the five skins
+scripts/skins.sh       # capturas de las seis skins / screenshots of the six skins
 ```
 
 ## Licencia / License
