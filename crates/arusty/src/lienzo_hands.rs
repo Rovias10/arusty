@@ -299,7 +299,11 @@ impl Work {
     fn wait_user(&self) -> Result<(), String> {
         let end = Instant::now() + PATIENCE;
         let mut said = None;
-        while let Some(left) = hands_off(*lock(&self.hands.user), Instant::now()) {
+        loop {
+            // Aparte: en un `while let`, el cerrojo sigue cogido hasta el final de cada vuelta, y la ventana se para al apuntar en él lo
+            // que hace el usuario (`note_user`).
+            let user = *lock(&self.hands.user);
+            let Some(left) = hands_off(user, Instant::now()) else { break };
             if Instant::now() >= end {
                 self.set(|h| h.phase = Phase::Idle);
                 return Err(USER.into());

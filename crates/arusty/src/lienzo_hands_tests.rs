@@ -233,16 +233,22 @@ fn manda_el_usuario() {
     text(b.auto(Tool::Open, json!({ "direccion": port.to_string() })));
     let (hands, stop) = (b.lienzo.hands.clone(), Arc::new(AtomicBool::new(false)));
     let s2 = stop.clone();
+    // La ventana apunta así, en cada frame, que el usuario usa la página: lo que tarde es lo que se para.
     let t = std::thread::spawn(move || {
+        let mut longest = Duration::ZERO;
         while !s2.load(Ordering::Relaxed) {
+            let t = Instant::now();
             *lock(&hands.user) = Some(Instant::now() + CALM);
+            longest = longest.max(t.elapsed());
             std::thread::sleep(Duration::from_millis(50));
         }
+        longest
     });
     assert!(b.auto(Tool::Read, json!({})).is_ok(), "mirar no molesta");
     assert_eq!(b.auto(Tool::Press, json!({ "elemento": "#sumar" })), Err(USER.into()));
     stop.store(true, Ordering::Relaxed);
-    t.join().unwrap();
+    let longest = t.join().unwrap();
+    assert!(longest < Duration::from_millis(500), "la ventana se para {longest:?} mientras la herramienta espera");
     assert!(b.auto(Tool::Press, json!({ "elemento": "#sumar" })).is_ok());
 }
 
