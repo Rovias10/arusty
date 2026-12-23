@@ -276,7 +276,7 @@ pub fn gate(act: Act, now: &Site, to: Option<&Site>, r: &Rules) -> Verdict {
     if act != Act::Look && [Some(now), to].into_iter().flatten().any(|s| matches!(s, Site::Outside(h) if shown(h).is_none())) {
         return No(UNREADABLE.into());
     }
-    for s in [Some(now).filter(|_| act != Act::Open), to].into_iter().flatten() {
+    for s in [(act != Act::Open).then_some(now), to].into_iter().flatten() {
         match s {
             Site::FileOutside => return No("Ese fichero está fuera de la carpeta de la sesión: el Lienzo no te lo enseña.".into()),
             Site::Outside(h) if r.mission => return No(format!("En una misión, el Lienzo solo se usa con webs de este equipo, y esto es {}. Sigue sin ello.", chrome::site(h))),

@@ -552,7 +552,7 @@ fn report(ui: &mut egui::Ui, parts: Parts, k: &Ink, l: &Live, max_h: f32, act: &
         }
         let can = r.no_undo.is_none() && !r.files.is_empty();
         let tip = r.no_undo.clone().unwrap_or_else(|| if r.files.is_empty() { "No hay nada que deshacer".into() } else { "Antes te enseña qué ficheros vuelven a como estaban".into() });
-        if button_with(ui, look, "Deshacer…", can, Some(k.danger).filter(|_| look.skin.is_pixel())).on_hover_text(&tip).on_disabled_hover_text(&tip).clicked() {
+        if button_with(ui, look, "Deshacer…", can, look.skin.is_pixel().then_some(k.danger)).on_hover_text(&tip).on_disabled_hover_text(&tip).clicked() {
             *act = Some(Act::Undo);
         }
     });

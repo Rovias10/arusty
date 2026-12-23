@@ -74,7 +74,7 @@ fn tiles(a: &RgbImage, b: &RgbImage, ya: u32, yb: u32, h: u32) -> Vec<(u32, u32)
             if ra[..w as usize * 3] == rb[..w as usize * 3] {
                 continue;
             }
-            for (x, (p, q)) in ra.chunks_exact(3).zip(rb.chunks_exact(3)).take(w as usize).enumerate() {
+            for (x, (p, q)) in ra.as_chunks::<3>().0.iter().zip(rb.as_chunks::<3>().0).take(w as usize).enumerate() {
                 let same = || moved && blended(a, x as u32, ya + y, b, yb + y) && blended(b, x as u32, yb + y, a, ya + y);
                 if p.iter().zip(q).any(|(m, n)| m.abs_diff(*n) > SEEN) && !same() {
                     let hit = &mut hits[x / TILE as usize];
@@ -202,7 +202,7 @@ fn inked(img: &RgbImage, y: u32, h: u32) -> Option<Rect> {
     for y in y..y + h {
         let r = row(img, y);
         let edge = &r[..3];
-        for (x, p) in r.chunks_exact(3).enumerate() {
+        for (x, p) in r.as_chunks::<3>().0.iter().enumerate() {
             if p.iter().zip(edge).any(|(m, n)| m.abs_diff(*n) > SEEN) {
                 (lo, hi, top, bottom) = (lo.min(x as u32), hi.max(x as u32 + 1), top.min(y), bottom.max(y + 1));
             }
