@@ -194,7 +194,7 @@ fn group_ui(ui: &mut egui::Ui, look: &Look, chrome: &Chrome, (title, list, dir):
         ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
             // Sobre el fondo fijo de «Retro» y «Píxel», el enlace va en su color de acento (el de egui sale del tema).
             let text = RichText::new(caption(look, "Abrir carpeta")).size(SMALL);
-            let text = if matches!(look.skin, Skin::Retro | Skin::Pixel | Skin::Cosmic) { text.color(rgb(look.accent)) } else { text };
+            let text = if matches!(look.skin, Skin::Retro | Skin::Pixel | Skin::PixelNew | Skin::Cosmic) { text.color(rgb(look.accent)) } else { text };
             if ui.link(text).on_hover_text(dir.display().to_string()).clicked() {
                 pick = Some(Pick::Folder(dir.to_path_buf()));
             }

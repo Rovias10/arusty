@@ -2,9 +2,9 @@
 
 **[Download for Windows and Linux](https://github.com/Rovias10/arusty/releases/latest)** · [Descargar para Windows y Linux](https://github.com/Rovias10/arusty/releases/latest)
 
-![Four of the five skins: Clásico, Terminal, Retro and Píxel](assets/skins.gif)
+![Four of the six skins: Clásico, Terminal, Retro and Píxel](assets/skins.gif)
 
-*Four of the five skins: Clásico, Terminal, Retro and Píxel ([side by side](assets/skins.png)). The fifth, Cosmic, is Píxel under a starry sky*
+*Four of the six skins: Clásico, Terminal, Retro and Píxel ([side by side](assets/skins.png)). Píxel New adds comic balloons and depth, and Cosmic puts them under a starry sky*
 
 [English](#english) · [Español](#español)
 
@@ -45,7 +45,7 @@ What Arusty adds, as far as we know (December 2026; open an issue if something h
 
 - **Sessions started anywhere.** Sessions from VS Code, another terminal or a script show up with their live state,
   because the state comes from Claude Code hooks, not from the process Arusty launched.
-- **Chat without the console, with skins.** Five skins (Clásico, Terminal, Retro, Píxel and Cosmic) that paint the chat, the sidebar and the tabs.
+- **Chat without the console, with skins.** Six skins (Clásico, Terminal, Retro, Píxel, Píxel New and Cosmic) that paint the chat, the sidebar and the tabs.
 - **What each session costs.** Prompt cache state per session, plan usage, and token use per project with `arusty-stats`.
 - **Your own panels.** Modules turn any command into live numbers, bars, tables and buttons.
 
@@ -223,7 +223,7 @@ Lo que añade Arusty, hasta donde sabemos (diciembre de 2026; abre un issue si a
 
 - **Sesiones abiertas en cualquier sitio.** Las sesiones de VS Code, de otra terminal o de un script salen con su
   estado en vivo, porque el estado llega por los hooks de Claude Code y no del proceso que lanza Arusty.
-- **Chat sin consola, con skins.** Cinco skins (Clásico, Terminal, Retro, Píxel y Cosmic) que pintan el chat, la barra lateral y las pestañas.
+- **Chat sin consola, con skins.** Seis skins (Clásico, Terminal, Retro, Píxel, Píxel New y Cosmic) que pintan el chat, la barra lateral y las pestañas.
 - **Lo que gasta cada sesión.** Estado de la caché de prompts de cada sesión, uso del plan y tokens por proyecto con
   `arusty-stats`.
 - **Tus propios paneles.** Los módulos convierten cualquier comando en cifras, barras, tablas y botones en vivo.

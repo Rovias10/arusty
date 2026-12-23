@@ -187,7 +187,7 @@ struct Painted {
 /// Una nota: lo que se preguntó, la contestación, lo que cuesta, los botones y el campo para seguir preguntando.
 fn note_ui(ui: &mut egui::Ui, (theme, pal, look): Parts, n: &mut Note, offered: bool) -> Painted {
     let pixel = look.skin.is_pixel();
-    let amber = if matches!(look.skin, Skin::Retro | Skin::Pixel | Skin::Cosmic) { rgb(crate::skins::chrome(look.skin, theme, pal).wait) } else { pal.wait };
+    let amber = if matches!(look.skin, Skin::Retro | Skin::Pixel | Skin::PixelNew | Skin::Cosmic) { rgb(crate::skins::chrome(look.skin, theme, pal).wait) } else { pal.wait };
     let (fill, fg) = if pixel { (PIXEL_NOTE_BG, PIXEL_NOTE_FG) } else { (mix(theme.background, [amber.r(), amber.g(), amber.b()], 0.12), theme.foreground) };
     // El Markdown mezcla sus colores con el fondo del tema: aquí, con el de la nota.
     let theme = &Theme { background: fill, foreground: fg, ..theme.clone() };

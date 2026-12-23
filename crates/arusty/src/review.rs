@@ -463,7 +463,7 @@ fn send_label(comments: &[Comment]) -> String {
 /// Relleno y texto del botón principal.
 fn main_fill(look: &Look, theme: &Theme) -> (egui::Color32, egui::Color32) {
     match look.skin {
-        Skin::Pixel | Skin::Cosmic => (crate::conversation_view::pix::BUTTON, egui::Color32::WHITE),
+        Skin::Pixel | Skin::PixelNew | Skin::Cosmic => (crate::conversation_view::pix::BUTTON, egui::Color32::WHITE),
         _ => (rgb(look.accent), rgb(crate::skins::on_fill(look.accent, theme))),
     }
 }

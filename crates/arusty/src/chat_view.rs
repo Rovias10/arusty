@@ -679,6 +679,10 @@ const PILL_ICON: f32 = 22.0;
 /// Pastilla de «Píxel»: un botón pequeño (`pixel_art::button_box`) con lo que `icon` pinte en su hueco (el centro que recibe)
 /// y el texto en letra de píxeles.
 fn icon_pill(ui: &mut egui::Ui, text: &str, (border, fg, fill): (egui::Color32, egui::Color32, egui::Color32), icon: impl FnOnce(&mut crate::pixel_art::Canvas, egui::Pos2)) -> egui::Response {
+    if crate::conversation_view::pix::flat() {
+        // «Píxel»: solo el texto.
+        return flat_pill(ui, text, border, fg, fill, None);
+    }
     let w = PILL_ICON + pixel_pill_w(text);
     let (rect, resp) = ui.allocate_exact_size(vec2(w, PILL_H), egui::Sense::click());
     let face = crate::pixel_art::button_box(ui.painter(), rect, fill, border, &resp, true);
@@ -690,8 +694,29 @@ fn icon_pill(ui: &mut egui::Ui, text: &str, (border, fg, fill): (egui::Color32, 
     resp
 }
 
+/// Pastilla lisa de «Píxel»: una caja de borde fino con el texto en letra de píxeles y, delante, el muñeco de `(modelo, esfuerzo)`.
+fn flat_pill(ui: &mut egui::Ui, text: &str, border: egui::Color32, fg: egui::Color32, fill: egui::Color32, character: Option<(&str, &str)>) -> egui::Response {
+    const SPRITE: f32 = 30.0;
+    let s = crate::skins::PIXEL_PX;
+    let sprite = if character.is_some() { SPRITE } else { 0.0 };
+    let size = vec2(sprite + crate::pixel_font::width(text, s) + S2 * 2.0, crate::pixel_font::height(s) + S2);
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    crate::pixel_art::button_box(ui.painter(), rect, fill, border, &resp, true);
+    if let Some((model, effort)) = character {
+        // `t = 0`: aquí el muñeco no se mueve, para no redibujar sin parar.
+        let at = egui::Rect::from_min_size(rect.min + vec2(S1, 2.0), vec2(SPRITE, rect.height() - 4.0));
+        crate::mascot::paint_character(ui.painter(), at, model, effort, crate::mascot::Pose::Idle, 0.0);
+    }
+    let x = rect.left() + if sprite > 0.0 { S1 + sprite } else { S2 };
+    crate::pixel_font::paint(ui.painter(), egui::pos2(x, rect.top() + S1 - LINE), text, s, fg);
+    resp
+}
+
 /// Pastilla de «Píxel»: texto en letra de píxeles dentro de un botón pequeño. Tiene clic.
 fn pixel_pill(ui: &mut egui::Ui, text: &str, border: egui::Color32, fg: egui::Color32, fill: egui::Color32) -> egui::Response {
+    if crate::conversation_view::pix::flat() {
+        return flat_pill(ui, text, border, fg, fill, None).on_hover_cursor(egui::CursorIcon::PointingHand);
+    }
     let (rect, resp) = ui.allocate_exact_size(vec2(pixel_pill_w(text), PILL_H), egui::Sense::click());
     let face = crate::pixel_art::button_box(ui.painter(), rect, fill, border, &resp, true);
     crate::pixel_art::text_in(ui.painter(), face, rect.left() + S2 + 1.0, text, fg, None);
@@ -708,7 +733,11 @@ fn context_pill(ui: &mut egui::Ui, tokens: u64) -> egui::Response {
     use crate::conversation_view::pix;
     use crate::pixel_art as art;
     const BAR: Vec2 = vec2(82.0, 12.0);
-    let (label, _) = context_label(tokens);
+    let (label, high) = context_label(tokens);
+    if pix::flat() {
+        let border = if high { pix::AMBER } else { pix::tool_border() };
+        return pixel_pill(ui, &label.to_uppercase(), border, pix::dim(), pix::TOOL_BG);
+    }
     let text = label.trim_start_matches("ctx ").to_uppercase();
     let color = art::context_color(tokens);
     let w = PILL_ICON + BAR.x + pixel_pill_w(&text);
@@ -726,11 +755,17 @@ fn context_pill(ui: &mut egui::Ui, tokens: u64) -> egui::Response {
 /// Botón de «Copiar rápido» de «Píxel»: del tamaño de la pastilla «?», con una tablilla o, tras copiar, una ✓.
 fn pixel_copy(ui: &mut egui::Ui, copied: bool, fg: egui::Color32) -> egui::Response {
     use crate::conversation_view::pix;
-    let (rect, resp) = ui.allocate_exact_size(vec2(pixel_pill_w("?"), PILL_H), egui::Sense::click());
+    let h = if pix::flat() { crate::pixel_font::height(crate::skins::PIXEL_PX) + S2 } else { PILL_H };
+    let (rect, resp) = ui.allocate_exact_size(vec2(pixel_pill_w("?"), h), egui::Sense::click());
     let face = crate::pixel_art::button_box(ui.painter(), rect, pix::TOOL_BG, pix::tool_border(), &resp, true);
     let mut c = crate::pixel_art::Canvas::default();
     let (sprite, color) = if copied { (crate::pixel_art::CHECK, pix::GOOD) } else { (crate::pixel_art::CLIPBOARD, fg) };
-    crate::pixel_art::icon(&mut c, face.center(), sprite, color);
+    if pix::flat() {
+        let at = (face.center() - crate::pixel_art::sprite_size(sprite) / 2.0).round();
+        c.sprite(at, crate::pixel_art::P, sprite, |b| matches!(b, b'#' | b'o').then_some(color));
+    } else {
+        crate::pixel_art::icon(&mut c, face.center(), sprite, color);
+    }
     c.paint(ui.painter());
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
@@ -768,7 +803,7 @@ fn waiting_row(ui: &mut egui::Ui, look: &Look, add: impl FnOnce(&mut egui::Ui)) 
         ui.horizontal(add);
         return;
     }
-    if look.skin == Skin::Pixel {
+    if look.skin != Skin::Cosmic {
         let fill = crate::pixel_art::blend(rgb(look.user_bg), rgb(look.bg), 0.55);
         crate::conversation_view::balloon(ui, Balloon::Unread, (fill, pix::USER_BORDER), Tail::None, |ui| {
             // Hasta donde llega el cuadro de escribir, que deja sitio a su sombra.
@@ -986,7 +1021,7 @@ impl ChatPane {
     fn savings_cards(&mut self, ui: &mut egui::Ui, (theme, pal, look): (&Theme, &Palette, &Look), info: &ChatInfo, out: &mut Vec<ChatAction>) {
         let color = match look.skin {
             Skin::Retro => rgb(look.accent),
-            Skin::Pixel | Skin::Cosmic => rgb(crate::skins::chrome(Skin::Pixel, theme, pal).wait),
+            Skin::Pixel | Skin::PixelNew | Skin::Cosmic => rgb(crate::skins::chrome(Skin::Pixel, theme, pal).wait),
             _ => pal.wait,
         };
         let model = self.cost_model(info);
@@ -1639,7 +1674,7 @@ impl ChatPane {
         let max_h = ui.ctx().content_rect().height() * 0.7;
         let mut apply = None;
         let mut close = false;
-        let skinned = matches!(look.skin, Skin::Retro | Skin::Pixel | Skin::Cosmic);
+        let skinned = matches!(look.skin, Skin::Retro | Skin::Pixel | Skin::PixelNew | Skin::Cosmic);
         let modal = egui::Modal::new(egui::Id::unique(("ventana-chat", self.state.session.as_str())));
         // En «Retro» y «Píxel», sin el marco de egui: lo pone `card`.
         let modal = if skinned { modal.frame(Frame::NONE) } else { modal };
@@ -2155,7 +2190,7 @@ impl ChatPane {
             self.view.character = (model.to_string(), self.effort.clone());
         }
         // Las mascotas solo piden redibujar mientras se mueven (`mascot::repaint_after`); quietas, nada.
-        if matches!(look.skin, crate::skins::Skin::Retro | crate::skins::Skin::Pixel | crate::skins::Skin::Cosmic)
+        if matches!(look.skin, crate::skins::Skin::Retro | crate::skins::Skin::Pixel | crate::skins::Skin::PixelNew | crate::skins::Skin::Cosmic)
             && let Some(after) = crate::mascot::repaint_after(pose)
         {
             ui.ctx().request_repaint_after(after);
@@ -2185,7 +2220,9 @@ impl ChatPane {
             v.faint_bg_color = crate::conversation_view::pix::TOOL_BG;
             v.extreme_bg_color = crate::conversation_view::pix::INK;
             v.hyperlink_color = LINK;
-            ui.style_mut().text_styles.insert(crate::skins::line_height_style(), egui::FontId::monospace(crate::conversation_view::LINE_H));
+            if look.skin != Skin::Pixel {
+                ui.style_mut().text_styles.insert(crate::skins::line_height_style(), egui::FontId::monospace(crate::conversation_view::LINE_H));
+            }
             crate::skins::paint_dots(look.skin, ui.ctx(), ui.painter(), ui.max_rect());
         }
         if look.mono {
@@ -2321,7 +2358,7 @@ impl ChatPane {
                     ui.label(RichText::new(tail).monospace().size(SMALL).color(pal.weak));
                 }
             };
-            if look.skin == Skin::Pixel {
+            if matches!(look.skin, Skin::Pixel | Skin::PixelNew) {
                 card_as(ui, (theme, pal, look), pal.alert, Balloon::Alert, body);
             } else {
                 Frame::NONE.stroke(Stroke::new(LINE, pal.alert)).corner_radius(RADIUS).inner_margin(S2 as i8).show(ui, body);
@@ -2452,7 +2489,7 @@ impl ChatPane {
         if let Some(since) = self.busy_since.filter(|_| self.state.permission.is_none()) {
             let secs = now.saturating_duration_since(since).as_secs();
             let verb = working_verb(secs);
-            if self.skin == Skin::Pixel {
+            if matches!(self.skin, Skin::Pixel | Skin::PixelNew) {
                 self.pixel_working(ui, &format!("{}… {secs} S", verb.to_uppercase()));
             } else if self.skin != Skin::Cosmic {
                 // «Clásico» y «Retro CRT»: ámbar, como la línea de estado del boceto (en mayúsculas en «Retro CRT»).
@@ -2897,7 +2934,10 @@ impl ChatPane {
         let model = if self.state.model.is_empty() { "MODELO".to_string() } else { chat_state::model_label(&self.state.model).to_uppercase() };
         use crate::pixel_art as art;
         let plain = (pix::tool_border(), pix::TEXT, pix::TOOL_BG);
-        let r = icon_pill(ui, &model, plain, |c, at| crate::mascot::head(c, at, &self.state.model)).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Cambiar el modelo");
+        let flat = pix::flat();
+        let plain = if flat { (pix::tool_border(), pix::dim(), pix::TOOL_BG) } else { plain };
+        let r = if flat { flat_pill(ui, &model, plain.0, plain.1, plain.2, Some((&self.state.model, ""))) } else { icon_pill(ui, &model, plain, |c, at| crate::mascot::head(c, at, &self.state.model)) };
+        let r = r.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Cambiar el modelo");
         let mut chosen = None;
         let current = self.state.model.clone();
         let models = self.model_choices();
@@ -2921,14 +2961,21 @@ impl ChatPane {
             "auto" => ("AUTO".to_string(), art::BOLT, pix::GOOD),
             m => (m.to_uppercase(), art::SHIELD, pal.wait),
         };
-        let border = art::blend(pix::tool_border(), color, if mode.is_empty() { 0.0 } else { 0.55 });
+        let border = match mode.as_str() {
+            "auto" if flat => pix::GREEN,
+            _ => art::blend(pix::tool_border(), color, if mode.is_empty() { 0.0 } else if flat { 1.0 } else { 0.55 }),
+        };
+        // «Píxel» escribe `AUTO` en su verde claro y los demás modos, en el atenuado.
+        let color = if !flat { color } else if mode == "auto" { egui::Color32::from_rgb(0x6d, 0xff, 0xa0) } else { pix::dim() };
         if icon_pill(ui, &label, (border, color, pix::TOOL_BG), |c, at| art::icon(c, at, sprite, color)).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Cambiar el modo de permisos (Shift+Tab)").clicked() {
             self.cycle_mode();
         }
         // Esfuerzo: el muñeco levanta más peso cuanto más esfuerzo (`mascot::paint_character`). Con Codex no sale.
         if !self.acp() {
             let text = if self.effort.is_empty() { "ESFUERZO".to_string() } else { self.effort.to_uppercase() };
-            let r = icon_pill(ui, &text, plain, |c, at| art::icon(c, at, art::WEIGHT, pix::dim())).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Cambiar el esfuerzo (/effort)");
+            let effort_now = self.effort.clone();
+            let r = if flat { flat_pill(ui, &text, plain.0, plain.1, plain.2, Some(("", &effort_now))) } else { icon_pill(ui, &text, plain, |c, at| art::icon(c, at, art::WEIGHT, pix::dim())) };
+            let r = r.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Cambiar el esfuerzo (/effort)");
             let mut effort = None;
             let current = self.effort.clone();
             let model = self.state.model.clone();
@@ -2956,7 +3003,7 @@ impl ChatPane {
             self.pixel_savings_pills(ui, info, pal);
         }
         let busy = self.state.busy;
-        let (text, fill, sprite) = if busy { ("PARAR", pix::RED, art::STOP) } else { ("ENVIAR", pix::GREEN, art::PLAY) };
+        let (text, fill, sprite) = if busy { ("PARAR", if flat { pix::RED_FLAT } else { pix::RED }, art::STOP) } else { ("ENVIAR", pix::GREEN, art::PLAY) };
         // Si «ENVIAR», «?» y «Copiar» (del ancho de «?») no caben a la derecha de las pastillas, bajan a otra línea en
         // vez de taparlas.
         if ui.available_size_before_wrap().x < PILL_ICON + pixel_pill_w(text) + pixel_pill_w("?") * 2.0 + S2 * 3.0 {
@@ -2967,11 +3014,13 @@ impl ChatPane {
             // La mano solo si el clic hace algo: parar un turno o enviar un mensaje que no está vacío.
             let live = busy || !empty;
             // «Píxel» lo deja siempre en su color macizo, con las letras en blanco.
-            let solid = self.skin == Skin::Pixel;
+            let solid = self.skin != Skin::Cosmic;
             let fill = if live || solid { fill } else { art::blend(fill, pix::TOOL_BG, 0.72) };
             let fg = if solid { egui::Color32::WHITE } else if live { art::ink(fill) } else { pal.weak };
-            ui.add_space(crate::skins::PIXEL_SHADOW);
-            let r = icon_pill(ui, text, (art::blend(fill, egui::Color32::WHITE, 0.3), fg, fill), |c, at| art::icon(c, at, sprite, fg));
+            if !flat {
+                ui.add_space(crate::skins::PIXEL_SHADOW);
+            }
+            let r = icon_pill(ui, text, (if flat { fill } else { art::blend(fill, egui::Color32::WHITE, 0.3) }, fg, fill), |c, at| art::icon(c, at, sprite, fg));
             let r = if busy || !empty { r.on_hover_cursor(egui::CursorIcon::PointingHand) } else { r };
             let r = r.on_hover_text(if busy { "Detener la respuesta (Esc)" } else { "Enviar (Enter)" });
             if r.clicked() {
@@ -2990,6 +3039,14 @@ impl ChatPane {
             if r.on_hover_text(COPY_TIP).clicked() {
                 out.push(ChatAction::QuickCopy);
             }
+            if flat {
+                let (s, help) = (crate::skins::PIXEL_PX, "/ ÓRDENES · @ FICHEROS");
+                if ui.available_size_before_wrap().x > crate::pixel_font::width(help, s) + S2 {
+                    let (rect, _) = ui.allocate_exact_size(vec2(crate::pixel_font::width(help, s), crate::pixel_font::height(s)), egui::Sense::hover());
+                    crate::pixel_font::paint(ui.painter(), rect.min, help, s, pal.weak);
+                }
+                return;
+            }
             // Solo si cabe en lo que queda de la fila: en un panel estrecho taparía las pastillas.
             let help = ui.painter().layout_no_wrap("/ órdenes · @ ficheros".into(), egui::FontId::monospace(SMALL), pal.weak);
             if ui.available_size_before_wrap().x > help.size().x + S3 {
@@ -3005,6 +3062,14 @@ impl ChatPane {
         use crate::mascot;
         const PX: f32 = crate::pixel_art::P;
         let (model, effort) = (&self.view.character.0, &self.view.character.1);
+        if pix::flat() {
+            // «Píxel»: el muñeco andando y, a su lado, el verbo.
+            let sprite = vec2(44.0, 34.0);
+            let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), sprite.y), egui::Sense::hover());
+            mascot::paint_character(ui.painter(), egui::Rect::from_min_size(rect.min, sprite), model, effort, mascot::Pose::Thinking, ui.input(|i| i.time));
+            crate::pixel_art::text_in(&ui.painter().with_clip_rect(rect), rect, rect.left() + sprite.x + S2, text, pix::ACCENT, None);
+            return;
+        }
         let cloud = vec2(crate::pixel_font::width(text, crate::skins::PIXEL_PX) + 40.0, 36.0);
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), cloud.y.max(mascot::height(model, effort, PX)) + S1), egui::Sense::hover());
         let feet = egui::pos2(rect.left() + 13.0 * PX, rect.bottom() - 4.0).round();
@@ -3113,7 +3178,7 @@ impl ChatPane {
     fn permission_card(&mut self, ui: &mut egui::Ui, p: &Permission, (theme, pal, look): (&Theme, &Palette, &Look), digit: Option<u8>, out: &mut Vec<ChatAction>) {
         let color = match look.skin {
             Skin::Retro => rgb(look.accent),
-            Skin::Pixel | Skin::Cosmic => rgb(crate::skins::chrome(Skin::Pixel, theme, pal).wait),
+            Skin::Pixel | Skin::PixelNew | Skin::Cosmic => rgb(crate::skins::chrome(Skin::Pixel, theme, pal).wait),
             _ => pal.wait,
         };
         card_as(ui, (theme, pal, look), color, Balloon::Alert, |ui| {
@@ -3121,7 +3186,7 @@ impl ChatPane {
             card_title(ui, look, &format!("{} pide permiso: {}", self.agent_name(), p.tool), color);
             let retro = look.skin == Skin::Retro;
             let summary = conversation::summary(&p.tool, &p.input);
-            if look.skin == Skin::Pixel && !summary.is_empty() {
+            if look.skin == Skin::PixelNew && !summary.is_empty() {
                 // Lo que se va a ejecutar, hundido y en grande: es lo que hay que leer antes de permitir.
                 ui.add_space(S1);
                 crate::conversation_view::pixel_inset(ui, |ui| ui.add(Label::new(RichText::new(summary).monospace().size(TEXT).color(crate::conversation_view::pix::TEXT)).wrap()));
@@ -3142,7 +3207,7 @@ impl ChatPane {
             use crate::conversation_view::pix;
             let (yes, no) = match look.skin {
                 Skin::Retro => (Some((rgb(look.accent), crate::skins::retro::ON_AMBER)), None),
-                Skin::Pixel | Skin::Cosmic => (Some((pix::GREEN, egui::Color32::WHITE)), Some((pix::RED, egui::Color32::WHITE))),
+                Skin::Pixel | Skin::PixelNew | Skin::Cosmic => (Some((pix::GREEN, egui::Color32::WHITE)), Some((pix::RED, egui::Color32::WHITE))),
                 _ => (None, None),
             };
             let ready = self.card_ready(&p.id);
@@ -3199,7 +3264,7 @@ impl ChatPane {
         let live = self.card_ready(&p.id);
         let color = match look.skin {
             Skin::Retro => rgb(look.accent),
-            Skin::Pixel | Skin::Cosmic => crate::conversation_view::pix::USER_BORDER,
+            Skin::Pixel | Skin::PixelNew | Skin::Cosmic => crate::conversation_view::pix::USER_BORDER,
             _ => pal.claude,
         };
         card(ui, (theme, pal, look), color, |ui| {
@@ -3364,13 +3429,13 @@ pub(crate) fn proposal_card(ui: &mut egui::Ui, (theme, pal, look): (&Theme, &Pal
     // «Retro» y el lila de los mensajes del usuario en «Píxel».
     let color = match look.skin {
         Skin::Clasico => rgb(crate::skins::blue(theme)),
-        Skin::Pixel | Skin::Cosmic => pix::USER_BORDER,
+        Skin::Pixel | Skin::PixelNew | Skin::Cosmic => pix::USER_BORDER,
         Skin::Terminal | Skin::Retro => rgb(look.accent),
     };
     let first_fill = match look.skin {
         Skin::Clasico => Some((rgb(chrome.focus_bg), rgb(chrome.focus_fg))),
         Skin::Retro => Some((rgb(look.accent), crate::skins::retro::ON_AMBER)),
-        Skin::Pixel | Skin::Cosmic => Some((pix::GREEN, egui::Color32::WHITE)),
+        Skin::Pixel | Skin::PixelNew | Skin::Cosmic => Some((pix::GREEN, egui::Color32::WHITE)),
         Skin::Terminal => None,
     };
     let last_fill = (look.skin.is_pixel()).then_some((pix::RED, egui::Color32::WHITE));
@@ -3413,12 +3478,12 @@ pub(crate) fn card<R>(ui: &mut egui::Ui, parts: (&Theme, &Palette, &Look), borde
 
 /// `card` con la forma de `kind` en «Píxel»: una caja o, si es `Alert`, un globo de aviso.
 fn card_as<R>(ui: &mut egui::Ui, (theme, pal, look): (&Theme, &Palette, &Look), border: egui::Color32, kind: Balloon, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
-    if !matches!(look.skin, Skin::Retro | Skin::Pixel | Skin::Cosmic) {
+    if !matches!(look.skin, Skin::Retro | Skin::Pixel | Skin::PixelNew | Skin::Cosmic) {
         return Frame::NONE.stroke(Stroke::new(LINE, border)).corner_radius(RADIUS).inner_margin(S2 as i8).show(ui, add).inner;
     }
     let bg = ui.painter().add(egui::Shape::Noop);
     let chrome = crate::skins::chrome(look.skin, theme, pal);
-    let alert = look.skin == Skin::Pixel && kind == Balloon::Alert;
+    let alert = matches!(look.skin, Skin::Pixel | Skin::PixelNew) && kind == Balloon::Alert;
     let r = Frame::NONE.inner_margin(if alert { kind.margin() } else { Margin::same(S3 as i8) }).show(ui, |ui| {
         crate::module_view::style(ui, look, &chrome);
         if look.skin == Skin::Retro {
@@ -3456,14 +3521,14 @@ fn card_as<R>(ui: &mut egui::Ui, (theme, pal, look): (&Theme, &Palette, &Look), 
 
 /// Título de una tarjeta o ventana: en «Píxel», en letra de píxeles; en «Retro», en mayúsculas; si no, en negrita.
 fn card_title(ui: &mut egui::Ui, look: &Look, text: &str, color: egui::Color32) {
-    if matches!(look.skin, Skin::Retro | Skin::Pixel | Skin::Cosmic) {
+    if matches!(look.skin, Skin::Retro | Skin::Pixel | Skin::PixelNew | Skin::Cosmic) {
         title_ui(ui, look, text, color);
         if look.skin == Skin::Cosmic && ui.layout().is_vertical() {
             let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), S2), egui::Sense::hover());
             let mut c = crate::pixel_art::Canvas::default();
             crate::conversation_view::dots_h(&mut c, r.left(), r.right(), r.top() + 1.0, color.gamma_multiply(0.6));
             c.paint(ui.painter());
-        } else if look.skin == Skin::Pixel && ui.layout().is_vertical() {
+        } else if look.skin == Skin::PixelNew && ui.layout().is_vertical() {
             ui.add_space(S1 / 2.0);
         }
     } else {
@@ -4018,7 +4083,7 @@ mod tests {
     #[test]
     fn pixel_no_pinta_cielo_ni_suelo() {
         use crate::skins::Skin;
-        for (skin, wants) in [(Skin::Pixel, vec!["puntos-pixel"]), (Skin::Cosmic, vec!["cielo-pixel", "suelo-pixel"])] {
+        for (skin, wants) in [(Skin::Pixel, vec!["puntos-pixel"]), (Skin::PixelNew, vec!["puntos-pixel"]), (Skin::Cosmic, vec!["cielo-pixel", "suelo-pixel"])] {
             let theme = crate::config::Theme::default();
             let look = crate::skins::look(skin, &theme, &crate::themes::palette(&theme));
             let (mut pane, _tx) = pane_with_history(vec![]);
@@ -4055,7 +4120,7 @@ mod tests {
             // En «Píxel» el título y los botones van en letra de píxeles (rectángulos, no texto).
             let title = match skin {
                 Skin::Retro => "CLAUDE PIDE PERMISO: BASH",
-                Skin::Pixel | Skin::Cosmic => "ls -la",
+                Skin::Pixel | Skin::PixelNew | Skin::Cosmic => "ls -la",
                 _ => "Claude pide permiso: Bash",
             };
             for want in [title, "ls -la", "Lista la carpeta", "Guardia: terraform"] {
@@ -4185,7 +4250,7 @@ mod tests {
         let (mut pane, _tx) = pane_with_history(vec![]);
         let ctx = egui::Context::default();
         use crate::skins::Skin;
-        for (skin, long) in [Skin::Clasico, Skin::Terminal, Skin::Retro, Skin::Pixel, Skin::Cosmic].into_iter().flat_map(|s| [(s, "palabra ".repeat(60)), (s, format!("http://127.0.0.1:8765/?t={}", "cfdc9a2d".repeat(12)))]) {
+        for (skin, long) in [Skin::Clasico, Skin::Terminal, Skin::Retro, Skin::Pixel, Skin::PixelNew, Skin::Cosmic].into_iter().flat_map(|s| [(s, "palabra ".repeat(60)), (s, format!("http://127.0.0.1:8765/?t={}", "cfdc9a2d".repeat(12)))]) {
             pane.input = long.clone();
             frame_in(skin, &ctx, &mut pane, &ChatInfo::default(), vec![]);
             let (texts, _) = frame_in(skin, &ctx, &mut pane, &ChatInfo::default(), vec![]);
@@ -4199,7 +4264,7 @@ mod tests {
         use crate::conversation::{Item, Reader, Update};
         use crate::skins::Skin;
         let long = format!("mira http://127.0.0.1:8765/?t={}", "cfdc9a2d".repeat(12));
-        for skin in [Skin::Clasico, Skin::Terminal, Skin::Retro, Skin::Pixel, Skin::Cosmic] {
+        for skin in [Skin::Clasico, Skin::Terminal, Skin::Retro, Skin::Pixel, Skin::PixelNew, Skin::Cosmic] {
             let (mut pane, tx) = pane_with_history(vec![]);
             let items = vec![Item::User { text: long.clone(), at_ms: 0 }, Item::Reply { text: long.clone(), at_ms: 0 }];
             tx.send((Update { appended: items, agent: Some(stats::Agent::Claude), ..Default::default() }, Reader::new(stats::Agent::Claude))).unwrap();
@@ -4367,7 +4432,7 @@ mod tests {
             // En «Píxel» el título y los botones van en letra de píxeles (rectángulos, no texto).
             let want: &[&str] = match skin {
                 Skin::Retro => &["REGLA «R» PROPONE:", "ENVIAR", "EDITAR", "DESCARTAR"],
-                Skin::Pixel | Skin::Cosmic => &[],
+                Skin::Pixel | Skin::PixelNew | Skin::Cosmic => &[],
                 _ => &["Regla «R» propone:", "Enviar", "Editar", "Descartar"],
             };
             for w in want.iter().chain(&["Revisa el último commit."]) {
@@ -4512,7 +4577,7 @@ mod tests {
             let mut want = vec!["Editar /tmp/a.txt"];
             // En «Píxel» el título, los botones y las pastillas van en letra de píxeles (rectángulos, no texto).
             match skin {
-                Skin::Pixel | Skin::Cosmic => {}
+                Skin::Pixel | Skin::PixelNew | Skin::Cosmic => {}
                 Skin::Retro => want.extend(["CODEX PIDE PERMISO: EDIT", "1  PERMITIR", "2  PERMITIR SIEMPRE", "3  RECHAZAR"]),
                 _ => want.extend(["Codex pide permiso: Edit", "1  Permitir", "2  Permitir siempre", "3  Rechazar"]),
             }

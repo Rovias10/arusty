@@ -40,7 +40,7 @@ pub fn body(look: &Look, theme: &Theme) -> (Theme, Palette) {
         }
         // Fósforo: verdes y ámbares, y un azul frío para distinguir.
         Skin::Retro => [0x0b140e, 0xff6b6b, 0x8dffb0, 0xffb347, 0x7fd4ff, 0xffd08a, 0xb6f5d8, 0x8dffb0, 0x55a874],
-        Skin::Pixel | Skin::Cosmic => [0x17132a, 0xff7b7b, 0x5fd98a, 0xffd34a, 0x7ab8ff, 0xc4a6ff, 0x6fe0e8, 0xe8e6ff, 0x9a95c8],
+        Skin::Pixel | Skin::PixelNew | Skin::Cosmic => [0x17132a, 0xff7b7b, 0x5fd98a, 0xffd34a, 0x7ab8ff, 0xc4a6ff, 0x6fe0e8, 0xe8e6ff, 0x9a95c8],
     };
     for (i, v) in ansi.into_iter().enumerate() {
         t.ansi[i] = [(v >> 16) as u8, (v >> 8) as u8, v as u8];
@@ -74,7 +74,7 @@ pub fn dress(ui: &mut egui::Ui, look: &Look, chrome: &Chrome, theme: &Theme, rec
     p.rect_filled(rect, 0.0, rgb(look.bg));
     match look.skin {
         Skin::Retro => crate::skins::paint_scanlines(p, rect),
-        Skin::Pixel | Skin::Cosmic => crate::skins::paint_dots(look.skin, ui.ctx(), p, rect),
+        Skin::Pixel | Skin::PixelNew | Skin::Cosmic => crate::skins::paint_dots(look.skin, ui.ctx(), p, rect),
         _ => {}
     }
     // La raya que lo separa de los paneles.
@@ -100,7 +100,7 @@ pub fn well<R>(ui: &mut egui::Ui, look: &Look, add: impl FnOnce(&mut egui::Ui) -
     let rect = art::snap(ui.available_rect_before_wrap());
     let p = ui.painter();
     let inset = match look.skin {
-        Skin::Pixel | Skin::Cosmic => {
+        Skin::Pixel | Skin::PixelNew | Skin::Cosmic => {
             let mut c = Canvas::default();
             art::boxed(&mut c, rect, pix::INK, pix::tool_border(), Level::Low);
             c.paint(p);
@@ -299,7 +299,7 @@ pub fn dress_menu(ui: &mut egui::Ui, look: &Look, chrome: &Chrome, theme: &Theme
 /// El marco de un menú de la skin.
 pub fn menu_frame(look: &Look) -> egui::Frame {
     let (fill, border, width) = match look.skin {
-        Skin::Pixel | Skin::Cosmic => (pix::CLAUDE_BG, pix::USER_BORDER, crate::skins::PIXEL_BORDER),
+        Skin::Pixel | Skin::PixelNew | Skin::Cosmic => (pix::CLAUDE_BG, pix::USER_BORDER, crate::skins::PIXEL_BORDER),
         _ => (rgb(mix(look.bg, look.fg, 0.07)), rgb(look.weak), LINE),
     };
     let shadow = egui::Shadow { offset: [4, 4], blur: 0, spread: 0, color: Color32::from_black_alpha(90) };

@@ -77,7 +77,7 @@ impl InventoryView {
                 // Como «Estadísticas de uso»: la tarjeta del chat en «Retro» y «Píxel»; un marco fino en las demás.
                 match skin {
                     Skin::Retro => crate::chat_view::card(ui, (theme, pal, &look), rgb(look.accent), body),
-                    Skin::Pixel | Skin::Cosmic => crate::chat_view::card(ui, (theme, pal, &look), crate::conversation_view::pix::USER_BORDER, body),
+                    Skin::Pixel | Skin::PixelNew | Skin::Cosmic => crate::chat_view::card(ui, (theme, pal, &look), crate::conversation_view::pix::USER_BORDER, body),
                     Skin::Clasico | Skin::Terminal => {
                         let border = if skin == Skin::Clasico { rgb(crate::skins::blue(theme)) } else { pal.border };
                         egui::Frame::NONE
@@ -185,7 +185,7 @@ pub fn meter_text(skin: Skin, pct: f32) -> String {
     let (full, empty) = crate::sidebar::meter(pct, METER);
     match skin {
         Skin::Clasico | Skin::Terminal => format!("[{}{}]", "|".repeat(full), " ".repeat(empty)),
-        Skin::Retro | Skin::Pixel | Skin::Cosmic => format!("{}{}", "▓".repeat(full), "░".repeat(empty)),
+        Skin::Retro | Skin::Pixel | Skin::PixelNew | Skin::Cosmic => format!("{}{}", "▓".repeat(full), "░".repeat(empty)),
     }
 }
 

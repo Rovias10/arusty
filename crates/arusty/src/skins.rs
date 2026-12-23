@@ -15,9 +15,11 @@ pub enum Skin {
     Terminal,
     /// Fósforo verde y ámbar, líneas de barrido y marco de monitor. Colores propios.
     Retro,
-    /// Pixel art: globos de cómic, esquinas escalonadas y rótulos en letra de píxeles sobre una trama de puntos. Colores
-    /// propios.
+    /// Pixel art plano: cajas lisas de esquinas escalonadas y rótulos en letra de píxeles sobre una trama de puntos. Es la de la
+    /// 0.4.1; solo cambian las filas de herramientas y pensamientos. Colores propios.
     Pixel,
+    /// «Píxel» con volumen: globos de cómic con pico, botones que se hunden, iconos y pastillas con dibujo. Colores propios.
+    PixelNew,
     /// «Píxel» con escenario: cielo con estrellas, colinas y suelo por el que anda el muñeco, retratos y un hilo de puntos
     /// entre lo que hace Claude. Colores propios.
     Cosmic,
@@ -26,13 +28,13 @@ pub enum Skin {
 /// Fondo de «Píxel» y «Cosmic» (barra, pestañas y chat), bajo su trama o su cielo.
 const PIXEL_BG: Rgb = [0x1d, 0x1b, 0x2f];
 
-pub const ALL: [Skin; 5] = [Skin::Clasico, Skin::Terminal, Skin::Retro, Skin::Pixel, Skin::Cosmic];
+pub const ALL: [Skin; 6] = [Skin::Clasico, Skin::Terminal, Skin::Retro, Skin::Pixel, Skin::PixelNew, Skin::Cosmic];
 
 impl Skin {
-    /// «Píxel» o «Cosmic»: comparten la letra de píxeles, las cajas, los botones, los iconos y las pastillas. Lo que solo es de
+    /// «Píxel», «Píxel New» o «Cosmic»: comparten la letra de píxeles, las cajas, los botones, los iconos y las pastillas. Lo que solo es de
     /// una pregunta por ella.
     pub fn is_pixel(self) -> bool {
-        matches!(self, Skin::Pixel | Skin::Cosmic)
+        matches!(self, Skin::Pixel | Skin::PixelNew | Skin::Cosmic)
     }
 
     /// La skin guardada en `settings`; una desconocida (también `moderno`, el nombre antiguo) es «Clásico».
@@ -46,6 +48,7 @@ impl Skin {
             Skin::Terminal => "terminal",
             Skin::Retro => "retro",
             Skin::Pixel => "pixel",
+            Skin::PixelNew => "pixel-new",
             Skin::Cosmic => "cosmic",
         }
     }
@@ -56,6 +59,7 @@ impl Skin {
             Skin::Terminal => "Terminal de siempre",
             Skin::Retro => "Retro CRT",
             Skin::Pixel => "Píxel",
+            Skin::PixelNew => "Píxel New",
             Skin::Cosmic => "Cosmic",
         }
     }
@@ -215,7 +219,7 @@ pub fn chrome(skin: Skin, theme: &Theme, _pal: &Palette) -> Chrome {
             header_h: 30.0,
             env: [[0xff, 0x5f, 0x56], [0xff, 0xb3, 0x47], [0x8d, 0xff, 0xb0], [0x7f, 0xd4, 0xff]],
         },
-        Skin::Pixel | Skin::Cosmic => Chrome {
+        Skin::Pixel | Skin::PixelNew | Skin::Cosmic => Chrome {
             skin,
             side_bg: PIXEL_BG,
             fg: [0xe8, 0xe6, 0xff],
@@ -295,7 +299,7 @@ pub fn look(skin: Skin, theme: &Theme, pal: &Palette) -> Look {
             radius: 0.0,
             error: [0xff, 0x6b, 0x6b],
         },
-        Skin::Pixel | Skin::Cosmic => Look {
+        Skin::Pixel | Skin::PixelNew | Skin::Cosmic => Look {
             skin,
             bg: PIXEL_BG,
             fg: [0xe8, 0xe6, 0xff],
@@ -346,6 +350,8 @@ pub const HOVER_DIM: f32 = 0.35;
 /// Grosor del borde de las cajas de «Píxel» y lo que su contorno y su sombra salen por abajo y por la derecha.
 pub const PIXEL_BORDER: f32 = 2.0;
 pub const PIXEL_SHADOW: f32 = 4.0;
+/// Borde de los globos y del cuadro de escribir de «Píxel».
+pub const PIXEL_THICK: f32 = 3.0;
 /// Líneas finas de «Píxel»: rayas entre filas, bordes de tabla, de los campos y de los cuadros pequeños.
 pub const PIXEL_LINE: f32 = 2.0;
 /// Bloque de las barras de vida de los módulos de «Píxel», con su hueco (ancho y alto).
@@ -363,6 +369,15 @@ pub fn paint_pixel_box(p: &egui::Painter, rect: egui::Rect, fill: egui::Color32,
 pub fn pixel_box(rect: egui::Rect, fill: egui::Color32, border: egui::Color32, shadow: bool) -> egui::Shape {
     use crate::pixel_art::{Canvas, Level, boxed};
     let mut c = Canvas::default();
+    if crate::conversation_view::pix::flat() {
+        // «Píxel»: rectángulo liso de borde grueso y, con `shadow`, una sombra maciza.
+        if shadow {
+            let s = crate::pixel_art::snap(rect).translate(egui::Vec2::splat(PIXEL_THICK));
+            c.rect(s.left(), s.top(), s.width(), s.height(), crate::conversation_view::pix::SHADOW);
+        }
+        crate::pixel_art::flat_box(&mut c, rect, fill, border, PIXEL_THICK, false);
+        return c.shape();
+    }
     boxed(&mut c, rect, fill, border, if shadow { Level::Mid } else { Level::Low });
     c.shape()
 }

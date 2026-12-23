@@ -65,6 +65,7 @@ mod marks;
 mod mermaid;
 mod mcp;
 mod mascot;
+mod mascot_flat;
 mod modules;
 mod module_view;
 mod module_list;

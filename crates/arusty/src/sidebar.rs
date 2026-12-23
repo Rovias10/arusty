@@ -520,7 +520,7 @@ impl Sidebar {
         let codex = rgb(c.codex);
         let pal = &match c.skin {
             Skin::Retro => Palette { weak: rgb(c.weak), claude: rgb(c.accent), codex, ok: rgb(c.fg), wait: rgb(c.wait), alert: rgb(c.accent), ..*pal },
-            Skin::Pixel | Skin::Cosmic => Palette { weak: rgb(c.weak), claude: rgb(c.accent), codex, ok: pix::GOOD, wait: rgb(c.wait), alert: pix::BAD, ..*pal },
+            Skin::Pixel | Skin::PixelNew | Skin::Cosmic => Palette { weak: rgb(c.weak), claude: rgb(c.accent), codex, ok: pix::GOOD, wait: rgb(c.wait), alert: pix::BAD, ..*pal },
             _ => Palette { codex, ..*pal },
         };
         if let Some(c) = retro.or(pixel) {
@@ -567,13 +567,19 @@ impl Sidebar {
         let mut action = self.usage_ui(ui, pal);
         match c.skin {
             // «Píxel»: un botón de borde grueso morado con sombra.
-            Skin::Pixel | Skin::Cosmic => {
+            Skin::Pixel | Skin::PixelNew | Skin::Cosmic => {
                 let (slot, response) = pixel_slot(ui, PIXEL_BORDER * 2.0 + S2 * 2.0 + TEXT + S1, egui::Sense::click());
                 let r = pixel_rect(slot);
-                let face = art::button_box(ui.painter(), r, pix::BUTTON, pix::USER_BORDER, &response, true);
+                let face = if pix::flat() {
+                    let fill = if response.hovered() { art::blend(pix::BUTTON, egui::Color32::WHITE, 0.1) } else { pix::BUTTON };
+                    crate::skins::paint_pixel_box(ui.painter(), r, fill, pix::USER_BORDER, true);
+                    r
+                } else {
+                    art::button_box(ui.painter(), r, pix::BUTTON, pix::USER_BORDER, &response, true)
+                };
                 let text = "+ NUEVA SESIÓN";
                 let x = face.center().x - crate::pixel_font::width(text, PIXEL_PX) / 2.0;
-                art::text_in(ui.painter(), face, x, text, egui::Color32::WHITE, Some(art::blend(pix::BUTTON, pix::INK, 0.75)));
+                art::text_in(ui.painter(), face, x, text, egui::Color32::WHITE, (!pix::flat()).then(|| art::blend(pix::BUTTON, pix::INK, 0.75)));
                 if response.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Claude Code en uno de tus proyectos").clicked() {
                     self.new_menu = !self.new_menu;
                 }
@@ -600,16 +606,24 @@ impl Sidebar {
         }
         let search = match c.skin {
             // «Píxel»: el campo dentro de una caja; el borde claro mientras tiene el foco.
-            Skin::Pixel | Skin::Cosmic => {
+            Skin::Pixel | Skin::PixelNew | Skin::Cosmic => {
                 let id = ui.scope_id().with("buscar-pixel");
                 let (slot, _) = pixel_slot(ui, PIXEL_BORDER * 2.0 + S1 * 2.0 + ui.spacing().interact_size.y, egui::Sense::hover());
                 let r = pixel_rect(slot);
                 let border = if ui.memory(|m| m.has_focus(id)) { pix::USER_BORDER } else { pix::tool_border() };
+                let flat = pix::flat();
+                if flat {
+                    crate::skins::paint_pixel_box(ui.painter(), r, rgb(c.band_bg), border, true);
+                }
                 let mut lens = art::Canvas::default();
                 art::boxed(&mut lens, r, if c.skin == Skin::Cosmic { pix::INK } else { rgb(c.band_bg) }, border, art::Level::Mid);
                 art::icon(&mut lens, egui::pos2(r.left() + S2 + 11.0, r.center().y), art::LENS, pix::dim());
-                lens.paint(ui.painter());
-                let r = r.with_min_x(r.left() + S2 + S3).translate(egui::vec2(0.0, 2.0));
+                let r = if flat {
+                    r
+                } else {
+                    lens.paint(ui.painter());
+                    r.with_min_x(r.left() + S2 + S3).translate(egui::vec2(0.0, 2.0))
+                };
                 let edit = egui::TextEdit::singleline(&mut self.query).id(id).frame(egui::Frame::NONE).hint_text("buscar… ^K").desired_width(f32::INFINITY);
                 ui.put(r.shrink2(egui::vec2(PIXEL_BORDER + S2, PIXEL_BORDER + S1)), edit)
             }
@@ -651,7 +665,7 @@ impl Sidebar {
             .show_separator_line(c.skin != Skin::Cosmic)
             .exact_size(if c.skin == Skin::Clasico { CLASSIC_FOOTER_H } else { TERMINAL_FOOTER_H })
             // «Retro» y «Píxel» sin fondo: dejan ver las líneas de barrido y los puntos.
-            .frame(egui::Frame::NONE.fill(if matches!(c.skin, Skin::Retro | Skin::Pixel | Skin::Cosmic) { egui::Color32::TRANSPARENT } else { rgb(c.side_bg) }))
+            .frame(egui::Frame::NONE.fill(if matches!(c.skin, Skin::Retro | Skin::Pixel | Skin::PixelNew | Skin::Cosmic) { egui::Color32::TRANSPARENT } else { rgb(c.side_bg) }))
             .show(ui, |ui| self.footer_ui(ui));
         action = action.or(footer.inner);
 
@@ -949,7 +963,7 @@ impl Sidebar {
             // Sin límites que medir, las demás skins enseñan la cuenta en una línea (como «Terminal»): sin ella, la zona del clic quedaría vacía.
             _ if five.is_none() && week.is_none() => account_line(ui, c, name),
             Skin::Retro => retro_usage_line(ui, c, lines, now),
-            Skin::Pixel | Skin::Cosmic => pixel_usage_line(ui, c, lines, now, pal),
+            Skin::Pixel | Skin::PixelNew | Skin::Cosmic => pixel_usage_line(ui, c, lines, now, pal),
             Skin::Clasico => classic_usage_line(ui, c, lines, now, pal),
         };
         let tip = resets_tooltip(&[five, week], now);
@@ -1153,12 +1167,12 @@ impl Sidebar {
         let pixel = c.skin.is_pixel();
         // «Píxel»: la fila es una caja de borde grueso con sombra; el contenido va dentro de ella.
         // Bajo el ratón se levanta un píxel.
-        let body = if pixel { pixel_rect(rect).translate(egui::vec2(0.0, if pointer_in { -art::P } else { 0.0 })) } else { rect };
+        let body = if pixel { pixel_rect(rect).translate(egui::vec2(0.0, if pointer_in && !pix::flat() { -art::P } else { 0.0 })) } else { rect };
         if pixel {
             let asks = matches!(self.status.get(&s.id), Some(Status::Waiting(WaitReason::Permission(_) | WaitReason::Failed(_))));
             let border = match (focused, pointer_in || open) {
                 (true, _) => pix::USER_BORDER,
-                _ if asks => art::blend(pix::tool_border(), pix::AMBER, 0.6),
+                _ if asks && !pix::flat() => art::blend(pix::tool_border(), pix::AMBER, 0.6),
                 (_, true) => pix::INPUT_BORDER,
                 _ => pix::tool_border(),
             };
@@ -1210,8 +1224,27 @@ impl Sidebar {
             };
             first.min.x = tag.max.x + S1;
             second.min.x = first.min.x;
+        } else if pixel && pix::flat() {
+            // «Píxel»: un cuadrado del color del estado delante del título; el título y la segunda línea empiezan después.
+            let square = egui::Rect::from_min_size(egui::pos2(first.min.x, first.center().y - S2 / 2.0), egui::Vec2::splat(S2));
+            let color = match &status {
+                Status::Running { .. } => {
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
+                    running.gamma_multiply(crate::themes::pulse(ui.input(|i| i.time)))
+                }
+                Status::Waiting(_) => waiting,
+                Status::Closed => closed,
+                Status::NoData => no_data,
+            };
+            ui.painter().rect_filled(square, 0.0, color);
+            // «Sin ver»: un marco claro alrededor del cuadrado, el borde de las cajas con foco.
+            if unseen {
+                ui.painter().rect_stroke(square.expand(S1 / 2.0), 0.0, egui::Stroke::new(LINE, pix::USER_BORDER), egui::StrokeKind::Outside);
+            }
+            first.min.x = square.max.x + S1;
+            second.min.x = first.min.x;
         } else if pixel {
-            // «Píxel»: el muñeco en miniatura del color del agente, que hace lo que hace la sesión; los textos empiezan después.
+            // «Píxel New» y «Cosmic»: el muñeco en miniatura del color del agente, que hace lo que hace la sesión; los textos empiezan después.
             use crate::mascot::{MINI, Mini, mini};
             let what = match &status {
                 Status::Running { .. } => {
@@ -1802,8 +1835,14 @@ fn pixel_header(p: &egui::Painter, rect: egui::Rect, c: &Chrome, label: &str, n:
         art::text_in(p, board, board.right() + S2 + 2.0, &count, rgb(c.weak), None);
         return;
     }
-    let x = rect.min.x + S3 * 2.0;
-    art::chevron(&mut canvas, egui::pos2(rect.min.x + S3 + 1.0, rect.center().y), open, color);
+    let flat = pix::flat();
+    let x = rect.min.x + if flat { S3 + S2 } else { S3 * 2.0 };
+    if flat {
+        arrow_in(p, egui::pos2(rect.min.x + S3, rect.center().y), open, color);
+    } else {
+        art::chevron(&mut canvas, egui::pos2(rect.min.x + S3 + 1.0, rect.center().y), open, color);
+    }
+    let shadow = (!flat).then_some(pix::INK);
     if c.skin != Skin::Cosmic {
         let count = if n == 0 { count } else { format!("· {count}") };
         let count_w = crate::pixel_font::width(&count, PIXEL_PX);
@@ -1812,9 +1851,9 @@ fn pixel_header(p: &egui::Painter, rect: egui::Rect, c: &Chrome, label: &str, n:
             p.galley(egui::pos2(x, rect.center().y - galley.size().y / 2.0).round(), galley.clone(), color);
             x + galley.size().x
         } else {
-            x + art::text_in(p, rect, x, label, color, Some(pix::INK))
+            x + art::text_in(p, rect, x, label, color, shadow)
         };
-        art::text_in(p, rect, end + S2, &count, rgb(c.weak), Some(pix::INK));
+        art::text_in(p, rect, end + S2, &count, rgb(c.weak), shadow);
         canvas.paint(p);
         return;
     }
@@ -1838,7 +1877,7 @@ fn stats_link(ui: &mut egui::Ui, c: &Chrome) -> egui::Response {
         Skin::Clasico => link(ui, "Estadísticas de uso".into(), c.weak, hint),
         Skin::Terminal => link(ui, "[estadísticas]".into(), c.weak, hint),
         Skin::Retro => link(ui, "ESTADÍSTICAS".into(), c.weak, hint),
-        Skin::Pixel | Skin::Cosmic => pixel_chip(ui, "ESTADÍSTICAS".into(), c.weak, hint),
+        Skin::Pixel | Skin::PixelNew | Skin::Cosmic => pixel_chip(ui, "ESTADÍSTICAS".into(), c.weak, hint),
     }
 }
 

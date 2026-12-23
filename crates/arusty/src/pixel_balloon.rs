@@ -4,7 +4,7 @@
 use egui::{Color32, Pos2, Rect, Vec2, pos2, vec2};
 
 use crate::conversation_view::pix;
-use crate::pixel_art::{Canvas, P, blend, ring, snap};
+use crate::pixel_art::{Canvas, P, blend, flat_box, ring, snap};
 
 /// Qué es un mensaje.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -34,6 +34,9 @@ impl Balloon {
     /// Aire entre el borde del rectángulo del globo y su contenido.
     pub fn margin(self) -> egui::Margin {
         let m = |x, top, bottom| egui::Margin { left: x, right: x, top, bottom };
+        if pix::flat() {
+            return m(15, 14, 14);
+        }
         match self {
             Balloon::Speech => m(18, 13, 15),
             Balloon::Aside => m(14, 8, 9),
@@ -85,6 +88,15 @@ const SPIKE: [&str; 13] = [
 /// Pinta el globo `kind` en `rect`. `view`: lo que se ve de la lista; una nube solo pinta los bultos que caen dentro.
 pub fn paint(c: &mut Canvas, kind: Balloon, rect: Rect, fill: Color32, border: Color32, tail: Tail, view: Rect) {
     let r = snap(rect);
+    if pix::flat() {
+        // «Píxel»: la misma caja lisa para todos, sin pico; la de un permiso, en ángulo recto y con sombra.
+        let alert = kind == Balloon::Alert;
+        if alert {
+            let s = r.translate(Vec2::splat(crate::skins::PIXEL_THICK));
+            c.rect(s.left(), s.top(), s.width(), s.height(), pix::SHADOW);
+        }
+        return flat_box(c, r, fill, border, crate::skins::PIXEL_THICK, !alert);
+    }
     match kind {
         Balloon::Speech | Balloon::Aside => speech(c, kind, r, fill, border, tail),
         Balloon::Thought => cloud(c, r, fill, border, tail, view),

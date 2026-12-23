@@ -330,7 +330,7 @@ impl ModulePane {
         ui.painter().rect_filled(rect, 0.0, rgb(look.bg));
         match look.skin {
             Skin::Retro => crate::skins::paint_scanlines(ui.painter(), rect),
-            Skin::Pixel | Skin::Cosmic => crate::skins::paint_dots(look.skin, ui.ctx(), ui.painter(), rect),
+            Skin::Pixel | Skin::PixelNew | Skin::Cosmic => crate::skins::paint_dots(look.skin, ui.ctx(), ui.painter(), rect),
             _ => {}
         }
         let border = if focused { look.accent } else { look.weak };
@@ -531,7 +531,7 @@ impl ModulePane {
         if let Some(Form::Confirm { label, argv, env, text, typed, .. }) = &mut self.form {
             let mut answer = None;
             let (fill, stroke) = match look.skin {
-                Skin::Pixel | Skin::Cosmic => (crate::conversation_view::pix::CLAUDE_BG, egui::Stroke::new(crate::skins::PIXEL_BORDER, crate::conversation_view::pix::USER_BORDER)),
+                Skin::Pixel | Skin::PixelNew | Skin::Cosmic => (crate::conversation_view::pix::CLAUDE_BG, egui::Stroke::new(crate::skins::PIXEL_BORDER, crate::conversation_view::pix::USER_BORDER)),
                 _ => (rgb(look.bg), egui::Stroke::new(crate::themes::scale::LINE, rgb(look.accent))),
             };
             let frame = egui::Frame::NONE.fill(fill).stroke(stroke).corner_radius(look.radius).inner_margin(S2 * 2.0);
@@ -802,7 +802,7 @@ pub(crate) fn style(ui: &mut egui::Ui, look: &Look, chrome: &crate::skins::Chrom
         }
     }
     let v = ui.visuals_mut();
-    if matches!(look.skin, Skin::Retro | Skin::Pixel | Skin::Cosmic) {
+    if matches!(look.skin, Skin::Retro | Skin::Pixel | Skin::PixelNew | Skin::Cosmic) {
         crate::sidebar::fixed_visuals(v, chrome);
     }
     if look.skin == Skin::Retro {
@@ -854,7 +854,11 @@ pub(crate) fn button_with(ui: &mut egui::Ui, look: &Look, label: &str, enabled: 
         return ui.add_enabled(enabled, button);
     }
     use crate::pixel_art as art;
+    let flat = pix::flat();
     let (bg, fg) = match fill {
+        // «Píxel»: rellenos lisos con sombra maciza y el borde de las cajas.
+        Some((bg, _)) if flat && bg == pix::RED => (if enabled { pix::RED_FLAT } else { art::blend(pix::RED_FLAT, pix::TOOL_BG, 0.5) }, egui::Color32::WHITE),
+        None if flat => (pix::TOOL_BG, rgb(if enabled { look.fg } else { look.weak })),
         // El texto, el que se lea sobre el relleno: el blanco no llega a 4,5:1 sobre el verde. Desactivado, se apaga.
         Some((bg, _)) if !enabled => (art::blend(bg, pix::TOOL_BG, 0.72), rgb(look.weak)),
         Some((bg, _)) if art::fill_shadow(bg).is_some() => (bg, egui::Color32::WHITE),
@@ -876,7 +880,13 @@ pub(crate) fn button_with(ui: &mut egui::Ui, look: &Look, label: &str, enabled: 
     let (slot, response) = ui.allocate_exact_size(size + egui::vec2(0.0, S1), sense);
     let rect = egui::Rect::from_min_size(slot.min, size);
     let border = if fill.is_some() { art::blend(bg, egui::Color32::WHITE, 0.3) } else { pix::tool_border() };
-    let face = art::button_box(ui.painter(), rect, bg, border, &response, enabled);
+    let face = if flat {
+        let border = if enabled && response.hovered() { pix::USER_BORDER } else { pix::tool_border() };
+        crate::skins::paint_pixel_box(ui.painter(), rect, bg, border, true);
+        rect
+    } else {
+        art::button_box(ui.painter(), rect, bg, border, &response, enabled)
+    };
     match small {
         Some(g) => ui.painter().galley(egui::pos2(rect.left() + pad, face.center().y - g.size().y / 2.0).round(), g, fg),
         None => {
@@ -1401,7 +1411,7 @@ mod tests {
             // En «Píxel» los títulos van en letra de píxeles (rectángulos, no texto).
             let title = match skin {
                 crate::skins::Skin::Retro => "EN MARCHA",
-                crate::skins::Skin::Pixel | crate::skins::Skin::Cosmic => "",
+                crate::skins::Skin::Pixel | crate::skins::Skin::PixelNew | crate::skins::Skin::Cosmic => "",
                 _ => "En marcha",
             };
             for want in [title, "62 %", "web", "bloque desconocido: grafico", "código 1", "[OK]", "Construir", "hecho ayer", "[>>]", "[XX]"] {

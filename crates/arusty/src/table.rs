@@ -653,7 +653,7 @@ mod tests {
             "| Id | Qué cambia | Fichero | Riesgo | Min |\n|---|---|---|---|---|\n| A | Guardar el id de la petición avisada | `crates/arusty/src/app_savings.rs` | Ninguno | 10 |\n| B | Revisar menos | `crates/arusty/src/live.rs` | Llega tarde | 2 |\n",
         );
         let theme = Theme::default();
-        for skin in [None, Some(Skin::Clasico), Some(Skin::Terminal), Some(Skin::Retro), Some(Skin::Pixel), Some(Skin::Cosmic)] {
+        for skin in [None, Some(Skin::Clasico), Some(Skin::Terminal), Some(Skin::Retro), Some(Skin::Pixel), Some(Skin::PixelNew), Some(Skin::Cosmic)] {
             let ctx = egui::Context::default();
             let run = |events: Vec<Event>| {
                 let input = RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(420.0, 600.0))), events, ..Default::default() };

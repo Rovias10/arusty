@@ -60,11 +60,11 @@ fn ink((theme, pal, look): Parts) -> Ink {
     let c = crate::skins::chrome(look.skin, theme, pal);
     let title = match look.skin {
         Skin::Clasico => rgb(crate::skins::blue(theme)),
-        Skin::Pixel | Skin::Cosmic => pix::USER_BORDER,
+        Skin::Pixel | Skin::PixelNew | Skin::Cosmic => pix::USER_BORDER,
         Skin::Terminal | Skin::Retro => rgb(look.accent),
     };
     let main = match look.skin {
-        Skin::Pixel | Skin::Cosmic => (pix::GREEN, Color32::WHITE),
+        Skin::Pixel | Skin::PixelNew | Skin::Cosmic => (pix::GREEN, Color32::WHITE),
         Skin::Retro => (rgb(look.accent), crate::skins::retro::ON_AMBER),
         _ => (rgb(c.focus_bg), rgb(c.focus_fg)),
     };

@@ -990,7 +990,7 @@ impl Explorer {
         let painter = ui.painter();
         if on {
             match look.skin {
-                Skin::Pixel | Skin::Cosmic => {
+                Skin::Pixel | Skin::PixelNew | Skin::Cosmic => {
                     let mut c = Canvas::default();
                     let (fill, border) = if focused { (pix::PIN_BG, pix::USER_BORDER) } else { (pix::TOOL_BG, pix::INPUT_BORDER) };
                     art::boxed(&mut c, rect.shrink(1.0), fill, border, Level::Low);
@@ -1175,7 +1175,7 @@ fn row_h(look: &Look) -> f32 {
 /// Lo que se mete el contenido de una caja (`viewer_kit::well`).
 fn inset(look: &Look) -> f32 {
     match look.skin {
-        Skin::Pixel | Skin::Cosmic => S1 + 2.0,
+        Skin::Pixel | Skin::PixelNew | Skin::Cosmic => S1 + 2.0,
         Skin::Terminal => 0.0,
         _ => S1,
     }

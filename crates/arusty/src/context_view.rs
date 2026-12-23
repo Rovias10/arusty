@@ -325,7 +325,7 @@ impl ContextWindow {
         let mut click = None;
         let border = match look.skin {
             Skin::Retro => rgb(look.accent),
-            Skin::Pixel | Skin::Cosmic => crate::conversation_view::pix::USER_BORDER,
+            Skin::Pixel | Skin::PixelNew | Skin::Cosmic => crate::conversation_view::pix::USER_BORDER,
             _ => pal.border,
         };
         crate::chat_view::card(ui, (theme, pal, look), border, |ui| {
@@ -582,7 +582,7 @@ fn note(ui: &mut egui::Ui, look: &Look, text: &str) -> Option<Click> {
 /// Raya y título de una sección.
 fn section(ui: &mut egui::Ui, look: &Look, title: &str) {
     ui.add_space(S1);
-    if look.skin == Skin::Pixel {
+    if look.skin == Skin::PixelNew {
         crate::conversation_view::pixel_rule(ui);
     } else {
         ui.separator();
@@ -600,7 +600,7 @@ fn fold(ui: &mut egui::Ui, look: &Look, id: &str, title: &str, add: impl FnOnce(
     let id = ui.scope_id().with(id);
     let mut open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
     let r = ui.horizontal_top(|ui| {
-        let arrow = if look.skin == Skin::Pixel {
+        let arrow = if look.skin == Skin::PixelNew {
             crate::conversation_view::pixel_chevron(ui, open, SMALL, rgb(look.weak))
         } else {
             let (rect, arrow) = ui.allocate_exact_size(vec2(SWATCH, SMALL * 1.3), Sense::click());
@@ -661,7 +661,7 @@ fn colors(theme: &Theme, look: &Look) -> Vec<Color32> {
             hues.into_iter().chain(hues.map(half)).map(rgb).collect()
         }
         Skin::Retro => [1.0, 0.75, 0.55, 0.4, 0.28].iter().flat_map(|k| [look.accent, look.fg].map(|c| rgb(c.map(|v| (v as f32 * k) as u8)))).collect(),
-        Skin::Pixel | Skin::Cosmic => {
+        Skin::Pixel | Skin::PixelNew | Skin::Cosmic => {
             const PIXEL: [Rgb; 10] = [
                 [0xe8, 0x83, 0x4a], [0xa5, 0x94, 0xff], [0x7f, 0xe7, 0xff], [0x2f, 0xbf, 0x6a], [0xff, 0xd3, 0x4a],
                 [0xd9, 0x45, 0x5a], [0x4a, 0x7f, 0xe8], [0xff, 0x9f, 0xd0], [0x9a, 0xa0, 0xc8], [0x6d, 0x5a, 0x3a],
@@ -675,7 +675,7 @@ fn colors(theme: &Theme, look: &Look) -> Vec<Color32> {
 fn bar(ui: &mut egui::Ui, look: &Look, parts: &[(String, u64)], colors: &[Color32]) {
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), BAR_H), Sense::hover());
     let total = parts.iter().map(|p| p.1).sum::<u64>().max(1) as f32;
-    let round = if matches!(look.skin, Skin::Retro | Skin::Pixel | Skin::Cosmic) { 0.0 } else { RADIUS / 2.0 };
+    let round = if matches!(look.skin, Skin::Retro | Skin::Pixel | Skin::PixelNew | Skin::Cosmic) { 0.0 } else { RADIUS / 2.0 };
     let inner = if look.skin.is_pixel() {
         crate::skins::paint_pixel_box(ui.painter(), rect, rgb(look.bg), crate::conversation_view::pix::tool_border(), false);
         rect.shrink(crate::skins::PIXEL_BORDER)

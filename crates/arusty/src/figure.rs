@@ -84,7 +84,7 @@ pub fn ink(theme: &Theme, skin: Option<Skin>, bg: Color32) -> Ink {
             let c = crate::skins::chrome(Skin::Retro, theme, &crate::themes::palette(theme));
             Ink { weak: rgb(mix(tb, fg, 0.68)), good: rgb(fg), warn: rgb(c.accent), bad: crate::skins::retro::BAD, accent: rgb(c.env[3]), special: rgb(fg), series: series(RETRO), ..base }
         }
-        Some(Skin::Pixel | Skin::Cosmic) => Ink {
+        Some(Skin::Pixel | Skin::PixelNew | Skin::Cosmic) => Ink {
             pixel: true,
             fill: pix::TOOL_BG,
             border: pix::tool_border(),
@@ -960,7 +960,7 @@ pub mod tests {
         egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() }
     }
 
-    pub const SKINS: [Option<Skin>; 6] = [None, Some(Skin::Clasico), Some(Skin::Terminal), Some(Skin::Retro), Some(Skin::Pixel), Some(Skin::Cosmic)];
+    pub const SKINS: [Option<Skin>; 7] = [None, Some(Skin::Clasico), Some(Skin::Terminal), Some(Skin::Retro), Some(Skin::Pixel), Some(Skin::PixelNew), Some(Skin::Cosmic)];
 
     #[test]
     fn la_cita_va_detras_de_lo_escrito_y_no_se_repite() {

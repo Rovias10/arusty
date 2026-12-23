@@ -170,6 +170,9 @@ impl Pen<'_> {
 /// más grande; `high` barra sobre la cabeza y una gota de sudor; `xhigh` discos mayores, colorado y temblando;
 /// `max` la barra se dobla y echa vapor. Con `t = 0` no se mueve nada (para no redibujar).
 pub fn paint_character(p: &egui::Painter, rect: egui::Rect, model: &str, effort: &str, pose: Pose, t: f64) {
+    if crate::conversation_view::pix::flat() {
+        return crate::mascot_flat::paint_character(p, rect, model, effort, pose, t);
+    }
     // Píxeles de un número entero de puntos: con 1,5 unas columnas saldrían más anchas que otras.
     let f = family(model);
     let (left, width) = span(f, effort);

@@ -180,7 +180,7 @@ impl ChatPane {
                 if t.running() {
                     // En «Píxel», «Parar» es el botón rojo y la pregunta, ámbar; en las demás, el rojo sale al preguntar.
                     use crate::conversation_view::pix;
-                    let red_fill = if parts.2.skin == Skin::Pixel { pix::NO } else { pix::RED };
+                    let red_fill = if parts.2.skin == Skin::PixelNew { pix::NO } else { pix::RED };
                     let (text, fill) = match (a.confirming(&t.id), parts.2.skin.is_pixel()) {
                         (true, false) => ("¿Seguro?", Some((red(parts), Color32::WHITE))),
                         (true, true) => ("¿Seguro?", Some((pix::AMBER, pix::INK))),
@@ -221,7 +221,7 @@ impl ChatPane {
 fn title_color((theme, _, look): Parts) -> Color32 {
     match look.skin {
         Skin::Clasico => rgb(crate::skins::blue(theme)),
-        Skin::Pixel | Skin::Cosmic => crate::conversation_view::pix::USER_BORDER,
+        Skin::Pixel | Skin::PixelNew | Skin::Cosmic => crate::conversation_view::pix::USER_BORDER,
         Skin::Terminal | Skin::Retro => rgb(look.accent),
     }
 }
@@ -230,7 +230,7 @@ fn title_color((theme, _, look): Parts) -> Color32 {
 fn accent((theme, pal, look): Parts) -> (Color32, Color32) {
     let c = crate::skins::chrome(look.skin, theme, pal);
     match look.skin {
-        Skin::Pixel | Skin::Cosmic => (crate::conversation_view::pix::BUTTON, Color32::WHITE),
+        Skin::Pixel | Skin::PixelNew | Skin::Cosmic => (crate::conversation_view::pix::BUTTON, Color32::WHITE),
         Skin::Retro => (rgb(look.accent), crate::skins::retro::ON_AMBER),
         _ => (rgb(c.focus_bg), rgb(c.focus_fg)),
     }
@@ -256,7 +256,7 @@ fn state_color((theme, pal, look): Parts, s: State) -> Color32 {
 fn header(ui: &mut egui::Ui, parts: Parts, n: usize, folded: bool, act: &mut Option<Act>) {
     let color = title_color(parts);
     let r = ui.horizontal(|ui| {
-        if parts.2.skin == Skin::Pixel {
+        if parts.2.skin == Skin::PixelNew {
             crate::conversation_view::pixel_chevron(ui, !folded, TEXT, color);
             return card_title(ui, parts.2, &format!("EN MARCHA · {n}"), color);
         }

@@ -743,8 +743,8 @@ fn grip_at(el: Rect, size: [f32; 4], i: usize, inside: bool) -> Rect {
 /// Verde el relleno, naranja el margen, como en las herramientas de los navegadores.
 pub(super) fn band_color(look: &Look, inside: bool) -> Color32 {
     match (look.skin, inside) {
-        (Skin::Pixel | Skin::Cosmic, true) => pix::GOOD,
-        (Skin::Pixel | Skin::Cosmic, false) => pix::ACCENT,
+        (Skin::Pixel | Skin::PixelNew | Skin::Cosmic, true) => pix::GOOD,
+        (Skin::Pixel | Skin::PixelNew | Skin::Cosmic, false) => pix::ACCENT,
         (_, true) => Color32::from_rgb(0x4c, 0xc3, 0x8a),
         (_, false) => Color32::from_rgb(0xf0, 0x96, 0x4a),
     }

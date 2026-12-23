@@ -223,7 +223,7 @@ pub fn hand(p: &egui::Painter, look: &Look, at: Pos2, area: Rect, says: &str, wh
     });
     // Él y su rótulo, donde quepan: abajo a la derecha de la flecha o, junto a un borde, al otro lado.
     let body = match look.skin {
-        Skin::Pixel | Skin::Cosmic => vec2(48.0, crate::mascot::height(who.0, who.1, 2.0)),
+        Skin::Pixel | Skin::PixelNew | Skin::Cosmic => vec2(48.0, crate::mascot::height(who.0, who.1, 2.0)),
         Skin::Retro => Vec2::splat(30.0),
         _ => Vec2::ZERO,
     };
@@ -234,7 +234,7 @@ pub fn hand(p: &egui::Painter, look: &Look, at: Pos2, area: Rect, says: &str, wh
         p.layout_job(job)
     };
     let (fill, fg) = match look.skin {
-        Skin::Pixel | Skin::Cosmic => (pix::CLAUDE_BG, pix::TEXT),
+        Skin::Pixel | Skin::PixelNew | Skin::Cosmic => (pix::CLAUDE_BG, pix::TEXT),
         Skin::Retro => (rgb(look.bg), rgb(look.accent)),
         _ => (color, ink_on(color)),
     };
@@ -257,7 +257,7 @@ pub fn hand(p: &egui::Painter, look: &Look, at: Pos2, area: Rect, says: &str, wh
     }
     let o = o.round();
     match look.skin {
-        Skin::Pixel | Skin::Cosmic => {
+        Skin::Pixel | Skin::PixelNew | Skin::Cosmic => {
             let feet = pos2(o.x + body.x / 2.0, o.y + whole.y);
             c.rect(feet.x - 13.0, feet.y - 1.0, 26.0, 3.0, Color32::from_black_alpha(90));
             crate::mascot::character(&mut c, feet, 2.0, flip, who, pose, t);
@@ -356,7 +356,7 @@ pub fn said_title(ui: &mut egui::Ui, look: &Look, place: String) {
 
 fn mark_of_claude(p: &egui::Painter, look: &Look, c: Pos2) {
     match look.skin {
-        Skin::Pixel | Skin::Cosmic => {
+        Skin::Pixel | Skin::PixelNew | Skin::Cosmic => {
             let mut canvas = Canvas::default();
             crate::mascot::head(&mut canvas, c, "");
             canvas.paint(p);

@@ -961,7 +961,7 @@ fn job_ui(ui: &mut egui::Ui, look: &Look, chrome: &crate::skins::Chrome, job: &J
 fn skinned(ui: &mut egui::Ui, theme: &Theme, pal: &Palette, look: &Look, chrome: &crate::skins::Chrome, body: impl FnOnce(&mut egui::Ui)) {
     match look.skin {
         Skin::Retro => crate::chat_view::card(ui, (theme, pal, look), rgb(look.accent), body),
-        Skin::Pixel | Skin::Cosmic => crate::chat_view::card(ui, (theme, pal, look), crate::conversation_view::pix::USER_BORDER, body),
+        Skin::Pixel | Skin::PixelNew | Skin::Cosmic => crate::chat_view::card(ui, (theme, pal, look), crate::conversation_view::pix::USER_BORDER, body),
         Skin::Clasico | Skin::Terminal => {
             let border = if look.skin == Skin::Clasico { rgb(crate::skins::blue(theme)) } else { pal.border };
             egui::Frame::NONE.fill(rgb(look.bg)).stroke(Stroke::new(LINE, border)).inner_margin(egui::Margin::same(S3 as i8)).show(ui, |ui| {

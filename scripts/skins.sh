@@ -32,7 +32,7 @@ DB=$BASE/data/arusty/arusty.db
 export WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-/run/user/$(id -u)/wayland-1}
 
 SKINS=("$@")
-[ ${#SKINS[@]} -gt 0 ] || SKINS=(clasico terminal retro pixel cosmic)
+[ ${#SKINS[@]} -gt 0 ] || SKINS=(clasico terminal retro pixel pixel-new cosmic)
 OUT=/tmp/claude-1000/skins/$(date +%F-%H%M%S)${ETIQUETA:+-$ETIQUETA}
 mkdir -p "$OUT" "$BASE/cache" "$(dirname "$DB")" "$RT"
 

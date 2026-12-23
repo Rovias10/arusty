@@ -862,7 +862,7 @@ fn colors(theme: &Theme, skin: Option<Skin>) -> Colors {
             let amber = rgb(crate::skins::chrome(Skin::Retro, theme, &crate::themes::palette(theme)).accent);
             Colors { border: rgb(fg), decision: rgb(fg), back: amber, back_text: amber, ..base }
         }
-        Some(skin @ (Skin::Pixel | Skin::Cosmic)) => {
+        Some(skin @ (Skin::Pixel | Skin::PixelNew | Skin::Cosmic)) => {
             let c = crate::skins::chrome(skin, theme, &crate::themes::palette(theme));
             Colors { fill: rgb(bg), border: pix::USER_BORDER, decision: rgb(c.wait), edge: rgb(c.weak), back: pix::RED, back_text: Color32::from_rgb(0xff, 0x8f, 0x9c), ..base }
         }

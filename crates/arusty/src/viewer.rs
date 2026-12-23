@@ -2241,7 +2241,7 @@ pub(crate) fn small_button(ui: &mut egui::Ui, label: &str, min: &str, size: f32,
     let color = if skin.is_some_and(crate::skins::Skin::is_pixel) {
         use crate::conversation_view::pix;
         let border = if on { Color32::WHITE } else { tint.map_or(pix::tool_border(), |t| crate::pixel_art::blend(t, Color32::WHITE, 0.3)) };
-        let fill = tint.unwrap_or(pix::BUTTON_DIM);
+        let fill = tint.unwrap_or(if pix::flat() { pix::TOOL_BG } else { pix::BUTTON_DIM });
         let mut c = crate::pixel_art::Canvas::default();
         let face = crate::pixel_art::button_edge(&mut c, rect, fill, border, &r, true, 2.0);
         c.paint(p);
@@ -2309,7 +2309,17 @@ fn copy_button(ui: &mut egui::Ui, id: egui::Id, text: &str, size: f32, color: Co
     let at = ui.ctx().data(|d| d.get_temp::<f64>(id));
     let label = copy_label(at, now, skin);
     let r = if skin.is_some_and(crate::skins::Skin::is_pixel) {
-        small_button(ui, label, "Copiado", size, theme, skin, None, false)
+        if crate::conversation_view::pix::flat() {
+            // «Píxel»: el rótulo, en su letra sobre una caja lisa.
+            use crate::pixel_font::{height, paint, width};
+            let (px, pad, label) = (crate::skins::PIXEL_PX, Vec2::splat(S1), label.to_uppercase());
+            let (rect, r) = ui.allocate_exact_size(vec2(width(&label, px), height(px)) + pad * 2.0, Sense::click());
+            ui.painter().rect_filled(rect, 0.0, crate::conversation_view::pix::COPY_BG);
+            paint(ui.painter(), rect.min + pad, &label, px, Color32::WHITE);
+            r
+        } else {
+            small_button(ui, label, "Copiado", size, theme, skin, None, false)
+        }
     } else {
         let t = RichText::new(label).size(size).color(color);
         ui.add(Label::new(if skin.is_some() { t.monospace() } else { t }).sense(Sense::click()).selectable(false))
@@ -2347,7 +2357,7 @@ pub(crate) fn block_ui(ui: &mut egui::Ui, i: usize, block: &Block, code: Option<
             spans_ui(ui, spans, size * k, true, true, theme)
         }
         Block::Para(spans) => spans_ui(ui, spans, size, false, true, theme),
-        Block::Item { depth, marker, spans } if skin == Some(Skin::Pixel) => crate::conversation_view::pixel_item(ui, *depth, marker, spans, size, theme),
+        Block::Item { depth, marker, spans } if skin == Some(Skin::PixelNew) => crate::conversation_view::pixel_item(ui, *depth, marker, spans, size, theme),
         Block::Item { depth, marker, spans } => {
             ui.horizontal(|ui| {
                 ui.add_space(*depth as f32 * size * 1.5);
@@ -2377,12 +2387,12 @@ pub(crate) fn block_ui(ui: &mut egui::Ui, i: usize, block: &Block, code: Option<
                 _ => return None,
             };
             let id = ui.scope_id().with(("copiar-bloque", i));
-            let pixel = skin.is_some_and(crate::skins::Skin::is_pixel);
-            // «Píxel»: la caja de la skin, pintada detrás del código cuando se sabe su alto.
+            let pixel = skin.is_some_and(crate::skins::Skin::is_pixel) && skin != Some(Skin::Pixel);
+            // «Píxel New» y «Cosmic»: la caja de la skin, pintada detrás del código cuando se sabe su alto.
             let back = pixel.then(|| ui.painter().add(egui::Shape::Noop));
             let base = egui::Frame::NONE.inner_margin(S2 as i8);
             let (base, fill) = match skin {
-                Some(Skin::Pixel | Skin::Cosmic) => (base, crate::conversation_view::pix::INK),
+                Some(Skin::PixelNew | Skin::Cosmic) => (base, crate::conversation_view::pix::INK),
                 Some(Skin::Clasico | Skin::Retro) => (base.stroke(Stroke::new(1.0, rgb(mix(bg, fg, 0.25)))), rgb(bg)),
                 _ => {
                     let fill = rgb(mix(bg, fg, 0.06));
@@ -2504,7 +2514,7 @@ fn details_ui(ui: &mut egui::Ui, i: usize, summary: &[Span], blocks: &[Block], s
         .horizontal_top(|ui| {
             ui.set_min_width(width);
             ui.spacing_mut().item_spacing.x = S1;
-            if skin == Some(Skin::Pixel) {
+            if skin == Some(Skin::PixelNew) {
                 crate::conversation_view::pixel_chevron(ui, open, size, rgb(theme.foreground));
             } else {
                 // La fuente monoespaciada es la única de egui con `▸` y `▾`.
@@ -2723,7 +2733,7 @@ mod tests {
         let long = "npm run dev -- --port 5173 --host 0.0.0.0 --open --strictPort --clearScreen false --logLevel info";
         for text in [long.to_string(), "fn main() {\n    let total = 3;\n}".to_string()] {
             let block = Block::Code { lang: "sh".into(), text: text.clone() };
-            for skin in [None, Some(Skin::Clasico), Some(Skin::Terminal), Some(Skin::Retro), Some(Skin::Pixel), Some(Skin::Cosmic)] {
+            for skin in [None, Some(Skin::Clasico), Some(Skin::Terminal), Some(Skin::Retro), Some(Skin::Pixel), Some(Skin::PixelNew), Some(Skin::Cosmic)] {
                 let ctx = egui::Context::default();
                 let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(300.0, 300.0))), ..Default::default() };
                 let mut out = ctx.run_ui(input, |ui| {
@@ -2751,7 +2761,7 @@ mod tests {
     fn detalles_y_diagramas_con_un_clic() {
         let theme = Theme::default();
         let blocks = markdown::parse("<details><summary>Título</summary>\n\ndentro\n\n</details>\n\n```mermaid\ngraph LR\nA[uno] --> B[dos]\n```\n\n```mermaid\njourney\n```\n");
-        for skin in [None, Some(Skin::Clasico), Some(Skin::Terminal), Some(Skin::Retro), Some(Skin::Pixel), Some(Skin::Cosmic)] {
+        for skin in [None, Some(Skin::Clasico), Some(Skin::Terminal), Some(Skin::Retro), Some(Skin::Pixel), Some(Skin::PixelNew), Some(Skin::Cosmic)] {
             let ctx = egui::Context::default();
             let run = |events: Vec<egui::Event>| {
                 let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(500.0, 600.0))), events, ..Default::default() };

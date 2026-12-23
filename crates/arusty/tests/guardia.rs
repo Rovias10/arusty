@@ -88,7 +88,8 @@ fn contexto_dice_el_entorno_del_panel() {
     let run = |vars: &[(&str, &str)]| {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_arusty"));
         cmd.arg("contexto").env("HOME", dir.join("home")).stdin(Stdio::piped()).stdout(Stdio::piped());
-        for k in ["XDG_CONFIG_HOME", "ARUSTY_ENTORNO", "AWS_PROFILE", "AWS_REGION", "AWS_DEFAULT_REGION"] {
+        // Las dos últimas las pone el chat de Arusty: el test puede correr dentro de uno.
+        for k in ["XDG_CONFIG_HOME", "ARUSTY_ENTORNO", "AWS_PROFILE", "AWS_REGION", "AWS_DEFAULT_REGION", "ARUSTY_VIGILA", "ARUSTY_VISUAL"] {
             cmd.env_remove(k);
         }
         cmd.envs(vars.iter().copied());

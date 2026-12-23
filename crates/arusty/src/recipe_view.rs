@@ -264,7 +264,7 @@ impl RecipePane {
         ui.painter().rect_filled(rect, 0.0, rgb(look.bg));
         match look.skin {
             Skin::Retro => crate::skins::paint_scanlines(ui.painter(), rect),
-            Skin::Pixel | Skin::Cosmic => crate::skins::paint_dots(look.skin, ui.ctx(), ui.painter(), rect),
+            Skin::Pixel | Skin::PixelNew | Skin::Cosmic => crate::skins::paint_dots(look.skin, ui.ctx(), ui.painter(), rect),
             _ => {}
         }
         let border = if focused { look.accent } else { look.weak };
@@ -403,7 +403,7 @@ impl RecipePane {
         }
         let border = match look.skin {
             Skin::Clasico => rgb(crate::skins::blue(theme)),
-            Skin::Pixel | Skin::Cosmic => rgb(look.error),
+            Skin::Pixel | Skin::PixelNew | Skin::Cosmic => rgb(look.error),
             _ => rgb(look.accent),
         };
         let mut answer = None;
@@ -499,12 +499,12 @@ fn step_ui(ui: &mut egui::Ui, n: usize, step: &Step, out: Option<&mut Out>, erro
     let border = match (look.skin, c.next, step.confirm) {
         (Skin::Clasico, true, _) => rgb(crate::skins::blue(c.theme)),
         (Skin::Retro, true, _) => rgb(look.fg),
-        (Skin::Pixel | Skin::Cosmic, true, _) => pix::USER_BORDER,
+        (Skin::Pixel | Skin::PixelNew | Skin::Cosmic, true, _) => pix::USER_BORDER,
         (_, true, _) => rgb(look.accent),
         (Skin::Retro, false, true) => rgb(look.accent),
         (Skin::Retro, false, false) => crate::skins::retro::RULE,
-        (Skin::Pixel | Skin::Cosmic, false, true) => rgb(look.error),
-        (Skin::Pixel | Skin::Cosmic, false, false) => pix::tool_border(),
+        (Skin::Pixel | Skin::PixelNew | Skin::Cosmic, false, true) => rgb(look.error),
+        (Skin::Pixel | Skin::PixelNew | Skin::Cosmic, false, false) => pix::tool_border(),
         _ => rgb(look.weak),
     };
     let mut click = None;

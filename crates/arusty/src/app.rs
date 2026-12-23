@@ -223,7 +223,7 @@ fn quick_copy_ui(
     };
     match look.skin {
         Skin::Retro => crate::chat_view::card(ui, (theme, pal, look), crate::viewer::rgb(look.accent), body),
-        Skin::Pixel | Skin::Cosmic => crate::chat_view::card(ui, (theme, pal, look), pix::USER_BORDER, body),
+        Skin::Pixel | Skin::PixelNew | Skin::Cosmic => crate::chat_view::card(ui, (theme, pal, look), pix::USER_BORDER, body),
         Skin::Clasico | Skin::Terminal => {
             let border = if look.skin == Skin::Clasico { crate::viewer::rgb(crate::skins::blue(theme)) } else { pal.border };
             egui::Frame::NONE.fill(crate::viewer::rgb(look.bg)).stroke(Stroke::new(LINE, border)).inner_margin(egui::Margin::same(S1 as i8)).show(ui, |ui| {
@@ -3310,7 +3310,7 @@ impl App {
         // la barra lateral y el visor llegan hasta arriba.
         let tabs_fill = match chrome.skin {
             crate::skins::Skin::Clasico | crate::skins::Skin::Terminal => color(chrome.band_bg),
-            crate::skins::Skin::Retro | crate::skins::Skin::Pixel | crate::skins::Skin::Cosmic => color(chrome.side_bg),
+            crate::skins::Skin::Retro | crate::skins::Skin::Pixel | crate::skins::Skin::PixelNew | crate::skins::Skin::Cosmic => color(chrome.side_bg),
         };
         egui::Panel::top("pestanas")
             .exact_size(TAB_BAR_H)

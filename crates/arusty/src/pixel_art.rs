@@ -23,7 +23,12 @@ pub fn ink(fill: Color32) -> Color32 {
 /// «Píxel» escribe en blanco sobre sus rellenos macizos («ENVIAR», «PERMITIR»), como en sus bocetos: la sombra de esas letras,
 /// que es lo que las separa del verde. `None` en «Cosmic», que las pone en `ink`.
 pub fn fill_shadow(fill: Color32) -> Option<Color32> {
-    (pix::skin() == crate::skins::Skin::Pixel).then(|| blend(fill, pix::INK, 0.75))
+    match pix::skin() {
+        crate::skins::Skin::PixelNew => Some(blend(fill, pix::INK, 0.75)),
+        // En blanco y sin sombra: del color del relleno, no se ve.
+        crate::skins::Skin::Pixel => Some(fill),
+        _ => None,
+    }
 }
 
 /// Rectángulos de color sin suavizado, en una sola malla: egui difumina los bordes de `rect_filled` y casi no pinta los de
@@ -108,6 +113,9 @@ pub fn ring(c: &mut Canvas, r: Rect, stairs: &[f32], [top, right, bottom, left]:
 /// Lo que rodea el relleno de una caja: sombra dura abajo a la derecha, contorno oscuro (por fuera de `r`), borde de
 /// color, filo claro arriba y a la izquierda y canto oscuro abajo y a la derecha (por dentro). `Low`, sin sombra ni contorno.
 pub fn edges(c: &mut Canvas, r: Rect, border: Color32, level: Level) {
+    if pix::flat() {
+        return flat_edges(c, r, border, crate::skins::PIXEL_THICK, true);
+    }
     let all = |color| [Some(color); 4];
     let (outline, line, inner): (&[f32], &[f32], &[f32]) = if level == Level::High { (&[3.0, 2.0, 1.0, 0.0], &[2.0, 1.0, 0.0], &[1.0, 0.0]) } else { (&[2.0, 1.0, 0.0], &[1.0, 0.0], &[]) };
     if level != Level::Low {
@@ -135,9 +143,39 @@ fn fill_box(c: &mut Canvas, r: Rect, fill: Color32, level: Level) {
     c.rect(r.left(), r.top() + n, r.width(), r.height() - n * 2.0, fill);
 }
 
+/// Caja de «Píxel»: relleno liso y borde de `b` puntos por dentro de `r`; con `stairs`, cada esquina en un escalón. Sin filos,
+/// contorno ni sombra.
+pub fn flat_box(c: &mut Canvas, r: Rect, fill: Color32, border: Color32, b: f32, stairs: bool) {
+    let inner = snap(r).shrink(b);
+    c.rect(inner.left(), inner.top(), inner.width(), inner.height(), fill);
+    flat_edges(c, r, border, b, stairs);
+}
+
+/// El borde de `flat_box`.
+fn flat_edges(c: &mut Canvas, r: Rect, border: Color32, b: f32, stairs: bool) {
+    let r = snap(r);
+    let (cut, inner) = (if stairs { b * 2.0 } else { 0.0 }, r.shrink(b));
+    for y in [r.top(), r.bottom() - b] {
+        c.rect(r.left() + cut, y, r.width() - cut * 2.0, b, border);
+    }
+    for x in [r.left(), r.right() - b] {
+        c.rect(x, r.top() + cut.max(b), b, r.height() - cut.max(b) * 2.0, border);
+    }
+    if stairs {
+        for x in [inner.left(), inner.right() - b] {
+            for y in [inner.top(), inner.bottom() - b] {
+                c.rect(x, y, b, b, border);
+            }
+        }
+    }
+}
+
 /// Una caja entera: relleno y `edges`. El contorno sale 2 puntos de `rect` y la sombra, 4 (6 en `High`).
 pub fn boxed(c: &mut Canvas, rect: Rect, fill: Color32, border: Color32, level: Level) {
     let r = snap(rect);
+    if pix::flat() {
+        return flat_box(c, r, fill, border, if level == Level::High { crate::skins::PIXEL_THICK } else { P }, level != Level::Low);
+    }
     fill_box(c, r, fill, level);
     edges(c, r, border, level);
 }
@@ -162,6 +200,10 @@ pub fn button(c: &mut Canvas, rect: Rect, fill: Color32, border: Color32, r: &eg
 /// `button` con el canto de `edge` puntos: 2 en los botones pequeños de los mensajes.
 pub fn button_edge(c: &mut Canvas, rect: Rect, fill: Color32, border: Color32, r: &egui::Response, enabled: bool, edge: f32) -> Rect {
     let (over, down) = (enabled && r.hovered(), enabled && r.is_pointer_button_down_on());
+    if pix::flat() {
+        flat_box(c, rect, if over { blend(fill, Color32::WHITE, if down { 0.04 } else { 0.08 }) } else { fill }, border, P, false);
+        return snap(rect).shrink(P);
+    }
     let sink = if down { P } else { 0.0 };
     let rect = snap(rect);
     let face = Rect::from_min_max(rect.min + vec2(0.0, sink), rect.max);
@@ -270,6 +312,11 @@ pub fn tool(name: &str) -> (Sprite, Color32) {
 /// La casilla de 22 puntos de una herramienta: su icono sobre un fondo oscuro de su color.
 pub fn tool_slot(c: &mut Canvas, center: Pos2, name: &str) {
     let (sprite, color) = tool(name);
+    if pix::flat() {
+        // Solo la silueta, de un color.
+        let at = (center - sprite_size(sprite) / 2.0).round();
+        return c.sprite(at, P, sprite, |b| matches!(b, b'#' | b'o').then_some(color));
+    }
     let r = Rect::from_center_size(center.round(), Vec2::splat(SLOT));
     boxed(c, r, blend(pix::INK, color, 0.22), blend(pix::TOOL_BG, color, 0.42), Level::Low);
     icon(c, r.center(), sprite, color);
@@ -282,6 +329,15 @@ pub const SLOT: f32 = 24.0;
 /// llega a lleno pero no es cero enseña al menos un bloque.
 pub fn bar(c: &mut Canvas, at: Pos2, size: Vec2, cells: usize, value: f32, color: Color32) {
     let at = at.round();
+    if pix::flat() {
+        // Bloques lisos y separados, sin marco.
+        let step = (size.x / cells as f32).floor();
+        let full = ((value.clamp(0.0, 1.0) * cells as f32).round() as usize).max(usize::from(value > 0.0));
+        for i in 0..cells {
+            c.rect(at.x + step * i as f32, at.y + (size.y - 7.0) / 2.0, step - P, 7.0, if i < full { color } else { pix::tool_border() });
+        }
+        return;
+    }
     let step = ((size.x - P) / cells as f32 / P).floor() * P;
     c.rect(at.x, at.y, step * cells as f32 + P, size.y, pix::OUTLINE);
     let full = ((value.clamp(0.0, 1.0) * cells as f32).round() as usize).max(usize::from(value > 0.0));
@@ -593,5 +649,23 @@ mod tests {
     #[test]
     fn el_contexto_cambia_de_color() {
         assert_eq!([10_000, crate::chat_view::CONTEXT_WARN, 900_000].map(context_color), [pix::GOOD, pix::AMBER, pix::BAD]);
+    }
+
+    /// «Píxel» es la de la 0.4.1: una caja sin contorno, filos ni sombra.
+    #[test]
+    fn las_cajas_de_pixel_son_lisas() {
+        use crate::skins::Skin;
+        let paint = |skin| {
+            pix::set_skin(skin);
+            let mut c = Canvas::default();
+            boxed(&mut c, Rect::from_min_size(pos2(10.0, 10.0), vec2(80.0, 40.0)), pix::TOOL_BG, pix::USER_BORDER, Level::High);
+            let mut colors: Vec<_> = c.0.vertices.iter().map(|v| v.color.to_array()).collect();
+            colors.sort();
+            colors.dedup();
+            (colors.len(), c.0.calc_bounds())
+        };
+        let (flat, volume) = (paint(Skin::Pixel), paint(Skin::PixelNew));
+        assert_eq!(flat, (2, Rect::from_min_size(pos2(10.0, 10.0), vec2(80.0, 40.0))), "solo relleno y borde, dentro de su sitio");
+        assert!(volume.0 > 2 && volume.1.width() > 80.0);
     }
 }
